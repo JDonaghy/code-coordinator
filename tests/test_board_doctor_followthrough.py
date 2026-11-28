@@ -1028,10 +1028,60 @@ class TestGitHubFollowThroughWriterReadBack:
         sleeps: list[float] = []
         writer = ft.GitHubFollowThroughWriter(sleep=sleeps.append)
 
-        with pytest.raises(RuntimeError, match="after 3 read-back attempts"):
+        # #4215: 5 attempts (was 3) — the live incident this guards against
+        # still read unlinked after 3.
+        with pytest.raises(RuntimeError, match="after 5 read-back attempts"):
             writer.add_child("acme/api", epic=50, child=500, after=())
 
-        assert sleeps == [1.0, 2.0]
+        assert sleeps == [1.0, 2.0, 3.0, 4.0]
+
+    def test_add_child_duplicate_link_error_with_a_confirmed_link_is_success(
+        self, monkeypatch,
+    ) -> None:
+        """#4215 incident: a RESUMED write retries `add_child` for a
+        follow-up whose link already landed on an EARLIER attempt whose
+        own read-back merely lagged. GitHub then rejects the repeat POST
+        ("Issue may not contain duplicate sub-issues and Sub issue may
+        only have one parent") — not a real failure, since the link is
+        already correct. Must not raise."""
+        fake = _FakeGithubOps()
+        fake.parents[500] = 50  # the link from the earlier attempt already took
+
+        def duplicate_add_sub_issue(repo, parent_number, child_number):
+            raise RuntimeError(
+                "gh: Issue may not contain duplicate sub-issues and Sub "
+                "issue may only have one parent"
+            )
+
+        monkeypatch.setattr("coord.github_ops.add_sub_issue", duplicate_add_sub_issue)
+        monkeypatch.setattr("coord.github_ops.get_issue_parent", fake.get_issue_parent)
+        writer = ft.GitHubFollowThroughWriter(sleep=lambda _seconds: None)
+
+        writer.add_child("acme/api", epic=50, child=500, after=())  # must not raise
+
+        assert fake.parents[500] == 50
+
+    def test_add_child_duplicate_link_error_with_a_different_parent_still_raises(
+        self, monkeypatch,
+    ) -> None:
+        """The same GitHub error, but the read-back shows a DIFFERENT (or
+        no) parent — a real failure, not a benign duplicate; must still
+        raise rather than silently swallow it."""
+        fake = _FakeGithubOps()
+        fake.parents[500] = 51  # linked to the WRONG epic
+
+        def duplicate_add_sub_issue(repo, parent_number, child_number):
+            raise RuntimeError(
+                "gh: Issue may not contain duplicate sub-issues and Sub "
+                "issue may only have one parent"
+            )
+
+        monkeypatch.setattr("coord.github_ops.add_sub_issue", duplicate_add_sub_issue)
+        monkeypatch.setattr("coord.github_ops.get_issue_parent", fake.get_issue_parent)
+        writer = ft.GitHubFollowThroughWriter(sleep=lambda _seconds: None)
+
+        with pytest.raises(RuntimeError, match="duplicate sub-issues"):
+            writer.add_child("acme/api", epic=50, child=500, after=())
 
     def test_set_issue_body_confirmed_does_not_raise(self, monkeypatch) -> None:
         writer, fake = self._writer_and_fake(monkeypatch)
@@ -1407,3 +1457,174 @@ class TestUpstreamParkedKeys:
     def test_unrelated_action_is_not_a_key(self) -> None:
         decisions = [{"key": "quadraui#48", "action": ft.ACTION_ALREADY_COVERED}]
         assert ft.upstream_parked_keys(decisions) == set()
+
+
+class TestFollowthroughSignature:
+    """:func:`ft.followthrough_signature` — the pure content hash
+    `run_followthrough`'s own ``already_rejected_unchanged`` check
+    compares across sweeps (#4215)."""
+
+    def test_identical_content_is_the_same_signature(self) -> None:
+        a = _partial()
+        b = _partial()
+        assert ft.followthrough_signature(a) == ft.followthrough_signature(b)
+
+    def test_a_changed_resolution_text_changes_the_signature(self) -> None:
+        a = _partial()
+        b = _partial(resolution_text="partial — something else remains")
+        assert ft.followthrough_signature(a) != ft.followthrough_signature(b)
+
+    def test_a_changed_merged_diff_changes_the_signature(self) -> None:
+        a = _partial()
+        b = _partial(merged_diff="+a\n+b")
+        assert ft.followthrough_signature(a) != ft.followthrough_signature(b)
+
+    def test_milestone_and_epic_body_do_not_affect_the_signature(self) -> None:
+        # Neither describes the remainder itself — a milestone rename or an
+        # epic checklist edit must not re-open a stale rejection.
+        a = _partial()
+        b = _partial(milestone="M9", epic_body="totally different epic body")
+        assert ft.followthrough_signature(a) == ft.followthrough_signature(b)
+
+
+class TestRunFollowthroughSweepRobustness:
+    """:func:`coord.board_doctor.run_followthrough_sweep` (#4215): one
+    row's own failure costs only that row, and a row whose last recorded
+    disposition was a rejection against unchanged content is never
+    re-planned."""
+
+    @staticmethod
+    def _config(*, opted_in: bool = True):
+        from coord.config import Config
+        from coord.models import Repo
+
+        repo = Repo(
+            name="quadraui", github="acme/quadraui",
+            board_doctor=BoardDoctorRepoConfig(followthrough=opted_in),
+        )
+        return Config(repos=[repo], machines=[])
+
+    @staticmethod
+    def _row(issue: int) -> "StuckRow":
+        from coord.board_doctor import CAUSE_MERGED_PARTIAL, StuckRow
+
+        return StuckRow(
+            queue="drive-queue", key=f"quadraui#{issue}", state="merged-partial",
+            cause=CAUSE_MERGED_PARTIAL, confidence="high",
+        )
+
+    def _stub_build_partial_merge(self, monkeypatch) -> None:
+        monkeypatch.setattr(
+            "coord.board_doctor.build_partial_merge",
+            lambda repo_name, issue_number, *, config, board: _partial(
+                repo_name=repo_name, issue_number=issue_number,
+            ),
+        )
+
+    def test_one_rows_plan_leg_timeout_does_not_sink_the_rest_of_the_sweep(
+        self, monkeypatch,
+    ) -> None:
+        from coord.board_doctor import run_followthrough_sweep
+        from coord.models import Board
+
+        self._stub_build_partial_merge(monkeypatch)
+        monkeypatch.setattr("coord.state.build_board", lambda: Board())
+
+        def flaky_plan_leg(prompt, *, partial, config):
+            if partial.issue_number == 100:
+                raise RuntimeError(
+                    "follow-through plan leg abc123 did not reach a "
+                    "terminal state within 1200s"
+                )
+            return ft.PlanLegResult(
+                assignment_id="plan-2",
+                output=(
+                    '```json\n{"items": [{"item": "A", "verified_still_missing": '
+                    'false, "evidence": "a.py:1"}], "follow_ups": []}\n```'
+                ),
+            )
+
+        rows = [self._row(100), self._row(101)]
+        dispositions = run_followthrough_sweep(
+            rows,
+            config=self._config(),
+            plan_leg_dispatcher=flaky_plan_leg,
+            writer=FakeWriter(),
+            issue_open=lambda repo, number: True,
+            covering_pr_check=lambda repo, number: None,
+            pending_loader=lambda repo, number: None,
+            rejected_signature_loader=lambda repo, number: None,
+        )
+
+        # The timed-out row (#100) produced no disposition at all — it is
+        # simply left for the next sweep, no exception escaped — while the
+        # healthy row (#101) still ran to completion in the SAME call.
+        assert [d.issue_number for d in dispositions] == [101]
+        assert dispositions[0].action == ft.ACTION_ALL_LANDED
+
+    def test_rejected_row_with_unchanged_content_is_not_replanned(
+        self, monkeypatch,
+    ) -> None:
+        from coord.board_doctor import run_followthrough_sweep
+        from coord.models import Board
+
+        self._stub_build_partial_merge(monkeypatch)
+        monkeypatch.setattr("coord.state.build_board", lambda: Board())
+
+        same_signature = ft.followthrough_signature(_partial(repo_name="quadraui", issue_number=200))
+
+        def must_not_dispatch(prompt, *, partial, config):
+            raise AssertionError("must not dispatch a fresh plan leg")
+
+        dispositions = run_followthrough_sweep(
+            [self._row(200)],
+            config=self._config(),
+            plan_leg_dispatcher=must_not_dispatch,
+            writer=FakeWriter(),
+            issue_open=lambda repo, number: True,
+            covering_pr_check=lambda repo, number: None,
+            pending_loader=lambda repo, number: None,
+            rejected_signature_loader=lambda repo, number: same_signature,
+        )
+
+        assert len(dispositions) == 1
+        assert dispositions[0].action == ft.ACTION_REJECTED_UNCHANGED
+
+    def test_rejected_row_with_changed_content_is_replanned(self, monkeypatch) -> None:
+        from coord.board_doctor import run_followthrough_sweep
+        from coord.models import Board
+
+        self._stub_build_partial_merge(monkeypatch)
+        monkeypatch.setattr("coord.state.build_board", lambda: Board())
+
+        # A signature from a DIFFERENT issue body — the row's own current
+        # content no longer matches what was rejected, so this must plan
+        # fresh instead of skipping.
+        stale_signature = ft.followthrough_signature(
+            _partial(repo_name="quadraui", issue_number=201, body="an older body"),
+        )
+        dispatched: list[int] = []
+
+        def fake_plan_leg(prompt, *, partial, config):
+            dispatched.append(partial.issue_number)
+            return ft.PlanLegResult(
+                assignment_id="plan-3",
+                output=(
+                    '```json\n{"items": [{"item": "A", "verified_still_missing": '
+                    'false, "evidence": "a.py:1"}], "follow_ups": []}\n```'
+                ),
+            )
+
+        dispositions = run_followthrough_sweep(
+            [self._row(201)],
+            config=self._config(),
+            plan_leg_dispatcher=fake_plan_leg,
+            writer=FakeWriter(),
+            issue_open=lambda repo, number: True,
+            covering_pr_check=lambda repo, number: None,
+            pending_loader=lambda repo, number: None,
+            rejected_signature_loader=lambda repo, number: stale_signature,
+        )
+
+        assert dispatched == [201]
+        assert dispositions[0].action == ft.ACTION_ALL_LANDED
