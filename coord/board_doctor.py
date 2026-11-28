@@ -2408,6 +2408,13 @@ def run_followthrough_sweep(
                 "round — leaving it for the next sweep",
                 row.key, exc_info=True,
             )
+            # This row already spent (up to) a full plan-leg timeout
+            # inside the `try` above — it must still count toward
+            # `max_rows`, or a whole eligible set that fails the same way
+            # blocks the sweep for N plan-leg timeouts instead of
+            # `max_rows` of them, defeating the cap's own rationale (see
+            # its comment above `dispatched = 0`).
+            dispatched += 1
             continue
         dispositions.append(disposition)
         # Neither `ACTION_ALREADY_COVERED` nor an upstream-parked or
@@ -4940,9 +4947,8 @@ def _reclassify_merge_never_attempted(
 
 
 def _reclassify_no_pr_in_flight(rows: list[StuckRow], board: Board) -> list[StuckRow]:
-    """#4215: withdraw a :data:`queue_diagnose.CAUSE_NO_PR` row the moment
-    its own issue already has a live (non-terminal) assignment on the
-    board.
+    """Suppress a :data:`queue_diagnose.CAUSE_NO_PR` row the moment its
+    own issue already has work in flight against it.
 
     ``queue_diagnose``'s own ``_rule_no_pr`` fires the instant the PR
     probe ran and found nothing — equally true for a row still mid-
@@ -4954,21 +4960,29 @@ def _reclassify_no_pr_in_flight(rows: list[StuckRow], board: Board) -> list[Stuc
     purely because nothing about its own fix leg's progress ever resets
     the count (the quadraui-files#59 incident).
 
-    :func:`coord.gates.assignments_for_issue` — the one "does this issue
-    have an assignment" answer ``coord gates``'s own dashboard roster
-    already uses (#2096, one question one answer) — decides "live": any
-    assignment for the row's ``(repo_name, issue_number)`` whose
-    ``status`` is not yet one of :data:`coord.dao.TERMINAL_STATUSES`
-    withdraws the row from THIS sweep's walk entirely, the same as any
-    other row :func:`collect_rows` never handed to :func:`sweep` this
-    round — ``clear_absent_rows`` reads that as resolved, so once the leg
-    finishes the row either resolves for real (the PR shows up) or goes
-    genuinely stuck and starts counting fresh, never carrying forward a
-    count built up while work was actively in flight.
+    :func:`coord.board_doctor_permissions._in_flight_work_detail` is the
+    one "is anything live against this row right now" answer
+    :func:`coord.board_doctor_permissions.sweep_dispatch_fixit_leg` and
+    the #3881 investigator share (#2096, one question one answer) — it
+    is used here unchanged rather than re-derived, so this reclassifier
+    can never disagree with them about what counts as in flight (a
+    work-like assignment still ``running``/``pending``, or a live
+    ``coord drive`` tmux session with no board assignment at all).
+
+    A row judged in flight is marked ``suppressed=True`` rather than
+    dropped from *rows* — the same #3761 baseline-red discipline applies
+    here: :func:`sweep`'s ``clear_absent_rows`` walk treats anything
+    missing from *rows* as resolved, which would wipe the row's
+    convergence counter and dismiss any live escalation already filed
+    against it, only for both to reappear from zero (and re-page) the
+    moment the leg finishes without having actually fixed anything. A
+    suppressed row stays in ``touched``, is skipped for action/escalation
+    this round, and keeps its counter and any existing escalation intact
+    for whichever sweep observes it still unresolved once nothing is
+    live.
     """
-    from coord.dao import TERMINAL_STATUSES  # noqa: PLC0415
+    from coord.board_doctor_permissions import _in_flight_work_detail  # noqa: PLC0415
     from coord.drive_queue import parse_key as _parse_row_key  # noqa: PLC0415
-    from coord.gates import assignments_for_issue  # noqa: PLC0415
 
     out: list[StuckRow] = []
     for row in rows:
@@ -4980,12 +4994,8 @@ def _reclassify_no_pr_in_flight(rows: list[StuckRow], board: Board) -> list[Stuc
             out.append(row)
             continue
         repo_name, issue_number = parsed
-        live = any(
-            a.status not in TERMINAL_STATUSES
-            for a in assignments_for_issue(board, repo_name, issue_number)
-        )
-        if not live:
-            out.append(row)
+        in_flight = _in_flight_work_detail(repo_name, issue_number, board) is not None
+        out.append(replace(row, suppressed=True) if in_flight else row)
     return out
 
 

@@ -3995,10 +3995,15 @@ def _consume_decomposition_leg(
 
     Every failure branch here is terminal for THIS leg — it calls
     :func:`_alert_fallback` and returns ``False``, never raises, except
-    the two idempotency short-circuits below, which quietly return
-    ``False`` with no new alert since there is nothing new to report: an
-    earlier sweep already alerted (or already succeeded) for this exact
-    leg.
+    the two idempotency short-circuits below, which never alert since
+    there is nothing new to report: an earlier sweep already alerted (or
+    already succeeded) for this exact leg. The "already closed" one of
+    those two still best-effort dequeues the row's stale drive-queue
+    entry before returning, so a closure this function itself did not
+    cause (an operator closing the issue by hand; an earlier split whose
+    own dequeue lost the race — see the two branches below that leave a
+    filed split's row behind) does not keep re-presenting as
+    ``needs-decomposition`` with nothing for an operator to see.
     """
     import click  # noqa: PLC0415
 
@@ -4022,6 +4027,40 @@ def _consume_decomposition_leg(
         # some other way. Either way there is nothing left for this leg
         # to do, and no new alert: whichever sweep actually finished this
         # already reported its own outcome.
+        #
+        # A row's own `drive-queue` entry is reclassified as
+        # `needs-decomposition` from its OWN last-known-parked reason, not
+        # a live GitHub read — if whatever closed the issue never also
+        # dequeued this row (an operator closing it by hand; a split filed
+        # successfully but whose own `drive_queue_remove` lost the race —
+        # see the identical SweepPermissionError/unconfirmed-removed
+        # branches below), every later sweep re-reads this same terminal
+        # leg, hits this branch, and silently no-ops with nothing for an
+        # operator to see. Best-effort dequeue the stale row here too, the
+        # same way a successful split's own cleanup does, so this branch
+        # is self-healing instead of repeating; a failed/unconfirmed
+        # removal is still visible on stderr even though it stays
+        # unescalated (closed is not itself a failure state).
+        try:
+            removal = dispatch_sweep_action(
+                "drive_queue_remove", repo.name, issue_number,
+            )
+        except SweepPermissionError as exc:
+            click.echo(
+                f"warning: board-doctor found {repo.name}#{issue_number} "
+                f"already closed but the sweep refused to remove its "
+                f"stale drive-queue row: {exc}",
+                err=True,
+            )
+            return False
+        if not removal.get("removed"):
+            click.echo(
+                f"warning: board-doctor found {repo.name}#{issue_number} "
+                "already closed but its stale drive-queue row did not "
+                "confirm removed — it will keep re-presenting as "
+                "needs-decomposition until it is",
+                err=True,
+            )
         return False
 
     machine = next(

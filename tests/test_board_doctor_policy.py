@@ -5131,12 +5131,19 @@ class TestNeedsDecompositionReplayEscapedThreeChildVerdict:
     :func:`coord.board_doctor_policy._consume_decomposition_leg`'s
     production entry point (``AUTO_DISPATCHERS[CAUSE_NEEDS_DECOMPOSITION]``).
 
-    #4083 already fixed this exact decode gap (``final_message_from_log_
-    text`` before ever handing the text to ``consume_split_verdict``) --
-    this is a same-shape regression guard in THIS module's own test file
-    rather than relying solely on ``tests/test_board_doctor.py``'s
-    existing #4083 coverage, since a future change to either file must
-    not silently reopen the gap for the other.
+    ``final_message_from_log_text`` already decodes this shape correctly
+    before ever handing the text to ``consume_split_verdict`` -- this is a
+    same-shape regression guard in THIS module's own test file rather than
+    relying solely on ``tests/test_board_doctor.py``'s existing coverage of
+    that decode step, since a future change to either file must not
+    silently reopen the gap for the other. It does NOT, by itself,
+    establish what actually produced the 2026-11-28 incident's two
+    ``auto-dispatch-noop`` log lines for assignment ``47e87b6dae54`` -- a
+    decode that already passes here cannot be the mechanism behind a
+    no-op observed afterward. The other repeatable no-op shape this
+    module's own ``_consume_decomposition_leg`` could silently produce
+    forever -- its issue already closed by something that never dequeued
+    this row -- is covered separately, below.
     """
 
     REPO = "widgets"
@@ -5252,18 +5259,117 @@ class TestNeedsDecompositionReplayEscapedThreeChildVerdict:
         assert state.list_drive_escalations() == []
 
 
+class TestConsumeDecompositionLegClosedOriginalDequeuesStaleRow:
+    """A ``needs-decomposition`` row whose terminal decomposition-followup
+    leg's original issue reads ``CLOSED`` on GitHub, but whose own
+    drive-queue row was never dequeued (an operator closing it by hand; an
+    earlier split whose own ``drive_queue_remove`` lost the race) must not
+    silently no-op forever: ``_consume_decomposition_leg`` best-effort
+    dequeues the stale row itself so a later sweep stops re-presenting it.
+    """
+
+    REPO = "widgets"
+    ISSUE = 4211
+
+    @staticmethod
+    def _config() -> Config:
+        config = Config(
+            repos=[Repo(name="widgets", github="acme/widgets")],
+            machines=[
+                Machine(
+                    name="dell64", host="dell64.tail", repos=["widgets"],
+                    repo_paths={"widgets": "/home/dell64/widgets"},
+                ),
+            ],
+        )
+        config.decomposition.auto_split.enabled = True
+        return config
+
+    def _row(self) -> StuckRow:
+        from coord.models import NEEDS_DECOMPOSITION_MARKER
+
+        return StuckRow(
+            queue="drive-queue",
+            key=f"{self.REPO}#{self.ISSUE}",
+            state="parked",
+            cause=queue_diagnose.CAUSE_NEEDS_DECOMPOSITION,
+            confidence="high",
+            evidence=(f"last_reason: {NEEDS_DECOMPOSITION_MARKER} ...",),
+        )
+
+    def _board(self) -> Board:
+        from coord.decomposition_chat import board_doctor_decomposition_review_target_for
+
+        return Board(
+            active=[],
+            completed=[
+                Assignment(
+                    machine_name="dell64", repo_name=self.REPO, issue_number=self.ISSUE,
+                    issue_title="[size-triage] A giant issue", status="done",
+                    review_target=board_doctor_decomposition_review_target_for(self.ISSUE),
+                    assignment_id="47e87b6dae54", dispatched_at=1.0,
+                ),
+            ],
+        )
+
+    def test_a_stale_row_is_dequeued_and_the_leg_noops_quietly(
+        self, monkeypatch,
+    ) -> None:
+        config = self._config()
+        monkeypatch.setattr(common, "resolve_and_load_config", lambda *a, **k: config)
+        monkeypatch.setattr("coord.state.build_board", lambda: self._board())
+        monkeypatch.setattr(
+            "coord.github_ops.get_issue",
+            lambda *a, **k: {"state": "CLOSED", "title": "A giant issue"},
+        )
+        state.enqueue_drive_queue(self.REPO, self.ISSUE)
+
+        result = AUTO_DISPATCHERS[queue_diagnose.CAUSE_NEEDS_DECOMPOSITION](self._row())
+
+        assert result is False
+        assert state.list_drive_escalations() == []
+        rows = {(e["repo_name"], e["issue_number"]) for e in state.list_drive_queue()}
+        assert (self.REPO, self.ISSUE) not in rows
+
+    def test_a_row_already_gone_still_noops_quietly(self, monkeypatch) -> None:
+        # No drive-queue row to remove at all (the common steady state once
+        # the first stale sweep already cleaned it up) — still a quiet
+        # no-op, not a crash or a spurious alert.
+        config = self._config()
+        monkeypatch.setattr(common, "resolve_and_load_config", lambda *a, **k: config)
+        monkeypatch.setattr("coord.state.build_board", lambda: self._board())
+        monkeypatch.setattr(
+            "coord.github_ops.get_issue",
+            lambda *a, **k: {"state": "CLOSED", "title": "A giant issue"},
+        )
+
+        result = AUTO_DISPATCHERS[queue_diagnose.CAUSE_NEEDS_DECOMPOSITION](self._row())
+
+        assert result is False
+        assert state.list_drive_escalations() == []
+
+
 class TestReclassifyNoPrInFlight:
     """#4215 item 5 (quadraui-files#59: a false escalation): a `no-pr` row
-    with a live (non-terminal) assignment already dispatched for its own
-    issue is withdrawn from the walk entirely, so it never accumulates a
-    convergence count or gets escalated while a fix leg is actively
-    working it.
+    with work already in flight against its own issue is marked
+    ``suppressed=True`` — present (so `sweep`'s own `clear_absent_rows`
+    walk, and any live escalation already filed, are left alone) but
+    withdrawn from THIS sweep's tier/dispatch decision, the same
+    ``suppressed`` carve-out `collect_rows`'s baseline-red block already
+    uses, rather than dropped from the row list outright (#3761's own
+    rationale: dropping it would wipe its convergence counter and dismiss
+    a live escalation for a cause that is not actually resolved).
+
+    "In flight" is decided by `coord.board_doctor_permissions.
+    _in_flight_work_detail` — the one answer `sweep_dispatch_fixit_leg`
+    and the #3881 investigator already share — not a second,
+    independently-derived predicate.
     """
 
     def _row(self, key: str = "acme/widgets#59") -> StuckRow:
         return _row(key, queue_diagnose.CAUSE_NO_PR)
 
-    def test_a_running_assignment_withdraws_the_row(self) -> None:
+    def test_a_running_assignment_suppresses_the_row(self) -> None:
         board = Board(
             active=[
                 Assignment(
@@ -5276,9 +5382,10 @@ class TestReclassifyNoPrInFlight:
 
         out = _reclassify_no_pr_in_flight([self._row()], board)
 
-        assert out == []
+        assert [row.key for row in out] == ["acme/widgets#59"]
+        assert out[0].suppressed is True
 
-    def test_a_pending_assignment_also_withdraws_the_row(self) -> None:
+    def test_a_pending_assignment_also_suppresses_the_row(self) -> None:
         board = Board(
             active=[
                 Assignment(
@@ -5289,9 +5396,48 @@ class TestReclassifyNoPrInFlight:
             completed=[],
         )
 
-        assert _reclassify_no_pr_in_flight([self._row()], board) == []
+        out = _reclassify_no_pr_in_flight([self._row()], board)
 
-    def test_only_a_terminal_assignment_leaves_the_row_in_place(self) -> None:
+        assert out[0].suppressed is True
+
+    def test_a_live_drive_session_with_no_board_assignment_also_suppresses(
+        self, monkeypatch,
+    ) -> None:
+        # The shape the old, re-derived predicate (any non-terminal
+        # assignment) missed entirely: a live `coord drive` tmux session
+        # carries no board assignment at all, so only a check that also
+        # consults `coord.drive.list_drive_sessions` (as
+        # `_in_flight_work_detail` does) catches it.
+        monkeypatch.setattr(
+            "coord.drive.list_drive_sessions",
+            lambda: [{"repo": "acme/widgets", "issue": 59, "session_name": "drive-59"}],
+        )
+
+        out = _reclassify_no_pr_in_flight([self._row()], Board(active=[], completed=[]))
+
+        assert out[0].suppressed is True
+
+    def test_a_running_review_leg_does_not_suppress(self) -> None:
+        # #4215 review: a `review`/`plan`/`size-triage` leg is NOT
+        # work-like — `_in_flight_work_detail` deliberately does not count
+        # it, so this row stays un-suppressed instead of withdrawing for a
+        # leg that was never dispatched to fix anything.
+        board = Board(
+            active=[
+                Assignment(
+                    machine_name="dell64", repo_name="acme/widgets", issue_number=59,
+                    issue_title="widget", status="running", type="review",
+                ),
+            ],
+            completed=[],
+        )
+
+        out = _reclassify_no_pr_in_flight([self._row()], board)
+
+        assert [row.key for row in out] == ["acme/widgets#59"]
+        assert out[0].suppressed is False
+
+    def test_only_a_terminal_assignment_leaves_the_row_unsuppressed(self) -> None:
         board = Board(
             active=[],
             completed=[
@@ -5305,13 +5451,15 @@ class TestReclassifyNoPrInFlight:
         out = _reclassify_no_pr_in_flight([self._row()], board)
 
         assert [row.key for row in out] == ["acme/widgets#59"]
+        assert out[0].suppressed is False
 
-    def test_no_assignment_at_all_leaves_the_row_in_place(self) -> None:
+    def test_no_assignment_at_all_leaves_the_row_unsuppressed(self) -> None:
         out = _reclassify_no_pr_in_flight([self._row()], Board(active=[], completed=[]))
 
         assert [row.key for row in out] == ["acme/widgets#59"]
+        assert out[0].suppressed is False
 
-    def test_a_live_assignment_for_a_different_issue_does_not_withdraw(self) -> None:
+    def test_a_live_assignment_for_a_different_issue_does_not_suppress(self) -> None:
         board = Board(
             active=[
                 Assignment(
@@ -5325,6 +5473,7 @@ class TestReclassifyNoPrInFlight:
         out = _reclassify_no_pr_in_flight([self._row()], board)
 
         assert [row.key for row in out] == ["acme/widgets#59"]
+        assert out[0].suppressed is False
 
     def test_a_non_no_pr_cause_is_never_touched(self) -> None:
         board = Board(

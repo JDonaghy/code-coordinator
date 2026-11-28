@@ -1474,10 +1474,14 @@ class TestFollowthroughSignature:
         b = _partial(resolution_text="partial — something else remains")
         assert ft.followthrough_signature(a) != ft.followthrough_signature(b)
 
-    def test_a_changed_merged_diff_changes_the_signature(self) -> None:
+    def test_merged_diff_and_review_findings_do_not_affect_the_signature(self) -> None:
+        # Neither field is ever populated by the only production builder
+        # (`build_partial_merge` leaves both unset by design), so hashing
+        # them would add nothing and could only mislead about what was
+        # actually compared (#4215 review).
         a = _partial()
-        b = _partial(merged_diff="+a\n+b")
-        assert ft.followthrough_signature(a) != ft.followthrough_signature(b)
+        b = _partial(merged_diff="+a\n+b", review_findings="looks good")
+        assert ft.followthrough_signature(a) == ft.followthrough_signature(b)
 
     def test_milestone_and_epic_body_do_not_affect_the_signature(self) -> None:
         # Neither describes the remainder itself — a milestone rename or an
@@ -1561,6 +1565,43 @@ class TestRunFollowthroughSweepRobustness:
         # healthy row (#101) still ran to completion in the SAME call.
         assert [d.issue_number for d in dispositions] == [101]
         assert dispositions[0].action == ft.ACTION_ALL_LANDED
+
+    def test_a_rows_failed_dispatch_still_counts_toward_max_rows(
+        self, monkeypatch,
+    ) -> None:
+        """A row whose dispatch raises (e.g. the plan-leg timeout above)
+        already spent its share of the sweep's agent-time budget, so it
+        must still consume one of `max_rows`' slots — otherwise N eligible
+        rows that all fail the same way block the sweep for N plan-leg
+        timeouts instead of `max_rows` of them (#4215)."""
+        from coord.board_doctor import run_followthrough_sweep
+        from coord.models import Board
+
+        self._stub_build_partial_merge(monkeypatch)
+        monkeypatch.setattr("coord.state.build_board", lambda: Board())
+
+        def always_times_out(prompt, *, partial, config):
+            raise RuntimeError(
+                "follow-through plan leg abc123 did not reach a terminal "
+                "state within 1200s"
+            )
+
+        rows = [self._row(100), self._row(101)]
+        dispositions = run_followthrough_sweep(
+            rows,
+            max_rows=1,
+            config=self._config(),
+            plan_leg_dispatcher=always_times_out,
+            writer=FakeWriter(),
+            issue_open=lambda repo, number: True,
+            covering_pr_check=lambda repo, number: None,
+            pending_loader=lambda repo, number: None,
+            rejected_signature_loader=lambda repo, number: None,
+        )
+
+        # Row #100's failed dispatch already consumed the one `max_rows`
+        # slot — row #101 is never even attempted this sweep.
+        assert dispositions == []
 
     def test_rejected_row_with_unchanged_content_is_not_replanned(
         self, monkeypatch,
