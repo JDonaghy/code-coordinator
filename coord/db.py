@@ -1209,7 +1209,9 @@ def retry_on_locked(
 # #2468/#3889/#3992/#4077 above).
 # #4216: bumped 32 -> 33 for the new `drive_queue.intervention_json`
 # column (see the CREATE TABLE comment above).
-_DB_SCHEMA_VERSION = 33
+# #4233: bumped 33 -> 34 for the new `assignments.mode_degraded_reason` /
+# `assignments.phases_json` columns (see the CREATE TABLE comment above).
+_DB_SCHEMA_VERSION = 34
 
 
 def _read_schema_version(conn: sqlite3.Connection) -> int:
@@ -1410,10 +1412,27 @@ _SCHEMA_SQL = """
             -- dispatch that was never rerouted). See
             -- coord.models.Assignment.model_reason.
             model_reason TEXT,
-            -- #3681: "single" or "workflow", set once at dispatch time from
-            -- whether the issue carried `coord.agent.WORKFLOW_LEG_LABEL`.
-            -- NULL for every row predating this column.
+            -- #3681, re-derived by #4233: "single", "workflow", or
+            -- "workflow-degraded" -- see coord.models.derive_leg_mode and
+            -- coord.models.Assignment.mode's docstring for the rule and why
+            -- this is no longer set once at dispatch time. NULL for every
+            -- row predating this column.
             mode TEXT,
+            -- #4233: why a workflow-mode leg's phase dispatch fell back
+            -- (the leg still ran, just degraded to "workflow-degraded"
+            -- rather than silently "single") -- see
+            -- coord.state.record_mode_degraded and
+            -- coord.models.Assignment.mode_degraded_reason. NULL for every
+            -- row predating this column and for every leg with no recorded
+            -- fallback.
+            mode_degraded_reason TEXT,
+            -- #4233: one JSON-encoded coord.models.PhaseRecord per phase
+            -- (implement / review / fix) the leg's own orchestration
+            -- actually ran, appended by coord.state.record_workflow_phase
+            -- -- see coord.models.Assignment.phases. '[]' for every row
+            -- predating this column and for every ordinary single-agent
+            -- leg.
+            phases_json TEXT DEFAULT '[]',
             -- #4147: capabilities `route_work_by_capability` could not
             -- satisfy on ANY configured machine for this `type="work"`
             -- dispatch -- the leg still dispatched to the best-covering
@@ -2944,6 +2963,11 @@ _MIGRATE_ADD_COLUMNS: list[str] = [
     # #4216: see the CREATE TABLE comment above. '' for every row predating
     # this migration — reads identically to "no intervention recorded".
     "ALTER TABLE drive_queue ADD COLUMN intervention_json TEXT NOT NULL DEFAULT ''",
+    # #4233: see the CREATE TABLE comment above. NULL/'[]' for every row
+    # predating this migration -- read identically to "no fallback
+    # recorded"/"no phases recorded" by coord.models.derive_leg_mode.
+    "ALTER TABLE assignments ADD COLUMN mode_degraded_reason TEXT",
+    "ALTER TABLE assignments ADD COLUMN phases_json TEXT DEFAULT '[]'",
 ]
 
 

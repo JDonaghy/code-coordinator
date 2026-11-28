@@ -1692,12 +1692,16 @@ class TestRecordDispatchedBranch:
 
 
 class TestRecordDispatchedMode:
-    """#3681: _record_dispatched_local must record `mode` ("single" vs
-    "workflow") on the dispatched row, derived from whether the issue
-    carried the `coord.agent.WORKFLOW_LEG_LABEL` opt-in label — and
-    `coord.state.load_assignment_mode` must read it back."""
+    """#4233 (replacing #3681's label-only rule): _record_dispatched_local
+    always records `mode="single"` on a freshly-dispatched row, regardless
+    of the `coord:workflow`/`ultracode`/`coord:tranche` opt-in labels — the
+    label decides what `coord.dispatch` tells the worker to attempt, not
+    what this column records. `mode` only moves once a phase is actually
+    observed — see `TestRecordWorkflowPhase` below."""
 
-    def test_opted_in_work_leg_records_workflow(self, coord_db) -> None:
+    def test_opted_in_work_leg_records_single_until_a_phase_runs(
+        self, coord_db
+    ) -> None:
         from coord.agent import WORKFLOW_LEG_LABEL
         from coord.state import load_assignment_mode, record_dispatched
 
@@ -1719,14 +1723,16 @@ class TestRecordDispatchedMode:
             repo_github="acme/myrepo",
         )
 
-        assert load_assignment_mode(assignment_id) == "workflow"
+        assert load_assignment_mode(assignment_id) == "single"
 
-    def test_opted_in_work_leg_surfaces_workflow_on_board(self, coord_db) -> None:
-        """#3686 (remainder of #3681): the `mode` column must reach the
-        actual board row (`coord.state.build_board`, via
-        `coord._board_mapping.row_to_assignment`) -- not just
-        `load_assignment_mode`'s own single-row read -- since that's the
-        path the `/board` JSON payload and the TUI/dashboard go through."""
+    def test_opted_in_work_leg_surfaces_single_on_board_until_a_phase_runs(
+        self, coord_db
+    ) -> None:
+        """The `mode` column must reach the actual board row
+        (`coord.state.build_board`, via `coord._board_mapping.
+        row_to_assignment`) -- not just `load_assignment_mode`'s own
+        single-row read -- since that's the path the `/board` JSON payload
+        and the TUI/dashboard go through."""
         from coord.agent import WORKFLOW_LEG_LABEL
         from coord.state import build_board, record_dispatched
 
@@ -1750,11 +1756,15 @@ class TestRecordDispatchedMode:
 
         board = build_board()
         row = next(a for a in board.active if a.assignment_id == assignment_id)
-        assert row.mode == "workflow"
+        assert row.mode == "single"
+        assert row.phases == []
+        assert row.mode_degraded_reason is None
 
-    def test_ultracode_work_leg_records_workflow(self, coord_db) -> None:
-        """#3722: `ultracode` implies the `coord:workflow` opt-in even with
-        no explicit `coord:workflow` label on the issue."""
+    def test_ultracode_work_leg_records_single_until_a_phase_runs(
+        self, coord_db
+    ) -> None:
+        """#3722: `ultracode` implies the `coord:workflow` opt-in, but that
+        alone still isn't enough to record "workflow" (#4233)."""
         from coord.state import load_assignment_mode, record_dispatched
 
         proposal = Proposal(
@@ -1775,15 +1785,15 @@ class TestRecordDispatchedMode:
             repo_github="acme/myrepo",
         )
 
-        assert load_assignment_mode(assignment_id) == "workflow"
+        assert load_assignment_mode(assignment_id) == "single"
 
-    def test_tranche_work_leg_records_workflow_not_a_third_value(
+    def test_tranche_work_leg_records_single_until_a_phase_runs(
         self, coord_db
     ) -> None:
-        """#4128: `coord:tranche` implies the `coord:workflow` opt-in, and
-        still records "workflow" here — the `mode` column answers "single
-        vs multi-agent", not "which template"; `AssignmentSpec.tranche`
-        (the wire field) is the separate question."""
+        """#4128: `coord:tranche` implies the `coord:workflow` opt-in, but
+        (#4233) that alone still isn't enough to record "workflow" —
+        `AssignmentSpec.tranche` (the wire field) is the separate question
+        of which template a workflow leg runs."""
         from coord.state import load_assignment_mode, record_dispatched
 
         proposal = Proposal(
@@ -1804,7 +1814,7 @@ class TestRecordDispatchedMode:
             repo_github="acme/myrepo",
         )
 
-        assert load_assignment_mode(assignment_id) == "workflow"
+        assert load_assignment_mode(assignment_id) == "single"
 
     def test_normal_work_leg_records_single(self, coord_db) -> None:
         from coord.state import load_assignment_mode, record_dispatched
@@ -1856,6 +1866,240 @@ class TestRecordDispatchedMode:
         )
 
         assert load_assignment_mode(assignment_id) == "single"
+
+
+class TestRecordWorkflowPhase:
+    """#4233 (part 1 of #4220): `coord.state.record_workflow_phase` appends
+    one `PhaseRecord` and recomputes `mode` from what has actually run."""
+
+    def _dispatch(self, assignment_id: str, issue_number: int, *, labels=None) -> None:
+        from coord.state import record_dispatched
+
+        proposal = Proposal(
+            id=issue_number,
+            machine_name="precision",
+            repo_name="myrepo",
+            issue_number=issue_number,
+            issue_title=f"Issue {issue_number}",
+            rationale="test",
+            briefing="do it",
+            type="work",
+            issue_labels=labels or [],
+        )
+        record_dispatched(
+            assignment_id=assignment_id,
+            proposal=proposal,
+            repo_github="acme/myrepo",
+        )
+
+    def test_implement_phase_alone_leaves_mode_single(self, coord_db) -> None:
+        from coord.models import PHASE_TYPE_IMPLEMENT, PhaseRecord
+        from coord.state import load_assignment_mode, record_workflow_phase
+
+        assignment_id = "aid-4233-implement-only"
+        self._dispatch(assignment_id, 4233, labels=["coord:workflow"])
+
+        record_workflow_phase(
+            assignment_id,
+            PhaseRecord(type=PHASE_TYPE_IMPLEMENT, cost_usd=0.5, duration_seconds=120.0),
+        )
+
+        assert load_assignment_mode(assignment_id) == "single"
+
+    def test_review_phase_flips_mode_to_workflow(self, coord_db) -> None:
+        from coord.models import (
+            PHASE_TYPE_FIX,
+            PHASE_TYPE_IMPLEMENT,
+            PHASE_TYPE_REVIEW,
+            PhaseRecord,
+        )
+        from coord.state import load_assignment_mode, record_workflow_phase
+
+        assignment_id = "aid-4233-full-run"
+        self._dispatch(assignment_id, 4234, labels=["coord:workflow"])
+
+        record_workflow_phase(
+            assignment_id,
+            PhaseRecord(type=PHASE_TYPE_IMPLEMENT, cost_usd=1.0, duration_seconds=200.0),
+        )
+        assert load_assignment_mode(assignment_id) == "single"
+
+        record_workflow_phase(
+            assignment_id,
+            PhaseRecord(
+                type=PHASE_TYPE_REVIEW,
+                cost_usd=0.3,
+                duration_seconds=60.0,
+                verdict="request-changes",
+            ),
+        )
+        assert load_assignment_mode(assignment_id) == "workflow"
+
+        record_workflow_phase(
+            assignment_id,
+            PhaseRecord(type=PHASE_TYPE_FIX, cost_usd=0.4, duration_seconds=90.0),
+        )
+        assert load_assignment_mode(assignment_id) == "workflow"
+
+    def test_phase_records_round_trip_through_the_board(self, coord_db) -> None:
+        """Acceptance: type/cost/duration/verdict for every recorded phase
+        must survive a `build_board()` round-trip, exactly as read back by
+        `coord._board_mapping.row_to_assignment`."""
+        from coord.models import PHASE_TYPE_IMPLEMENT, PHASE_TYPE_REVIEW, PhaseRecord
+        from coord.state import build_board, record_workflow_phase
+
+        assignment_id = "aid-4233-roundtrip"
+        self._dispatch(assignment_id, 4235, labels=["coord:workflow"])
+
+        record_workflow_phase(
+            assignment_id,
+            PhaseRecord(type=PHASE_TYPE_IMPLEMENT, cost_usd=1.25, duration_seconds=300.0),
+        )
+        record_workflow_phase(
+            assignment_id,
+            PhaseRecord(
+                type=PHASE_TYPE_REVIEW,
+                cost_usd=0.2,
+                duration_seconds=45.0,
+                verdict="approve",
+            ),
+        )
+
+        board = build_board()
+        row = next(a for a in board.active if a.assignment_id == assignment_id)
+        assert row.mode == "workflow"
+        assert len(row.phases) == 2
+        assert row.phases[0] == PhaseRecord(
+            type=PHASE_TYPE_IMPLEMENT, cost_usd=1.25, duration_seconds=300.0
+        )
+        assert row.phases[1] == PhaseRecord(
+            type=PHASE_TYPE_REVIEW,
+            cost_usd=0.2,
+            duration_seconds=45.0,
+            verdict="approve",
+        )
+
+    def test_unknown_assignment_id_is_a_noop(self, coord_db) -> None:
+        from coord.models import PHASE_TYPE_REVIEW, PhaseRecord
+        from coord.state import load_assignment_phases, record_workflow_phase
+
+        # Must not raise even though no such row exists.
+        record_workflow_phase("no-such-assignment", PhaseRecord(type=PHASE_TYPE_REVIEW))
+        assert load_assignment_phases("no-such-assignment") == []
+
+
+class TestRecordModeDegraded:
+    """#4233: `coord.state.record_mode_degraded` records a fallback reason
+    so a labelled leg that never ran a review phase reads
+    "workflow-degraded" rather than silently "single"."""
+
+    def _dispatch(self, assignment_id: str, issue_number: int) -> None:
+        from coord.state import record_dispatched
+
+        proposal = Proposal(
+            id=issue_number,
+            machine_name="precision",
+            repo_name="myrepo",
+            issue_number=issue_number,
+            issue_title=f"Issue {issue_number}",
+            rationale="test",
+            briefing="do it",
+            type="work",
+            issue_labels=["coord:workflow"],
+        )
+        record_dispatched(
+            assignment_id=assignment_id,
+            proposal=proposal,
+            repo_github="acme/myrepo",
+        )
+
+    def test_degraded_reason_without_a_review_phase_reads_workflow_degraded(
+        self, coord_db
+    ) -> None:
+        from coord.state import load_assignment_mode, record_mode_degraded
+
+        assignment_id = "aid-4233-degraded"
+        self._dispatch(assignment_id, 4236)
+
+        record_mode_degraded(assignment_id, "review dispatch found no capable machine")
+
+        assert load_assignment_mode(assignment_id) == "workflow-degraded"
+
+    def test_degraded_reason_surfaces_on_board(self, coord_db) -> None:
+        from coord.state import build_board, record_mode_degraded
+
+        assignment_id = "aid-4233-degraded-board"
+        self._dispatch(assignment_id, 4237)
+        record_mode_degraded(assignment_id, "fix dispatch fell back to single-agent")
+
+        board = build_board()
+        row = next(a for a in board.active if a.assignment_id == assignment_id)
+        assert row.mode == "workflow-degraded"
+        assert row.mode_degraded_reason == "fix dispatch fell back to single-agent"
+
+    def test_a_later_review_phase_overrides_a_prior_degraded_reason(
+        self, coord_db
+    ) -> None:
+        """A degraded fallback early in the run must not permanently cap the
+        leg at "workflow-degraded" once a real review phase lands — see
+        `coord.models.derive_leg_mode`'s priority order."""
+        from coord.models import PHASE_TYPE_REVIEW, PhaseRecord
+        from coord.state import (
+            load_assignment_mode,
+            record_mode_degraded,
+            record_workflow_phase,
+        )
+
+        assignment_id = "aid-4233-degraded-then-recovered"
+        self._dispatch(assignment_id, 4238)
+
+        record_mode_degraded(assignment_id, "implement dispatch retried once")
+        assert load_assignment_mode(assignment_id) == "workflow-degraded"
+
+        record_workflow_phase(
+            assignment_id,
+            PhaseRecord(type=PHASE_TYPE_REVIEW, verdict="approve"),
+        )
+        assert load_assignment_mode(assignment_id) == "workflow"
+
+
+class TestDeriveLegMode:
+    """#4233: pure unit coverage for `coord.models.derive_leg_mode` itself,
+    independent of any DB round-trip."""
+
+    def test_no_phases_no_reason_is_single(self) -> None:
+        from coord.models import derive_leg_mode
+
+        assert derive_leg_mode([], None) == "single"
+
+    def test_implement_and_fix_only_is_single(self) -> None:
+        from coord.models import PHASE_TYPE_FIX, PHASE_TYPE_IMPLEMENT, derive_leg_mode
+        from coord.models import PhaseRecord as PR
+
+        phases = [PR(type=PHASE_TYPE_IMPLEMENT), PR(type=PHASE_TYPE_FIX)]
+        assert derive_leg_mode(phases, None) == "single"
+
+    def test_review_phase_is_workflow_even_with_degraded_reason_set(self) -> None:
+        from coord.models import PHASE_TYPE_REVIEW, derive_leg_mode
+        from coord.models import PhaseRecord as PR
+
+        phases = [PR(type=PHASE_TYPE_REVIEW, verdict="approve")]
+        assert derive_leg_mode(phases, "some earlier fallback") == "workflow"
+
+    def test_degraded_reason_without_review_is_workflow_degraded(self) -> None:
+        from coord.models import PHASE_TYPE_IMPLEMENT, derive_leg_mode
+        from coord.models import PhaseRecord as PR
+
+        phases = [PR(type=PHASE_TYPE_IMPLEMENT)]
+        assert derive_leg_mode(phases, "no capable machine") == "workflow-degraded"
+
+    def test_accepts_plain_dicts_not_just_phaserecords(self) -> None:
+        """Callers reading straight off a decoded DB row hand this plain
+        dicts, not re-wrapped `PhaseRecord`s — both shapes must work."""
+        from coord.models import derive_leg_mode
+
+        assert derive_leg_mode([{"type": "review"}], None) == "workflow"
+        assert derive_leg_mode([{"type": "implement"}], None) == "single"
 
 
 class TestThinClientLocalBoardGuard:

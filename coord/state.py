@@ -59,11 +59,13 @@ from coord.models import (
     WORK_LIKE_TYPES,
     Assignment,
     Board,
+    PhaseRecord,
     Proposal,
     SplitChunk,
     SplitProposal,
     TrancheChild,
     TrancheRow,
+    derive_leg_mode,
     test_mode_from_labels,
 )
 from coord.platform_paths import default_coord_dir
@@ -1251,23 +1253,22 @@ def _record_dispatched_local(
     # is never branch=NULL.  Mirrors agent.py:1021 exactly:
     #   branch_name = existing_branch or f"issue-{issue_number}-{_slugify(issue_title)}"
     # where proposal.target_branch maps to existing_branch.
-    from coord.agent import _slugify, is_workflow_leg  # noqa: PLC0415
+    from coord.agent import _slugify  # noqa: PLC0415
 
     branch = proposal.target_branch or (
         f"issue-{proposal.issue_number}-{_slugify(proposal.issue_title)}"
     )
 
-    # #3681/#3722/#4128: "workflow" only for a `type="work"` dispatch whose
-    # issue carries the opt-in `coord:workflow` label, `ultracode`, or
-    # `coord:tranche` (both of which imply it) — `is_workflow_leg` is the
-    # single source of truth for this question, also called by
-    # `coord.dispatch`'s wire-payload `workflow` flag, so the two surfaces
-    # cannot drift apart. Every other proposal type (test, review, fix,
-    # ...) and every unlabeled work issue records "single". A tranche leg
-    # still records "workflow" here — not a third value — since this
-    # column answers "single vs multi-agent", not "which template"; see
-    # `coord.agent.AssignmentSpec.tranche` for that separate question.
-    mode = "workflow" if is_workflow_leg(proposal.type, proposal.issue_labels) else "single"
+    # #4233: a freshly-dispatched row has run zero phases and recorded no
+    # fallback, so `derive_leg_mode` always reads "single" here regardless
+    # of whether the issue carries `coord:workflow`/`ultracode`/
+    # `coord:tranche` — the #3681 opt-in label decides what `coord.dispatch`
+    # (`is_workflow_leg`) tells the worker to attempt, not what this column
+    # records. This row's `mode` only moves to "workflow" once
+    # `record_workflow_phase` observes a real review turn, or to
+    # "workflow-degraded" if `record_mode_degraded` fires first — see both
+    # docstrings and `coord.models.Assignment.mode`.
+    mode = derive_leg_mode([], None)
 
     conn = get_connection()
     cur = sql.execute(conn,
@@ -6735,13 +6736,17 @@ def load_assignment_test_state(assignment_id: str) -> str | None:
 
 
 def load_assignment_mode(assignment_id: str) -> str | None:
-    """#3681: the ``mode`` (``"single"`` or ``"workflow"``) a Work leg's row
-    was dispatched with.
+    """The current ``mode`` (``"single"``, ``"workflow"``, or — #4233 —
+    ``"workflow-degraded"``) of a Work leg's row.
 
-    Set once, at dispatch time, by `_record_dispatched_local` — never
-    updated afterwards. ``None`` for a row predating this column, or an
-    assignment id this board has never heard of; callers should treat that
-    the same as ``"single"`` (every pre-#3681 leg ran single-agent).
+    Written at dispatch time by ``_record_dispatched_local`` (always
+    ``"single"`` for a fresh row — see that function's #4233 comment) and
+    recomputed by :func:`record_workflow_phase`/:func:`record_mode_degraded`
+    as the leg's own phases are observed, via
+    :func:`coord.models.derive_leg_mode`. ``None`` for a row predating the
+    ``mode`` column, or an assignment id this board has never heard of;
+    callers should treat that the same as ``"single"`` (every pre-#3681 leg
+    ran single-agent).
 
     Same daemon-first, local-fallback routing as
     :func:`load_assignment_test_state`.
@@ -6770,6 +6775,125 @@ def load_assignment_mode(assignment_id: str) -> str | None:
     if row is None:
         return None
     return row["mode"] if hasattr(row, "keys") else row[0]
+
+
+def record_workflow_phase(assignment_id: str, phase: PhaseRecord) -> None:
+    """#4233 (part 1 of #4220): append one phase of a Work leg's own
+    orchestration and recompute ``mode`` from what has actually run.
+
+    The recording contract the #4220 orchestrator (part 2 — not implemented
+    here) calls once per phase (``implement``/``review``/``fix``) it
+    actually runs. Appends *phase* to the row's ``phases`` list and rewrites
+    ``mode`` via :func:`coord.models.derive_leg_mode` against the UPDATED
+    list — so the first recorded ``PHASE_TYPE_REVIEW`` phase is what flips a
+    row from ``"single"`` to ``"workflow"``, never the dispatch-time label.
+    A no-op when *assignment_id* is falsy or names no row.
+
+    **Local-DB write only** — same limitation as :func:`reserve_merge_slot`:
+    the #4220 orchestrator is the first caller, and it does not exist yet,
+    so there is no production call site to route through the daemon today.
+    Warns (or raises in strict mode) on a thin client via
+    :func:`_thin_client_local_board_guard`, same as every other
+    local-DB-only writer in this module.
+    """
+    if not assignment_id:
+        return
+    _thin_client_local_board_guard("record_workflow_phase")
+    conn = get_connection()
+    row = sql.execute(conn,
+        "SELECT phases_json, mode_degraded_reason FROM assignments WHERE assignment_id=?",
+        (assignment_id,),
+    ).fetchone()
+    if row is None:
+        return
+    existing_raw = row["phases_json"] if hasattr(row, "keys") else row[0]
+    degraded_reason = row["mode_degraded_reason"] if hasattr(row, "keys") else row[1]
+    try:
+        existing = json.loads(existing_raw) if existing_raw else []
+    except (json.JSONDecodeError, TypeError):
+        existing = []
+    if not isinstance(existing, list):
+        existing = []
+    existing.append(phase.to_dict())
+    new_mode = derive_leg_mode(
+        [PhaseRecord.from_dict(p) for p in existing if isinstance(p, dict)],
+        degraded_reason,
+    )
+    sql.execute(conn,
+        "UPDATE assignments SET phases_json=?, mode=? WHERE assignment_id=?",
+        (json.dumps(existing), new_mode, assignment_id),
+    )
+    conn.commit()
+
+
+def record_mode_degraded(assignment_id: str, reason: str) -> None:
+    """#4233: record that a workflow-mode Work leg's phase dispatch fell
+    back, so ``mode`` reads ``"workflow-degraded"`` instead of silently
+    ``"single"`` — unless a ``PHASE_TYPE_REVIEW`` phase is ALSO recorded for
+    this row, in which case :func:`coord.models.derive_leg_mode` still
+    prefers ``"workflow"`` (a review turn genuinely ran despite the earlier
+    fallback). A no-op when *assignment_id*/*reason* is falsy or names no
+    row.
+
+    **Local-DB write only** — see :func:`record_workflow_phase`'s docstring;
+    the same limitation and the same #4220-orchestrator caller applies here.
+    """
+    if not assignment_id or not reason:
+        return
+    _thin_client_local_board_guard("record_mode_degraded")
+    conn = get_connection()
+    row = sql.execute(conn,
+        "SELECT phases_json FROM assignments WHERE assignment_id=?",
+        (assignment_id,),
+    ).fetchone()
+    if row is None:
+        return
+    existing_raw = row["phases_json"] if hasattr(row, "keys") else row[0]
+    try:
+        existing = json.loads(existing_raw) if existing_raw else []
+    except (json.JSONDecodeError, TypeError):
+        existing = []
+    if not isinstance(existing, list):
+        existing = []
+    new_mode = derive_leg_mode(
+        [PhaseRecord.from_dict(p) for p in existing if isinstance(p, dict)],
+        reason,
+    )
+    sql.execute(conn,
+        "UPDATE assignments SET mode_degraded_reason=?, mode=? WHERE assignment_id=?",
+        (reason, new_mode, assignment_id),
+    )
+    conn.commit()
+
+
+def load_assignment_phases(assignment_id: str) -> list[PhaseRecord]:
+    """#4233: the phase records recorded so far for one assignment, in the
+    order :func:`record_workflow_phase` appended them.
+
+    ``[]`` for a row predating the ``phases_json`` column, an assignment id
+    this board has never heard of, or every ordinary single-agent leg that
+    never recorded one.
+
+    **Local-DB read only** — see :func:`record_workflow_phase`'s docstring.
+    """
+    if not assignment_id:
+        return []
+    _thin_client_local_board_guard("load_assignment_phases")
+    conn = get_connection()
+    row = sql.execute(conn,
+        "SELECT phases_json FROM assignments WHERE assignment_id=?",
+        (assignment_id,),
+    ).fetchone()
+    if row is None:
+        return []
+    raw = row["phases_json"] if hasattr(row, "keys") else row[0]
+    try:
+        items = json.loads(raw) if raw else []
+    except (json.JSONDecodeError, TypeError):
+        return []
+    if not isinstance(items, list):
+        return []
+    return [PhaseRecord.from_dict(p) for p in items if isinstance(p, dict)]
 
 
 def load_assignment_test_confirmation(assignment_id: str) -> str | None:
