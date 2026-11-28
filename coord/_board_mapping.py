@@ -21,7 +21,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from coord.models import WORK_LIKE_TYPES, Assignment, Board
+from coord.models import WORK_LIKE_TYPES, Assignment, Board, PhaseRecord
 
 _ACTIVE_STATUSES = ("running", "pending")
 
@@ -65,6 +65,34 @@ def decode_smoke_tests(raw: object) -> list[str] | None:
     if not isinstance(value, list):
         return None
     return [str(item) for item in value]
+
+
+def decode_phases(raw: object) -> list[PhaseRecord]:
+    """#4233: decode the ``phases_json`` column into ``PhaseRecord``s.
+
+    Same tolerance as :func:`decode_smoke_tests`: ``None``/missing column,
+    an already-decoded list (the daemon JSON path), or malformed JSON all
+    fold back to ``[]`` rather than raising — a leg with no recorded phases
+    (every pre-#4233 row, every ordinary single-agent leg) is the common
+    case, not an error.
+    """
+    if raw is None:
+        return []
+    if isinstance(raw, list):
+        items = raw  # already decoded (JSON API path)
+    else:
+        if not raw:
+            return []
+        try:
+            items = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            return []
+    if not isinstance(items, list):
+        return []
+    return [
+        PhaseRecord.from_dict(item) if isinstance(item, dict) else PhaseRecord(type="")
+        for item in items
+    ]
 
 
 def row_to_assignment(row: object) -> Assignment:
@@ -201,13 +229,21 @@ def row_to_assignment(row: object) -> Assignment:
         # asserted against.
         premise_rechecked_at=d.get("premise_rechecked_at"),
         premise_rechecked_reason=d.get("premise_rechecked_reason"),
-        # #3681/#3686: "single" or "workflow"; None for rows predating the
-        # `mode` column — see coord.models.Assignment.mode. Deliberately NOT
-        # normalized to "single" here: that's a per-caller display/compare
-        # concern (coord.gates, coord.state.load_assignment_mode), and
-        # collapsing None here would make this the second place that
-        # decision lives.
+        # #3681/#3686, re-derived by #4233: "single"/"workflow"/
+        # "workflow-degraded"; None for rows predating the `mode` column —
+        # see coord.models.Assignment.mode. Deliberately NOT normalized to
+        # "single" here: that's a per-caller display/compare concern
+        # (coord.gates, coord.state.load_assignment_mode), and collapsing
+        # None here would make this the second place that decision lives.
         mode=d.get("mode"),
+        # #4233: why a workflow-mode leg's phase dispatch fell back; None
+        # for every row predating this column and every leg with no
+        # recorded fallback. See coord.models.Assignment.mode_degraded_reason.
+        mode_degraded_reason=d.get("mode_degraded_reason"),
+        # #4233: one PhaseRecord per phase the leg's own orchestration
+        # actually ran; [] for rows predating this column and every
+        # ordinary single-agent leg. See coord.models.Assignment.phases.
+        phases=decode_phases(d.get("phases_json")),
         # #4147: capabilities no configured machine fully satisfied at
         # dispatch time; [] for rows predating this column and for the
         # common case (nothing unmet) — see coord.models.Assignment.
