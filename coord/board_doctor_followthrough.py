@@ -38,6 +38,7 @@ the whole flow is testable with fakes and no network.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -111,9 +112,11 @@ ACTION_UPSTREAM_PARK_FAILED = "followthrough-upstream-park-failed"
 #: run_followthrough_sweep`, from `_load_rejected_followthrough_signature`'s
 #: durable decision-log read-back compared against
 #: :func:`followthrough_signature` of the CURRENT row): the previous
-#: disposition for this key was :data:`ACTION_REJECTED` and neither the
-#: issue nor its merged diff has changed since, so this does not dispatch a
-#: fresh plan leg at all (#4215: every hourly sweep re-running a full
+#: disposition for this key was :data:`ACTION_REJECTED` and the issue's
+#: title/body/resolution text have not changed since (see
+#: :func:`followthrough_signature`'s own docstring for what it does and
+#: does not cover), so this does not dispatch a fresh plan leg at all
+#: (#4215: every hourly sweep re-running a full
 #: ~20-minute plan leg for a row nothing about has changed, each producing
 #: the identical rejection, is pure waste). Never recorded to the durable
 #: decision log — same reason as :data:`ACTION_UPSTREAM_ALREADY_PARKED`:
@@ -195,26 +198,28 @@ class PartialMerge:
 
 
 def followthrough_signature(partial: PartialMerge) -> str:
-    """A content hash of everything about *partial* a plan leg actually
-    reads to decide whether a ``merged-partial`` row's remainder is
-    genuinely still missing (#4215): title, body, resolution text, merged
-    diff and review findings.
+    """A content hash of *partial*'s title, body and resolution text —
+    the fields a ``merged-partial`` row's remainder is judged against.
 
     Two calls, same issue, return the same signature iff none of those
-    fields changed — the "has the issue or its merged diff changed"
-    question :func:`run_followthrough`'s own *already_rejected_unchanged*
-    answers before ever re-dispatching a plan leg a previous sweep already
-    got :data:`ACTION_REJECTED` for. Deliberately excludes ``epic_body``/
+    fields changed — the "has the issue changed" question
+    :func:`run_followthrough`'s own *already_rejected_unchanged* answers
+    before ever re-dispatching a plan leg a previous sweep already got
+    :data:`ACTION_REJECTED` for. Deliberately excludes ``epic_body``/
     ``milestone``/``claude_md``/``pr_number``: none of those describe the
     REMAINDER itself, so none of them re-opening the question is correct —
-    only the issue's own content or what actually landed should.
-    """
-    import hashlib
+    only the issue's own content should.
 
-    payload = "\x00".join((
-        partial.title, partial.body, partial.resolution_text,
-        partial.merged_diff, partial.review_findings,
-    ))
+    Does NOT cover ``merged_diff``/``review_findings``: the only
+    production builder, :func:`coord.board_doctor.build_partial_merge`,
+    leaves both unset (resolving the merging PR needs the merge-queue's
+    heavier machinery, which that entry point does not have cheaply in
+    hand — see its own docstring), so in production both are always the
+    empty string and hashing them would add nothing. A caller that DOES
+    populate either must re-dispatch itself when they change; this
+    function has no way to observe that for them.
+    """
+    payload = "\x00".join((partial.title, partial.body, partial.resolution_text))
     return hashlib.sha256(payload.encode("utf-8", "surrogatepass")).hexdigest()
 
 
@@ -1404,9 +1409,9 @@ def run_followthrough(
     `coord.board_doctor._load_rejected_followthrough_signature` compared
     against :func:`followthrough_signature` of *partial*, #4215) is
     checked before even that: a previous sweep's plan for this exact
-    issue/diff was already rejected, and nothing about either has changed
-    since, so this never dispatches a fresh plan leg to re-learn the
-    identical verdict — see :data:`ACTION_REJECTED_UNCHANGED`.
+    issue was already rejected, and the issue's own content has not
+    changed since, so this never dispatches a fresh plan leg to re-learn
+    the identical verdict — see :data:`ACTION_REJECTED_UNCHANGED`.
     """
     key = f"{partial.repo_name}#{partial.issue_number}"
     disposition = Disposition(
@@ -1423,8 +1428,8 @@ def run_followthrough(
     if already_rejected_unchanged:
         disposition.reasons.append(
             "a previous sweep's follow-through plan for this issue was "
-            "rejected and neither the issue nor its merged diff has "
-            "changed since; not re-planning"
+            "rejected and the issue's content has not changed since; "
+            "not re-planning"
         )
         disposition.action = ACTION_REJECTED_UNCHANGED
         return disposition
