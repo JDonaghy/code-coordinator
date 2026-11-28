@@ -638,6 +638,27 @@ class DriveCounters:
     # #3713: SHA for which we already gave one free empty-fix-round retry.
     # Prevents infinite undo→redispatch when a fix worker never pushes.
     empty_fix_retried_sha: str = ""
+    # #4212: the branch SHA a mechanic leg (#4094) was dispatched at by
+    # THIS drive run's `_decide_test`, and the work row whose mechanic-leg
+    # grading has already been asked for. Together they arm the ONE call
+    # site for `coord mechanic-grade`: a dispatched leg's own row becomes
+    # the issue's newest work-like row with no Test verdict of its own, and
+    # before the full Test stage runs on it, its diff is graded against
+    # #4094's bound (a scoped pass sends the row straight to Review; a
+    # breach falls back to an ordinary fix round). `mechanic_leg_graded_aid`
+    # is a de-duplication latch of the same shape as `review_fix_dispatched_
+    # for` above, for the same reason: `coord mechanic-grade` returns before
+    # the board this driver polls shows what it wrote, and until it does the
+    # state is byte-for-byte the one that triggered the call.
+    #
+    # In-memory, like every other counter here: a drive that restarts
+    # between the dispatch and the leg's completion simply doesn't ask, and
+    # the row runs the ordinary full Test stage — the pre-#4212 outcome,
+    # never a worse one. `coord mechanic-grade` re-derives every fact it
+    # needs from the durable audit log, so it is safe to call at any time
+    # and declines on its own when there is nothing to grade.
+    mechanic_leg_dispatched_sha: str = ""
+    mechanic_leg_graded_aid: str = ""
     # #3714/#4093: one-shot retry latch — the branch SHA for which we have
     # already EITHER retried the test stage OR decided (via the #4093
     # triage classifier) that a retry isn't worth spending. A first test
@@ -4290,6 +4311,36 @@ def _decide_test(
                 ),
                 sleep_after=5.0,
             )
+        # #4212: a mechanic leg this drive dispatched (#4094) has finished
+        # and its own row is now the issue's newest work-like one, with no
+        # Test verdict yet. Grade its diff against #4094's bound BEFORE the
+        # full Test stage runs: within bound, `coord mechanic-grade`
+        # records the scoped Test pass that sends this row to Review
+        # instead of a second fan-out; outside it (or with no attested
+        # reproduction/green stages), it dispatches the ordinary fix round
+        # the lane falls back to. Asked exactly once per row — the command
+        # itself declines when there is nothing to grade, and a non-zero
+        # exit just means "keep waiting for the full Test stage", which is
+        # what this gate would do anyway.
+        if (
+            counters.mechanic_leg_dispatched_sha
+            and state.work_aid
+            and state.work_status == "done"
+            and counters.mechanic_leg_graded_aid != state.work_aid
+        ):
+            counters.mechanic_leg_graded_aid = state.work_aid
+            return Action(
+                kind=RUN,
+                label="TEST: grading the mechanic leg's diff (#4094)",
+                command=("mechanic-grade", state.repo, str(state.issue)),
+                on_error="warn",
+                error_message=(
+                    f"coord mechanic-grade {state.repo} {state.issue} "
+                    "recorded no scoped Test pass — the full Test stage "
+                    "runs as usual (or the fix round it fell back to does)"
+                ),
+                sleep_after=10.0,
+            )
         # Waiting for coord to dispatch the Test stage itself.  The stall
         # detector nudges `coord notify` (--notify) after --stall minutes of no
         # state change — no need to force it here on every poll.
@@ -4412,6 +4463,11 @@ def _decide_test(
             # depends on evaluation order within that chain.
             if bucket == BUCKET_MECHANICAL:
                 counters.test_retry_sha = branch_sha
+                # Arms the grading call site in the `test_state == ""`
+                # branch above: once the dispatched leg's own row reads
+                # `done` there, its diff gets graded against #4094's bound
+                # before a full Test stage runs on it.
+                counters.mechanic_leg_dispatched_sha = branch_sha
                 mech_command: list[str] = [
                     "mechanic-dispatch", state.repo, str(state.issue), branch_sha,
                     "--diagnosis", verdict.diagnosis if verdict is not None else "",
