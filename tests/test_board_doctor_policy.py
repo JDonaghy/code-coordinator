@@ -5136,14 +5136,11 @@ class TestNeedsDecompositionReplayEscapedThreeChildVerdict:
     same-shape regression guard in THIS module's own test file rather than
     relying solely on ``tests/test_board_doctor.py``'s existing coverage of
     that decode step, since a future change to either file must not
-    silently reopen the gap for the other. It does NOT, by itself,
-    establish what actually produced the 2026-11-28 incident's two
-    ``auto-dispatch-noop`` log lines for assignment ``47e87b6dae54`` -- a
-    decode that already passes here cannot be the mechanism behind a
-    no-op observed afterward. The other repeatable no-op shape this
-    module's own ``_consume_decomposition_leg`` could silently produce
-    forever -- its issue already closed by something that never dequeued
-    this row -- is covered separately, below.
+    silently reopen the gap for the other. The escaped-log hypothesis the
+    issue asked to verify is therefore NOT what produced the incident's
+    two ``auto-dispatch-noop`` lines; what did is replayed verbatim by
+    ``TestNeedsDecompositionGateRejectedVerdictIsWhyTheSweepNoOpped``
+    below, off ``47e87b6dae54``'s own recorded verdict.
     """
 
     REPO = "widgets"
@@ -5257,6 +5254,308 @@ class TestNeedsDecompositionReplayEscapedThreeChildVerdict:
         assert "\\n" not in consumed[0]
         assert consumed[0].count("## Child") == 3
         assert state.list_drive_escalations() == []
+
+
+class TestNeedsDecompositionGateRejectedVerdictIsWhyTheSweepNoOpped:
+    """#4215 item 3, root-caused: the verdict assignment ``47e87b6dae54``
+    actually produced for claude-coordinator#4211 is replayed VERBATIM
+    below (:data:`VERDICT`, copied from that leg's own recorded
+    ``stream-json`` log) through the whole production chain --
+    ``final_message_from_log_text`` -> ``parse_size_triage_response`` ->
+    ``coord.preflight_size.verify_split_proposal`` -- with nothing in that
+    chain faked.
+
+    It decodes and parses cleanly into three children, and
+    ``verify_split_proposal`` then REFUSES it: Child 2's scope prose says
+    "depends on Child 1 landing first" while declaring no ``After: Child
+    1`` line, which is a prose-only dependency (that gate's check 3,
+    #4064). ``consume_split_verdict`` turns the refusal into
+    ``SizeTriageError``, so ``_consume_decomposition_leg`` returns
+    ``False`` and `sweep` records ``action="auto-dispatch-noop"`` -- the
+    exact line the live sweeps logged, for a verdict that is *syntactically*
+    a valid three-child split and semantically not a fileable one. The
+    reason can never change by itself (a terminal leg's log is immutable),
+    which is why two sweeps in a row produced the identical no-op.
+
+    The production behaviour this locks in is that the gate's own reason
+    text -- which names the offending child and the one-line edit that
+    would make the split fileable -- reaches the row's escalation, instead
+    of only the sweep process's stderr.
+    """
+
+    REPO = "widgets"
+    ISSUE = 4211
+
+    #: ``47e87b6dae54``'s verdict, verbatim: a `split` verdict, three
+    #: children, each with a `## Files` scope, and Child 2 naming its
+    #: dependency on Child 1 in prose only.
+    VERDICT = (
+        'SIZE_TRIAGE_VERDICT: split\n'
+        '## Child 1: Intervention record per drive-queue row (`coord drive-queue note`)\n'
+        'Add a persisted, timestamped intervention record (by/did/next/sha) on a '
+        'drive-queue row. New `coord drive-queue note <repo> <N> --by --did --next '
+        "[--sha]` CLI command writes it; the row's displayed reason becomes `held: "
+        "<who> — <did>; next: <next>` in `drive-queue list`, the board API, and "
+        "dependents' reasons (`waiting on #N (held by <who>)` instead of \"will "
+        'never satisfy"). A record goes stale after a configurable window (default '
+        '6h) and renders as stale.\n'
+        '\n'
+        '## Files\n'
+        '- coord/state.py\n'
+        '- coord/commands/drive_queue.py\n'
+        '- coord/drive_queue.py\n'
+        '- coord/serve_app.py\n'
+        '- tests/test_drive_queue_intervention.py\n'
+        '\n'
+        '## Child 2: Detect out-of-band rescue pushes and auto-resume with missing '
+        'gates only\n'
+        "When a blocked/held row's branch head moves to a commit no coord leg "
+        'pushed, automatically record `held: out-of-band push <sha>` (reusing Child '
+        "1's record storage — depends on Child 1 landing first). Separately, when "
+        "such a row's PR goes CI-green on a head newer than the last coord push, "
+        'the tick dispatches only the missing pipeline gates (Test, then review) on '
+        'the existing branch — no new Work leg, no fix-round spend, no remove+add; '
+        'a red result afterward returns to blocked with the record kept. These two '
+        "are combined because the issue's own replay acceptance test (#4202 shape) "
+        'exercises detection and resume together as one flow.\n'
+        '\n'
+        '## Files\n'
+        '- coord/reconcile.py\n'
+        '- coord/drive_queue.py\n'
+        '- coord/state.py\n'
+        '- coord/serve_app.py\n'
+        '- tests/test_drive_queue_rescue_resume.py\n'
+        '\n'
+        '## Child 3: Settle stale `merged-partial` rows when their issue closes\n'
+        'Extend the existing live self-heal recheck loop '
+        "(`drive_queue.py`'s `STATE_PARKED/STATE_BLOCKED/STATE_FAILED` sweep) to "
+        'also cover `STATE_MERGED_PARTIAL`: when such a '
+        "row's issue closes (via follow-through filing the remainder, or by hand), "
+        'move the row to `done` with the closing reason, and have dependents '
+        'resolve it as landed. An open `merged-partial` row whose issue '
+        'follow-through declined to split keeps showing that reason instead of the '
+        "stale merge line. This is independent of Child 1/2's intervention-record "
+        'infrastructure.\n'
+        '\n'
+        '## Files\n'
+        '- coord/drive_queue.py\n'
+        '- coord/reconcile.py\n'
+        '- tests/test_drive_queue_merged_partial_settle.py\n'
+        'END_SIZE_TRIAGE\n'
+    )
+
+    @staticmethod
+    def _config() -> Config:
+        config = Config(
+            repos=[Repo(name="widgets", github="acme/widgets")],
+            machines=[
+                Machine(
+                    name="dell64", host="dell64.tail", repos=["widgets"],
+                    repo_paths={"widgets": "/home/dell64/widgets"},
+                ),
+            ],
+        )
+        config.decomposition.auto_split.enabled = True
+        return config
+
+    def _row(self) -> StuckRow:
+        from coord.models import NEEDS_DECOMPOSITION_MARKER
+
+        return StuckRow(
+            queue="drive-queue",
+            key=f"{self.REPO}#{self.ISSUE}",
+            state="parked",
+            cause=queue_diagnose.CAUSE_NEEDS_DECOMPOSITION,
+            confidence="high",
+            evidence=(f"last_reason: {NEEDS_DECOMPOSITION_MARKER} ...",),
+        )
+
+    def _arrange(self, monkeypatch) -> list[str]:
+        """Wire the live-incident board/log/GitHub reads and return the
+        list every attempted ``create_issue`` call appends to."""
+        import json as _json
+
+        from coord.decomposition_chat import (
+            board_doctor_decomposition_review_target_for,
+        )
+
+        config = self._config()
+        monkeypatch.setattr(common, "resolve_and_load_config", lambda *a, **k: config)
+
+        raw_log = "\n".join(
+            _json.dumps(e)
+            for e in [
+                {
+                    "type": "assistant",
+                    "message": {"content": [{"type": "text", "text": "reading..."}]},
+                },
+                {"type": "result", "result": self.VERDICT},
+            ]
+        )
+        board = Board(
+            active=[],
+            completed=[
+                Assignment(
+                    machine_name="dell64", repo_name=self.REPO, issue_number=self.ISSUE,
+                    issue_title="[size-triage] A giant scheduler issue", status="done",
+                    review_target=board_doctor_decomposition_review_target_for(self.ISSUE),
+                    assignment_id="47e87b6dae54", dispatched_at=1.0,
+                ),
+            ],
+        )
+        monkeypatch.setattr("coord.state.build_board", lambda: board)
+        monkeypatch.setattr(
+            "coord.notify._fetch_raw_log_text_by_id", lambda *a, **k: raw_log
+        )
+        monkeypatch.setattr(
+            "coord.github_ops.get_issue",
+            lambda *a, **k: {
+                "state": "OPEN", "title": "A giant scheduler issue", "body": "...",
+            },
+        )
+        monkeypatch.setattr("coord.github_ops.get_open_issues", lambda *a, **k: [])
+
+        filed: list[str] = []
+
+        def _record_created(repo_github, title, body, **kwargs):
+            filed.append(title)
+            return 9001
+
+        monkeypatch.setattr("coord.github_ops.create_issue", _record_created)
+        return filed
+
+    def test_the_real_verdict_decodes_and_parses_but_the_gate_refuses_it(self) -> None:
+        # The escaped-log hypothesis, falsified at the source: the decode
+        # and the parser both succeed on this exact text, and all three
+        # children survive -- `verify_split_proposal` is the step that
+        # refuses, naming Child 2's prose-only dependency.
+        from coord.decomposition_chat import parse_size_triage_response
+        from coord.preflight_size import verify_split_proposal
+
+        proposal = parse_size_triage_response(
+            self.VERDICT,
+            repo_name=self.REPO,
+            issue_number=self.ISSUE,
+            issue_title="A giant scheduler issue",
+        )
+        assert proposal is not None
+        assert len(proposal.chunks) == 3
+        assert all(chunk.files_likely for chunk in proposal.chunks)
+        assert proposal.chunks[1].after == ()
+
+        verification = verify_split_proposal(proposal)
+        assert verification.ok is False
+        assert "child 2" in verification.reason
+        assert "After: Child 1" in verification.reason
+
+    def test_the_sweep_noops_and_the_escalation_carries_the_gates_reason(
+        self, monkeypatch,
+    ) -> None:
+        filed = self._arrange(monkeypatch)
+
+        result = AUTO_DISPATCHERS[queue_diagnose.CAUSE_NEEDS_DECOMPOSITION](self._row())
+
+        # The `auto-dispatch-noop` the live sweeps recorded, with nothing
+        # filed on GitHub -- the gate refused before any epic was created.
+        assert result is False
+        assert filed == []
+
+        escalation = state.get_drive_escalation(self.REPO, self.ISSUE)
+        assert escalation is not None
+        readings = escalation["gate_readings"]
+        assert "decomposition-followup verdict not filed" in readings
+        assert "verify_split_proposal" in readings
+        # The remediation an operator can act on, verbatim from the gate.
+        assert "child 2" in readings
+        assert "After: Child 1" in readings
+
+
+class TestNeedsDecompositionDeclineReasonsReachTheEscalation:
+    """`sweep` records every ``False`` the decomposition act tier returns
+    as the same bare ``action="auto-dispatch-noop"``, so the tier's own
+    decline reason only reaches an operator through the alert it files.
+    Two of the dozen declines that are NOT a verdict problem — the tier
+    disarmed for this repo, and the followup leg's dispatch refused — must
+    say which one they are in the escalation.
+    """
+
+    REPO = "widgets"
+    ISSUE = 4211
+
+    @staticmethod
+    def _config(*, auto_split: bool = True) -> Config:
+        config = Config(
+            repos=[Repo(name="widgets", github="acme/widgets")],
+            machines=[
+                Machine(
+                    name="dell64", host="dell64.tail", repos=["widgets"],
+                    repo_paths={"widgets": "/home/dell64/widgets"},
+                ),
+            ],
+        )
+        config.decomposition.auto_split.enabled = auto_split
+        return config
+
+    def _row(self) -> StuckRow:
+        from coord.models import NEEDS_DECOMPOSITION_MARKER
+
+        return StuckRow(
+            queue="drive-queue",
+            key=f"{self.REPO}#{self.ISSUE}",
+            state="parked",
+            cause=queue_diagnose.CAUSE_NEEDS_DECOMPOSITION,
+            confidence="high",
+            evidence=(f"last_reason: {NEEDS_DECOMPOSITION_MARKER} ...",),
+        )
+
+    def test_a_disarmed_tier_names_the_switch_in_the_escalation(
+        self, monkeypatch,
+    ) -> None:
+        monkeypatch.setattr(
+            common, "resolve_and_load_config",
+            lambda *a, **k: self._config(auto_split=False),
+        )
+
+        assert (
+            AUTO_DISPATCHERS[queue_diagnose.CAUSE_NEEDS_DECOMPOSITION](self._row())
+            is False
+        )
+
+        escalation = state.get_drive_escalation(self.REPO, self.ISSUE)
+        assert escalation is not None
+        assert "decomposition.auto_split is disarmed" in escalation["gate_readings"]
+
+    def test_a_refused_leg_dispatch_names_the_refusal_in_the_escalation(
+        self, monkeypatch,
+    ) -> None:
+        from coord.decomposition_chat import SizeTriageError
+
+        monkeypatch.setattr(
+            common, "resolve_and_load_config", lambda *a, **k: self._config()
+        )
+        monkeypatch.setattr("coord.state.build_board", lambda: Board(active=[], completed=[]))
+        monkeypatch.setattr(
+            "coord.github_ops.get_issue",
+            lambda *a, **k: {"state": "OPEN", "title": "A giant issue", "body": "..."},
+        )
+        monkeypatch.setattr("coord.github_ops.get_issue_comments", lambda *a, **k: [])
+        monkeypatch.setattr(
+            "coord.decomposition_chat.dispatch_size_triage_review",
+            lambda **k: (_ for _ in ()).throw(
+                SizeTriageError("agent 'dell64' rejected the size-triage dispatch: 503")
+            ),
+        )
+
+        assert (
+            AUTO_DISPATCHERS[queue_diagnose.CAUSE_NEEDS_DECOMPOSITION](self._row())
+            is False
+        )
+
+        escalation = state.get_drive_escalation(self.REPO, self.ISSUE)
+        assert escalation is not None
+        readings = escalation["gate_readings"]
+        assert "decomposition-followup leg not dispatched" in readings
+        assert "rejected the size-triage dispatch: 503" in readings
 
 
 class TestConsumeDecompositionLegClosedOriginalDequeuesStaleRow:
