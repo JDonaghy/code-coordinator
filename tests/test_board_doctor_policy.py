@@ -36,6 +36,7 @@ from coord.board_doctor import (
     _confirm_merge_pending_stuck,
     _reclassify_after_prereqs_landed,
     _reclassify_blocked_on_prereq,
+    _reclassify_no_pr_in_flight,
     _reclassify_stale_latch,
     _reclassify_test_failed,
     after_prereqs_landed_for_entry,
@@ -5116,3 +5117,245 @@ class TestInvestigateTestFailedAtCeiling:
         escalation = state.get_drive_escalation("acme/widgets", 40)
         assert escalation is not None
         assert escalation["stage"] == "board-doctor:drive-queue"
+
+
+class TestNeedsDecompositionReplayEscapedThreeChildVerdict:
+    """#4215 item 3 ("auto-split no-ops on a valid verdict"): replays the
+    exact shape #4211's live incident reported -- a terminal decomposition-
+    followup leg (``47e87b6dae54`` in that incident) whose own final
+    message is a valid ``SIZE_TRIAGE_VERDICT: split`` / three ``## Child
+    N:`` blocks / ``END_SIZE_TRIAGE`` verdict, fetched as the RAW
+    ``claude -p --output-format stream-json`` log (so the verdict's own
+    line breaks are a literal two-character ``\\n`` in *that* text, not a
+    real newline) through
+    :func:`coord.board_doctor_policy._consume_decomposition_leg`'s
+    production entry point (``AUTO_DISPATCHERS[CAUSE_NEEDS_DECOMPOSITION]``).
+
+    #4083 already fixed this exact decode gap (``final_message_from_log_
+    text`` before ever handing the text to ``consume_split_verdict``) --
+    this is a same-shape regression guard in THIS module's own test file
+    rather than relying solely on ``tests/test_board_doctor.py``'s
+    existing #4083 coverage, since a future change to either file must
+    not silently reopen the gap for the other.
+    """
+
+    REPO = "widgets"
+    ISSUE = 4211
+
+    @staticmethod
+    def _config() -> Config:
+        config = Config(
+            repos=[Repo(name="widgets", github="acme/widgets")],
+            machines=[
+                Machine(
+                    name="dell64", host="dell64.tail", repos=["widgets"],
+                    repo_paths={"widgets": "/home/dell64/widgets"},
+                ),
+            ],
+        )
+        config.decomposition.auto_split.enabled = True
+        return config
+
+    def _row(self) -> StuckRow:
+        from coord.models import NEEDS_DECOMPOSITION_MARKER
+
+        return StuckRow(
+            queue="drive-queue",
+            key=f"{self.REPO}#{self.ISSUE}",
+            state="parked",
+            cause=queue_diagnose.CAUSE_NEEDS_DECOMPOSITION,
+            confidence="high",
+            evidence=(f"last_reason: {NEEDS_DECOMPOSITION_MARKER} ...",),
+        )
+
+    def test_three_child_verdict_in_a_raw_stream_json_log_still_files(
+        self, monkeypatch,
+    ) -> None:
+        import json as _json
+
+        from coord.decomposition_chat import board_doctor_decomposition_review_target_for
+
+        config = self._config()
+        monkeypatch.setattr(common, "resolve_and_load_config", lambda *a, **k: config)
+
+        final_message = (
+            "SIZE_TRIAGE_VERDICT: split\n"
+            "## Child 1: API surface\n"
+            "Do the API half.\n\n"
+            "## Files\n"
+            "- coord/api_part.py\n\n"
+            "## Child 2: CLI wiring\n"
+            "Do the CLI half.\n\n"
+            "## Files\n"
+            "- coord/cli_part.py\n\n"
+            "## Child 3: Docs\n"
+            "Write the docs.\n\n"
+            "## Files\n"
+            "- docs/part.md\n\n"
+            "END_SIZE_TRIAGE\n"
+        )
+        # A genuine stream-json log: each line is its own JSON event, so
+        # the verdict's newlines round-trip as a literal `\n` substring in
+        # `raw_log` itself -- exactly the shape the incident reported.
+        raw_log = "\n".join(
+            _json.dumps(e)
+            for e in [
+                {
+                    "type": "assistant",
+                    "message": {"content": [{"type": "text", "text": "thinking..."}]},
+                },
+                {"type": "result", "result": final_message},
+            ]
+        )
+        assert "\\n" in raw_log  # the escaped shape this test guards against
+
+        board = Board(
+            active=[],
+            completed=[
+                Assignment(
+                    machine_name="dell64", repo_name=self.REPO, issue_number=self.ISSUE,
+                    issue_title="[size-triage] A giant issue", status="done",
+                    review_target=board_doctor_decomposition_review_target_for(self.ISSUE),
+                    assignment_id="47e87b6dae54", dispatched_at=1.0,
+                ),
+            ],
+        )
+        monkeypatch.setattr("coord.state.build_board", lambda: board)
+        monkeypatch.setattr(
+            "coord.notify._fetch_raw_log_text_by_id", lambda *a, **k: raw_log
+        )
+        monkeypatch.setattr(
+            "coord.github_ops.get_issue",
+            lambda *a, **k: {"state": "OPEN", "title": "A giant issue"},
+        )
+        monkeypatch.setattr("coord.github_ops.get_open_issues", lambda *a, **k: [])
+
+        consumed: list[str] = []
+
+        def fake_consume_split_verdict(raw_response, **kwargs):
+            consumed.append(raw_response)
+            return 9000
+
+        monkeypatch.setattr(
+            "coord.decomposition_chat.consume_split_verdict", fake_consume_split_verdict,
+        )
+
+        result = AUTO_DISPATCHERS[queue_diagnose.CAUSE_NEEDS_DECOMPOSITION](self._row())
+
+        assert result is True
+        assert len(consumed) == 1
+        # The decoded verdict text -- real newlines, all three children --
+        # reached the filer, not the raw escaped stream-json log.
+        assert consumed[0] == final_message
+        assert "\\n" not in consumed[0]
+        assert consumed[0].count("## Child") == 3
+        assert state.list_drive_escalations() == []
+
+
+class TestReclassifyNoPrInFlight:
+    """#4215 item 5 (quadraui-files#59: a false escalation): a `no-pr` row
+    with a live (non-terminal) assignment already dispatched for its own
+    issue is withdrawn from the walk entirely, so it never accumulates a
+    convergence count or gets escalated while a fix leg is actively
+    working it.
+    """
+
+    def _row(self, key: str = "acme/widgets#59") -> StuckRow:
+        return _row(key, queue_diagnose.CAUSE_NO_PR)
+
+    def test_a_running_assignment_withdraws_the_row(self) -> None:
+        board = Board(
+            active=[
+                Assignment(
+                    machine_name="dell64", repo_name="acme/widgets", issue_number=59,
+                    issue_title="widget", status="running", assignment_id="dfc4dfdf6716",
+                ),
+            ],
+            completed=[],
+        )
+
+        out = _reclassify_no_pr_in_flight([self._row()], board)
+
+        assert out == []
+
+    def test_a_pending_assignment_also_withdraws_the_row(self) -> None:
+        board = Board(
+            active=[
+                Assignment(
+                    machine_name="dell64", repo_name="acme/widgets", issue_number=59,
+                    issue_title="widget", status="pending",
+                ),
+            ],
+            completed=[],
+        )
+
+        assert _reclassify_no_pr_in_flight([self._row()], board) == []
+
+    def test_only_a_terminal_assignment_leaves_the_row_in_place(self) -> None:
+        board = Board(
+            active=[],
+            completed=[
+                Assignment(
+                    machine_name="dell64", repo_name="acme/widgets", issue_number=59,
+                    issue_title="widget", status="done",
+                ),
+            ],
+        )
+
+        out = _reclassify_no_pr_in_flight([self._row()], board)
+
+        assert [row.key for row in out] == ["acme/widgets#59"]
+
+    def test_no_assignment_at_all_leaves_the_row_in_place(self) -> None:
+        out = _reclassify_no_pr_in_flight([self._row()], Board(active=[], completed=[]))
+
+        assert [row.key for row in out] == ["acme/widgets#59"]
+
+    def test_a_live_assignment_for_a_different_issue_does_not_withdraw(self) -> None:
+        board = Board(
+            active=[
+                Assignment(
+                    machine_name="dell64", repo_name="acme/widgets", issue_number=60,
+                    issue_title="other widget", status="running",
+                ),
+            ],
+            completed=[],
+        )
+
+        out = _reclassify_no_pr_in_flight([self._row()], board)
+
+        assert [row.key for row in out] == ["acme/widgets#59"]
+
+    def test_a_non_no_pr_cause_is_never_touched(self) -> None:
+        board = Board(
+            active=[
+                Assignment(
+                    machine_name="dell64", repo_name="acme/widgets", issue_number=59,
+                    issue_title="widget", status="running",
+                ),
+            ],
+            completed=[],
+        )
+        row = _row("acme/widgets#59", queue_diagnose.CAUSE_CI_RED)
+
+        out = _reclassify_no_pr_in_flight([row], board)
+
+        assert out == [row]
+
+    def test_merge_queue_rows_are_never_touched(self) -> None:
+        board = Board(
+            active=[
+                Assignment(
+                    machine_name="dell64", repo_name="acme/widgets", issue_number=59,
+                    issue_title="widget", status="running",
+                ),
+            ],
+            completed=[],
+        )
+        row = _row(
+            "acme/widgets#59", queue_diagnose.CAUSE_NO_PR, queue="merge-queue",
+        )
+
+        out = _reclassify_no_pr_in_flight([row], board)
+
+        assert out == [row]

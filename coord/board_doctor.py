@@ -1797,6 +1797,39 @@ def _load_pending_followthrough(
     return None
 
 
+def _load_rejected_followthrough_signature(
+    repo_name: str, issue_number: int,
+) -> str | None:
+    """The :func:`~coord.board_doctor_followthrough.followthrough_signature`
+    recorded against the most recent decision for *repo_name*#*issue_number*,
+    if that latest decision IS itself a :data:`~coord.board_doctor_
+    followthrough.ACTION_REJECTED` (#4215).
+
+    Same "look only at the LATEST decision overall" discipline as
+    :func:`_load_pending_followthrough`, for the identical reason: a
+    resumed/re-planned attempt that lands on some OTHER outcome records a
+    newer entry for the same key, and filtering by action first would skip
+    past it and keep resurfacing the stale rejection's signature forever,
+    with no way for a later sweep to ever notice the row moved on.
+    ``None`` otherwise — no recorded decision, the latest one is not a
+    rejection, or its evidence carries no signature (an older rejected row
+    recorded before this existed).
+    """
+    from coord.state import board_doctor_decisions  # noqa: PLC0415
+
+    decisions = board_doctor_decisions(repo=repo_name, issue=issue_number)
+    if not decisions:
+        return None
+    latest = decisions[-1]
+    if latest.get("action") != board_doctor_followthrough.ACTION_REJECTED:
+        return None
+    prefix = board_doctor_followthrough.REJECTED_SIGNATURE_EVIDENCE_PREFIX
+    for item in reversed(latest.get("evidence") or []):
+        if isinstance(item, str) and item.startswith(prefix):
+            return item[len(prefix):]
+    return None
+
+
 #: Default ceiling on how many eligible ``branch-merged-guard`` rows
 #: :func:`run_refile_sweep` will actually dispatch a plan leg for in ONE
 #: call — same rationale as :data:`DEFAULT_FOLLOWTHROUGH_ROWS_PER_SWEEP`.
@@ -2160,6 +2193,7 @@ def run_followthrough_sweep(
     pending_loader: Callable[
         [str, int], board_doctor_followthrough.PendingFollowThrough | None
     ] | None = None,
+    rejected_signature_loader: Callable[[str, int], str | None] | None = None,
 ) -> list[board_doctor_followthrough.Disposition]:
     """Resolve every eligible ``merged-partial`` row in *rows*, up to
     *max_rows* of them (#3945).
@@ -2223,6 +2257,20 @@ def run_followthrough_sweep(
     rewrite" shape *already_refiled* uses for :func:`run_refile_sweep` below
     — so a row this (or an earlier) sweep already parked is never
     re-commented on.
+
+    *rejected_signature_loader* (default
+    :func:`_load_rejected_followthrough_signature`, #4215) seeds
+    :func:`~coord.board_doctor_followthrough.run_followthrough`'s own
+    ``already_rejected_unchanged`` argument: a row whose latest recorded
+    disposition is :data:`~coord.board_doctor_followthrough.ACTION_REJECTED`
+    AND whose current :func:`~coord.board_doctor_followthrough.
+    followthrough_signature` still matches what was rejected never
+    dispatches a fresh plan leg to re-learn the identical verdict. Guarded
+    the same way *covering_pr_check*/*pending_loader* are: a read that
+    raises reads as "nothing rejected to compare against" rather than
+    aborting the whole sweep. A row this check short-circuits does not
+    consume one of *max_rows*' slots either, for the same reason the
+    already-covered/upstream-parked rows above do not.
     """
     from coord.drive_queue import parse_key as _parse_row_key  # noqa: PLC0415
     from coord.state import board_doctor_decisions  # noqa: PLC0415
@@ -2235,6 +2283,9 @@ def run_followthrough_sweep(
     is_open = issue_open or _issue_open
     check_covering_pr = covering_pr_check or _default_covering_pr_check()
     load_pending = pending_loader or _load_pending_followthrough
+    load_rejected_signature = (
+        rejected_signature_loader or _load_rejected_followthrough_signature
+    )
     row_writer = writer or board_doctor_followthrough.GitHubFollowThroughWriter()
     already_parked: set[str] = board_doctor_followthrough.upstream_parked_keys(
         board_doctor_decisions()
@@ -2286,60 +2337,90 @@ def run_followthrough_sweep(
         coverage = board_doctor_followthrough.FollowThroughCoverage(
             covering_pr=covering_pr, pending=pending,
         )
+        try:
+            rejected_signature = load_rejected_signature(repo_name, issue_number)
+        except Exception:  # noqa: BLE001 — a flaky decision-log read must not sink the sweep
+            rejected_signature = None
 
-        partial = build_partial_merge(
-            repo_name, issue_number, config=config, board=board,
-        )
-        backends = (
-            config.preflight_guard.for_repo(repo_name).backends
-            if getattr(config, "preflight_guard", None) is not None
-            else ()
-        )
-        auto_queue = board_doctor_followthrough.build_auto_queue_context(
-            repo_name, config,
-        )
-        disposition = board_doctor_followthrough.run_followthrough(
-            partial,
-            plan_leg=lambda prompt, _partial=partial: plan_leg_dispatcher(
-                prompt, partial=_partial, config=config,
-            ),
-            writer=row_writer,
-            alert=lambda subject, body, _r=repo_name, _n=issue_number: _followthrough_notify(
-                _r, _n, "board-doctor:followthrough-alert", subject, body,
-            ),
-            page=lambda subject, body, _r=repo_name, _n=issue_number: _followthrough_notify(
-                _r, _n, "board-doctor:followthrough-page", subject, body,
-            ),
-            cap=cap,
-            backends=backends,
-            epic_exists=lambda epic_number, _r=github_repo: _issue_exists(_r, epic_number),
-            milestone_exists=lambda title, _r=github_repo: _milestone_exists(_r, title),
-            covering_issue_open=lambda number, _r=github_repo: _issue_open(_r, number),
-            coordinator_owned_docs=coordinator_owned_docs(config.repo(repo_name)),
-            process_upstream_gaps=(
-                lambda final_message, *, repo_name=repo_name, issue_number=issue_number: (
-                    _process_upstream_gaps_for_followthrough(
-                        final_message, config=config, repo_name=repo_name,
-                        issue_number=issue_number,
+        # #4215: one row's own failure here (a plan leg that never reached
+        # a terminal state within its timeout, a flaky `gh` call inside
+        # `build_partial_merge`/`run_followthrough` that none of the
+        # narrower guards above happen to cover, …) must cost only THIS
+        # row — the sweep still has `max_rows - dispatched` budget left for
+        # the rest of *rows*, and a human only needs to know this row
+        # didn't resolve this round, not have the whole sweep raise and
+        # leave every other eligible row (in this call, and in `run_sweep`'s
+        # OWN remaining passes after this one) untouched.
+        try:
+            partial = build_partial_merge(
+                repo_name, issue_number, config=config, board=board,
+            )
+            backends = (
+                config.preflight_guard.for_repo(repo_name).backends
+                if getattr(config, "preflight_guard", None) is not None
+                else ()
+            )
+            auto_queue = board_doctor_followthrough.build_auto_queue_context(
+                repo_name, config,
+            )
+            already_rejected_unchanged = (
+                rejected_signature is not None
+                and rejected_signature
+                == board_doctor_followthrough.followthrough_signature(partial)
+            )
+            disposition = board_doctor_followthrough.run_followthrough(
+                partial,
+                plan_leg=lambda prompt, _partial=partial: plan_leg_dispatcher(
+                    prompt, partial=_partial, config=config,
+                ),
+                writer=row_writer,
+                alert=lambda subject, body, _r=repo_name, _n=issue_number: (
+                    _followthrough_notify(
+                        _r, _n, "board-doctor:followthrough-alert", subject, body,
                     )
-                )
-            ),
-            already_upstream_parked=row.key in already_parked,
-            dry_run=dry_run,
-            auto_queue=auto_queue,
-            coverage=coverage,
-        )
+                ),
+                page=lambda subject, body, _r=repo_name, _n=issue_number: _followthrough_notify(
+                    _r, _n, "board-doctor:followthrough-page", subject, body,
+                ),
+                cap=cap,
+                backends=backends,
+                epic_exists=lambda epic_number, _r=github_repo: _issue_exists(_r, epic_number),
+                milestone_exists=lambda title, _r=github_repo: _milestone_exists(_r, title),
+                covering_issue_open=lambda number, _r=github_repo: _issue_open(_r, number),
+                coordinator_owned_docs=coordinator_owned_docs(config.repo(repo_name)),
+                process_upstream_gaps=(
+                    lambda final_message, *, repo_name=repo_name, issue_number=issue_number: (
+                        _process_upstream_gaps_for_followthrough(
+                            final_message, config=config, repo_name=repo_name,
+                            issue_number=issue_number,
+                        )
+                    )
+                ),
+                already_upstream_parked=row.key in already_parked,
+                already_rejected_unchanged=already_rejected_unchanged,
+                dry_run=dry_run,
+                auto_queue=auto_queue,
+                coverage=coverage,
+            )
+        except Exception:  # noqa: BLE001 — see comment above; logged, never raised
+            _log.warning(
+                "board-doctor: follow-through dispatch failed for %s this "
+                "round — leaving it for the next sweep",
+                row.key, exc_info=True,
+            )
+            continue
         dispositions.append(disposition)
-        # Neither `ACTION_ALREADY_COVERED` nor an upstream-parked disposition
-        # (fresh or already-parked) dispatches a plan leg, and by design
-        # neither ever resolves on its own (the parent stays open as the
-        # tracker) — counting either toward the cap would starve the rest
-        # of the sweep's real budget indefinitely (#4079c, see the cap's
-        # own comment above).
+        # Neither `ACTION_ALREADY_COVERED` nor an upstream-parked or
+        # rejected-unchanged disposition dispatches a plan leg, and by
+        # design none of them ever resolves on its own (the parent stays
+        # open as the tracker) — counting any of them toward the cap would
+        # starve the rest of the sweep's real budget indefinitely (#4079c,
+        # see the cap's own comment above).
         if disposition.action not in (
             board_doctor_followthrough.ACTION_ALREADY_COVERED,
             board_doctor_followthrough.ACTION_UPSTREAM_PARKED,
             board_doctor_followthrough.ACTION_UPSTREAM_ALREADY_PARKED,
+            board_doctor_followthrough.ACTION_REJECTED_UNCHANGED,
         ):
             dispatched += 1
     return dispositions
@@ -4858,6 +4939,56 @@ def _reclassify_merge_never_attempted(
     return out
 
 
+def _reclassify_no_pr_in_flight(rows: list[StuckRow], board: Board) -> list[StuckRow]:
+    """#4215: withdraw a :data:`queue_diagnose.CAUSE_NO_PR` row the moment
+    its own issue already has a live (non-terminal) assignment on the
+    board.
+
+    ``queue_diagnose``'s own ``_rule_no_pr`` fires the instant the PR
+    probe ran and found nothing — equally true for a row still mid-
+    pipeline (Test passed, review pending, no PR opened yet) as for one
+    genuinely abandoned. :func:`sweep`'s convergence counter cannot tell
+    those two apart on its own: both keep presenting the identical
+    ``(queue, key, cause)`` sweep after sweep, so a row actively being
+    worked reaches :data:`CONVERGENCE_LIMIT` and gets escalated as stuck
+    purely because nothing about its own fix leg's progress ever resets
+    the count (the quadraui-files#59 incident).
+
+    :func:`coord.gates.assignments_for_issue` — the one "does this issue
+    have an assignment" answer ``coord gates``'s own dashboard roster
+    already uses (#2096, one question one answer) — decides "live": any
+    assignment for the row's ``(repo_name, issue_number)`` whose
+    ``status`` is not yet one of :data:`coord.dao.TERMINAL_STATUSES`
+    withdraws the row from THIS sweep's walk entirely, the same as any
+    other row :func:`collect_rows` never handed to :func:`sweep` this
+    round — ``clear_absent_rows`` reads that as resolved, so once the leg
+    finishes the row either resolves for real (the PR shows up) or goes
+    genuinely stuck and starts counting fresh, never carrying forward a
+    count built up while work was actively in flight.
+    """
+    from coord.dao import TERMINAL_STATUSES  # noqa: PLC0415
+    from coord.drive_queue import parse_key as _parse_row_key  # noqa: PLC0415
+    from coord.gates import assignments_for_issue  # noqa: PLC0415
+
+    out: list[StuckRow] = []
+    for row in rows:
+        if row.queue != "drive-queue" or row.cause != queue_diagnose.CAUSE_NO_PR:
+            out.append(row)
+            continue
+        parsed = _parse_row_key(row.key)
+        if parsed is None:
+            out.append(row)
+            continue
+        repo_name, issue_number = parsed
+        live = any(
+            a.status not in TERMINAL_STATUSES
+            for a in assignments_for_issue(board, repo_name, issue_number)
+        )
+        if not live:
+            out.append(row)
+    return out
+
+
 #: #3888: the three drive-queue shapes that can sit making no progress while
 #: carrying neither a `block_log` episode (only `blocked`/`parked`
 #: transitions ever open one — :data:`coord.block_log.STALL_STATES`) nor a
@@ -5766,6 +5897,7 @@ def _collect_rows_with_board(
         rows, merge_entries, board=board, config=config,
         stale_after_seconds=merge_pending_stale_after_seconds,
     )
+    rows = _reclassify_no_pr_in_flight(rows, board)
     rows.extend(smoke_no_verdict_rows(board))
 
     # #4035: a row whose Test-stage verdict names a cargo target this
@@ -7618,9 +7750,22 @@ def run_sweep(
     report.config_drift_fix = config_drift_fix_results
     report.base_sync_fix_ceiling_dispatch = base_sync_fix_results
     if followthrough and followthrough_rows:
-        report.followthrough = followthrough_sweep(
-            followthrough_rows, config=config, board=board, dry_run=dry_run,
-        )
+        try:
+            report.followthrough = followthrough_sweep(
+                followthrough_rows, config=config, board=board, dry_run=dry_run,
+            )
+        except Exception:  # noqa: BLE001 — advisory, same posture as the
+            # refile-close/predicted-after-edges passes below (#4215): a
+            # per-row failure inside `run_followthrough_sweep` is already
+            # contained there and never reaches here, but this is the
+            # outer belt for anything upstream of that row loop (reading
+            # the decision log for `already_parked`, building the board
+            # when none was passed, …) — one bad round must still let
+            # every OTHER pass in this function run and the CLI exit 0.
+            _log.warning(
+                "board-doctor: merged-partial follow-through sweep failed "
+                "this round", exc_info=True,
+            )
     if auto_refile and refile_rows:
         report.refile = refile_sweep(
             refile_rows, config=config, board=board, dry_run=dry_run,
