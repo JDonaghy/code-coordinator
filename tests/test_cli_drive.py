@@ -263,6 +263,73 @@ def test_mechanic_dispatch_exits_nonzero_on_a_decline(monkeypatch, valid_config_
     assert result.exit_code != 0
 
 
+# ── coord mechanic-grade (#4212) ───────────────────────────────────────────
+
+
+def test_mechanic_grade_is_registered_on_the_main_cli():
+    assert "mechanic-grade" in main.commands
+
+
+def test_mechanic_grade_refuses_on_a_thin_client(monkeypatch, valid_config_path: Path):
+    monkeypatch.setattr("coord.board_service.is_remote", lambda: True)
+    result = CliRunner().invoke(
+        main, ["mechanic-grade", "--config", str(valid_config_path), "somerepo", "1392"],
+    )
+    assert result.exit_code != 0
+    assert "thin client" in result.output or "daemon host" in result.output
+
+
+def test_mechanic_grade_exits_zero_only_for_a_recorded_scoped_pass(
+    monkeypatch, valid_config_path: Path
+):
+    """`coord.drive._decide_test` reads "the row is green now" off this exit
+    code alone, so only a confirmed scoped pass may be a zero exit — a
+    fallback fix round is a non-zero one, same as a decline."""
+    monkeypatch.setattr("coord.board_service.is_remote", lambda: False)
+    monkeypatch.setattr("coord.state.build_board", lambda: object())
+    monkeypatch.setattr(
+        "coord.board_doctor_permissions.sweep_grade_mechanic_leg",
+        lambda *a, **kw: {
+            "graded": True, "scoped_pass": True, "detail": "within bound",
+        },
+    )
+    passed = CliRunner().invoke(
+        main, ["mechanic-grade", "--config", str(valid_config_path), "somerepo", "1392"],
+    )
+    assert passed.exit_code == 0, passed.output
+    assert "within bound" in passed.output
+
+    monkeypatch.setattr(
+        "coord.board_doctor_permissions.sweep_grade_mechanic_leg",
+        lambda *a, **kw: {
+            "graded": True, "scoped_pass": False, "detail": "fell back to a fix round",
+        },
+    )
+    fell_back = CliRunner().invoke(
+        main, ["mechanic-grade", "--config", str(valid_config_path), "somerepo", "1392"],
+    )
+    assert fell_back.exit_code != 0
+    assert "fell back to a fix round" in fell_back.output
+
+
+def test_mechanic_grade_exits_nonzero_when_there_is_nothing_to_grade(
+    monkeypatch, valid_config_path: Path
+):
+    monkeypatch.setattr("coord.board_service.is_remote", lambda: False)
+    monkeypatch.setattr("coord.state.build_board", lambda: object())
+    monkeypatch.setattr(
+        "coord.board_doctor_permissions.sweep_grade_mechanic_leg",
+        lambda *a, **kw: {
+            "graded": False, "scoped_pass": False, "detail": "nothing to grade",
+        },
+    )
+    result = CliRunner().invoke(
+        main, ["mechanic-grade", "--config", str(valid_config_path), "somerepo", "1392"],
+    )
+    assert result.exit_code != 0
+    assert "nothing to grade" in result.output
+
+
 # ── #4095 fix review: persist the verdict so `coord gates` shows it ───────
 
 

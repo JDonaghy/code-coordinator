@@ -1794,13 +1794,21 @@ def _post_finisher_self_bless_notice(
 # ── #4094: the mechanic leg — a bounded pre-review fixer for mechanical ────
 # Test-stage failures ──────────────────────────────────────────────────────
 #
-# `coord.failure_triage.triage_failure` has no production caller yet (see
-# its own module docstring) — this is the dispatch + bound-check primitive a
-# future Test-stage caller (the place `coord.drive` decides a Test leg
-# failed) wires in, mirroring exactly how Trigger A's
-# `dispatch_nit_only_finisher` (`coord.board_doctor_policy`) is the
-# synchronous caller for `sweep_dispatch_finisher_leg` below. Building that
-# wire-in is explicitly out of scope here.
+# Two halves, both driven from `coord.drive._decide_test` — the place the
+# drive decides a Test leg failed — through a `coord` CLI command rather
+# than an in-process call (#1384):
+#
+#   * DISPATCH: `sweep_dispatch_mechanic_leg`, reached via `coord
+#     mechanic-dispatch` -> `coord.board_doctor_policy.
+#     dispatch_mechanic_leg_for_triage`, which is the synchronous
+#     triage-routed caller — the same shape Trigger A's
+#     `dispatch_nit_only_finisher` has for `sweep_dispatch_finisher_leg`
+#     below.
+#   * GRADING: `sweep_grade_mechanic_leg` -> `mechanic_leg_verdict` ->
+#     `mechanic_leg_within_bound`, reached via `coord mechanic-grade` once
+#     the dispatched leg's own row finishes. Either it records the scoped
+#     Test pass that sends the row to Review, or it falls back through
+#     `_mechanic_fallback_fix_round` to an ordinary fix round.
 
 #: `test_reason` prefix every scoped mechanic-leg PASS carries (#4094).
 #: Deliberately records the verdict as plain ``test_state="passed"`` —
@@ -1830,7 +1838,142 @@ MECHANIC_LEG_MAX_CHANGED_LINES_DEFAULT = 30
 #: :func:`_mechanic_leg_already_attempted_at_sha` reads back to enforce
 #: #4094's "one mechanic leg per SHA" budget durably across sweep runs
 #: (the audit log, not a new board column — #4094 touches no DB schema).
+#: The same entry also carries the dispatching triage verdict's own fields
+#: (``diagnosis``/``proposed_files``/``proposed_line_delta``/``confidence``/
+#: ``via``/``repro_capability``), which is what
+#: :func:`latest_mechanic_leg_dispatch` reads back so the grading half
+#: (:func:`sweep_grade_mechanic_leg`) can rebuild that verdict instead of
+#: re-classifying the failure a second time with a model call that could
+#: disagree with the one the dispatch was decided on (#2096).
 MECHANIC_LEG_DISPATCHED_EVENT = "mechanic_leg_dispatched"
+
+#: Line a mechanic leg's own final message ends with so the grading half
+#: can read its attestations (#4094): whether it could reproduce the
+#: failure at all, whether the failed stage commands are green again, and
+#: whether its diff touches a public-API surface.
+#: :func:`mechanic_leg_verdict` takes all three as CALLER-attested inputs
+#: (exactly like `coord.review.ProposedFix.touches_public_api`), and the
+#: only party that can observe the first two is the leg itself — the
+#: grading caller runs on the daemon host and never re-runs the suite. The
+#: parser (:func:`parse_mechanic_leg_attestation`) fails CLOSED on a
+#: missing or unparseable line, so a leg that stays silent falls back to an
+#: ordinary fix round rather than self-blessing by omission.
+MECHANIC_LEG_ATTESTATION_MARKER = "MECHANIC_LEG_ATTESTATION:"
+
+
+@dataclass(frozen=True)
+class MechanicLegAttestation:
+    """What a mechanic leg attested about its own run (#4094).
+
+    ``notes`` is never empty when any field is the fail-closed value, so a
+    fallback fix round always carries the concrete reason the scoped pass
+    was not available — #4094's "discard nothing".
+    """
+
+    repro_succeeded: bool
+    stages_green: bool
+    touches_public_api: bool
+    notes: tuple[str, ...]
+
+
+#: Token values :func:`parse_mechanic_leg_attestation` reads as "yes".
+_ATTESTATION_TRUTHY = frozenset(
+    {"yes", "y", "true", "confirmed", "green", "ok", "pass", "passed", "1"},
+)
+
+#: Token values :func:`parse_mechanic_leg_attestation` reads as "no".
+_ATTESTATION_FALSY = frozenset({"no", "n", "false", "none", "0"})
+
+
+def parse_mechanic_leg_attestation(text: str | None) -> MechanicLegAttestation:
+    """Read a mechanic leg's :data:`MECHANIC_LEG_ATTESTATION_MARKER` line
+    out of *text* — its own ``completion_summary`` (#4094).
+
+    The expected shape, anywhere in the leg's final summary::
+
+        MECHANIC_LEG_ATTESTATION: repro=yes stages=green public-api=no
+
+    Fails CLOSED in every degraded case — no *text*, no marker line, a
+    token missing, or a value neither truthy nor falsy — by reporting
+    ``repro_succeeded=False``, ``stages_green=False`` and
+    ``touches_public_api=True``, any one of which already sends
+    :func:`mechanic_leg_verdict` down :func:`_mechanic_fallback_fix_round`.
+    A leg cannot earn a scoped Test pass by saying nothing; the fallback is
+    the ordinary fix round that would have run without the mechanic lane at
+    all, so failing closed is never a worse outcome than not having tried.
+
+    The LAST marker line wins, mirroring `coord.drive.parse_continuation_
+    marker`'s own rule for a leg that restates a marker after further
+    edits.
+    """
+    if not text:
+        return MechanicLegAttestation(
+            repro_succeeded=False,
+            stages_green=False,
+            touches_public_api=True,
+            notes=(
+                "the mechanic leg recorded no final summary at all, so it "
+                f"attested nothing — a {MECHANIC_LEG_ATTESTATION_MARKER} "
+                "line is what a scoped Test pass requires",
+            ),
+        )
+
+    marker = MECHANIC_LEG_ATTESTATION_MARKER
+    payload: str | None = None
+    for raw in text.splitlines():
+        stripped = raw.strip().lstrip("-*# ").strip()
+        if stripped.upper().startswith(marker):
+            payload = stripped[len(marker):].strip()
+    if payload is None:
+        return MechanicLegAttestation(
+            repro_succeeded=False,
+            stages_green=False,
+            touches_public_api=True,
+            notes=(
+                f"the mechanic leg's final summary carries no {marker} "
+                "line, so it attested neither a reproduction nor green "
+                "stages nor a public-API-free diff",
+            ),
+        )
+
+    tokens: dict[str, str] = {}
+    for token in payload.replace(",", " ").split():
+        key, sep, value = token.partition("=")
+        if sep:
+            tokens[key.strip().lower().replace("_", "-")] = value.strip().lower()
+
+    repro_raw = tokens.get("repro", "")
+    stages_raw = tokens.get("stages", "")
+    public_api_raw = tokens.get("public-api", "")
+    repro_succeeded = repro_raw in _ATTESTATION_TRUTHY
+    stages_green = stages_raw in _ATTESTATION_TRUTHY
+    # The one field whose fail-closed direction is INVERTED: an unparseable
+    # or absent `public-api` reads as "touches it", which refuses the
+    # scoped pass, rather than as "clean".
+    touches_public_api = public_api_raw not in _ATTESTATION_FALSY
+
+    notes: list[str] = [f"{marker} {payload}"]
+    if not repro_succeeded:
+        notes.append(
+            f"the leg did not attest a reproduced failure (repro="
+            f"{repro_raw or 'absent'})"
+        )
+    if not stages_green:
+        notes.append(
+            f"the leg did not attest green failed-stage commands (stages="
+            f"{stages_raw or 'absent'})"
+        )
+    if touches_public_api:
+        notes.append(
+            f"the leg did not attest a public-API-free diff (public-api="
+            f"{public_api_raw or 'absent'})"
+        )
+    return MechanicLegAttestation(
+        repro_succeeded=repro_succeeded,
+        stages_green=stages_green,
+        touches_public_api=touches_public_api,
+        notes=tuple(notes),
+    )
 
 
 def _mechanic_leg_already_attempted_at_sha(
@@ -1968,6 +2111,24 @@ def _mechanic_leg_briefing(
         "you have no merge authority of your own beyond that bound, and "
         "nothing you do here can reach `force_merge` or "
         "`override_human_required`.",
+        "",
+        "End your final message with this exact attestation line, filled "
+        "in honestly — it is the only thing that can report whether you "
+        "reproduced the failure and got those command(s) green, and a "
+        "missing or unparseable line sends this straight to an ordinary "
+        "fix round:",
+        "",
+        f"{MECHANIC_LEG_ATTESTATION_MARKER} repro=yes|no stages=green|red "
+        "public-api=yes|no",
+        "",
+        "`repro` is whether you reproduced the failure at all, `stages` is "
+        "whether the failed stage command(s) above are green again after "
+        "your fix, and `public-api` is whether your diff changes a "
+        "public-API surface (a CLI flag, an HTTP route, an exported "
+        "signature). Attesting green when it is not, or `public-api=no` "
+        "for a diff that does change one, is the one thing this lane "
+        "cannot detect for you — it would record a Test pass that nothing "
+        "re-verified.",
     ])
     return "\n".join(lines)
 
@@ -2142,6 +2303,15 @@ def sweep_dispatch_mechanic_leg(
             "sha": branch_sha,
             "repro_capability": verdict.repro_capability,
             "failed_stage_commands": list(failed_stage_commands),
+            # The dispatching verdict's own fields, so the grading half
+            # (:func:`sweep_grade_mechanic_leg`) grades this leg against
+            # the SAME verdict that dispatched it — see
+            # :data:`MECHANIC_LEG_DISPATCHED_EVENT`.
+            "diagnosis": verdict.diagnosis,
+            "proposed_files": list(verdict.proposed_scope.files),
+            "proposed_line_delta": verdict.proposed_scope.estimated_line_delta,
+            "confidence": verdict.confidence,
+            "via": verdict.via,
         },
     )
 
@@ -2552,6 +2722,320 @@ def _mechanic_fallback_fix_round(
         cause=cause, evidence=fallback_evidence, http_client=http_client,
     )
     return [result]
+
+
+@dataclass(frozen=True)
+class MechanicLegDispatchRecord:
+    """The dispatch facts :func:`sweep_grade_mechanic_leg` needs, read back
+    out of one :data:`MECHANIC_LEG_DISPATCHED_EVENT` audit entry.
+
+    Durable rather than in-memory for the same reason
+    :func:`_mechanic_leg_already_attempted_at_sha` reads its budget back
+    from the audit log: the leg finishes minutes or hours after the poll
+    that dispatched it, in a different process.
+    """
+
+    assignment_id: str
+    sha: str
+    cause: str
+    diagnosis: str
+    confidence: float
+    via: str
+    repro_capability: str | None
+    proposed_files: tuple[str, ...]
+    proposed_line_delta: int
+    evidence: tuple[str, ...]
+
+    def triage_verdict(self) -> "TriageVerdict":
+        """Rebuild the dispatching `coord.failure_triage.TriageVerdict`.
+
+        Rebuilt from the recorded fields, NEVER re-classified: a second
+        classifier run could answer differently from the one this leg was
+        dispatched on and grade the diff against a scope nobody asked for
+        (#2096, one question one answer) — the same rule ``coord
+        mechanic-dispatch`` already follows on the dispatch side.
+        """
+        from coord.failure_triage import (  # noqa: PLC0415
+            BUCKET_MECHANICAL,
+            ProposedScope,
+            TriageVerdict,
+        )
+
+        return TriageVerdict(
+            bucket=BUCKET_MECHANICAL,
+            diagnosis=self.diagnosis,
+            repro_capability=self.repro_capability,
+            proposed_scope=ProposedScope(
+                files=self.proposed_files,
+                estimated_line_delta=self.proposed_line_delta,
+            ),
+            confidence=self.confidence,
+            via=self.via,
+        )
+
+
+def latest_mechanic_leg_dispatch(
+    repo_name: str, issue_number: int,
+) -> MechanicLegDispatchRecord | None:
+    """The most recent confirmed mechanic-leg dispatch for this issue, or
+    ``None`` when this issue has never had one.
+
+    Reads :data:`MECHANIC_LEG_DISPATCHED_EVENT` out of the audit log —
+    `coord.state.list_audit_log` returns newest-first, so the first entry
+    carrying an ``assignment_id`` is the live one. An entry predating the
+    verdict fields (older fleet state) still resolves, with an empty
+    diagnosis and no proposed scope: :func:`mechanic_leg_within_bound`'s
+    file-scope check then falls back entirely to the branch's own
+    already-touched file kinds, which is stricter, never looser.
+    """
+    from coord.state import list_audit_log  # noqa: PLC0415
+
+    result = list_audit_log(
+        event_type=MECHANIC_LEG_DISPATCHED_EVENT,
+        repo=repo_name,
+        issue=issue_number,
+        limit=50,
+    )
+    for entry in result.get("entries") or ():
+        assignment_id = entry.get("assignment_id")
+        if not assignment_id:
+            continue
+        details = entry.get("details") or {}
+        return MechanicLegDispatchRecord(
+            assignment_id=str(assignment_id),
+            sha=str(details.get("sha") or ""),
+            cause=str(details.get("cause") or ""),
+            diagnosis=str(details.get("diagnosis") or ""),
+            confidence=float(details.get("confidence") or 0.0),
+            via=str(details.get("via") or ""),
+            repro_capability=details.get("repro_capability") or None,
+            proposed_files=tuple(details.get("proposed_files") or ()),
+            proposed_line_delta=int(details.get("proposed_line_delta") or 0),
+            evidence=tuple(details.get("evidence") or ()),
+        )
+    return None
+
+
+class MechanicLegGrade(TypedDict):
+    """:func:`sweep_grade_mechanic_leg`'s return shape.
+
+    ``graded`` is the one answer to "did :func:`mechanic_leg_verdict`
+    actually run for this issue" — ``False`` is a no-op (no mechanic leg
+    dispatched, the leg is still running, it is no longer the row the
+    pipeline would look at next, or its verdict was already recorded), and
+    ``detail`` says which. ``scoped_pass`` is `mechanic_leg_verdict`'s own
+    answer, always ``False`` when ``graded`` is.
+    """
+
+    graded: bool
+    scoped_pass: bool
+    detail: str
+
+
+def sweep_grade_mechanic_leg(
+    repo_name: str,
+    issue_number: int,
+    board: "Board",
+    config: "Config",
+    *,
+    http_client: Any | None = None,
+) -> MechanicLegGrade:
+    """Grade a FINISHED mechanic leg's own diff — the call site that turns
+    :func:`mechanic_leg_verdict` into a gate the pipeline actually consults
+    (#4094/#4212).
+
+    Authorized under the SAME ``dispatch_mechanic_leg`` action the dispatch
+    half uses (:func:`mechanic_leg_verdict` re-authorizes it itself) — this
+    adds no new entry to :data:`SAFE_TIER_ACTIONS`, because its two
+    possible outcomes are exactly that action's own documented ones:
+    record a scoped Test pass, or dispatch an ordinary fix round.
+
+    Refuses, as a reported no-op rather than an exception, unless ALL of:
+
+    1. This issue has a confirmed mechanic-leg dispatch on record
+       (:func:`latest_mechanic_leg_dispatch`).
+    2. That leg's own row is the issue's current winning work-like row —
+       `coord.gates._select_winning_work_assignment`, the same selection
+       `coord.smoke.dispatch_pending_smoke` and the review-eligibility
+       pass use. Once anything newer exists (a fallback fix round, an
+       ordinary one), the mechanic leg is no longer the row the pipeline
+       looks at and grading it would write a verdict onto history.
+    3. That row has finished (``status == "done"``) — a leg still running
+       has nothing to grade.
+    4. It carries no Test verdict yet, so a second call can never re-grade
+       a row this already answered for.
+
+    Observations the grading caller can make for itself — did the branch
+    head actually advance past the dispatch SHA, and is there a fetchable
+    diff — are ANDed into the leg's own attested *repro_succeeded*/
+    *stages_green* (:func:`parse_mechanic_leg_attestation`) before
+    :func:`mechanic_leg_verdict` sees them, per that function's "and, for a
+    caller that has it, a re-run's observation". A leg that pushed nothing
+    therefore cannot self-bless, whatever it claimed.
+    """
+    authorize_sweep_action("dispatch_mechanic_leg")
+
+    record = latest_mechanic_leg_dispatch(repo_name, issue_number)
+    if record is None:
+        return MechanicLegGrade(
+            graded=False,
+            scoped_pass=False,
+            detail=(
+                f"{repo_name}#{issue_number} has no mechanic-leg dispatch on "
+                "record — nothing to grade"
+            ),
+        )
+
+    from coord.gates import _select_winning_work_assignment, assignments_for_issue  # noqa: PLC0415
+    from coord.models import WORK_LIKE_TYPES  # noqa: PLC0415
+
+    work_like = [
+        a
+        for a in assignments_for_issue(board, repo_name, issue_number)
+        if a.type in WORK_LIKE_TYPES
+    ]
+    if not work_like:
+        return MechanicLegGrade(
+            graded=False,
+            scoped_pass=False,
+            detail=(
+                f"{repo_name}#{issue_number} has no work-like row on the "
+                "board — the mechanic leg's own row is gone"
+            ),
+        )
+    leg = _select_winning_work_assignment(work_like)
+    if leg.assignment_id != record.assignment_id:
+        return MechanicLegGrade(
+            graded=False,
+            scoped_pass=False,
+            detail=(
+                f"{repo_name}#{issue_number}: the mechanic leg "
+                f"{record.assignment_id} is no longer this issue's current "
+                f"work row ({leg.assignment_id}) — something newer already "
+                "superseded it, so there is nothing left to grade"
+            ),
+        )
+    if leg.status != "done":
+        return MechanicLegGrade(
+            graded=False,
+            scoped_pass=False,
+            detail=(
+                f"{repo_name}#{issue_number}: mechanic leg "
+                f"{record.assignment_id} has not finished yet "
+                f"(status={leg.status!r})"
+            ),
+        )
+
+    from coord.state import load_assignment_test_state  # noqa: PLC0415
+
+    already = load_assignment_test_state(leg.assignment_id or "")
+    if already:
+        return MechanicLegGrade(
+            graded=False,
+            scoped_pass=False,
+            detail=(
+                f"{repo_name}#{issue_number}: mechanic leg "
+                f"{record.assignment_id} already carries test_state="
+                f"{already!r} — its verdict was recorded once already"
+            ),
+        )
+
+    new_head_sha, diff_text, branch_files = _mechanic_leg_pushed_diff(
+        leg, record, config,
+    )
+    attestation = parse_mechanic_leg_attestation(leg.completion_summary)
+    pushed = bool(new_head_sha) and new_head_sha != record.sha and bool(diff_text)
+    notes = attestation.notes
+    if not pushed:
+        notes = notes + (
+            "the grading caller found no pushed diff for this leg "
+            f"(dispatch sha={record.sha!r}, branch head "
+            f"{new_head_sha!r}) — it cannot have gotten the failed stage "
+            "command(s) green",
+        )
+
+    result = mechanic_leg_verdict(
+        leg,
+        board,
+        config,
+        cause=record.cause,
+        verdict=record.triage_verdict(),
+        repro_succeeded=attestation.repro_succeeded and pushed,
+        stages_green=attestation.stages_green and pushed,
+        diff_text=diff_text,
+        touches_public_api=attestation.touches_public_api,
+        new_head_sha=new_head_sha or "",
+        branch_known_files=branch_files,
+        mechanic_notes=notes,
+        evidence=record.evidence,
+        http_client=http_client,
+    )
+    return MechanicLegGrade(
+        graded=True,
+        scoped_pass=bool(result["scoped_pass"]),
+        detail=result["detail"],
+    )
+
+
+def _mechanic_leg_pushed_diff(
+    leg: "Assignment", record: MechanicLegDispatchRecord, config: "Config",
+) -> tuple[str | None, str, tuple[str, ...]]:
+    """``(branch head sha, the leg's OWN diff, the branch's known files)``
+    for a finished mechanic leg (#4094).
+
+    The leg's own diff is the compare from the SHA it was dispatched at to
+    the branch's current head — never the branch's whole diff, which would
+    grade the original work leg's changes against the mechanic leg's small
+    bound. The branch's known files ARE that whole-branch diff's file list:
+    :func:`mechanic_leg_within_bound`'s scope check admits "files of the
+    same kind the branch already touches" alongside the triage verdict's
+    own proposed scope.
+
+    Fails soft on any read failure — an empty diff refuses the scoped pass
+    through :func:`mechanic_leg_within_bound`'s own nonempty-diff rule,
+    which is the safe direction: the fallback fix round is what would have
+    run without the mechanic lane at all.
+    """
+    repo_cfg = config.repo(leg.repo_name)
+    if repo_cfg is None or not leg.branch:
+        return None, "", ()
+
+    from coord import github_ops  # noqa: PLC0415
+
+    repo_github = repo_cfg.github
+    try:
+        new_head_sha = github_ops.get_branch_sha(repo_github, leg.branch)
+    except Exception:  # noqa: BLE001 — see docstring
+        return None, "", ()
+
+    base_branch = repo_cfg.default_branch
+    try:
+        from coord.branch_model import (  # noqa: PLC0415
+            resolve_base_branch_for_issue_number,
+        )
+
+        base_branch = resolve_base_branch_for_issue_number(
+            repo_cfg, repo_github, leg.issue_number,
+        )
+    except Exception:  # noqa: BLE001 — fall back to the repo default
+        pass
+
+    diff_text = ""
+    branch_files: tuple[str, ...] = ()
+    if new_head_sha and record.sha and new_head_sha != record.sha:
+        try:
+            diff_text = github_ops.get_compare_diff(
+                repo_github, record.sha, new_head_sha,
+            ) or ""
+        except Exception:  # noqa: BLE001 — see docstring
+            diff_text = ""
+    try:
+        branch_files = tuple(
+            github_ops.get_compare_files(repo_github, base_branch, leg.branch) or (),
+        )
+    except Exception:  # noqa: BLE001 — see docstring
+        branch_files = ()
+    return new_head_sha, diff_text, branch_files
 
 
 class SmokeRequeue(TypedDict):

@@ -1009,3 +1009,56 @@ def mechanic_dispatch(
         err=True,
     )
     sys.exit(1)
+
+
+# ── coord mechanic-grade (#4212) ─────────────────────────────────────────
+#
+# The grading half of the lane `mechanic-dispatch` above opens. `coord
+# drive`'s Test gate (`coord.drive._decide_test`) calls THIS command once
+# the dispatched leg's own row reads `done` and before the full Test stage
+# runs, for the same reason the dispatch goes through a CLI: every board
+# mutation the driver performs goes through `coord`, never a direct
+# in-process call into `coord.board_doctor_permissions` (#1384).
+
+
+@click.command("mechanic-grade")
+@click.argument("repo")
+@click.argument("issue", type=int)
+@_CONFIG_OPTION
+def mechanic_grade(repo: str, issue: int, config_path: Path) -> None:
+    """Grade a finished #4094 mechanic leg's own diff — ``coord drive``'s
+    one call site for `coord.board_doctor_permissions.
+    sweep_grade_mechanic_leg` (#4212).
+
+    Exits 0 only when a scoped Test pass was actually recorded, so Review
+    runs next. Exits 1 for every other outcome: the leg's diff breached
+    #4094's bound (or it attested it could not reproduce/green the failed
+    stages) and an ordinary fix round was dispatched instead, or there was
+    nothing to grade at all (no mechanic leg on record for this issue, the
+    leg is still running, something newer already superseded its row, or
+    its verdict was recorded by an earlier call). `coord drive` treats
+    every non-zero outcome identically: keep waiting for the full Test
+    stage, exactly as it would have without this command.
+
+    Daemon-host only, same guard as ``mechanic-dispatch`` — the board this
+    reads and writes lives there.
+    """
+    from coord.board_service import is_remote  # noqa: PLC0415
+
+    if is_remote():
+        raise click.ClickException(
+            "mechanic-grade mutates the daemon host's board directly — run "
+            "it there (a board_service-configured thin client would act on "
+            "an empty local copy and always decline)."
+        )
+
+    from coord.board_doctor_permissions import sweep_grade_mechanic_leg  # noqa: PLC0415
+    from coord.state import build_board  # noqa: PLC0415
+
+    config = _load_config(config_path)
+    grade = sweep_grade_mechanic_leg(repo, issue, build_board(), config)
+    if grade["graded"] and grade["scoped_pass"]:
+        click.echo(grade["detail"])
+        return
+    click.echo(grade["detail"], err=True)
+    sys.exit(1)

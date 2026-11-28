@@ -330,8 +330,17 @@ COMMANDS_ALLOWLIST: dict[str, set[tuple[str, str]]] = {
     # board_service is configured; `build_board()` only runs in the `else`
     # (no board_service — standalone/daemon host) branch, the same
     # `if svc is None:` shape this module's own docstring allowlists.
+    #
+    # `mechanic_grade` is the grading half of that same lane (#4212) and
+    # carries the identical guard in the identical place — the `if
+    # is_remote(): raise click.ClickException(...)` early-exit sits above
+    # its `from coord.state import build_board` import. Read-only here too:
+    # the scoped Test pass it may record goes through `record_test_verdict`
+    # (self-routing), and a fallback fix round's dispatch through the same
+    # routed helpers `board_doctor_policy` already uses.
     "drive.py": {
         ("mechanic_dispatch", "build_board"),
+        ("mechanic_grade", "build_board"),
         ("_board_for_annotation", "build_board"),
     },
     # #1337: `coord test` no longer calls save_board at all — the verdict is
