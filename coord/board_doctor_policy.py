@@ -208,7 +208,7 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 _log = logging.getLogger(__name__)
@@ -3114,7 +3114,7 @@ def dispatch_mechanic_leg_for_triage(
     return bool(result.get("dispatched"))
 
 
-def _alert_fallback(row: StuckRow) -> bool:
+def _alert_fallback(row: StuckRow, *, detail: str | None = None) -> bool:
     """Replicate `coord.board_doctor.sweep`'s own private ``_alert_action``
     confirmed-dispatch contract for a row :func:`_investigate` is falling
     back on (#3769).
@@ -3126,7 +3126,19 @@ def _alert_fallback(row: StuckRow) -> bool:
     could not actually get an alert filed for stays un-escalated and the
     next sweep gets another chance, rather than this module silently
     assuming its own fallback worked.
+
+    *detail* is one line naming why the act tier gave up on this row,
+    appended to the alert's own ``evidence`` (and so to the escalation's
+    ``gate_readings``). An act-tier handler returning ``False`` is only
+    ever recorded as ``action="auto-dispatch-noop"`` — the decision log
+    carries no room for a reason — so without this the only trace of
+    *which* branch declined is a `warning:` line on the sweep process's
+    stderr, which an operator reading `coord status` or `coord drive-queue
+    doctor-log` never sees. Pass it wherever the handler knows something
+    the row's own cause/evidence does not already say.
     """
+    if detail:
+        row = replace(row, evidence=(*row.evidence, detail))
     outcome = escalation_alert_dispatcher(row)
     if outcome is ALERT_SKIPPED or not outcome:
         return False
@@ -3921,7 +3933,13 @@ def _dispatch_decomposition_leg(
             f"to dispatch its decomposition-followup leg: {exc}",
             err=True,
         )
-        _alert_fallback(row)
+        _alert_fallback(
+            row,
+            detail=(
+                "decomposition-followup leg not dispatched: could not read "
+                f"the issue from GitHub ({exc})"
+            ),
+        )
         return False
 
     # Already closed by some other path (an operator's own split, a
@@ -3938,7 +3956,13 @@ def _dispatch_decomposition_leg(
             "— no unpaused machine with a resolved repo_path claims this repo",
             err=True,
         )
-        _alert_fallback(row)
+        _alert_fallback(
+            row,
+            detail=(
+                "decomposition-followup leg not dispatched: no unpaused "
+                f"machine with a resolved repo_path for {repo.name}"
+            ),
+        )
         return False
 
     prior_proposals = collect_needs_decomposition_comments(repo.github, issue_number)
@@ -3960,7 +3984,10 @@ def _dispatch_decomposition_leg(
             f"dispatched for {repo.name}#{issue_number}: {exc}",
             err=True,
         )
-        _alert_fallback(row)
+        _alert_fallback(
+            row,
+            detail=f"decomposition-followup leg not dispatched: {exc}",
+        )
         return False
     return True
 
@@ -3994,7 +4021,9 @@ def _consume_decomposition_leg(
     and never ran), which the epic-body marker scan catches instead.
 
     Every failure branch here is terminal for THIS leg — it calls
-    :func:`_alert_fallback` and returns ``False``, never raises, except
+    :func:`_alert_fallback` with its own ``detail`` line (the gate's
+    verbatim rejection reason, for the one branch that has one) and
+    returns ``False``, never raises, except
     the two idempotency short-circuits below, which never alert since
     there is nothing new to report: an earlier sweep already alerted (or
     already succeeded) for this exact leg. The "already closed" one of
@@ -4018,7 +4047,13 @@ def _consume_decomposition_leg(
             f"{exc}",
             err=True,
         )
-        _alert_fallback(row)
+        _alert_fallback(
+            row,
+            detail=(
+                "decomposition-followup verdict not consumed: could not "
+                f"read the issue from GitHub ({exc})"
+            ),
+        )
         return False
 
     if str(issue_data.get("state") or "").upper() == "CLOSED":
@@ -4067,14 +4102,29 @@ def _consume_decomposition_leg(
         (m for m in config.machines if m.name == terminal.machine_name), None
     )
     if machine is None or not terminal.assignment_id:
-        _alert_fallback(row)
+        _alert_fallback(
+            row,
+            detail=(
+                "decomposition-followup verdict not consumed: its leg "
+                f"({terminal.assignment_id or 'no assignment id'}) names "
+                f"machine {terminal.machine_name!r}, which this config no "
+                "longer has — its log is unreachable"
+            ),
+        )
         return False
 
     from coord.notify import _fetch_raw_log_text_by_id  # noqa: PLC0415
 
     raw_log = _fetch_raw_log_text_by_id(terminal.assignment_id, None, machine.host)
     if raw_log is None:
-        _alert_fallback(row)
+        _alert_fallback(
+            row,
+            detail=(
+                "decomposition-followup verdict not consumed: no log text "
+                f"for leg {terminal.assignment_id} from {machine.name} "
+                f"({machine.host})"
+            ),
+        )
         return False
 
     from coord.upstream_gaps import final_message_from_log_text  # noqa: PLC0415
@@ -4088,7 +4138,14 @@ def _consume_decomposition_leg(
     # identical shape (#2096/#2085 — "one question, one answer").
     text = final_message_from_log_text(raw_log)
     if not text:
-        _alert_fallback(row)
+        _alert_fallback(
+            row,
+            detail=(
+                "decomposition-followup verdict not consumed: leg "
+                f"{terminal.assignment_id}'s log carries no decodable "
+                "final message"
+            ),
+        )
         return False
 
     from coord.decomposition_chat import (  # noqa: PLC0415
@@ -4113,7 +4170,15 @@ def _consume_decomposition_leg(
             "one",
             err=True,
         )
-        _alert_fallback(row)
+        _alert_fallback(
+            row,
+            detail=(
+                f"decomposition-followup verdict not consumed: epic "
+                f"#{existing_epic} is already filed for this issue but "
+                "never confirmed superseding it — finish the supersede by "
+                "hand"
+            ),
+        )
         return False
 
     issue_title = (
@@ -4129,12 +4194,27 @@ def _consume_decomposition_leg(
             origin=BOARD_DOCTOR_DECOMPOSITION_ORIGIN,
         )
     except SizeTriageError as exc:
+        # The one branch whose reason an operator cannot reconstruct from
+        # anything else on the board: the verdict parsed, and
+        # `coord.preflight_size.verify_split_proposal` then refused it.
+        # Its reason text names the offending child AND the edit that
+        # would make the same verdict fileable (declare the missing
+        # `After:` line, drop a `## Files` placeholder, …), so it is the
+        # row's whole remediation — carry it into the escalation verbatim
+        # instead of leaving it on this process's stderr. Nothing about
+        # this leg's log can change, so every later sweep re-reads the
+        # same terminal leg and refuses it again for the same reason: the
+        # row needs a human or a fresh verdict, and the alert is the only
+        # place either gets asked for.
         click.echo(
             f"warning: board-doctor decomposition-followup leg for "
             f"{repo.name}#{issue_number} produced no usable split: {exc}",
             err=True,
         )
-        _alert_fallback(row)
+        _alert_fallback(
+            row,
+            detail=f"decomposition-followup verdict not filed: {exc}",
+        )
         return False
     except Exception as exc:  # noqa: BLE001 — never crash the sweep
         click.echo(
@@ -4142,7 +4222,13 @@ def _consume_decomposition_leg(
             f"{repo.name}#{issue_number} failed while filing its split: {exc}",
             err=True,
         )
-        _alert_fallback(row)
+        _alert_fallback(
+            row,
+            detail=(
+                "decomposition-followup split failed partway through "
+                f"filing: {exc}"
+            ),
+        )
         return False
 
     if epic_number is None:
@@ -4151,7 +4237,14 @@ def _consume_decomposition_leg(
         # the row stays parked exactly as it was — an operator judgment
         # call, same as every other terminal-park cause, so this alerts
         # rather than silently leaving it with no next step named.
-        _alert_fallback(row)
+        _alert_fallback(
+            row,
+            detail=(
+                "decomposition-followup leg returned PROCEED — no split "
+                "is warranted, so this row stays parked until an operator "
+                "unparks or requeues it"
+            ),
+        )
         return False
 
     try:
@@ -4205,6 +4298,12 @@ def _decomposition_followthrough(row: StuckRow) -> bool:
       ``False`` — "never relaunch the original Work leg" per the issue's
       own instruction, so there is no third attempt.
 
+    Every ``False`` this tier returns is recorded identically by `sweep`
+    (``action="auto-dispatch-noop"``, no room for a reason), so each
+    branch below hands :func:`_alert_fallback` its own ``detail`` line:
+    the alert, not the sweep process's stderr, is where an operator finds
+    out which of a dozen declines this one was and what it needs.
+
     Before any of that, :func:`_decomposition_tier_enabled` gates the
     whole tier on `decomposition.auto_split` (#3985's own switch, not a
     new opt-in) — a repo that has not opted in falls back to the alert
@@ -4213,7 +4312,13 @@ def _decomposition_followthrough(row: StuckRow) -> bool:
     """
     parsed = _parse_row_key(row.key)
     if parsed is None:
-        _alert_fallback(row)
+        _alert_fallback(
+            row,
+            detail=(
+                "decomposition tier declined: row key is not the expected "
+                "'repo#issue' shape"
+            ),
+        )
         return False
     repo_name, issue_number = parsed
 
@@ -4229,7 +4334,10 @@ def _decomposition_followthrough(row: StuckRow) -> bool:
             f"{repo_name}#{issue_number}: {exc}",
             err=True,
         )
-        _alert_fallback(row)
+        _alert_fallback(
+            row,
+            detail=f"decomposition tier declined: config did not load ({exc})",
+        )
         return False
 
     if not _decomposition_tier_enabled(repo_name, config):
@@ -4240,12 +4348,25 @@ def _decomposition_followthrough(row: StuckRow) -> bool:
             "decomposition-followup leg (#3986)",
             err=True,
         )
-        _alert_fallback(row)
+        _alert_fallback(
+            row,
+            detail=(
+                "decomposition tier declined: decomposition.auto_split is "
+                f"disarmed for {repo_name} — split this issue by hand or "
+                "arm the switch"
+            ),
+        )
         return False
 
     repo = config.repo(repo_name)
     if repo is None:
-        _alert_fallback(row)
+        _alert_fallback(
+            row,
+            detail=(
+                f"decomposition tier declined: {repo_name} is not a repo in "
+                "this config"
+            ),
+        )
         return False
 
     from coord.dao import TERMINAL_STATUSES  # noqa: PLC0415
