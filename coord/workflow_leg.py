@@ -1,0 +1,247 @@
+"""In-leg Work/Review/Fix orchestrator (#4234, part 2 of #4220).
+
+For a workflow-mode ``type="work"`` assignment, ``coord.agent.AgentServer``
+drives the leg's own multi-agent shape itself — implement, then an
+adversarial review turn, then (on request-changes) a fix turn and a
+re-review, bounded — rather than delegating that structure to the worker's
+own session (the #3681 in-session ``Workflow``/``Task`` tool recipe). Each
+phase is its own, separately-spawned ``claude -p`` invocation with a fresh
+context; the review phase grades the diff with the exact same
+``coord.review.REVIEWER_SYSTEM_PROMPT`` / ``parse_review_from_log`` /
+``classify_blocking_evidence`` contract the EXTERNAL Review leg uses — #3730's
+whole point was that a worker-invented review lens misses things coord's own
+reviewer catches, so this module runs coord's actual reviewer contract
+in-leg instead of asking the worker to improvise one.
+
+``run_workflow_leg`` is deliberately provider-agnostic: it drives phases
+through an injected ``run_phase`` callable rather than spawning subprocesses
+itself (``coord.agent.AgentServer._run_workflow_phase`` is the production
+implementation; tests inject a fake). This keeps the control flow — the
+bound, the verdict decision, which phase runs next — in one place, testable
+without a real ``claude -p`` binary.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Callable, Protocol
+
+from coord.models import (
+    PHASE_TYPE_FIX,
+    PHASE_TYPE_IMPLEMENT,
+    PHASE_TYPE_REVIEW,
+    PhaseRecord,
+)
+
+if TYPE_CHECKING:
+    from coord.review import ReviewFindings
+
+log = logging.getLogger(__name__)
+
+# #4234: default bound on in-leg fix+re-review rounds. Each round is one
+# fix phase followed by one re-review. After this many rounds still end in
+# "request-changes", the orchestrator gives up, pushes the diff as it
+# stands, and leaves the verdict for the external Review leg to re-judge.
+DEFAULT_MAX_FIX_ROUNDS = 2
+
+
+@dataclass
+class PhaseResult:
+    """Outcome of ONE ``claude -p`` invocation for one phase (#4234).
+
+    ``ok=False`` means the phase could not even be DISPATCHED — the
+    subprocess never ran (argv build raised, the binary could not be
+    spawned, the log file could not be opened, ...) — as opposed to a
+    worker that ran to completion and produced an unparseable or
+    disappointing result, which is NOT a dispatch failure and is handled by
+    the ordinary fail-closed review rules in :func:`decide_review_verdict`
+    instead. Only ``ok=False`` triggers the orchestrator's single-session
+    fallback (``degraded_reason`` on :class:`WorkflowLegResult`).
+    """
+
+    ok: bool
+    log_path: str | None = None
+    cost_usd: float | None = None
+    duration_seconds: float | None = None
+    error: str | None = None
+
+
+class PhaseRunner(Protocol):
+    """Runs one phase's ``claude -p`` invocation and blocks until it has
+    completed. ``phase_type`` is one of ``coord.models.PHASE_TYPES``;
+    *label* is a short, unique-per-call string the runner may use to name a
+    sidecar log file (e.g. ``"review2"``)."""
+
+    def __call__(self, phase_type: str, briefing: str, label: str) -> PhaseResult: ...
+
+
+@dataclass
+class WorkflowLegResult:
+    """#4234: what one workflow-mode leg's in-leg orchestration produced.
+
+    ``phases`` is every :class:`~coord.models.PhaseRecord` the
+    orchestration actually ran, in order. The caller still owns persisting
+    each one (via ``coord.state.record_workflow_phase``) as it happens —
+    see ``run_workflow_leg``'s ``record_phase`` parameter — this list is
+    for callers (and tests) that only care about the end state.
+    """
+
+    phases: list[PhaseRecord] = field(default_factory=list)
+    degraded_reason: str | None = None
+    final_log_path: str | None = None
+    approved: bool = False
+    bound_reached: bool = False
+    last_review_body: str | None = None
+
+
+def decide_review_verdict(findings: "ReviewFindings | None") -> tuple[str, bool]:
+    """Return ``(effective_verdict, is_blocking)`` for one parsed review.
+
+    The SAME decision ``coord.auto_loop``'s #476/#1456 gate applies to an
+    external Review leg's verdict, reused here rather than re-derived so an
+    in-leg review and the external reviewer can never disagree about what
+    counts as blocking (#2096: one question, one answer):
+    ``findings.verdict == "approve"`` is approved outright; a
+    ``"request-changes"`` verdict ``coord.review.classify_blocking_evidence``
+    confirms carries zero blocking findings is treated as approve-with-nits
+    (no further fix round); anything else — including a verdict this
+    fail-closed check cannot confirm as nits-only, or no parseable findings
+    at all — is blocking.
+    """
+    from coord.review import classify_blocking_evidence  # noqa: PLC0415
+
+    if findings is None:
+        return "request-changes", True
+    if findings.verdict == "approve":
+        return "approve", False
+    evidence = classify_blocking_evidence(findings.body)
+    if evidence.confirmed_absent:
+        return "approve", False
+    return "request-changes", True
+
+
+def run_workflow_leg(
+    *,
+    run_phase: PhaseRunner,
+    implement_briefing: str,
+    build_review_briefing: Callable[[], str],
+    build_fix_briefing: "Callable[[ReviewFindings | None], str]",
+    record_phase: Callable[[PhaseRecord], None] | None = None,
+    max_fix_rounds: int = DEFAULT_MAX_FIX_ROUNDS,
+    parse_review_from_log: "Callable[[str], ReviewFindings | None] | None" = None,
+) -> WorkflowLegResult:
+    """Run one workflow-mode leg's implement -> review -> fix -> re-review
+    loop (#4234).
+
+    *run_phase* is called once per phase and must block until that phase's
+    ``claude -p`` invocation has completed (see :class:`PhaseRunner`).
+    *build_review_briefing* / *build_fix_briefing* are called lazily, right
+    before the phase they brief, so a caller can compute them off whatever
+    the PRIOR phase just produced (e.g. a fresh ``git diff``) rather than up
+    front. *record_phase*, when given, is invoked with each
+    :class:`~coord.models.PhaseRecord` immediately as that phase completes
+    — before the next phase runs — so a crash partway through the loop still
+    leaves every phase that DID complete recorded.
+
+    Stops and returns with ``degraded_reason`` set the moment any phase's
+    *run_phase* call reports ``ok=False`` — no further phases run, and the
+    caller is expected to fall back to an ordinary single-session leg.
+
+    *max_fix_rounds* bounds how many fix+re-review cycles run after the
+    first review: once that many rounds have STILL ended in a blocking
+    verdict, the loop stops with ``bound_reached=True`` rather than
+    dispatching another fix — the diff as it stands (already pushed by the
+    last fix/implement phase's own session) is left for the external Review
+    leg to judge.
+    """
+    _parse = parse_review_from_log
+    if _parse is None:
+        from coord.review import parse_review_from_log as _parse  # noqa: PLC0415
+
+    result = WorkflowLegResult()
+
+    def _record(phase: PhaseRecord) -> None:
+        result.phases.append(phase)
+        if record_phase is not None:
+            record_phase(phase)
+
+    # ---- implement ----
+    t0 = time.monotonic()
+    res = run_phase(PHASE_TYPE_IMPLEMENT, implement_briefing, "implement")
+    if not res.ok:
+        result.degraded_reason = (
+            f"implement phase dispatch failed: {res.error or 'unknown error'}"
+        )
+        return result
+    _record(
+        PhaseRecord(
+            type=PHASE_TYPE_IMPLEMENT,
+            cost_usd=res.cost_usd,
+            duration_seconds=(
+                res.duration_seconds
+                if res.duration_seconds is not None
+                else time.monotonic() - t0
+            ),
+        )
+    )
+    result.final_log_path = res.log_path
+
+    round_num = 0
+    while True:
+        label = "review" if round_num == 0 else f"review{round_num + 1}"
+        t0 = time.monotonic()
+        res = run_phase(PHASE_TYPE_REVIEW, build_review_briefing(), label)
+        if not res.ok:
+            result.degraded_reason = (
+                f"review phase dispatch failed: {res.error or 'unknown error'}"
+            )
+            return result
+        findings = _parse(res.log_path) if res.log_path else None
+        verdict, blocking = decide_review_verdict(findings)
+        _record(
+            PhaseRecord(
+                type=PHASE_TYPE_REVIEW,
+                cost_usd=res.cost_usd,
+                duration_seconds=(
+                    res.duration_seconds
+                    if res.duration_seconds is not None
+                    else time.monotonic() - t0
+                ),
+                verdict=verdict,
+            )
+        )
+
+        if not blocking:
+            result.approved = True
+            return result
+
+        if round_num >= max_fix_rounds:
+            result.bound_reached = True
+            result.last_review_body = (
+                findings.body if findings is not None else None
+            )
+            return result
+
+        round_num += 1
+        label = f"fix{round_num}"
+        t0 = time.monotonic()
+        res = run_phase(PHASE_TYPE_FIX, build_fix_briefing(findings), label)
+        if not res.ok:
+            result.degraded_reason = (
+                f"fix phase dispatch failed: {res.error or 'unknown error'}"
+            )
+            return result
+        _record(
+            PhaseRecord(
+                type=PHASE_TYPE_FIX,
+                cost_usd=res.cost_usd,
+                duration_seconds=(
+                    res.duration_seconds
+                    if res.duration_seconds is not None
+                    else time.monotonic() - t0
+                ),
+            )
+        )
+        result.final_log_path = res.log_path
