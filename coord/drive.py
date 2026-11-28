@@ -4345,13 +4345,13 @@ def _decide_test(
                     counters.fix_rounds -= 1
                     counters.empty_fix_retried_sha = current_sha
 
-        # #4212: the fix-round ceiling is checked AFTER the mechanical route
-        # below gets its chance, never before — a `mechanical` verdict
-        # dispatches a mechanic leg (#4094) on ITS OWN budget (one per SHA,
-        # never `fix_rounds`), so it must still fire even once the ordinary
+        # The fix-round ceiling is checked AFTER the mechanical route below
+        # gets its chance, never before — a `mechanical` verdict dispatches
+        # a mechanic leg (#4094) on ITS OWN budget (one per SHA, never
+        # `fix_rounds`), so it must still fire even once the ordinary
         # fix-round ceiling is reached. Every OTHER route (infra/human/
-        # substantive/no-verdict) is unchanged: it still dies here exactly
-        # like before #4212, just evaluated a few lines later.
+        # substantive/no-verdict) dies here exactly as it does below,
+        # evaluated a few lines further down.
         ceiling_reached = counters.fix_rounds >= opts.max_fix_rounds
 
         def _ceiling_die() -> Action:
@@ -4404,13 +4404,12 @@ def _decide_test(
             )
             bucket = verdict.bucket if verdict is not None else None
 
-            # #4212: `mechanical` bypasses the ceiling entirely — checked
-            # BEFORE `ceiling_reached` is consulted, since this is the one
-            # route that must still fire once the ordinary fix-round budget
-            # is exhausted. Moved ahead of the INFRA/HUMAN/skip-retry
-            # elif-chain below (rather than staying inline in it) so this
-            # never implicitly depends on evaluation order within that
-            # chain.
+            # `mechanical` bypasses the ceiling entirely — checked BEFORE
+            # `ceiling_reached` is consulted, since this is the one route
+            # that must still fire once the ordinary fix-round budget is
+            # exhausted. Kept ahead of the INFRA/HUMAN/skip-retry elif-chain
+            # below (rather than inline in it) so this never implicitly
+            # depends on evaluation order within that chain.
             if bucket == BUCKET_MECHANICAL:
                 counters.test_retry_sha = branch_sha
                 mech_command: list[str] = [
@@ -4569,12 +4568,12 @@ def _decide_test(
             # classifier, then fall straight through to the fix round.
             counters.test_retry_sha = branch_sha
         elif ceiling_reached:
-            # #4212: no fresh triage classification to run at this SHA (no
+            # No fresh triage classification to run at this SHA (no
             # `branch_sha`, or this SHA was already routed — including a
             # SECOND Test failure at the SAME sha right after a mechanical
             # dispatch/decline above, which must NOT dispatch a second
-            # mechanic leg) — die exactly like the pre-#4212 unconditional
-            # ceiling check did.
+            # mechanic leg) — die exactly like the unconditional ceiling
+            # check above.
             return _ceiling_die()
 
         counters.fix_rounds += 1
