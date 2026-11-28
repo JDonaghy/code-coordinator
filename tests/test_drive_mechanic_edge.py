@@ -43,11 +43,10 @@ SUBSTANTIVE_VERDICT = failure_triage.TriageVerdict(
 )
 
 
-def _at_ceiling_counters(sha: str, max_fix_rounds: int = 2) -> tuple[DriveCounters, DriveOptions]:
-    """A #4202-shaped drive state: `max_fix_rounds` fix rounds already spent
-    at a PRIOR sha, and the #3714 retry latch already spent at *sha* too —
-    exactly the state a third, mechanical Test failure at a fresh sha would
-    find waiting for it."""
+def _at_ceiling_counters(max_fix_rounds: int = 2) -> tuple[DriveCounters, DriveOptions]:
+    """A #4202-shaped drive state: `max_fix_rounds` fix rounds already
+    spent at a prior sha — exactly the state a third, mechanical Test
+    failure at a fresh sha would find waiting for it."""
     counters = DriveCounters(fix_rounds=max_fix_rounds)
     opts = DriveOptions(machine="precision", max_fix_rounds=max_fix_rounds)
     return counters, opts
@@ -59,7 +58,7 @@ def test_mechanical_verdict_dispatches_the_mechanic_leg_past_the_ceiling():
     mechanic leg within this same tick instead of dying. The fix-round
     counter is left exactly where the ceiling put it."""
     sha = "ccc"
-    counters, opts = _at_ceiling_counters(sha)
+    counters, opts = _at_ceiling_counters()
     v = FakeVerifier(head_sha=sha, triage_verdict=MECHANICAL_VERDICT)
     s = done_work(work_test_state="failed", work_test_reason="ratchet off by one")
 
@@ -75,7 +74,7 @@ def test_substantive_verdict_still_dies_at_the_ceiling():
     """A `substantive` verdict gets no ceiling bypass — the row still dies
     exactly as it did before #4212."""
     sha = "ccc"
-    counters, opts = _at_ceiling_counters(sha)
+    counters, opts = _at_ceiling_counters()
     v = FakeVerifier(head_sha=sha, triage_verdict=SUBSTANTIVE_VERDICT)
     s = done_work(work_test_state="failed", work_test_reason="3 failed")
 
@@ -86,10 +85,11 @@ def test_substantive_verdict_still_dies_at_the_ceiling():
 
 
 def test_no_verdict_still_dies_at_the_ceiling():
-    """#4212 must not change the pre-existing ceiling behaviour for the
-    degraded `None`-verdict case either — only `mechanical` bypasses it."""
+    """A degraded `None` triage verdict (no classifier available) still
+    dies at the ceiling, exactly like `substantive` — only `mechanical`
+    bypasses it."""
     sha = "ccc"
-    counters, opts = _at_ceiling_counters(sha)
+    counters, opts = _at_ceiling_counters()
     v = FakeVerifier(head_sha=sha, triage_bucket=None)
     s = done_work(work_test_state="failed", work_test_reason="3 failed")
 
@@ -105,7 +105,7 @@ def test_second_failure_at_the_same_sha_does_not_redispatch_a_mechanic_leg():
     exactly like any other exhausted-ceiling row, without re-running the
     triage classifier a second time for this sha."""
     sha = "ccc"
-    counters, opts = _at_ceiling_counters(sha)
+    counters, opts = _at_ceiling_counters()
     v = FakeVerifier(head_sha=sha, triage_verdict=MECHANICAL_VERDICT)
     s = done_work(work_test_state="failed", work_test_reason="ratchet off by one")
 
@@ -113,8 +113,10 @@ def test_second_failure_at_the_same_sha_does_not_redispatch_a_mechanic_leg():
     assert first.command[0] == "mechanic-dispatch"
 
     # Simulate the drive warning on a decline (`on_error="warn"`) and
-    # polling again — nothing on the board changed, so `test_state` is
-    # still "failed" at the same sha.
+    # polling again at the same sha. `test_state` is still "failed" — the
+    # outcome is unaffected by whether `mechanic-dispatch` also annotated
+    # `work_test_reason` in between, since this branch keys off
+    # `test_retry_sha`, not the reason text.
     second = step(s, opts, counters=counters, verifier=v)
 
     assert second.is_exit
@@ -124,10 +126,9 @@ def test_second_failure_at_the_same_sha_does_not_redispatch_a_mechanic_leg():
 
 
 def test_mechanical_verdict_below_the_ceiling_is_unaffected():
-    """#4212 must not change the ALREADY-correct below-ceiling behaviour
-    #4095 shipped: a `mechanical` verdict with fix rounds still available
-    dispatches the mechanic leg exactly as before, spending neither the
-    retry latch's sibling budget nor a fix round."""
+    """A `mechanical` verdict with fix rounds still available dispatches
+    the mechanic leg the same way it does at the ceiling, spending neither
+    the retry latch's sibling budget nor a fix round."""
     sha = "aaa"
     counters = DriveCounters()
     opts = DriveOptions(machine="precision", max_fix_rounds=2)
@@ -138,3 +139,20 @@ def test_mechanical_verdict_below_the_ceiling_is_unaffected():
 
     assert action.command[0] == "mechanic-dispatch"
     assert counters.fix_rounds == 0
+
+
+def test_mechanical_verdict_dispatches_past_the_ceiling_with_no_head_sha():
+    """The other half of the new `elif ceiling_reached` branch: no `branch_
+    sha` at all (the verifier can't resolve one) still dies at the ceiling,
+    the same as a second failure at an already-routed sha — the triage
+    classifier is never even reached without a sha to key the retry/
+    mechanic-leg budgets on."""
+    counters, opts = _at_ceiling_counters()
+    v = FakeVerifier(head_sha=None, triage_verdict=MECHANICAL_VERDICT)
+    s = done_work(work_test_state="failed", work_test_reason="ratchet off by one")
+
+    action = step(s, opts, counters=counters, verifier=v)
+
+    assert action.is_exit
+    assert f"after {opts.max_fix_rounds} fix round(s)" in action.message
+    assert v.triage_test_failure_calls == 0
