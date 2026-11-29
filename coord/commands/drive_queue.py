@@ -2982,12 +2982,13 @@ def _unreachable_wait_alert_dict(rows: list[Mapping[str, Any]]) -> dict | None:
 
 def _current_pace_decision(config_path: Path) -> PaceDecision:
     """`coord drive-queue status`'s and `drive_queue_tick`'s SHARED pace
-    reading (#4228): one `coord.usage_limits.get_plan_limits` probe
-    (already cached — see that function's own docstring) and one
-    `coord.usage_limits.evaluate_pace` call, so the number a tick actually
-    dispatches against (`coord.drive_queue.pace_adjusted_max_parallel`)
-    and the number an operator reads from `status` can never silently
-    disagree (#2096 "one question, one answer").
+    reading (#4228): resolves this repo's `pacing:` config and hands it to
+    `coord.usage_limits.current_pace_decision` (#4242) — the SAME probe +
+    `evaluate_pace` call `coord.dispatch`'s per-dispatch mode choice uses —
+    so the number a tick actually dispatches against (`coord.drive_queue.
+    pace_adjusted_max_parallel`) and the number an operator reads from
+    `status` can never silently disagree (#2096 "one question, one
+    answer").
 
     Best-effort and never raises, the same posture `_tranche_status_lines`/
     `_fetch_tranche_prereq_members` take for a comparable "can this even be
@@ -3030,9 +3031,7 @@ def _current_pace_decision(config_path: Path) -> PaceDecision:
     """
     from coord.commands._common import resolve_and_load_config  # noqa: PLC0415
     from coord.usage_limits import (  # noqa: PLC0415
-        PlanLimits,
-        evaluate_pace,
-        get_plan_limits,
+        current_pace_decision,
         pace_decision_for_unreadable_config,
     )
 
@@ -3043,9 +3042,7 @@ def _current_pace_decision(config_path: Path) -> PaceDecision:
         # take `status`/the whole tick down regardless of what it raises)
         return pace_decision_for_unreadable_config(e)
 
-    if not pacing_cfg.enabled:
-        return evaluate_pace(PlanLimits(status="unknown"), pacing_cfg)
-    return evaluate_pace(get_plan_limits(), pacing_cfg)
+    return current_pace_decision(pacing_cfg)
 
 
 def _tranche_status_lines() -> list[str]:

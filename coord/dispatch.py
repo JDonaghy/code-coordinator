@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from coord.merge_queue import TrancheMergeResult
     from coord.milestone_dispatch import OracleReadiness
     from coord.models import Board, TrancheChild, TrancheRow
+    from coord.preflight_size import SizeScore
     from coord.smoke import SmokeCommand
 
 from coord import github_ops
@@ -319,6 +320,35 @@ def _sealed_verify_kwargs(config: Config, repo: Repo) -> dict:
     return {"sealed_paths": sealed_paths, "sealed_repo_root": repo_root}
 
 
+@dataclass(frozen=True)
+class PreflightGuardResult:
+    """What :func:`enforce_preflight_guard` already computed on its way to
+    NOT refusing (#4242) — handed back to the caller instead of silently
+    discarded, so :func:`coord.preflight_size.choose_work_mode` doesn't
+    need a second `get_issue`/scoring pass for the same issue.
+
+    ``score`` is `None` whenever the gate never reached the heuristic
+    scorer at all (non-`"work"` proposal, unresolved repo, the guard off
+    for this repo, an unfetchable or closed issue) — every one of those is
+    the EARLY-RETURN path, before `score_issue_size` is ever called.
+
+    ``triage_cleared`` is `True` only on the ONE path where a size-triage
+    review for this exact issue already reached a terminal status and did
+    NOT split it (a PROCEED verdict, an unparseable/unfetchable log, or a
+    SPLIT verdict the mechanical gate rejected) — see the "already
+    triaged" branch below. `False` everywhere else, including "never
+    triaged at all" and "triage is still in flight", which both read
+    identically to `choose_work_mode` (score.triage_worthy gates on its
+    own un-cleared default).
+    """
+
+    score: "SizeScore | None"
+    triage_cleared: bool
+
+
+_PREFLIGHT_GUARD_NOT_SCORED = PreflightGuardResult(score=None, triage_cleared=False)
+
+
 def enforce_preflight_guard(
     *,
     proposal_type: str,
@@ -327,7 +357,7 @@ def enforce_preflight_guard(
     issue_number: int,
     machine: Machine | None = None,
     board: "Board | None" = None,
-) -> None:
+) -> PreflightGuardResult:
     """#3817: pre-dispatch half of the preflight decomposition guard.
 
     Two checks run in order, both short-circuiting straight to a split
@@ -396,16 +426,25 @@ def enforce_preflight_guard(
     queued (`coord.decomposition_chat.file_and_queue_split_proposal`),
     superseding the original. A gate-rejected split also falls through
     to the original dispatch — a broken epic is never filed.
+
+    Returns a :class:`PreflightGuardResult` (#4242) on every fall-through
+    path instead of ``None`` — the same `SizeScore` this call already
+    computed, and whether a terminal non-split triage was found — so
+    `coord.preflight_size.choose_work_mode` can read off this ONE call's
+    work rather than re-fetching/re-scoring the same issue a second time.
+    Every refusal path still raises :class:`DispatchRefused` exactly as
+    before; a caller that gets a return value at all is, by construction,
+    on a path this gate decided not to block.
     """
     if proposal_type != "work" or repo is None:
-        return
+        return _PREFLIGHT_GUARD_NOT_SCORED
     if not config.preflight_guard_enabled(repo.name):
-        return
+        return _PREFLIGHT_GUARD_NOT_SCORED
 
     try:
         issue_data = github_ops.get_issue(repo.github, issue_number)
     except RuntimeError:
-        return
+        return _PREFLIGHT_GUARD_NOT_SCORED
 
     # #3830: a now-closed issue never re-enters the triage/split path. The
     # common way this fires is the *success* case this gate itself just
@@ -418,7 +457,7 @@ def enforce_preflight_guard(
     # a duplicate set of children every time. `state` is already on this
     # same `get_issue` response, so this costs no extra fetch.
     if str(issue_data.get("state") or "").upper() == "CLOSED":
-        return
+        return _PREFLIGHT_GUARD_NOT_SCORED
 
     # #3866: the decomposition-rule check — fully mechanical, no paid agent
     # involved — runs before the heuristic scorer below. A repo that has
@@ -501,12 +540,12 @@ def enforce_preflight_guard(
         thresholds=thresholds,
     )
     if not score.triage_worthy:
-        return
+        return PreflightGuardResult(score=score, triage_cleared=False)
 
     if machine is None or board is None:
         # No board in scope at this call site — fall through rather than
         # refusing with no way for the refusal to ever clear.
-        return
+        return PreflightGuardResult(score=score, triage_cleared=False)
 
     from coord.decomposition_chat import (  # noqa: PLC0415
         SIZE_TRIAGE_PENDING_MARKER,
@@ -595,7 +634,12 @@ def enforce_preflight_guard(
                             "original is superseded; work continues on the "
                             "child issues."
                         )
-        return
+        # A triage review for this issue already reached a terminal status
+        # and did NOT result in a (successful) split above — #4242's
+        # `triage_cleared=True`: `choose_work_mode` may treat this issue as
+        # cleared for the workflow band even though `score.triage_worthy`
+        # is `True`.
+        return PreflightGuardResult(score=score, triage_cleared=True)
 
     if in_flight is None:
         try:
@@ -614,7 +658,7 @@ def enforce_preflight_guard(
             # Couldn't even get the triage review out the door — let the
             # original dispatch proceed rather than refuse with no
             # follow-up in flight to ever clear the refusal.
-            return
+            return PreflightGuardResult(score=score, triage_cleared=False)
 
     # #3971: this refusal is TEMPORARY — the triage leg just dispatched (or
     # already in flight) clears it on its own the moment it posts a
@@ -1453,7 +1497,11 @@ def dispatch(
     # `enforce_preflight_guard`'s docstring). Placed alongside the two
     # gates above, before the TOS gate, for the same reason: a refusal
     # should never depend on provider resolution succeeding first.
-    enforce_preflight_guard(
+    #
+    # #4242: the result is kept (not discarded) — `choose_work_mode` below
+    # reads this SAME `SizeScore`/`triage_cleared` reading rather than
+    # re-fetching and re-scoring the issue a second time.
+    preflight_guard_result = enforce_preflight_guard(
         proposal_type=proposal.type, repo=repo, config=config,
         issue_number=proposal.issue_number, machine=machine, board=board,
     )
@@ -1912,22 +1960,71 @@ def dispatch(
     # kwarg.
     if proposal.issue_labels:
         payload["issue_labels"] = list(proposal.issue_labels)
-    # #3681/#3722: the `coord:workflow` opt-in label — or `ultracode`, which
-    # implies it (operators read "ultracode" as "do the most thorough thing",
-    # not just "pick opus") — only for `type="work"` dispatches, mirroring
-    # `provider_issue_labels`'s identical `type == "work"` gate above (a
-    # label meant for the eventual work leg must not leak into a
-    # review/smoke/plan proposal). Only sent when True — never False — same
-    # "don't 400 an older agent on an unknown kwarg" discipline as every
-    # other optional field in this block; an agent predating
-    # `AssignmentSpec.workflow` simply runs the leg as a normal
-    # (non-workflow) Work leg. `is_workflow_leg` is the single source of
-    # truth for this question — `coord.state`'s recorded `mode` column
-    # calls the same function.
-    from coord.agent import is_tranche_leg, is_workflow_leg  # noqa: PLC0415
+    # #3681/#3722/#4242: the `coord:workflow` opt-in label — or `ultracode`,
+    # which implies it (operators read "ultracode" as "do the most thorough
+    # thing", not just "pick opus") — OR, now, the free size heuristic
+    # (`coord.preflight_size.choose_work_mode`, #4220 Phase 2), only for
+    # `type="work"` dispatches, mirroring `provider_issue_labels`'s
+    # identical `type == "work"` gate above (a label/score meant for the
+    # eventual work leg must not leak into a review/smoke/plan proposal).
+    # Only sent when True — never False — same "don't 400 an older agent on
+    # an unknown kwarg" discipline as every other optional field in this
+    # block; an agent predating `AssignmentSpec.workflow` simply runs the
+    # leg as a normal (non-workflow) Work leg.
+    from coord.agent import is_tranche_leg  # noqa: PLC0415
+    from coord.preflight_size import choose_work_mode  # noqa: PLC0415
 
-    if is_workflow_leg(proposal.type, proposal.issue_labels):
-        payload["workflow"] = True
+    if proposal.type == "work":
+        workflow_threshold = None
+        if repo is not None and config.preflight_guard_enabled(repo.name):
+            workflow_threshold = config.preflight_guard.for_repo(
+                repo.name
+            ).workflow_threshold
+
+        # The `/usage` pace probe only matters once a size-based workflow
+        # is even reachable — a repo with the guard off, or with no
+        # `workflow_threshold`, never pays for it (same posture
+        # `current_pace_decision` itself takes for `pacing.enabled: false`).
+        pace_decision = None
+        if workflow_threshold is not None:
+            from coord.usage_limits import current_pace_decision  # noqa: PLC0415
+
+            pace_decision = current_pace_decision(config.pacing)
+
+        work_mode_decision = choose_work_mode(
+            proposal_type=proposal.type,
+            issue_labels=proposal.issue_labels,
+            score=preflight_guard_result.score,
+            triage_cleared=preflight_guard_result.triage_cleared,
+            pace=pace_decision,
+            workflow_threshold=workflow_threshold,
+        )
+        if work_mode_decision.mode == "workflow":
+            payload["workflow"] = True
+
+        from coord.audit import record_audit  # noqa: PLC0415
+
+        record_audit(
+            tier="business",
+            category="dispatch",
+            event_type="work_mode_chosen",
+            actor="dispatch",
+            summary=(
+                f"{proposal.repo_name}#{proposal.issue_number}: "
+                f"{work_mode_decision.mode} ({work_mode_decision.reason})"
+            ),
+            repo=proposal.repo_name,
+            issue=proposal.issue_number,
+            details={
+                "mode": work_mode_decision.mode,
+                "reason": work_mode_decision.reason,
+                "score": (
+                    preflight_guard_result.score.total
+                    if preflight_guard_result.score is not None
+                    else None
+                ),
+            },
+        )
     # #4128: the canned tranche-template opt-in, independent of (but only
     # ever True alongside) `workflow` above — `is_tranche_leg` only matches
     # the explicit `coord:tranche` label, never `ultracode`, so an

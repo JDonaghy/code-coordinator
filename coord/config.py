@@ -1067,6 +1067,17 @@ class PreflightGuardRepoConfig:
     criteria_some: int | None = None
     criteria_many: int | None = None
     triage_threshold: float | None = None
+    # #4242: the score at or above which a `type="work"` leg for THIS repo
+    # is chosen to run as a workflow leg instead of a single leg — see
+    # `coord.preflight_size.choose_work_mode`. `None` (the default) means
+    # this repo takes NO size rule at all: `choose_work_mode` falls back
+    # to today's label-only answer, byte-identical to before this field
+    # existed. The band this threshold opens is
+    # `[workflow_threshold, triage_threshold)` PLUS any triage-cleared
+    # issue scoring at or above `workflow_threshold` — see that function's
+    # own docstring for why a trial `workflow_threshold >= triage_threshold`
+    # does not switch the feature off.
+    workflow_threshold: float | None = None
     # #3866: this repo's one-backend-per-issue backend names, e.g.
     # `["gtk", "cocoa", "windows", "tui"]` for a quadraui-style repo. Empty
     # (the default) means the repo has NOT declared a one-backend-per-issue
@@ -5478,6 +5489,14 @@ def _parse_preflight_guard(raw: Any) -> PreflightGuardConfig:
     :meth:`PreflightGuardRepoConfig.resolve_thresholds` rather than silently
     becoming ``0``.
 
+    ``workflow_threshold`` (#4242) is a separate knob, not part of
+    :class:`~coord.preflight_size.SizeThresholds` — it is read directly by
+    :func:`coord.preflight_size.choose_work_mode`, never folded into the
+    scorer's own thresholds. ``None`` (absent) means this repo's
+    `type="work"` legs take no size rule at all. A value ``<= 0`` is
+    rejected at load time — it would make every scored issue a workflow
+    leg, since a score is never negative.
+
     ``backends:`` (#3866) is a flat list of backend names declaring this
     repo's one-backend-per-issue rule — absent or empty means the repo has
     no such rule and the cross-backend decomposition check never fires for
@@ -5526,6 +5545,21 @@ def _parse_preflight_guard(raw: Any) -> PreflightGuardConfig:
                     f"preflight_guard[{repo_name!r}].triage_threshold must be a number"
                 )
             cfg.triage_threshold = float(value)
+        if "workflow_threshold" in entry:
+            value = entry["workflow_threshold"]
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ConfigError(
+                    f"preflight_guard[{repo_name!r}].workflow_threshold must be a number"
+                )
+            # #4242: <= 0 would make every scored issue (score is never
+            # negative) a workflow leg — reject at load time rather than
+            # silently turning the trial into "always workflow" the first
+            # time an operator fat-fingers the knob.
+            if value <= 0:
+                raise ConfigError(
+                    f"preflight_guard[{repo_name!r}].workflow_threshold must be > 0"
+                )
+            cfg.workflow_threshold = float(value)
         if "backends" in entry:
             value = entry["backends"]
             if not isinstance(value, list) or not all(
