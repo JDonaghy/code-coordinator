@@ -564,6 +564,33 @@ def _looks_like_daemon_connection_refused(output: str) -> bool:
     return any(marker in lowered for marker in _DAEMON_CONN_REFUSED_MARKERS)
 
 
+# The exact refusal shapes `coord.review.dispatch_review` (through `coord
+# review <work_aid>`'s CLI wrapper) prints when it declines to dispatch a
+# SECOND review for a leg that is already resolved — a terminal verdict is
+# already recorded for it, a scoped re-review already covers it, or the
+# per-item dispatch gate finds an approving review already on the current
+# head. Every one of these means the real pipeline state is "reviewed"
+# (approve or request-changes), not "broken" — the auto-loop and this drive
+# can race to dispatch the same leg's review (one wins, the dispatch-side
+# claims serialize them), and the LOSER's `coord review` retry hits exactly
+# this refusal.
+_ALREADY_REVIEWED_REFUSAL_MARKERS = (
+    "already has a recorded review verdict",
+    "already covered by scoped review",
+    "already has an approving review in its work chain",
+)
+
+
+def _review_refusal_is_already_resolved(output: str) -> bool:
+    """True when a failed ``coord review`` dispatch's captured output is one
+    of the "this leg is already reviewed" refusals, rather than a genuine
+    failure (no capable machine, network error, worktree conflict, ...).
+    See :data:`_ALREADY_REVIEWED_REFUSAL_MARKERS` for the exact shapes.
+    """
+    lowered = output.lower()
+    return any(marker in lowered for marker in _ALREADY_REVIEWED_REFUSAL_MARKERS)
+
+
 # ── options ──────────────────────────────────────────────────────────────────
 
 
@@ -8366,7 +8393,30 @@ class Driver:
                                 "attempt": counters.uat_fixup_dispatch_failures,
                             },
                         )
-                    if action.on_error == "warn":
+                    # A failed `coord review <work_aid>` dispatch whose own
+                    # output says the leg is ALREADY reviewed (a terminal
+                    # verdict is recorded, a scoped re-review covers it, or
+                    # the current head already has an approving review) is
+                    # not a failure to escalate at all: the review auto-loop
+                    # (or an earlier poll of this same drive) already won
+                    # the race and resolved it. Warn and fall through to the
+                    # next poll instead of raising — `read_state()` re-reads
+                    # the board fresh every cycle, so the real verdict
+                    # (approve → merge, request-changes → fix) surfaces
+                    # there instead of this drive dying on a race it lost
+                    # for a perfectly good reason.
+                    if (
+                        action.command
+                        and action.command[0] == "review"
+                        and self._last_run_output
+                        and _review_refusal_is_already_resolved(self._last_run_output)
+                    ):
+                        self.warn(
+                            f"{msg}\n   (this leg is already reviewed — "
+                            "continuing instead of exiting; the next poll "
+                            "will read the real verdict)"
+                        )
+                    elif action.on_error == "warn":
                         self.warn(msg)
                     else:
                         raise DriveError(msg, EXIT_TERMINAL_FAILURE)

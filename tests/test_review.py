@@ -10280,6 +10280,85 @@ def test_dispatch_pending_reviews_skips_interactive_work(fake_dispatch) -> None:
     assert headless.review_state == "dispatched"
 
 
+def test_dispatch_pending_reviews_skips_a_leg_superseded_by_a_newer_one(
+    fake_dispatch,
+) -> None:
+    """A STALE work-like leg left eligible
+    (``review_state`` still ``None``/``pending``) after a LATER leg on the
+    same issue has already finished must never get its own review dispatch
+    — that targets the wrong (superseded) head and races the real
+    dispatch for the newest leg on the same branch. Only the newest done
+    leg is eligible; its own `review_of_assignment_id` (set by
+    `fake_dispatch`'s stub, mirroring the real `dispatch_review`) names it,
+    never the stale one.
+    """
+    old_leg = Assignment(
+        machine_name="laptop",
+        repo_name="api",
+        issue_number=70,
+        issue_title="fix the thing",
+        assignment_id="old-leg",
+        status="done",
+        branch="issue-70-x",
+        type="work",
+        review_state=None,
+        dispatched_at=0.0,
+        finished_at=1.0,
+    )
+    newest_leg = Assignment(
+        machine_name="laptop",
+        repo_name="api",
+        issue_number=70,
+        issue_title="[ci-fix] fix the thing",
+        assignment_id="newest-leg",
+        status="done",
+        branch="issue-70-x",
+        type="work",
+        review_state=None,
+        dispatched_at=5.0,
+        finished_at=6.0,
+    )
+    board = Board(completed=[old_leg, newest_leg])
+    cfg = _flood_config(max_auto_dispatch_per_pass=5, flood_threshold=12)
+
+    out = dispatch_pending_reviews(board, cfg)
+
+    assert len(out) == 1
+    assert fake_dispatch == ["newest-leg"]  # never the superseded old-leg
+    assert out[0].review_of_assignment_id == "newest-leg"
+    assert newest_leg.review_state == "dispatched"
+    # The stale leg is left exactly as it was found — nothing dispatched,
+    # nothing silently healed/skipped on its behalf.
+    assert old_leg.review_state is None
+
+
+def test_bulk_review_eligibility_blockers_names_the_superseding_leg() -> None:
+    """`coord diagnose --stage review` reads this reason verbatim (#3668's
+    own "name WHICH guard is declining it" contract) — assert the superseded
+    leg's blocker names the leg that superseded it, not a generic refusal.
+    """
+    old_leg = Assignment(
+        machine_name="laptop", repo_name="api", issue_number=70,
+        issue_title="fix the thing", assignment_id="old-leg",
+        status="done", type="work", review_state=None,
+        dispatched_at=0.0, finished_at=1.0,
+    )
+    newest_leg = Assignment(
+        machine_name="laptop", repo_name="api", issue_number=70,
+        issue_title="[ci-fix] fix the thing", assignment_id="newest-leg",
+        status="done", type="work", review_state=None,
+        dispatched_at=5.0, finished_at=6.0,
+    )
+    from coord.review import bulk_review_eligibility_blockers
+
+    board = Board(completed=[old_leg, newest_leg])
+
+    reasons = bulk_review_eligibility_blockers(old_leg, board, gate_test=False)
+
+    assert any("newest-leg" in r for r in reasons)
+    assert bulk_review_eligibility_blockers(newest_leg, board, gate_test=False) == []
+
+
 def test_dispatch_pending_reviews_enforces_max_review_iterations(fake_dispatch) -> None:
     """#1612 step 2: dispatch_pending_reviews must enforce
     ``max_review_iterations`` itself, not only rely on

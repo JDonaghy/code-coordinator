@@ -6905,6 +6905,32 @@ def bulk_review_eligibility_blockers(
             f"Test precedes Review and test_state={c.test_state or 'none'!r} "
             "is not passed/skipped"
         )
+    # *c* must be the NEWEST done work-like leg on its issue, or dispatching
+    # a review for it targets the wrong head entirely. A stale
+    # `review_state in (None, "pending")` row (an older round left
+    # "awaiting review" by a race, or re-pended by
+    # :func:`heal_unreviewed_newest_work_legs` before a newer leg existed)
+    # would otherwise stay eligible even after a later leg on the SAME issue
+    # completed and superseded it — `has_active_work_followup` above only
+    # excludes a leg that is still LIVE, not one that already finished and
+    # lost the race. Letting a stale leg stay eligible means it can get a
+    # review dispatched for it while the real newest leg is still mid-Test,
+    # and once that leg's Test passes the branch ends up with two
+    # independent reviews racing on the same head — the per-assignment and
+    # per-item dispatch claims only serialize two dispatches for the SAME
+    # row, not two dispatches for two DIFFERENT rows on the same issue.
+    # Restricting eligibility to the newest leg means there is only ever one
+    # row per issue that can be dispatched, which is also what keeps
+    # `review_of_assignment_id` naming the newest leg from the moment of
+    # dispatch — no later re-parent required.
+    if c.type in WORK_LIKE_TYPES and c.assignment_id:
+        newest = newest_done_work_leg(board, c.repo_name, effective_issue_number(c))
+        if newest is not None and newest.assignment_id != c.assignment_id:
+            reasons.append(
+                f"superseded by newer work leg {newest.assignment_id} on the "
+                "same issue — reviewing this leg's head would target the "
+                "wrong round"
+            )
     # #1553: effective issue, not raw — the same key has_active_work_followup
     # itself matches on.
     if c.type in WORK_LIKE_TYPES and has_active_work_followup(
