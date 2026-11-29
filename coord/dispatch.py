@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
     from coord.merge_queue import TrancheMergeResult
     from coord.milestone_dispatch import OracleReadiness
-    from coord.models import Board, TrancheChild, TrancheRow
+    from coord.models import Board, RideAlongMember, TrancheChild, TrancheRow
     from coord.preflight_size import SizeScore
     from coord.smoke import SmokeCommand
 
@@ -771,6 +771,84 @@ cause analysis forward so it isn't lost — closing reads as terminal to the
 drive queue, so it also stops further dispatch against this issue. Still
 commit and push whatever is genuinely done first if you made any progress.
 """
+
+# #4246 (part 8, #4220 Phase 2): a ride-along member's own ``## What``
+# heading, same leniency `coord.board_doctor_followthrough`'s own
+# ``## Acceptance`` matcher gives its headings (any level, trailing words
+# allowed on the heading line itself).
+_RIDE_ALONG_WHAT_HEADING_RE = re.compile(
+    r"^#{1,6}[ \t]*What\b.*$", re.IGNORECASE | re.MULTILINE
+)
+_RIDE_ALONG_ACCEPTANCE_HEADING_RE = re.compile(
+    r"^#{1,6}[ \t]*Acceptance(?:\s+criteria)?\b.*$", re.IGNORECASE | re.MULTILINE
+)
+_RIDE_ALONG_ANY_HEADING_RE = re.compile(r"^#{1,6}[ \t]+\S", re.MULTILINE)
+
+
+def _ride_along_member_section(body: str) -> str:
+    """A ride-along member's own ``## What`` and ``## Acceptance``
+    sections, each through to the next heading of any level, in that
+    order — *body* whole and stripped when NEITHER heading is present
+    (#4246's own "included whole" fallback).
+    """
+    text = body or ""
+    sections: list[str] = []
+    for heading_re in (
+        _RIDE_ALONG_WHAT_HEADING_RE,
+        _RIDE_ALONG_ACCEPTANCE_HEADING_RE,
+    ):
+        match = heading_re.search(text)
+        if match is None:
+            continue
+        start = match.start()
+        nxt = _RIDE_ALONG_ANY_HEADING_RE.search(text, match.end())
+        end = nxt.start() if nxt else len(text)
+        sections.append(text[start:end].strip())
+    if not sections:
+        return text.strip()
+    return "\n\n".join(sections)
+
+
+#: Appended once, after every member block, by `ride_along_briefing_block`
+#: below — a module-level constant (not inlined) so a test can assert
+#: against the exact instruction text without re-deriving it, same
+#: discipline as `EPIC_DECOMPOSE_CONTRACT` just below.
+RIDE_ALONG_BRIEFING_INSTRUCTION = (
+    "\nImplement every member above in this leg, in the listed order, and "
+    "end with one `ISSUE_RESOLUTION:` line covering the anchor and every "
+    "member listed above.\n"
+)
+
+
+def ride_along_briefing_block(members: Sequence[tuple[int, str, str]]) -> str:
+    """The ``## Riding along`` briefing section (#4246, part 8 of #4220
+    Phase 2) for an anchor whose one Work leg carries *members* — each a
+    ``(issue_number, title, body)`` triple, already fetched by the caller
+    (`coord.github_ops.get_issue`) in `coord.preflight_size.
+    RideAlongProposal.ordered_issue_numbers` order. Returns ``""`` for an
+    empty *members* — an anchor with no riders gets exactly today's
+    briefing, byte-identical.
+
+    Every member gets a ``### #M: <title>`` heading followed by its own
+    ``## What``/``## Acceptance`` sections (see `_ride_along_member_section`
+    for the "included whole" fallback), in the given order. One instruction
+    (`RIDE_ALONG_BRIEFING_INSTRUCTION`) follows the full list: implement
+    every member in this leg, in the listed order, and end with one
+    ``ISSUE_RESOLUTION:`` line covering the anchor and every member.
+    """
+    if not members:
+        return ""
+    blocks = [
+        f"### #{number}: {title}\n\n{_ride_along_member_section(body)}"
+        for number, title, body in members
+    ]
+    return (
+        "\n\n## Riding along\n\n"
+        + "\n\n".join(blocks)
+        + "\n"
+        + RIDE_ALONG_BRIEFING_INSTRUCTION
+    )
+
 
 # #3132: the addendum appended to a ``type="epic-decompose"`` dispatch's
 # briefing — see ``epic_decompose_briefing`` below. Kept as a module-level
@@ -1702,6 +1780,30 @@ def dispatch(
     if proposal.type == "work" and repo is not None:
         artifact_paths = list(repo.artifact_paths)
 
+    # #4246 (part 8, #4220 Phase 2): every rider still `state="riding"` on
+    # THIS anchor (`coord.state.load_ride_along_for_anchor`, part 7's own
+    # table) — loaded ONCE here so the `## Riding along` briefing section
+    # below and the `payload["workflow"]` override further down both read
+    # the identical list, rather than two independent DB reads that could
+    # disagree mid-dispatch. Ordered by `position` — the member's index in
+    # `RideAlongProposal.ordered_issue_numbers`, the dependency order the
+    # anchor's own leg is meant to work through them in (see
+    # `RideAlongMember`'s docstring) — NOT insertion order.
+    riding_members: list["RideAlongMember"] = []
+    if proposal.type == "work" and proposal.issue_number and repo is not None:
+        from coord.state import load_ride_along_for_anchor  # noqa: PLC0415
+
+        riding_members = sorted(
+            (
+                m
+                for m in load_ride_along_for_anchor(
+                    proposal.repo_name, proposal.issue_number
+                )
+                if m.state == "riding"
+            ),
+            key=lambda m: m.position,
+        )
+
     # #352: resolve new-issue guidance for new-issue-chat assignments.
     # Only resolve when the repo *explicitly configured* new_issue_guidance —
     # the resolver always returns a non-empty _DEFAULT, so checking
@@ -1850,6 +1952,50 @@ def dispatch(
             + UPSTREAM_GAP_BRIEFING_NOTE
             + WRONG_REPO_BRIEFING_NOTE
         )
+
+        # #4246 (part 8, #4220 Phase 2): an anchor with riders bundled onto
+        # it must have its OWN leg implement every member too — the bundle
+        # only exists because `coord.preflight_size.propose_ride_along`
+        # already decided they belong in the same leg, and the anchor's PR
+        # closes every member below (`coord.review.open_pr_for_completed_
+        # work`). A failed fetch refuses the WHOLE dispatch rather than
+        # send a briefing with a member silently missing — re-dispatch
+        # (not a partial briefing) is the recovery path for a transient
+        # GitHub hiccup here, unlike the fail-open gates above this
+        # function, because unlike those a missing member here is never
+        # noticed again once the leg starts.
+        if riding_members:
+            member_triples: list[tuple[int, str, str]] = []
+            for rider in riding_members:
+                try:
+                    member_issue_data = github_ops.get_issue(
+                        repo.github, rider.member_issue
+                    )
+                except RuntimeError as exc:
+                    raise DispatchRefused(
+                        f"#4246: could not fetch rider #{rider.member_issue} "
+                        f"(riding on anchor {proposal.repo_name}#"
+                        f"{proposal.issue_number}) to build its briefing "
+                        f"section: {exc}"
+                    ) from exc
+                if not member_issue_data:
+                    raise DispatchRefused(
+                        f"#4246: fetching rider #{rider.member_issue} "
+                        f"(riding on anchor {proposal.repo_name}#"
+                        f"{proposal.issue_number}) came back empty — "
+                        "refusing rather than dispatching a briefing with "
+                        "that member missing."
+                    )
+                member_triples.append(
+                    (
+                        rider.member_issue,
+                        member_issue_data.get("title") or rider.title,
+                        member_issue_data.get("body") or "",
+                    )
+                )
+            briefing_text = briefing_text + ride_along_briefing_block(
+                member_triples
+            )
     elif proposal.type == EPIC_DECOMPOSE_TYPE and proposal.issue_number:
         # #3132 review: an epic-decompose worker gets a real worktree + branch
         # and implements the first slice (see WRITE_CAPABLE_SPEC_TYPES'
@@ -1972,7 +2118,7 @@ def dispatch(
     # block; an agent predating `AssignmentSpec.workflow` simply runs the
     # leg as a normal (non-workflow) Work leg.
     from coord.agent import is_tranche_leg  # noqa: PLC0415
-    from coord.preflight_size import choose_work_mode  # noqa: PLC0415
+    from coord.preflight_size import WorkModeDecision, choose_work_mode  # noqa: PLC0415
 
     if proposal.type == "work":
         workflow_threshold = None
@@ -1999,6 +2145,16 @@ def dispatch(
             pace=pace_decision,
             workflow_threshold=workflow_threshold,
         )
+        # #4246 (part 8, #4220 Phase 2): a rider record already bundled THIS
+        # issue's siblings onto its leg (part 7) on the strength of a
+        # workflow decision made BEFORE this leg started — pace or today's
+        # score reading "single" now must never un-bundle them onto a
+        # single leg that can't carry them, so riders hold the mode in
+        # place regardless of what `choose_work_mode` just said.
+        if riding_members:
+            work_mode_decision = WorkModeDecision(
+                "workflow", f"ride-along:{len(riding_members)} riders"
+            )
         if work_mode_decision.mode == "workflow":
             payload["workflow"] = True
 
