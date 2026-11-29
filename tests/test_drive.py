@@ -9851,6 +9851,105 @@ def test_a_non_refusal_run_failures_output_is_bounded(driver_factory, monkeypatc
     assert len(message) < _CAPTURED_OUTPUT_LIMIT * 2
 
 
+
+# ═══════════════════════════════════════════════════════════════════════════
+# A `coord review <work_aid>` retry that fails because the leg is ALREADY
+# reviewed — the refusal shapes `dispatch_review` prints when a terminal
+# verdict is already recorded, a scoped re-review already covers it, or the
+# current head already has an approving review — must not kill the drive.
+# The auto-loop (or an earlier poll of this same drive) has already won the
+# dispatch race and resolved the real verdict; the next poll's fresh board
+# read picks it up.
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def test_an_already_reviewed_refusal_does_not_kill_the_drive(
+    driver_factory, monkeypatch, capsys,
+):
+    """A review attributed to this work row reads `failed` (a transient
+    worker death), so `_decide_review` retries via `coord review w1` — but
+    by the time that retry runs, the auto-loop has already dispatched and
+    approved a review for this same leg. The retry's own `coord review`
+    subprocess is the LOSER of that race and is refused with the "already
+    has a recorded review verdict" text. A generic non-zero exit here would
+    be a failure: `on_error` defaults to "die", so the drive would raise
+    `DriveError` and exit — parking a green, approved row unmerged. Instead
+    it warns and lets the next poll's fresh read resolve the real (approved)
+    verdict, continuing on to merge.
+    """
+    stuck = board(status="done", test_state="passed")
+    stuck["assignments"].append(
+        {
+            "repo_name": REPO,
+            "issue_number": ISSUE,
+            "type": "review",
+            "assignment_id": "r1",
+            "dispatched_at": 2.0,
+            "status": "failed",
+            "review_of_assignment_id": "w1",
+            "review_verdict": "",
+            "failure_reason": "529 Overloaded",
+        }
+    )
+    # The poll AFTER the refused retry: the real review (dispatched and
+    # approved by the auto-loop while this drive's retry was in flight) has
+    # landed, and the work merged.
+    recovered = board(status="merged", test_state="passed")
+
+    driver = driver_factory(
+        [stuck, stuck, recovered],
+        opts=DriveOptions(
+            machine="precision", poll=1.0, max_work_retries=3, deadline_mins=5.0,
+        ),
+    )
+
+    def fake_run(argv, **kw):
+        if "review" in argv and "w1" in argv:
+            return subprocess.CompletedProcess(
+                argv, 1, "",
+                "error: no review dispatched for w1 — assignment w1 already "
+                "has a recorded review verdict 'approve' — refusing a "
+                "second review (#3670)",
+            )
+        return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+
+    monkeypatch.setattr("coord.drive.subprocess.run", fake_run)
+
+    # The whole point: no DriveError, a clean EXIT_OK once the real verdict
+    # surfaces — never the EXIT_TERMINAL_FAILURE a generic failure would
+    # otherwise have produced.
+    assert driver.run() == EXIT_OK
+    err = capsys.readouterr().err
+    assert "already reviewed" in err
+
+
+def test_review_refusal_detector_matches_the_known_already_reviewed_shapes():
+    from coord.drive import _review_refusal_is_already_resolved as resolved
+
+    assert resolved(
+        "assignment w1 already has a recorded review verdict 'approve' — "
+        "refusing a second review (#3670)"
+    )
+    assert resolved(
+        "assignment w1 already has a recorded review verdict in the "
+        "database — refusing a second review (#3670, stale board snapshot)"
+    )
+    assert resolved(
+        "assignment w1 is already covered by scoped review r2 (done) — "
+        "refusing a second review"
+    )
+    assert resolved(
+        "repo#1's current head deadbeef already has an approving review in "
+        "its work chain — refusing a new review (#4002: an approve on the "
+        "current head is final)"
+    )
+    # A genuine failure must NOT be swallowed — only the specific
+    # already-resolved shapes above are.
+    assert not resolved("no capable machine advertises this repo")
+    assert not resolved("worktree conflict: belongs to assignment 9ab8235fb607")
+    assert not resolved("")
+
+
 def test_a_warn_on_error_action_keeps_looping(driver_factory, monkeypatch, capsys):
     """A failing `coord merge` is "try again next poll", not an abort."""
     payload = board(status="done", test_state="passed")

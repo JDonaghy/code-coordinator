@@ -3854,6 +3854,43 @@ class TestRunForFixTransition:
         assert len(actions) == 1
         assert actions[0].kind == "review_dispatched"
 
+    # ── a fix leg superseded by a later leg must not be reviewed ───────────
+
+    def test_run_for_fix_transition_defers_when_superseded_by_a_newer_leg(
+        self, config: Config, coord_db,
+    ) -> None:
+        """Between `fix` finishing and this transition firing, a LATER leg
+        on the same issue may already have completed and superseded it.
+        Dispatching a review for `fix` here would anchor
+        `review_of_assignment_id` to the WRONG (superseded) leg — defer to
+        `dispatch_pending_reviews`, whose own eligibility filter already
+        answers the identical "is this the newest leg" question
+        (`coord.review.bulk_review_eligibility_blockers`), instead of
+        dispatching unconditionally for `fix`.
+        """
+        from coord.state import load_board, save_board
+
+        fix = _fix_assignment(assignment_id="fix-superseded")
+        newer_leg = _work_assignment(assignment_id="newer-leg")
+        newer_leg.dispatched_at = 5.0
+        newer_leg.finished_at = 6.0
+        board = Board(completed=[fix, newer_leg])
+        save_board(board)
+
+        with patch("coord.auto_loop.dispatch_review") as mock_dispatch:
+            actions = run_for_fix_transition("fix-superseded", config)
+
+        mock_dispatch.assert_not_called()
+        assert len(actions) == 1
+        assert actions[0].kind == "superseded_skip"
+        assert "newer-leg" in actions[0].detail
+
+        loaded = load_board()
+        assert loaded is not None
+        entry = loaded.find_by_id("fix-superseded")
+        assert entry is not None
+        assert entry.review_state == "pending"
+
 
 # ── #4190: bounded model decision at the max_review_iterations ceiling ─────
 

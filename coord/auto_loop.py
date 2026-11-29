@@ -2867,6 +2867,39 @@ def run_for_fix_transition(
             ),
         )]
 
+    # `fix` must still be the newest done work-like leg on this issue — the
+    # SAME question `bulk_review_eligibility_blockers` asks before
+    # `dispatch_pending_reviews` dispatches anything, so this call site and
+    # the bulk pass can never disagree about which leg a review belongs to.
+    # Between `fix` finishing and this transition firing, a LATER leg on the
+    # same issue may already have completed and superseded it (e.g. a
+    # second bounce-fix round dispatched while this one's own re-review was
+    # still pending) — without this check, `dispatch_review` below would
+    # still fire for `fix`, anchoring `review_of_assignment_id` to the WRONG
+    # (superseded) leg. Defer the same way the test-gate arm above does:
+    # hand it back to 'pending' so `dispatch_pending_reviews` — whose own
+    # eligibility filter already excludes a superseded leg — picks up the
+    # actual newest leg instead.
+    _newest = newest_done_work_leg(board, fix.repo_name, effective_issue_number(fix))
+    if _newest is not None and _newest.assignment_id != fix.assignment_id:
+        log.info(
+            "auto_loop: NOT dispatching re-review for %s — superseded by "
+            "newer work leg %s on the same issue; deferring to "
+            "dispatch_pending_reviews",
+            assignment_id, _newest.assignment_id,
+        )
+        fix.review_state = "pending"
+        write_board(board)
+        return [LoopAction(
+            kind="superseded_skip",
+            assignment_id=assignment_id,
+            detail=(
+                f"superseded by newer work leg {_newest.assignment_id} on "
+                "the same issue — review_state set to 'pending' for "
+                "dispatch_pending_reviews to target the real newest leg"
+            ),
+        )]
+
     # #3161: `fix` just completed with `review_of_assignment_id` set (this
     # function's own docstring contract) — try the SCOPED re-review path
     # first, exactly like `dispatch_pending_reviews`'s bulk loop, so this
