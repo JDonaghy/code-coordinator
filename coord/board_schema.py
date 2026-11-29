@@ -187,6 +187,20 @@ class BoardAssignment:
     # the shape that gap exists to replace. Appended last, matching DDL
     # order.
     review_scoped_work_id: str | None = None
+    # #4236 (part 4 of #4220): the #4233 leg-mode columns — `"single"` /
+    # `"workflow"` / `"workflow-degraded"` (`coord.models.derive_leg_mode`),
+    # why a workflow dispatch fell back, and the phase-by-phase record of an
+    # in-leg implement/review/fix orchestration
+    # (`coord.models.PhaseRecord.to_dict`'s shape). Undeclared here, every
+    # bulk reader of assignment rows — `coord.usage.fetch_usage_rows`, and
+    # therefore `coord.leg_waste`'s per-mode / in-leg-round split — would see
+    # none of this despite the DB column existing since #3681/#4233;
+    # `coord.state.load_assignment_mode`'s single-resource daemon route
+    # (`GET /assignment/{id}`, `full=True`) was the only path that ever saw
+    # it. Appended last, matching DDL order.
+    mode: str | None = None
+    mode_degraded_reason: str | None = None
+    phases_json: list[dict] | None = None
 
 
 @dataclasses.dataclass(kw_only=True)

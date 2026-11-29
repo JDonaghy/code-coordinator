@@ -13,9 +13,11 @@ import pytest
 from coord.leg_waste import (
     AVOIDABLE_KINDS,
     LEG_KINDS,
+    MODES,
     audit_leg_kind_overrides,
     build_waste_report,
     classify_leg_kind,
+    classify_leg_mode,
     waste_report_to_dict,
 )
 from coord.usage_rollup import TimeWindow
@@ -39,6 +41,8 @@ def _row(
     model=None,
     input_tokens=0,
     output_tokens=0,
+    mode=None,
+    phases_json=None,
 ):
     return {
         "assignment_id": assignment_id,
@@ -58,7 +62,14 @@ def _row(
         "test_reason": test_reason,
         "smoke_test_reason": smoke_test_reason,
         "failure_reason": failure_reason,
+        "mode": mode,
+        "phases_json": phases_json,
     }
+
+
+def _phase(type_, verdict=None):
+    """A ``coord.models.PhaseRecord.to_dict()``-shaped fixture phase."""
+    return {"type": type_, "cost_usd": None, "duration_seconds": None, "verdict": verdict}
 
 
 def _audit(
@@ -123,6 +134,21 @@ def test_audit_leg_kind_overrides_maps_each_event_type():
     ]
     overrides = audit_leg_kind_overrides(entries)
     assert overrides == {"a1": "investigator", "a2": "finisher", "a3": "mechanic"}
+
+
+# ── classify_leg_mode (#4236) ────────────────────────────────────────────────
+
+
+def test_classify_leg_mode_maps_each_wire_value():
+    assert classify_leg_mode(_row("w1", mode="single")) == "single"
+    assert classify_leg_mode(_row("w1", mode="workflow")) == "workflow"
+    assert classify_leg_mode(_row("w1", mode="workflow-degraded")) == "workflow_degraded"
+
+
+def test_classify_leg_mode_defaults_to_single_for_unset_or_unknown():
+    assert classify_leg_mode(_row("w1", mode=None)) == "single"
+    assert classify_leg_mode(_row("w1")) == "single"
+    assert classify_leg_mode(_row("w1", mode="something-new")) == "single"
 
 
 def test_audit_leg_kind_overrides_empty_for_none():
@@ -409,6 +435,89 @@ def test_build_waste_report_cost_by_stage():
     assert issue.cost_captured == pytest.approx(2.4)  # 1.0 + 1.0 + 0.2 + 0.2
 
 
+# ── mode split + in-leg rounds (#4236, part 4 of #4220) ─────────────────────
+
+
+def test_build_waste_report_mode_counts_and_in_leg_rounds():
+    rows = [
+        # A true workflow-mode leg: implement -> review (request-changes) ->
+        # fix -> review (approve), all INSIDE this one row's own phases_json
+        # — never a separate board row.
+        _row(
+            "w1", issue=801, type_="work", status="merged", mode="workflow",
+            dispatched_at=1000.0, finished_at=1500.0, cost_usd=5.0,
+            phases_json=[
+                _phase("implement"),
+                _phase("review", verdict="request-changes"),
+                _phase("fix"),
+                _phase("review", verdict="approve"),
+            ],
+        ),
+        # A workflow-degraded leg: dispatched intending workflow mode, no
+        # review phase ever recorded — must count apart from "workflow".
+        _row(
+            "w2", issue=802, type_="work", status="merged", mode="workflow-degraded",
+            dispatched_at=2000.0, finished_at=2100.0, cost_usd=1.0,
+        ),
+        # An ordinary single-agent leg (no mode column set at all).
+        _row(
+            "w3", issue=803, type_="work", status="merged",
+            dispatched_at=3000.0, finished_at=3100.0, cost_usd=1.0,
+        ),
+    ]
+    report = build_waste_report(rows, window=TimeWindow(), repo="api")
+
+    issue_801 = _issue(report, 801)
+    assert issue_801.mode_counts.to_dict() == {"single": 0, "workflow": 1, "workflow_degraded": 0}
+    assert issue_801.in_leg_rounds.review_phases == 2
+    assert issue_801.in_leg_rounds.approve_phases == 1
+    assert issue_801.in_leg_rounds.request_changes_phases == 1
+    assert issue_801.in_leg_rounds.fix_phases == 1
+    assert issue_801.in_leg_rounds.total == 3
+
+    issue_802 = _issue(report, 802)
+    assert issue_802.mode_counts.to_dict() == {"single": 0, "workflow": 0, "workflow_degraded": 1}
+    # A degraded row recorded no review phase, so it never folds into
+    # in-leg rounds — counted as a row, not as a round.
+    assert issue_802.in_leg_rounds.total == 0
+
+    issue_803 = _issue(report, 803)
+    assert issue_803.mode_counts.to_dict() == {"single": 1, "workflow": 0, "workflow_degraded": 0}
+
+    assert report.totals["mode_counts"] == {"single": 1, "workflow": 1, "workflow_degraded": 1}
+    assert report.totals["mode_counts_total"] == 3
+    assert report.totals["in_leg_rounds"]["review_phases"] == 2
+    assert report.totals["in_leg_rounds"]["fix_phases"] == 1
+    assert report.totals["in_leg_rounds"]["total"] == 3
+
+
+def test_build_waste_report_mode_is_orthogonal_to_leg_kind():
+    """A "fix"-kind board row (a follow-up dispatch) can still be mode
+    "single" — mode and kind classify two different things."""
+    rows = [
+        _row(
+            "w1", issue=804, type_="work", status="done", mode="workflow",
+            dispatched_at=1000.0, finished_at=1100.0, cost_usd=3.0,
+        ),
+        _row(
+            "w2", issue=804, type_="work", status="merged",
+            review_of_assignment_id="w1", review_iteration=1,
+            dispatched_at=1100.0, finished_at=1200.0, cost_usd=2.0,
+        ),
+    ]
+    report = build_waste_report(rows, window=TimeWindow(), repo="api")
+    issue = _issue(report, 804)
+
+    assert issue.legs.fix == 1  # w2 is a "fix"-kind row...
+    assert issue.mode_counts.single == 1  # ...but ran single-agent.
+    assert issue.mode_counts.workflow == 1  # w1 is "work"-kind AND workflow mode.
+
+    assert issue.cost_by_mode["workflow"]["legs"] == 1
+    assert issue.cost_by_mode["workflow"]["cost_captured"] == pytest.approx(3.0)
+    assert issue.cost_by_mode["single"]["legs"] == 1
+    assert issue.cost_by_mode["single"]["cost_captured"] == pytest.approx(2.0)
+
+
 def test_waste_report_to_dict_shape():
     rows, audit = _fixture_rows_and_audit()
     report = build_waste_report(rows, window=TimeWindow(), repo="api", audit_entries=audit)
@@ -418,6 +527,10 @@ def test_waste_report_to_dict_shape():
     for issue_dict in d["issues"]:
         assert set(LEG_KINDS) <= set(issue_dict["legs"].keys())
         assert set(AVOIDABLE_KINDS) <= set(issue_dict["avoidable"].keys())
+        assert set(MODES) <= set(issue_dict["mode_counts"].keys())
+        assert "in_leg_rounds" in issue_dict
+        assert "cost_by_mode" in issue_dict
+    assert set(MODES) <= set(d["totals"]["mode_counts"].keys())
 
 
 def test_build_waste_report_uses_the_passed_in_pricing_not_the_builtin_default():

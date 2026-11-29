@@ -84,6 +84,33 @@ a fix leg was dispatched for it) to the next passing verdict
 (``test_passed``/``test_skipped``, or the issue's own ``merged`` event).
 Needs *audit_entries*; ``None`` with no audit data, also ``None`` (distinct
 from 0) when a failure happened but never resolved before the window's end.
+
+## Leg mode + in-leg rounds (#4236, part 4 of #4220)
+
+Every row ALSO resolves to exactly one of :data:`MODES` — ``"single"``,
+``"workflow"``, or ``"workflow_degraded"`` — from its own ``mode`` column
+(``"single"``/``"workflow"``/``"workflow-degraded"`` on the wire;
+``coord.models.derive_leg_mode``'s three values, written as the #4220
+orchestrator's phases are observed). This is an ORTHOGONAL split from
+:data:`LEG_KINDS` above: a single ``"work"``-kind row can be ANY mode,
+since #4220's whole point is that one workflow-mode leg's own
+implement/review/fix loop replaces what used to take several separate
+``"work"``/``"fix"`` rows. ``None``/unset (a row predating the #3681/#4233
+``mode`` column, or from a daemon that predates the #4236 wire exposure)
+degrades to ``"single"`` — the same fallback
+``coord.state.load_assignment_mode``'s docstring already documents.
+
+A ``"workflow"`` row's **in-leg rounds** — the review/fix phases that ran
+INSIDE that one leg's own orchestration, never visible as a separate board
+row — come from that row's own ``phases_json`` (``coord.models.PhaseRecord``
+dicts). :class:`InLegRounds` counts them fleet-wide: how many in-leg review
+turns ran, how many of those were ``"approve"`` vs ``"request-changes"``,
+and how many in-leg fix turns followed — the per-leg counterpart to the
+``"review"``/``"fix"`` *board-row* counts in :class:`LegKindCounts`, which
+only see a follow-up dispatched as its own row. A ``"workflow_degraded"``
+row's phases are never folded into :class:`InLegRounds` — by
+``derive_leg_mode``'s own rule, a degraded row recorded no review phase, so
+it never completed a round this metric means to measure.
 """
 
 from __future__ import annotations
@@ -93,6 +120,7 @@ from typing import Any, Iterable, Mapping
 
 from coord.config import PricingConfig
 from coord.failure_evidence import extract_failure_evidence
+from coord.models import PHASE_TYPE_FIX, PHASE_TYPE_REVIEW
 from coord.scorecard import is_root_work
 from coord.usage_rollup import (
     TimeWindow,
@@ -106,11 +134,15 @@ from coord.usage_rollup import (
 __all__ = [
     "LEG_KINDS",
     "AVOIDABLE_KINDS",
+    "MODES",
     "LegKindCounts",
     "AvoidableLegs",
+    "ModeCounts",
+    "InLegRounds",
     "IssueWaste",
     "WasteReport",
     "classify_leg_kind",
+    "classify_leg_mode",
     "audit_leg_kind_overrides",
     "build_waste_report",
     "waste_report_to_dict",
@@ -133,6 +165,18 @@ AVOIDABLE_KINDS = (
     "zero_commit_fix_rounds",
     "test_reruns_on_known_broken_sha",
 )
+
+# #4236: the three values `classify_leg_mode` produces — the DTO's own
+# `mode` string with its one hyphen swapped for an underscore so it's a
+# valid Python attribute/dataclass-field name (`coord.models.MODE_WORKFLOW_
+# DEGRADED` ships as `"workflow-degraded"` on the wire).
+MODES = ("single", "workflow", "workflow_degraded")
+
+_MODE_WIRE_TO_KEY = {
+    "single": "single",
+    "workflow": "workflow",
+    "workflow-degraded": "workflow_degraded",
+}
 
 # Internal placeholder for a root-shaped row (type="work"/"test-author"/
 # "mock-author" with no review_of_assignment_id, review_iteration 0) before
@@ -210,6 +254,21 @@ def classify_leg_kind(row: Mapping[str, Any], overrides: Mapping[str, str] | Non
     return "other"
 
 
+def classify_leg_mode(row: Mapping[str, Any]) -> str:
+    """One of :data:`MODES` for *row* — see the module docstring's "Leg mode
+    + in-leg rounds" section.
+
+    ``row.get("mode")`` is the row's own ``coord.models.derive_leg_mode``
+    output. Anything other than the three known wire values — ``None``/unset
+    (a row predating the ``mode`` column, or from a daemon predating its
+    #4236 wire exposure) as well as any other unrecognised value — degrades
+    to ``"single"``, matching ``coord.state.load_assignment_mode``'s own
+    documented fallback rather than raising or silently miscounting it as
+    something it can't support evidence for.
+    """
+    return _MODE_WIRE_TO_KEY.get(str(row.get("mode") or ""), "single")
+
+
 def _resolve_root_kinds(rows: list[dict], kinds: list[str]) -> None:
     """Mutate *kinds* in place: the chronologically-first ``_ROOT_PLACEHOLDER``
     row becomes ``"work"``, every later one becomes ``"retry"``."""
@@ -261,6 +320,55 @@ class AvoidableLegs:
 
 
 @dataclass
+class ModeCounts:
+    """How many rows ran as each of :data:`MODES` — see the module
+    docstring's "Leg mode + in-leg rounds" section. Orthogonal to
+    :class:`LegKindCounts`: a ``"work"``-kind row can be any mode."""
+
+    single: int = 0
+    workflow: int = 0
+    workflow_degraded: int = 0
+
+    def add(self, mode: str) -> None:
+        setattr(self, mode, getattr(self, mode) + 1)
+
+    @property
+    def total(self) -> int:
+        return sum(getattr(self, m) for m in MODES)
+
+    def to_dict(self) -> dict[str, int]:
+        return {m: getattr(self, m) for m in MODES}
+
+
+@dataclass
+class InLegRounds:
+    """Review/fix phases recorded INSIDE this group's ``"workflow"``-mode
+    rows' own orchestration — see the module docstring's "Leg mode +
+    in-leg rounds" section. ``approve_phases``/``request_changes_phases``
+    are the subset of ``review_phases`` carrying that verdict; a review
+    phase with no/unrecognised verdict counts toward ``review_phases``
+    alone."""
+
+    review_phases: int = 0
+    fix_phases: int = 0
+    approve_phases: int = 0
+    request_changes_phases: int = 0
+
+    @property
+    def total(self) -> int:
+        return self.review_phases + self.fix_phases
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "review_phases": self.review_phases,
+            "fix_phases": self.fix_phases,
+            "approve_phases": self.approve_phases,
+            "request_changes_phases": self.request_changes_phases,
+            "total": self.total,
+        }
+
+
+@dataclass
 class IssueWaste:
     """Everything this module computes for one merged issue.
 
@@ -284,6 +392,9 @@ class IssueWaste:
     had_unresolved_failure: bool
     has_audit_data: bool
     unknown_model_legs: int = 0
+    mode_counts: ModeCounts = field(default_factory=ModeCounts)
+    in_leg_rounds: InLegRounds = field(default_factory=InLegRounds)
+    cost_by_mode: dict[str, dict] = field(default_factory=dict)
 
     @property
     def cost_total(self) -> float:
@@ -306,6 +417,10 @@ class IssueWaste:
             "had_unresolved_failure": self.had_unresolved_failure,
             "has_audit_data": self.has_audit_data,
             "unknown_model_legs": self.unknown_model_legs,
+            "mode_counts": self.mode_counts.to_dict(),
+            "mode_counts_total": self.mode_counts.total,
+            "in_leg_rounds": self.in_leg_rounds.to_dict(),
+            "cost_by_mode": self.cost_by_mode,
         }
 
 
@@ -320,12 +435,21 @@ class WasteReport:
     by_repo: dict[str, dict] = field(default_factory=dict)
 
 
-def _stage_cost_rollup(rows: Iterable[Mapping[str, Any]], pricing: PricingConfig) -> dict[str, dict]:
-    by_stage: dict[str, dict] = {}
+def _cost_rollup_by(
+    rows: Iterable[Mapping[str, Any]],
+    pricing: PricingConfig,
+    key_fn,
+) -> dict[str, dict]:
+    """Shared grouped cost/duration rollup — *key_fn* picks the group (the
+    row's own ``type`` for :func:`_stage_cost_rollup`, its
+    :func:`classify_leg_mode` for :func:`_mode_cost_rollup`, #4236), so the
+    two call the same accumulation logic rather than two independently
+    drifting copies of it (#2096)."""
+    by_key: dict[str, dict] = {}
     for row in rows:
-        stage = str(row.get("type") or "work")
-        g = by_stage.setdefault(
-            stage,
+        key = key_fn(row)
+        g = by_key.setdefault(
+            key,
             {"legs": 0, "cost_captured": 0.0, "cost_est": 0.0, "duration_secs": 0.0},
         )
         captured, est, _unknown_model = leg_cost(row, pricing)
@@ -334,19 +458,31 @@ def _stage_cost_rollup(rows: Iterable[Mapping[str, Any]], pricing: PricingConfig
         g["cost_captured"] += captured
         g["cost_est"] += est
         g["duration_secs"] += duration
-    for g in by_stage.values():
+    for g in by_key.values():
         g["cost_total"] = g["cost_captured"] + g["cost_est"]
-    return by_stage
+    return by_key
 
 
-def _merge_stage_rollups(dst: dict[str, dict], src: Mapping[str, dict]) -> None:
-    for stage, g in src.items():
+def _stage_cost_rollup(rows: Iterable[Mapping[str, Any]], pricing: PricingConfig) -> dict[str, dict]:
+    return _cost_rollup_by(rows, pricing, lambda row: str(row.get("type") or "work"))
+
+
+def _mode_cost_rollup(rows: Iterable[Mapping[str, Any]], pricing: PricingConfig) -> dict[str, dict]:
+    """Cost + wall time per :data:`MODES` value (#4236) — the per-mode
+    counterpart to :func:`_stage_cost_rollup`."""
+    return _cost_rollup_by(rows, pricing, classify_leg_mode)
+
+
+def _merge_rollups(dst: dict[str, dict], src: Mapping[str, dict]) -> None:
+    """Fold one grouped rollup (:func:`_stage_cost_rollup` or
+    :func:`_mode_cost_rollup`'s shape) into a running totals accumulator."""
+    for key, g in src.items():
         acc = dst.setdefault(
-            stage,
+            key,
             {"legs": 0, "cost_captured": 0.0, "cost_est": 0.0, "duration_secs": 0.0, "cost_total": 0.0},
         )
-        for key in ("legs", "cost_captured", "cost_est", "duration_secs", "cost_total"):
-            acc[key] += g.get(key, 0)
+        for field_name in ("legs", "cost_captured", "cost_est", "duration_secs", "cost_total"):
+            acc[field_name] += g.get(field_name, 0)
 
 
 def _test_verdict_events_by_target(
@@ -479,6 +615,8 @@ def _score_one_issue(
     cost_est = 0.0
     duration_secs = 0.0
     unknown_model_legs = 0
+    mode_counts = ModeCounts()
+    in_leg_rounds = InLegRounds()
     for row in rows_sorted:
         captured, est, unknown_model = leg_cost(row, pricing)
         duration, _is_open = leg_duration(row)
@@ -487,7 +625,25 @@ def _score_one_issue(
         duration_secs += duration
         if unknown_model:
             unknown_model_legs += 1
+
+        mode = classify_leg_mode(row)
+        mode_counts.add(mode)
+        if mode == "workflow":
+            for phase in row.get("phases_json") or ():
+                if not isinstance(phase, dict):
+                    continue
+                ptype = phase.get("type")
+                if ptype == PHASE_TYPE_REVIEW:
+                    in_leg_rounds.review_phases += 1
+                    verdict = phase.get("verdict")
+                    if verdict == "approve":
+                        in_leg_rounds.approve_phases += 1
+                    elif verdict == "request-changes":
+                        in_leg_rounds.request_changes_phases += 1
+                elif ptype == PHASE_TYPE_FIX:
+                    in_leg_rounds.fix_phases += 1
     cost_by_stage = _stage_cost_rollup(rows_sorted, pricing)
+    cost_by_mode = _mode_cost_rollup(rows_sorted, pricing)
 
     failure_to_green_secs, had_unresolved_failure, has_audit_data = _failure_to_green(
         audit_entries_for_issue
@@ -506,6 +662,9 @@ def _score_one_issue(
         had_unresolved_failure=had_unresolved_failure,
         has_audit_data=has_audit_data,
         unknown_model_legs=unknown_model_legs,
+        mode_counts=mode_counts,
+        in_leg_rounds=in_leg_rounds,
+        cost_by_mode=cost_by_mode,
     )
 
 
@@ -522,11 +681,15 @@ def _empty_totals() -> dict:
         "legs_total": 0,
         "avoidable": AvoidableLegs().to_dict(),
         "avoidable_total": 0,
+        "mode_counts": ModeCounts().to_dict(),
+        "mode_counts_total": 0,
+        "in_leg_rounds": InLegRounds().to_dict(),
         "cost_captured": 0.0,
         "cost_est": 0.0,
         "cost_total": 0.0,
         "duration_secs": 0.0,
         "cost_by_stage": {},
+        "cost_by_mode": {},
         "unknown_model_legs": 0,
         "failure_to_green": {
             "issues_with_data": 0,
@@ -546,12 +709,21 @@ def _fold_issue_into_totals(totals: dict, issue: IssueWaste, resolved_secs: list
     for kind in AVOIDABLE_KINDS:
         totals["avoidable"][kind] += getattr(issue.avoidable, kind)
     totals["avoidable_total"] += issue.avoidable.total
+    for mode in MODES:
+        totals["mode_counts"][mode] += getattr(issue.mode_counts, mode)
+    totals["mode_counts_total"] += issue.mode_counts.total
+    for key in ("review_phases", "fix_phases", "approve_phases", "request_changes_phases"):
+        totals["in_leg_rounds"][key] += getattr(issue.in_leg_rounds, key)
+    totals["in_leg_rounds"]["total"] = (
+        totals["in_leg_rounds"]["review_phases"] + totals["in_leg_rounds"]["fix_phases"]
+    )
     totals["cost_captured"] += issue.cost_captured
     totals["cost_est"] += issue.cost_est
     totals["cost_total"] += issue.cost_total
     totals["duration_secs"] += issue.duration_secs
     totals["unknown_model_legs"] += issue.unknown_model_legs
-    _merge_stage_rollups(totals["cost_by_stage"], issue.cost_by_stage)
+    _merge_rollups(totals["cost_by_stage"], issue.cost_by_stage)
+    _merge_rollups(totals["cost_by_mode"], issue.cost_by_mode)
 
     ftg = totals["failure_to_green"]
     if issue.has_audit_data:
