@@ -2387,6 +2387,58 @@ class TrancheRow:
     created_at: float | None = None
 
 
+#: A `RideAlongMember.state` lifecycle (#4243 part 7): `"riding"` while the
+#: anchor's workflow-mode leg is in flight, `"done"` once the anchor's own
+#: drive-queue row lands, `"released"` once the anchor is removed or fails.
+RIDE_ALONG_MEMBER_STATES: tuple[str, ...] = ("riding", "done", "released")
+
+
+@dataclass
+class RideAlongMember:
+    """One sibling bundled onto the anchor's workflow-mode leg by
+    `coord.preflight_size.propose_ride_along` (part 6, #4243) and wired in by
+    the drive queue's pre-start hook (part 7, #4220 Phase 2).
+
+    Unlike `TrancheRow`/`TrancheChild`, there is no separate "row" — the
+    bundle's own identity IS the anchor's drive-queue row, keyed on
+    ``anchor_repo``/``anchor_issue`` (see `coord.state.save_ride_along`'s
+    docstring). A riding member has no queue row of its own: it is never
+    launched independently while ``state == "riding"``, the same posture a
+    `TrancheChild` takes while its row is in flight.
+
+    ``position`` is the member's index in `RideAlongProposal.
+    ordered_issue_numbers` (`coord.preflight_size.propose_ride_along`) — the
+    dependency order the anchor's own leg works through its members in, NOT
+    a drive-queue queue position.
+
+    ``state`` is one of `RIDE_ALONG_MEMBER_STATES`. ``"riding"`` is the
+    initial state a proposal is saved in; it becomes ``"done"`` once the
+    anchor's row reaches `coord.drive_queue.STATE_DONE` (the member's own
+    work landed with it — nothing to hand back), or ``"released"`` once the
+    anchor is removed or reaches `coord.drive_queue.STATE_FAILED` (the
+    bundle never landed, so the member goes back to the ordinary queue as a
+    plain `waiting` row).
+
+    ``original_after``/``original_position`` remember a never-launched
+    `waiting` row's own ``after=``/``position`` at the moment the pre-start
+    hook removed it to ride (`None` for a member that had no queue row of
+    its own before riding) — a `"released"` member's requeue uses these
+    when present, or appends at the end of the queue otherwise.
+    """
+
+    id: int | None = None
+    anchor_repo: str = ""
+    anchor_issue: int = 0
+    member_issue: int = 0
+    title: str = ""
+    position: int = 0
+    state: str = "riding"
+    reason: str = ""
+    created_at: float | None = None
+    original_after: tuple[str, ...] | None = None
+    original_position: int | None = None
+
+
 @dataclass(frozen=True)
 class SealedAmendmentArtifact:
     """A sealed-amendment patch, proposed as DATA by a worker or planner

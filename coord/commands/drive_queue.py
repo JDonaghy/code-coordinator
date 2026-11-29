@@ -154,6 +154,7 @@ if TYPE_CHECKING:  # pragma: no cover — typing only
     from coord.client import DriveQueueRead
     from coord.config import Config
     from coord.merge_queue import QueuedMerge
+    from coord.models import RideAlongMember
     from coord.usage_limits import PaceDecision
 
 log = logging.getLogger(__name__)
@@ -463,6 +464,32 @@ def drive_queue_add(
         validate_enqueue(existing_entries, repo, issue, after)
     except QueueError as exc:
         raise click.ClickException(str(exc)) from None
+
+    # #4245 part 7: refuse outright for an issue currently riding a
+    # ride-along bundle — it has no queue row of its own ON PURPOSE
+    # (`coord.models.RideAlongMember`'s docstring), and adding one here
+    # would give it a second, independently-launchable identity while the
+    # anchor's own leg is already working through it. Fails OPEN on a read
+    # failure (never blocks an ordinary `add` on a transient DB hiccup),
+    # same posture every other advisory read in this module takes.
+    try:
+        from coord.state import load_riding_members as _load_ride_along_riding  # noqa: PLC0415
+
+        riding_member = next(
+            (
+                m
+                for m in _load_ride_along_riding(["riding"])
+                if m.anchor_repo == repo and m.member_issue == issue
+            ),
+            None,
+        )
+    except Exception:  # noqa: BLE001 — advisory read; see comment above
+        riding_member = None
+    if riding_member is not None:
+        raise click.ClickException(
+            f"{entry_key(repo, issue)} is {_ride_along_reason_text(riding_member)} "
+            "— it has no queue row of its own while it rides"
+        )
 
     # #3236: resolve destructiveness BEFORE the write — a parsed plan wins
     # over (i.e. ORs with) --terraform-destructive, never overrides it, so a
@@ -1883,6 +1910,30 @@ def _fetch_tranche_prereq_members() -> dict[str, str]:
         return {}
 
 
+def _fetch_ride_along_prereq_members() -> dict[str, str]:
+    """Every issue key a ride-along bundle still has a say over, mapped to
+    its anchor's key (#4245 part 7) — `coord.drive_queue.
+    ride_along_prereq_members` over this tick's `"riding"`/`"done"`
+    `ride_along_members` rows. The ride-along counterpart to
+    :func:`_fetch_tranche_prereq_members` — same reason, same
+    best-effort/thin-client posture. Both states, not just `"riding"`: see
+    `ride_along_prereq_members`'s own docstring for why a `"done"` member
+    still needs to be IN this map (so a dependent's `after=` edge can
+    read it as satisfied) even though it is never deferred.
+    """
+    from coord.board_service import resolve as resolve_board_service  # noqa: PLC0415
+
+    if resolve_board_service() is not None:
+        return {}
+    try:
+        from coord.drive_queue import ride_along_prereq_members  # noqa: PLC0415
+        from coord.state import load_riding_members  # noqa: PLC0415
+
+        return ride_along_prereq_members(load_riding_members(["riding", "done"]))
+    except Exception:  # noqa: BLE001 — advisory read; never break list/tick
+        return {}
+
+
 def _drive_queue_list_read(
     repo: str | None,
 ) -> tuple[list[dict], DriveQueueRead | None, str | None]:
@@ -2027,6 +2078,11 @@ def drive_queue_list(repo: str | None, output_json: bool, config_path: Path) -> 
     tranche_members = (
         _fetch_tranche_prereq_members() if board is not None else {}
     )
+    # #4245 part 7: the identical pass-through for a dep riding (or
+    # anchoring) an in-flight ride-along bundle instead of a tranche row.
+    ride_along_members = (
+        _fetch_ride_along_prereq_members() if board is not None else {}
+    )
     cycle_keys: dict[str, str] = {}
     cycle = find_cycle({e.key: list(e.after) for e in all_entries})
     if cycle is not None:
@@ -2066,6 +2122,7 @@ def drive_queue_list(repo: str | None, output_json: bool, config_path: Path) -> 
                 candidate, board, cascaded_states, cycle_keys, dep_reasons=dep_reasons,
                 dep_interventions=dep_interventions,
                 tranche_members=tranche_members,
+                ride_along_members=ride_along_members,
             )
             if not pre_diag.unsatisfiable:
                 cascaded_states[candidate.key] = STATE_WAITING
@@ -2081,6 +2138,7 @@ def drive_queue_list(repo: str | None, output_json: bool, config_path: Path) -> 
                 entry, board, cascaded_states, cycle_keys, dep_reasons=dep_reasons,
                 dep_interventions=dep_interventions,
                 tranche_members=tranche_members,
+                ride_along_members=ride_along_members,
             )
             unsatisfied = diagnosis.unsatisfied
             dependency_reason = diagnosis.dependency_reason
@@ -2743,6 +2801,25 @@ def drive_queue_remove(repo: str, issue: int, config_path: Path) -> None:
         raise click.ClickException(f"{entry_key(repo, issue)} is not in the drive queue")
     _record_operator_release(before, resolution="operator_removed")
 
+    # #4245 part 7: *repo*/*issue* may have been riding its own ride-along
+    # bundle's ANCHOR — releasing its riders immediately, rather than
+    # waiting for the next tick's `_reconcile_ride_along_bundles` to notice
+    # the row is gone, same "the cause went away, act now" posture the
+    # `QUEUE_ALERT_STAGE` dismissal just below already takes for its own
+    # escalation. Best-effort: a failed read or release must never block
+    # the remove itself — a bundle a later tick finds still `"riding"`
+    # with no anchor row left will settle then instead.
+    try:
+        from coord.state import load_ride_along_for_anchor  # noqa: PLC0415
+
+        riding = [
+            m for m in load_ride_along_for_anchor(repo, issue) if m.state == "riding"
+        ]
+        if riding:
+            _release_ride_along_members(repo, issue, riding)
+    except Exception:  # noqa: BLE001 — best-effort; never blocks the remove
+        pass
+
     # `remove` IS the "cause went away" signal for this entry's own
     # `QUEUE_ALERT_STAGE` escalation — the "pre-req X is queued but
     # blocked — it will never satisfy" record, among others; otherwise the
@@ -3081,6 +3158,54 @@ def _tranche_status_lines() -> list[str]:
     return render_tranche_rows(rows)
 
 
+def _ride_along_reason_text(member: "RideAlongMember") -> str:
+    """The "riding with REPO#A" text `coord drive-queue status`
+    (:func:`_ride_along_status_lines`) shows for a riding member, reused
+    verbatim by `add`'s refusal of a currently-riding member (#4245 part
+    7) — one question ("why is this issue not its own queue row"), one
+    answer (#2096), never two independently-worded ones.
+    """
+    from coord.drive_queue import ride_along_anchor_key  # noqa: PLC0415
+
+    return f"riding with {ride_along_anchor_key(member)}"
+
+
+def _ride_along_status_lines() -> list[str]:
+    """`coord drive-queue status`'s ride-along block (#4245 part 7): every
+    currently-``"riding"`` member, one line each — the ride-along
+    counterpart to :func:`_tranche_status_lines`.
+
+    Unlike a tranche's master/children render, there is no master header
+    line here: the anchor already has its own ordinary `QueueEntry` row,
+    counted in `status`'s regular per-state counts above — only the
+    members, which have none, need a line of their own.
+
+    Best-effort and `[]` on a thin client, same posture as
+    `_tranche_status_lines`: the local `ride_along_members` table a thin
+    client would read from is not the daemon's.
+    """
+    from coord.board_service import resolve as resolve_board_service  # noqa: PLC0415
+
+    if resolve_board_service() is not None:
+        return []
+    try:
+        from coord.drive_queue import ride_along_member_key  # noqa: PLC0415
+        from coord.state import load_riding_members  # noqa: PLC0415
+
+        members = load_riding_members(["riding"])
+    except Exception:  # noqa: BLE001 — advisory read; never break `status`
+        return []
+    lines = []
+    for member in sorted(
+        members, key=lambda m: (m.anchor_repo, m.anchor_issue, m.member_issue)
+    ):
+        line = f"  {ride_along_member_key(member)}  {_ride_along_reason_text(member)}"
+        if member.title:
+            line += f"  ({member.title})"
+        lines.append(line)
+    return lines
+
+
 @drive_queue_group.command("status")
 @click.option("--json", "output_json", is_flag=True, default=False, help="Emit counts + alert as JSON.")
 @_CONFIG_OPTION
@@ -3091,6 +3216,7 @@ def drive_queue_status(output_json: bool, config_path: Path) -> None:
     rows = list_drive_queue()
     counts = _counts(rows)
     tranche_lines = _tranche_status_lines()
+    ride_along_lines = _ride_along_status_lines()
     # #4228: the account's own budget pace against its target spend curve
     # — surfaced here so an operator reading `status` sees not just the
     # queue's state but WHY a tick is scaling concurrency or preferring a
@@ -3183,6 +3309,10 @@ def drive_queue_status(output_json: bool, config_path: Path) -> None:
                     # `QueueEntry`, so it is otherwise entirely absent from
                     # this payload's `counts`/`rows`.
                     "tranche_rows": tranche_lines,
+                    # #4245 part 7: the identical one-string-per-line render
+                    # for every currently-riding ride-along member, exactly
+                    # as the text branch below prints it.
+                    "ride_along_members": ride_along_lines,
                     # #4228: the same `PaceDecision` a tick scales its own
                     # concurrency by (`coord.drive_queue.
                     # pace_adjusted_max_parallel`) — typed, so a client
@@ -3206,6 +3336,10 @@ def drive_queue_status(output_json: bool, config_path: Path) -> None:
     # HELD/alert blocks below — a tranche row is queue state in its own
     # right, not an annotation on something else already printed.
     for line in tranche_lines:
+        click.echo(line)
+    # #4245 part 7: same placement logic as the tranche block above — a
+    # riding ride-along member is queue state in its own right too.
+    for line in ride_along_lines:
         click.echo(line)
     # #4228: same placement logic — the account's own spend pace is a
     # standing fact about this tick's own capacity/mode decisions, not a
@@ -7895,6 +8029,120 @@ def _requeue_tranche_rows() -> list[str]:
     return lines
 
 
+def _release_ride_along_members(
+    anchor_repo: str, anchor_issue: int, members: Sequence["RideAlongMember"]
+) -> list[str]:
+    """Hand every one of *members* back to the ordinary queue as a plain
+    `waiting` row (#4245 part 7), and mark the whole bundle `"released"` —
+    the ride-along counterpart to `coord.drive_queue.tranche_requeue_plan`
+    + `_requeue_tranche_rows`'s write half.
+
+    A member that had a never-launched `waiting` row before it was
+    bundled (`original_after`/`original_position` both set by the
+    pre-start hook) gets it back exactly as it was; one that had none (it
+    rode straight off the epic's own work order, never queued at all) is
+    appended at the queue's tail — `enqueue_drive_queue`'s own
+    `position=None` meaning.
+
+    Called from two places: `remove` (the anchor's row is gone the
+    instant an operator removes it — no reason to wait a tick) and
+    `_reconcile_ride_along_bundles` (the anchor reached `"failed"` on its
+    own, with no operator action at all).
+    """
+    from coord.state import (  # noqa: PLC0415
+        enqueue_drive_queue,
+        set_ride_along_state,
+        update_drive_queue_entry,
+    )
+
+    anchor_key = entry_key(anchor_repo, anchor_issue)
+    lines: list[str] = []
+    for member in members:
+        after = list(member.original_after) if member.original_after is not None else None
+        enqueue_drive_queue(
+            anchor_repo, member.member_issue, after=after, position=member.original_position,
+        )
+        update_drive_queue_entry(
+            anchor_repo, member.member_issue,
+            last_reason=(
+                f"released from the ride-along bundle anchored by {anchor_key} "
+                "— back in the queue as an ordinary row (#4245)"
+            ),
+        )
+        lines.append(
+            f"{entry_key(anchor_repo, member.member_issue)} released from the ride-along "
+            f"bundle anchored by {anchor_key} — back in the queue"
+        )
+    set_ride_along_state(anchor_repo, anchor_issue, "released")
+    return lines
+
+
+def _reconcile_ride_along_bundles() -> list[str]:
+    """Settle or release every in-flight ride-along bundle against its
+    anchor's OWN current drive-queue row state (#4245 part 7) — run every
+    tick, right alongside `_advance_tranche_rows`/`_requeue_tranche_rows`.
+
+    `coord.drive_queue.ride_along_settlement` is the pure decision; this
+    is only the I/O around it: group this tick's riding members by
+    anchor, read the anchor's row (``None`` when it was removed), and
+    either mark the bundle `"done"` or hand every member back via
+    :func:`_release_ride_along_members`. A bundle whose anchor is still
+    in flight (`ride_along_settlement` returns ``None``) is left alone —
+    exactly the same "not every row has a step to take this tick" posture
+    `tranche_rows_ready_to_advance`/`tranche_rows_ready_to_requeue` take.
+
+    Best-effort, same posture as `_advance_tranche_rows`/
+    `_requeue_tranche_rows`: an unreadable DB, or one bundle raising,
+    costs that bundle this tick only. Runs only on the daemon host, same
+    reason those two do — the local `ride_along_members` table a thin
+    client would read from is not the daemon's.
+    """
+    from coord.board_service import resolve as resolve_board_service  # noqa: PLC0415
+
+    if resolve_board_service() is not None:
+        return []
+
+    try:
+        from coord.drive_queue import ride_along_settlement  # noqa: PLC0415
+        from coord.state import (  # noqa: PLC0415
+            get_drive_queue_entry,
+            load_riding_members,
+            set_ride_along_state,
+        )
+
+        riding = load_riding_members(["riding"])
+    except Exception as exc:  # noqa: BLE001 — see docstring: this tick only
+        return [f"(ride-along bundles not reconciled this tick: {exc})"]
+    if not riding:
+        return []
+
+    by_anchor: dict[tuple[str, int], list] = {}
+    for member in riding:
+        by_anchor.setdefault((member.anchor_repo, member.anchor_issue), []).append(member)
+
+    lines: list[str] = []
+    for (anchor_repo, anchor_issue), members in by_anchor.items():
+        anchor_key = entry_key(anchor_repo, anchor_issue)
+        try:
+            anchor_entry = get_drive_queue_entry(anchor_repo, anchor_issue)
+            anchor_state = anchor_entry.get("state") if anchor_entry is not None else None
+            settlement = ride_along_settlement(anchor_state)
+            if settlement is None:
+                continue
+            if settlement == "done":
+                set_ride_along_state(anchor_repo, anchor_issue, "done")
+                lines.append(
+                    f"{anchor_key}: ride-along bundle settled done "
+                    f"({len(members)} member(s))"
+                )
+            else:
+                lines.extend(_release_ride_along_members(anchor_repo, anchor_issue, members))
+        except Exception as exc:  # noqa: BLE001 — one bundle never breaks the tick
+            lines.append(f"{anchor_key}: could not reconcile ride-along bundle: {exc}")
+            continue
+    return lines
+
+
 def _fetch_merge_only_ready(
     entries: list,
     live_ci_gate: Mapping[str, bool],
@@ -8003,6 +8251,266 @@ def _pipeline_max_fix_rounds_default(config_path: Path | None) -> int | None:
         return resolve_and_load_config(config_path).pipeline.max_fix_rounds
     except Exception:  # noqa: BLE001 — advisory read, see docstring
         return None
+
+
+def _ride_along_triage_cleared(repo_name: str, issue_number: int) -> bool:
+    """#4243 part 7: has a size-triage review for *issue_number* already
+    reached a terminal status, for THIS repo, on the live board? The
+    ride-along pre-start hook's own ``triage_cleared`` input to
+    `coord.preflight_size.choose_work_mode` — the identical question
+    `coord.dispatch.enforce_preflight_guard` answers for an ordinary
+    dispatch, just without that function's SPLIT-filing side effects (#4242
+    already happened for this issue, or never will — this hook only reads).
+
+    Routed through :func:`coord.board_service.read_board`, not
+    `coord.state.load_board`, so this is safe to call on a thin client too.
+    Best-effort: an unreadable board reads as "not cleared" (the narrower,
+    safer default — the same one `choose_work_mode` falls back to for
+    "never triaged at all").
+    """
+    try:
+        from coord.board_service import read_board  # noqa: PLC0415
+        from coord.dao import TERMINAL_STATUSES  # noqa: PLC0415
+        from coord.decomposition_chat import size_triage_review_target_for  # noqa: PLC0415
+
+        full_board = read_board()
+    except Exception:  # noqa: BLE001 — advisory read, never blocks the hook
+        return False
+    review_target = size_triage_review_target_for(issue_number)
+    return any(
+        a.review_target == review_target
+        and a.repo_name == repo_name
+        and a.status in TERMINAL_STATUSES
+        for a in (*full_board.active, *full_board.completed)
+    )
+
+
+def _propose_and_bundle_ride_along(
+    target: QueueEntry,
+    entries: Sequence[QueueEntry],
+    cfg: "Config | None",
+) -> None:
+    """#4243 part 7: just before *target* (the anchor) launches for the
+    FIRST time, bundle its qualifying same-epic siblings onto it
+    (`coord.preflight_size.propose_ride_along`, part 6) so they ride the
+    anchor's workflow-mode leg instead of ever launching on their own.
+
+    Runs only when, in order (each a `return` with nothing written):
+
+    * *cfg* resolved and *target*'s repo has ``ride_along.enabled`` — the
+      opt-in is off by default, so an un-opted-in repo's tick is byte-
+      identical to pre-#4243;
+    * this is *target*'s very FIRST launch (``target.attempts == 0``) — a
+      relaunch keeps whatever a prior launch already recorded (a bundle,
+      or nothing) and never proposes a second time;
+    * the anchor's own issue is still open;
+    * `coord.preflight_size.choose_work_mode` picks ``"workflow"`` for
+      *target*, from the SAME inputs `coord.dispatch` itself feeds it — an
+      issue's labels and `coord.preflight_size.score_issue_size` off one
+      `coord.github_ops.get_issue`, :func:`_ride_along_triage_cleared`, and
+      this tick's own pace decision — never a second, independently
+      derived answer to "is this a workflow leg" (#2096);
+    * the anchor has an open parent epic (`coord.parentage.
+      MarkdownParentage`, resolved the exact way `coord.decomposition_chat.
+      _find_parent_epic` does — not a second derivation of "whose child is
+      this");
+    * `propose_ride_along` actually returns a non-empty proposal.
+
+    Best-effort end to end, same posture as `coord.dispatch.
+    enforce_preflight_guard`'s own scoring pass: a GitHub fetch failure or
+    an unparseable epic body both mean "nothing to bundle", and the anchor
+    launches exactly as it would have without this hook. The one write
+    this performs (`coord.state.save_ride_along`) only happens once a
+    non-empty proposal exists, and the advisory comment it posts
+    afterward (`coord.preflight_size.render_ride_along_advisory`) is
+    itself best-effort — a comment failure never blocks the launch.
+    """
+    if cfg is None or target.attempts != 0:
+        return
+    repo_cfg = cfg.repo(target.repo)
+    if repo_cfg is None or not repo_cfg.ride_along.enabled:
+        return
+
+    from coord import github_ops  # noqa: PLC0415
+    from coord.decomposition_chat import _find_parent_epic  # noqa: PLC0415
+    from coord.drive_queue import tranche_riding_members  # noqa: PLC0415
+    from coord.milestone_order import WorkOrderError, parse_work_order  # noqa: PLC0415
+    from coord.models import TRANCHE_ROW_STATES, RideAlongMember  # noqa: PLC0415
+    from coord.preflight_size import (  # noqa: PLC0415
+        SiblingIssue,
+        choose_work_mode,
+        propose_ride_along,
+        render_ride_along_advisory,
+        score_issue_size,
+    )
+    from coord.state import (  # noqa: PLC0415
+        dequeue_drive_queue,
+        load_riding_members,
+        load_tranche_rows_in_states,
+        save_ride_along,
+    )
+
+    try:
+        anchor_issue_data = github_ops.get_issue(repo_cfg.github, target.issue)
+    except RuntimeError:
+        return
+    if str(anchor_issue_data.get("state") or "").upper() == "CLOSED":
+        return
+
+    thresholds = cfg.preflight_guard.for_repo(repo_cfg.name).resolve_thresholds()
+    anchor_labels = [
+        str(label.get("name") or "") for label in (anchor_issue_data.get("labels") or [])
+    ]
+    score = score_issue_size(
+        body=anchor_issue_data.get("body"), labels=anchor_labels, thresholds=thresholds,
+    )
+    workflow_threshold = None
+    if cfg.preflight_guard_enabled(repo_cfg.name):
+        workflow_threshold = cfg.preflight_guard.for_repo(repo_cfg.name).workflow_threshold
+
+    pace_decision = None
+    if workflow_threshold is not None:
+        from coord.usage_limits import current_pace_decision  # noqa: PLC0415
+
+        pace_decision = current_pace_decision(cfg.pacing)
+
+    mode = choose_work_mode(
+        proposal_type="work",
+        issue_labels=anchor_labels,
+        score=score,
+        triage_cleared=_ride_along_triage_cleared(repo_cfg.name, target.issue),
+        pace=pace_decision,
+        workflow_threshold=workflow_threshold,
+    )
+    if mode.mode != "workflow":
+        return
+
+    parent = _find_parent_epic(repo_cfg, target.issue)
+    if parent is None:
+        return
+    try:
+        epic_data = github_ops.get_issue(repo_cfg.github, parent.number)
+    except RuntimeError:
+        return
+    try:
+        work_order = parse_work_order(epic_data.get("body") or "")
+    except WorkOrderError:
+        return
+
+    try:
+        open_issues_by_number = {
+            int(i["number"]): i for i in github_ops.get_open_issues(repo_cfg.github)
+        }
+    except RuntimeError:
+        return
+
+    # Every issue ALREADY riding some other anchor's bundle (ride-along) or
+    # tranche row — fenced off from a second bundle the same "one question,
+    # one answer" way `propose_ride_along`'s own `queued`/`in_other_tranche`
+    # flags are meant to be read (#2096): a sibling with no queue row of its
+    # own because it is already claimed elsewhere must not look "available".
+    already_riding_ride_along = {
+        m.member_issue for m in load_riding_members(["riding"]) if m.anchor_repo == repo_cfg.name
+    }
+    _tranche_key_prefix = f"{repo_cfg.name}#"
+    already_riding_tranche = {
+        int(key[len(_tranche_key_prefix):])
+        for key in tranche_riding_members(load_tranche_rows_in_states(TRANCHE_ROW_STATES))
+        if key.startswith(_tranche_key_prefix)
+    }
+
+    entries_by_key = {e.key: e for e in entries}
+    siblings: dict[int, SiblingIssue] = {}
+    for node in work_order.nodes:
+        if node.issue_number == target.issue:
+            continue
+        issue_data = open_issues_by_number.get(node.issue_number)
+        sibling_entry = entries_by_key.get(entry_key(repo_cfg.name, node.issue_number))
+        # #4245: "queued" means any queue row other than a never-launched
+        # one (`attempts == 0`) — that row is allowed to ride regardless
+        # of whether this SAME tick already annotated it `blocked` (an
+        # unmet `after=`, e.g. on another sibling) rather than `waiting`;
+        # either way it has never actually launched.
+        never_launched_waiting = (
+            sibling_entry is not None
+            and sibling_entry.state in (STATE_WAITING, STATE_BLOCKED)
+            and sibling_entry.attempts == 0
+        )
+        queued = (
+            (sibling_entry is not None and not never_launched_waiting)
+            or node.issue_number in already_riding_ride_along
+            or node.issue_number in already_riding_tranche
+        )
+        siblings[node.issue_number] = SiblingIssue(
+            issue_number=node.issue_number,
+            title=(issue_data or {}).get("title") or "",
+            body=(issue_data or {}).get("body"),
+            open=issue_data is not None,
+            queued=queued,
+        )
+
+    max_combined_score = repo_cfg.ride_along.max_combined_score
+    size_budget = (
+        max_combined_score if max_combined_score is not None else thresholds.triage_threshold
+    )
+
+    proposal = propose_ride_along(
+        repo_name=repo_cfg.name,
+        anchor_issue_number=target.issue,
+        anchor_issue_title=anchor_issue_data.get("title") or f"issue #{target.issue}",
+        anchor_body=anchor_issue_data.get("body"),
+        tracking_issue_number=parent.number,
+        tracking_issue_title=epic_data.get("title") or f"issue #{parent.number}",
+        tracking_issue_body=epic_data.get("body"),
+        siblings=siblings,
+        enabled=True,
+        anchor_is_workflow=True,
+        size_budget=size_budget,
+        thresholds=thresholds,
+        max_members=repo_cfg.ride_along.max_members,
+    )
+    if proposal is None or not proposal.riders:
+        return
+
+    members: list[RideAlongMember] = []
+    for rider in proposal.riders:
+        rider_entry = entries_by_key.get(entry_key(repo_cfg.name, rider.issue_number))
+        original_after: tuple[str, ...] | None = None
+        original_position: int | None = None
+        if (
+            rider_entry is not None
+            and rider_entry.state in (STATE_WAITING, STATE_BLOCKED)
+            and rider_entry.attempts == 0
+        ):
+            # #4245: a never-launched `waiting` row rides too — remove it
+            # and remember its own `after=`/position so a later release
+            # (anchor removed, or reaches `failed`) can hand it back
+            # exactly as it was, instead of appending it at the tail.
+            original_after = tuple(rider_entry.after)
+            original_position = rider_entry.position
+            dequeue_drive_queue(repo_cfg.name, rider.issue_number)
+        members.append(
+            RideAlongMember(
+                anchor_repo=repo_cfg.name,
+                anchor_issue=target.issue,
+                member_issue=rider.issue_number,
+                title=rider.title,
+                position=proposal.ordered_issue_numbers.index(rider.issue_number),
+                state="riding",
+                reason=rider.reason,
+                original_after=original_after,
+                original_position=original_position,
+            )
+        )
+
+    save_ride_along(repo_cfg.name, target.issue, members)
+
+    try:
+        github_ops.post_issue_comment(
+            repo_cfg.github, target.issue, render_ride_along_advisory(proposal)
+        )
+    except Exception:  # noqa: BLE001 — advisory comment only, never blocks the launch
+        pass
 
 
 def _launch_argv(
@@ -9942,6 +10450,10 @@ def drive_queue_tick(
         # without this. See `_fetch_tranche_prereq_members`.
         tranche_members = _fetch_tranche_prereq_members()
 
+        # #4245 part 7: the identical mapping for an in-flight ride-along
+        # bundle — see `_fetch_ride_along_prereq_members`.
+        ride_along_members = _fetch_ride_along_prereq_members()
+
         # #2101: release cordons. THIS is the hole the issue names — the
         # queue's launcher had zero pause awareness (`coord/drive.py` checks
         # pause only when routing a *worker*), so a cordoned host kept getting
@@ -10014,6 +10526,7 @@ def drive_queue_tick(
             live_credential_routing_clear=live_credential_routing_clear,
             live_credential_routing_reason=live_credential_routing_reason,
             tranche_members=tranche_members,
+            ride_along_members=ride_along_members,
         )
 
         if roll_pending is not None:
@@ -10056,6 +10569,12 @@ def drive_queue_tick(
             # same tick, so a row never sits `"failed"` for one whole
             # extra tick before its children are handed back.
             for line in _requeue_tranche_rows():
+                click.echo(line)
+            # #4245 part 7: settle/release every in-flight ride-along
+            # bundle against its anchor's own row, same placement logic
+            # (and the same "after the state write that may have just
+            # triggered it" reasoning) as the tranche pair just above.
+            for line in _reconcile_ride_along_bundles():
                 click.echo(line)
 
         # #3413: the writes have LANDED — but ONLY a tick that reached
@@ -10728,6 +11247,18 @@ def drive_queue_tick(
         # `is_review_fix_budget_stop_reason` matches on the first line
         # alone — see its docstring.
         own_reason = exit_reasons.get(target.key) or target.last_reason
+
+        # #4245 (part 7, #4220 Phase 2): just before this anchor launches,
+        # bundle its qualifying same-epic siblings onto it — best-effort,
+        # and a no-op for every repo that hasn't opted into `ride_along`
+        # (see the function's own docstring for the full gate). Nothing
+        # about `_launch_argv`'s own argv changes; this only runs first so
+        # a rider's row is already gone from the queue by the time this
+        # exact launch is recorded as `target`'s first.
+        try:
+            _propose_and_bundle_ride_along(target, entries, _config_for_defaults())
+        except Exception:  # noqa: BLE001 — best-effort; never blocks the launch
+            pass
         argv = _launch_argv(target, config_path, board.facts(target.key), own_reason)
         try:
             result = subprocess.run(  # noqa: S603 — argv built from coord_argv + typed row

@@ -2665,7 +2665,11 @@ class TestUatStateAndReasonColumns:
 # #4077's `needs_decomposition_split_claims` bump above.
 # #4216 bumped this to (33, 105): one new `drive_queue.intervention_json`
 # COLUMN, so both the count and the version moved.
-_PINNED_SCHEMA_VERSION_AND_MIGRATION_COUNT = (34, 107)
+# #4245 bumped this to (35, 107): one new `ride_along_members` TABLE (not a
+# column — `_MIGRATE_ADD_COLUMNS`'s length is unchanged at 107, so only the
+# version moved) — same shape as #4199's `tranche_rows`/`tranche_children`
+# bump above.
+_PINNED_SCHEMA_VERSION_AND_MIGRATION_COUNT = (35, 107)
 
 
 class TestMigrateAddColumnsVersionGuard:
