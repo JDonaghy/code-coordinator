@@ -91,10 +91,13 @@ def parse_riding_along(briefing: str) -> tuple[int, ...]:
 # #4247: tolerates the same markdown decoration (bold/backtick/heading
 # prefixes, optional trailing colon before the reason text)
 # `coord.models._ISSUE_RESOLUTION_RE` already tolerates around its own
-# marker — reviewers wrap both markers in prose the same way.
+# marker — reviewers wrap both markers in prose the same way. `prefix` and
+# `rest` are captured separately (mirroring `_ISSUE_RESOLUTION_RE`'s
+# `prefix`/`mid`+`reason` split) so a quoted mention — a backtick on each
+# side of the marker — can be told apart from a real claim below.
 _RIDE_ALONG_LINE_RE = re.compile(
-    r"^[ \t>*_#+`-]*RIDE_ALONG:[ \t*_`]*#(?P<number>\d+)[ \t*_`:]*"
-    r"(?P<status>addressed|unaddressed)\b",
+    r"^(?P<prefix>[ \t>*_#+`-]*)RIDE_ALONG:(?P<mid>[ \t*_`]*)#(?P<number>\d+)"
+    r"(?P<sep>[ \t*_`:]*)(?P<status>addressed|unaddressed)\b(?P<rest>.*)$",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -105,36 +108,55 @@ def parse_ride_along_coverage(body: str) -> dict[int, bool]:
     instructed to emit (``_workflow_review_briefing``, #4247) into
     ``{member_issue_number: addressed}``.
 
-    Last occurrence per member wins when a reviewer repeats or revises a
-    line mid-body — the same "last match wins" precedent
-    `coord.models.parse_issue_resolution` applies to its own marker.
-    Returns ``{}`` for an empty/unparseable *body*; never raises.
+    Walks matches from the last line backwards and skips any whose marker
+    sits inside a backtick-quoted code span on its own line — the exact
+    precedent `coord.models.parse_issue_resolution` applies to its own
+    marker (#3928): a reviewer explaining the contract, or quoting the
+    marker text while describing what is missing, is not thereby claiming
+    coverage. Among the remaining, real occurrences, the last one per
+    member wins — the same "last match wins" precedent, now applied only
+    to unquoted claims. Returns ``{}`` for an empty/unparseable *body*;
+    never raises.
     """
     coverage: dict[int, bool] = {}
     if not body:
         return coverage
-    for match in _RIDE_ALONG_LINE_RE.finditer(body):
-        coverage[int(match.group("number"))] = (
-            match.group("status").lower() == "addressed"
-        )
+    for match in reversed(list(_RIDE_ALONG_LINE_RE.finditer(body))):
+        prefix = match.group("prefix")
+        rest_of_line = match.group("mid") + match.group("sep") + match.group("rest")
+        if "`" in prefix and "`" in rest_of_line:
+            continue  # quoted mention, not a claim — keep looking.
+        number = int(match.group("number"))
+        if number in coverage:
+            continue  # a later (more recent) real occurrence already won.
+        coverage[number] = match.group("status").lower() == "addressed"
     return coverage
 
 
 def _uncovered_riders(
-    findings: "ReviewFindings | None", riders: "Sequence[int]"
+    findings: "ReviewFindings | object | None", riders: "Sequence[int]"
 ) -> tuple[int, ...]:
     """Every member of *riders* NOT marked ``addressed`` in *findings.body*
     (#4247) — fail closed: a rider with no ``RIDE_ALONG`` line at all, or
     no *findings* at all (an unparseable review), counts as uncovered,
     same as a line that explicitly says ``unaddressed``. Shared by
-    `decide_review_verdict` (did this review clear every rider?) and
+    `decide_review_verdict` (did this review clear every rider?),
     `run_workflow_leg`'s bound-reached branch (which riders does the
-    external Review still need to know are unaddressed?) so the two can
-    never disagree about which members that is.
+    external Review still need to know are unaddressed?), and
+    `coord.agent._workflow_fix_briefing` (which rider(s) should the fix
+    worker be told about?) so all three can never disagree about which
+    members that is (#2096: one question, one answer).
+
+    *findings* is typed loosely (not pinned to :class:`ReviewFindings`)
+    because `_workflow_fix_briefing` calls this with whatever its own
+    caller handed it, typed as plain ``object | None`` there to avoid an
+    import; ``getattr`` below tolerates any object that merely happens to
+    carry a ``.body`` attribute, same as a real ``ReviewFindings`` would.
     """
     if not riders:
         return ()
-    coverage = parse_ride_along_coverage(findings.body) if findings is not None else {}
+    body = getattr(findings, "body", None) if findings is not None else None
+    coverage = parse_ride_along_coverage(body) if body else {}
     return tuple(member for member in riders if not coverage.get(member, False))
 
 

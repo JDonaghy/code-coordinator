@@ -410,6 +410,36 @@ class TestParseRideAlongCoverage:
         body = "RIDE_ALONG: #101 unaddressed: nope\nRIDE_ALONG: #101 addressed\n"
         assert parse_ride_along_coverage(body) == {101: True}
 
+    def test_backtick_quoted_mention_is_not_a_claim(self) -> None:
+        # A reviewer explaining the contract, or quoting the marker text
+        # while describing what is missing, is not thereby claiming
+        # coverage — mirrors `parse_issue_resolution`'s own #3928 guard.
+        body = (
+            "I could not find `RIDE_ALONG: #101 addressed` anywhere in "
+            "the diff.\n"
+        )
+        assert parse_ride_along_coverage(body) == {}
+
+    def test_quoted_mention_cannot_override_a_real_earlier_line(self) -> None:
+        # A real `unaddressed` line followed by a later BACKTICK-QUOTED
+        # mention of `addressed` must not flip the member to covered.
+        body = (
+            "RIDE_ALONG: #101 unaddressed: still missing the migration\n"
+            "(Note: once fixed, write `RIDE_ALONG: #101 addressed`.)\n"
+        )
+        assert parse_ride_along_coverage(body) == {101: False}
+
+    def test_real_line_before_a_later_quoted_one_still_wins(self) -> None:
+        # The real, unquoted claim earlier in the text still wins once
+        # every later quoted mention has been skipped, rather than
+        # falling all the way back to "no coverage at all".
+        body = (
+            "RIDE_ALONG: #101 addressed\n"
+            "(For reference, the required format is "
+            "`RIDE_ALONG: #101 unaddressed: <why>`.)\n"
+        )
+        assert parse_ride_along_coverage(body) == {101: True}
+
 
 class TestReplayOf4174ShapeAgainstRealParsing:
     """#4174: a worker added a function with no production caller — the
@@ -959,9 +989,13 @@ class TestRideAlongCoverageInLegReview:
         assert recorded[1]["verdict"] == "request-changes"
         assert recorded[3]["verdict"] == "approve"
         assert assignment.mode_degraded_reason is None
-        # The review briefing itself names the rider, and so does the
-        # fix briefing dispatched because of the missing coverage line.
+        # The review briefing itself carries the `RIDE_ALONG:` contract
+        # text (not just the issue number, which `spec.briefing`'s own
+        # embedded `### #101:` heading would already satisfy on its own)
+        # and names the rider, and so does the fix briefing dispatched
+        # because of the missing coverage line.
         assert "#101" in briefings["review"]
+        assert "RIDE_ALONG: #M addressed" in briefings["review"]
         assert "#101" in briefings["fix1"]
 
     def test_bound_reached_with_rider_still_unaddressed_writes_partial(
