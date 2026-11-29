@@ -97,6 +97,24 @@ def test_stats_waste_json_end_to_end(tmp_path, monkeypatch) -> None:
     assert body["totals"]["issue_count"] == 1
 
 
+def _workflow_row(*, assignment_id, issue_number, repo="api"):
+    """A single workflow-mode leg (#4236) carrying its own in-leg review/fix
+    round via ``phases_json``, in the ``PhaseRecord.to_dict()`` wire shape."""
+    return _row(
+        assignment_id=assignment_id,
+        issue_number=issue_number,
+        repo=repo,
+        status="merged",
+        mode="workflow",
+        phases_json=[
+            {"type": "implement", "cost_usd": None, "duration_seconds": None, "verdict": None},
+            {"type": "review", "cost_usd": None, "duration_seconds": None, "verdict": "request-changes"},
+            {"type": "fix", "cost_usd": None, "duration_seconds": None, "verdict": None},
+            {"type": "review", "cost_usd": None, "duration_seconds": None, "verdict": "approve"},
+        ],
+    )
+
+
 def test_stats_waste_human_table_has_the_headline_lines(tmp_path, monkeypatch) -> None:
     config_path = _write_config(tmp_path)
 
@@ -104,7 +122,10 @@ def test_stats_waste_human_table_has_the_headline_lines(tmp_path, monkeypatch) -
 
     monkeypatch.setattr(
         usage_mod, "fetch_usage_rows",
-        lambda *a, **k: [_row(assignment_id="r1", issue_number=1, status="merged")],
+        lambda *a, **k: [
+            _row(assignment_id="r1", issue_number=1, status="merged"),
+            _workflow_row(assignment_id="r2", issue_number=2),
+        ],
     )
 
     import coord.state as state_mod
@@ -121,6 +142,16 @@ def test_stats_waste_human_table_has_the_headline_lines(tmp_path, monkeypatch) -
     assert "Cost + wall-clock:" in result.output
     assert "Failure->green:" in result.output
 
+    assert "Legs by mode:" in result.output
+    assert "workflow=1" in result.output
+    assert "In-leg rounds (workflow legs):" in result.output
+    assert "review=2" in result.output
+    assert "approve=1" in result.output
+    assert "request_changes=1" in result.output
+    assert "fix=1" in result.output
+    assert "Cost by mode:" in result.output
+    assert "workflow" in result.output
+
 
 def test_stats_waste_verbose_prints_per_issue_table(tmp_path, monkeypatch) -> None:
     config_path = _write_config(tmp_path)
@@ -129,7 +160,10 @@ def test_stats_waste_verbose_prints_per_issue_table(tmp_path, monkeypatch) -> No
 
     monkeypatch.setattr(
         usage_mod, "fetch_usage_rows",
-        lambda *a, **k: [_row(assignment_id="r1", issue_number=1, status="merged")],
+        lambda *a, **k: [
+            _row(assignment_id="r1", issue_number=1, status="merged"),
+            _workflow_row(assignment_id="r2", issue_number=2),
+        ],
     )
 
     import coord.state as state_mod
@@ -142,6 +176,12 @@ def test_stats_waste_verbose_prints_per_issue_table(tmp_path, monkeypatch) -> No
     result = CliRunner().invoke(main, ["stats", "waste", "--verbose", "--config", str(config_path)])
     assert result.exit_code == 0, result.output
     assert "#1" in result.output
+    assert "#2" in result.output
+    assert "MODE(WF/DEG)" in result.output
+    # issue #2's workflow leg must show a non-"0/0" MODE(WF/DEG) cell.
+    lines = [line for line in result.output.splitlines() if "#2" in line]
+    assert lines, result.output
+    assert "1/0" in lines[0]
 
 
 def test_stats_waste_unknown_repo_errors(tmp_path) -> None:

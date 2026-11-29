@@ -126,7 +126,7 @@ def format_waste_report(report, *, verbose: bool = False) -> str:
 
     if t["cost_by_mode"]:
         lines.append("")
-        lines.append("Cost by mode (#4236):")
+        lines.append("Cost by mode:")
         for mode, g in sorted(t["cost_by_mode"].items(), key=lambda kv: -kv[1]["cost_total"]):
             lines.append(
                 f"  {mode:<16} legs={g['legs']:<4} cost={_fmt_usd(g['cost_total']):<9} "
