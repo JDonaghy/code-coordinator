@@ -8255,12 +8255,16 @@ def _pipeline_max_fix_rounds_default(config_path: Path | None) -> int | None:
 
 def _ride_along_triage_cleared(repo_name: str, issue_number: int) -> bool:
     """#4243 part 7: has a size-triage review for *issue_number* already
-    reached a terminal status, for THIS repo, on the live board? The
-    ride-along pre-start hook's own ``triage_cleared`` input to
-    `coord.preflight_size.choose_work_mode` — the identical question
-    `coord.dispatch.enforce_preflight_guard` answers for an ordinary
-    dispatch, just without that function's SPLIT-filing side effects (#4242
-    already happened for this issue, or never will — this hook only reads).
+    reached a terminal status, for THIS repo, on the live board, with
+    nothing matching still in flight? The ride-along pre-start hook's own
+    ``triage_cleared`` input to `coord.preflight_size.choose_work_mode` —
+    deliberately reproducing `coord.dispatch.enforce_preflight_guard`'s
+    exact predicate (``matches and in_flight is None``, see its own
+    docstring and the "already triaged" branch) rather than a second,
+    independently-derived answer to the same question (#2096). This hook
+    only reads (#4242 SPLIT-filing already happened for this issue, or
+    never will) and never raises `DispatchRefused`, so the predicate is
+    copied rather than called through `enforce_preflight_guard` itself.
 
     Routed through :func:`coord.board_service.read_board`, not
     `coord.state.load_board`, so this is safe to call on a thin client too.
@@ -8277,12 +8281,13 @@ def _ride_along_triage_cleared(repo_name: str, issue_number: int) -> bool:
     except Exception:  # noqa: BLE001 — advisory read, never blocks the hook
         return False
     review_target = size_triage_review_target_for(issue_number)
-    return any(
-        a.review_target == review_target
-        and a.repo_name == repo_name
-        and a.status in TERMINAL_STATUSES
+    matches = [
+        a
         for a in (*full_board.active, *full_board.completed)
-    )
+        if a.review_target == review_target and a.repo_name == repo_name
+    ]
+    in_flight = next((a for a in matches if a.status not in TERMINAL_STATUSES), None)
+    return in_flight is None and bool(matches)
 
 
 def _propose_and_bundle_ride_along(
@@ -8290,19 +8295,28 @@ def _propose_and_bundle_ride_along(
     entries: Sequence[QueueEntry],
     cfg: "Config | None",
 ) -> None:
-    """#4243 part 7: just before *target* (the anchor) launches for the
-    FIRST time, bundle its qualifying same-epic siblings onto it
-    (`coord.preflight_size.propose_ride_along`, part 6) so they ride the
-    anchor's workflow-mode leg instead of ever launching on their own.
+    """#4243 part 7: just before *target* (the anchor) launches, bundle its
+    qualifying same-epic siblings onto it (`coord.preflight_size.
+    propose_ride_along`, part 6) so they ride the anchor's workflow-mode
+    leg instead of ever launching on their own. Runs at most once per
+    anchor — see the "no bundle already recorded" gate below.
 
     Runs only when, in order (each a `return` with nothing written):
 
     * *cfg* resolved and *target*'s repo has ``ride_along.enabled`` — the
       opt-in is off by default, so an un-opted-in repo's tick is byte-
       identical to pre-#4243;
-    * this is *target*'s very FIRST launch (``target.attempts == 0``) — a
-      relaunch keeps whatever a prior launch already recorded (a bundle,
-      or nothing) and never proposes a second time;
+    * *target* has no bundle already recorded
+      (`coord.state.load_ride_along_for_anchor` has no member in a
+      non-``"released"`` state for this anchor) — NOT keyed on
+      ``target.attempts``, which resets to ``0`` on several already-
+      launched resume paths and would otherwise let a later tick re-run
+      this hook, fence the EXISTING riders out of the new proposal as
+      already-claimed, and then `coord.state.save_ride_along`'s delete-
+      then-reinsert wipe their member rows (including the
+      ``original_after``/``original_position`` that is the only record
+      of the queue rows this hook already deleted) with nothing left to
+      ever release them;
     * the anchor's own issue is still open;
     * `coord.preflight_size.choose_work_mode` picks ``"workflow"`` for
       *target*, from the SAME inputs `coord.dispatch` itself feeds it — an
@@ -8325,7 +8339,7 @@ def _propose_and_bundle_ride_along(
     afterward (`coord.preflight_size.render_ride_along_advisory`) is
     itself best-effort — a comment failure never blocks the launch.
     """
-    if cfg is None or target.attempts != 0:
+    if cfg is None:
         return
     repo_cfg = cfg.repo(target.repo)
     if repo_cfg is None or not repo_cfg.ride_along.enabled:
@@ -8345,10 +8359,20 @@ def _propose_and_bundle_ride_along(
     )
     from coord.state import (  # noqa: PLC0415
         dequeue_drive_queue,
+        load_ride_along_for_anchor,
         load_riding_members,
         load_tranche_rows_in_states,
         save_ride_along,
     )
+
+    # #4245: the gate is "this anchor already has a recorded bundle", not
+    # "this is the anchor's first launch" (`target.attempts == 0`) — see
+    # the docstring above for why `attempts` is unsound here. A member in
+    # `"released"` was already handed back to the ordinary queue, so it
+    # doesn't count as an existing bundle.
+    existing_members = load_ride_along_for_anchor(repo_cfg.name, target.issue)
+    if any(m.state != "released" for m in existing_members):
+        return
 
     try:
         anchor_issue_data = github_ops.get_issue(repo_cfg.github, target.issue)
@@ -8488,7 +8512,11 @@ def _propose_and_bundle_ride_along(
             # exactly as it was, instead of appending it at the tail.
             original_after = tuple(rider_entry.after)
             original_position = rider_entry.position
-            dequeue_drive_queue(repo_cfg.name, rider.issue_number)
+            # #4245: an automated removal, never a human veto — mirrors every
+            # other automated `dequeue_drive_queue` caller (board_doctor_
+            # permissions, upstream_gaps, decomposition_chat) so this bundling
+            # never reads back in the audit log as an operator decision.
+            dequeue_drive_queue(repo_cfg.name, rider.issue_number, operator=False)
         members.append(
             RideAlongMember(
                 anchor_repo=repo_cfg.name,
@@ -11250,11 +11278,12 @@ def drive_queue_tick(
 
         # #4245 (part 7, #4220 Phase 2): just before this anchor launches,
         # bundle its qualifying same-epic siblings onto it — best-effort,
-        # and a no-op for every repo that hasn't opted into `ride_along`
-        # (see the function's own docstring for the full gate). Nothing
-        # about `_launch_argv`'s own argv changes; this only runs first so
-        # a rider's row is already gone from the queue by the time this
-        # exact launch is recorded as `target`'s first.
+        # a no-op for every repo that hasn't opted into `ride_along`, and
+        # a no-op once this anchor already has a recorded (non-released)
+        # bundle (see the function's own docstring for the full gate).
+        # Nothing about `_launch_argv`'s own argv changes; this only runs
+        # first so a rider's row is already gone from the queue by the
+        # time this launch actually starts.
         try:
             _propose_and_bundle_ride_along(target, entries, _config_for_defaults())
         except Exception:  # noqa: BLE001 — best-effort; never blocks the launch
