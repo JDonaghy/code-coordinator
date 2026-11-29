@@ -35,6 +35,7 @@ from coord.dispatch import (
     enforce_oracle_readiness,
     enforce_preflight_guard,
     epic_decompose_briefing,
+    fix_leg_should_run_as_workflow,
     post_briefing,
     resolve_dispatch_model,
     resolve_dispatch_model_alias,
@@ -53,6 +54,9 @@ from coord.decomposition_chat import (
 from coord.milestone_order import WorkOrder, WorkOrderNode
 from coord.models import (
     EPIC_DECOMPOSE_TYPE,
+    MODE_SINGLE,
+    MODE_WORKFLOW,
+    MODE_WORKFLOW_DEGRADED,
     Assignment,
     Board,
     Machine,
@@ -1048,6 +1052,35 @@ class TestDispatch:
         with pytest.raises(ValueError, match="repo_path") as exc:
             dispatch(p, cfg)
         assert not isinstance(exc.value, DispatchRefused)
+
+
+class TestFixLegShouldRunAsWorkflow:
+    """#4235 (part 3 of #4220): `fix_leg_should_run_as_workflow` is the one
+    question "should this review-triggered fix round run through the
+    #4234 orchestrator" — answered from the ORIGINAL work leg's recorded
+    `Assignment.mode` (#4233), never from the issue's opt-in label (that
+    gap is exactly what #4174 shipped)."""
+
+    def test_true_for_recorded_workflow_mode(self) -> None:
+        assert fix_leg_should_run_as_workflow(MODE_WORKFLOW) is True
+
+    def test_false_for_single_mode(self) -> None:
+        assert fix_leg_should_run_as_workflow(MODE_SINGLE) is False
+
+    def test_false_for_workflow_degraded_mode(self) -> None:
+        """A leg whose own phase dispatch fell back before ever reaching a
+        review turn never proved the orchestrator would behave any
+        differently for its fix round — keep it on the plain single
+        session rather than retrying the orchestrator blind."""
+        assert fix_leg_should_run_as_workflow(MODE_WORKFLOW_DEGRADED) is False
+
+    def test_false_for_none(self) -> None:
+        """`None` — a row predating the `mode` column — reads identically
+        to `"single"`, per `Assignment.mode`'s own docstring."""
+        assert fix_leg_should_run_as_workflow(None) is False
+
+    def test_false_for_unrecognized_string(self) -> None:
+        assert fix_leg_should_run_as_workflow("bogus") is False
 
 
 class TestOverlapFenceWiring:

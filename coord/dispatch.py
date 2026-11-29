@@ -34,6 +34,7 @@ from coord.config import Config, SmokeRule
 from coord.dispatch_liveness import check_dispatch_liveness, record_dispatch_refusal
 from coord.models import (
     EPIC_DECOMPOSE_TYPE,
+    MODE_WORKFLOW,
     Assignment,
     Machine,
     Proposal,
@@ -3105,6 +3106,44 @@ def fix_machine_capability_note(machine_name: str, uncovered: "tuple[str, ...]")
         "as done — a verdict you could not personally reproduce is not a "
         "confirmed one."
     )
+
+
+def fix_leg_should_run_as_workflow(work_mode: str | None) -> bool:
+    """Whether a review-triggered fix round for *work* should run through
+    the #4234 in-leg implement/review/fix orchestrator instead of a plain
+    single ``claude -p`` session (#4220 part 3).
+
+    *work_mode* is the ORIGINAL work leg's own recorded ``Assignment.mode``
+    (``coord.models.derive_leg_mode``, #4233) — i.e. what that leg actually
+    ran, not whatever opt-in label the issue carries. This is deliberately
+    NOT re-derived from ``coord.agent.is_workflow_leg``/the issue's labels:
+    a fix round has no proposal of its own to carry a label on, and #3681's
+    whole label-opt-in gap (dispatched intending to run as a workflow,
+    then silently falling back) is exactly why #4233 replaced it with the
+    observed-phases signal in the first place — reopening that gap here by
+    reading the label again would just move the bug, not fix it.
+
+    True only for :data:`coord.models.MODE_WORKFLOW` — the leg recorded at
+    least one actual review turn. :data:`coord.models.MODE_WORKFLOW_
+    DEGRADED` (the leg was dispatched intending to run as a workflow but a
+    phase dispatch fell back before ever reaching a review turn) and
+    :data:`coord.models.MODE_SINGLE`/``None`` (every ordinary leg, and
+    every row predating the ``mode`` column) all keep today's plain
+    single-session fix — a leg that itself never completed one workflow
+    turn has nothing to show the orchestrator would behave differently for
+    its own fix round.
+
+    #4174: a workflow-mode issue's fix round ran as a plain single session
+    because nothing asked this question at all — this is that question.
+    Lives in ``coord.dispatch`` (rather than, say, ``coord.auto_loop``
+    itself) because this module already owns same-branch-fix dispatch
+    policy shared by both doors onto it (see ``FixMachineSelection``'s
+    docstring) — only the request-changes-review door
+    (``coord.auto_loop._dispatch_fix``) calls it today; the failed-test/
+    CI/acceptance door (``coord.commands.plan_followup._dispatch_
+    followup``) is a separate call site this issue does not wire.
+    """
+    return work_mode == MODE_WORKFLOW
 
 
 def select_fix_machine(

@@ -26,7 +26,15 @@ from coord.auto_loop import (
     run_for_review_transition,
 )
 from coord.config import Config, ModelsConfig, PipelineConfig, ReviewsConfig
-from coord.models import Assignment, Board, Machine, Repo
+from coord.models import (
+    MODE_SINGLE,
+    MODE_WORKFLOW,
+    MODE_WORKFLOW_DEGRADED,
+    Assignment,
+    Board,
+    Machine,
+    Repo,
+)
 from coord.network import StatusResult
 from coord.review import (
     CEILING_MODEL_ENV_VAR,
@@ -4495,6 +4503,69 @@ class TestDispatchFixRemoteBranchGuard:
 
         assert result is not None
         assert result.machine_name == "server"
+
+
+# ── #4235 (part 3 of #4220): fix dispatch follows the recorded mode ────────
+
+
+class TestDispatchFixFollowsRecordedMode:
+    """#4235: a review-triggered fix round must carry `workflow=True` on
+    the wire exactly when the ORIGINAL work leg's own recorded
+    `Assignment.mode` is `MODE_WORKFLOW` — not merely because the issue
+    carries an opt-in label (#4174 shipped a fix round for a workflow-mode
+    issue as a plain single session because nothing asked this question
+    at all)."""
+
+    def _work(self, mode: str | None) -> Assignment:
+        return Assignment(
+            machine_name="laptop",
+            repo_name="api",
+            issue_number=4235,
+            issue_title="Fix thing",
+            briefing="Original briefing.",
+            assignment_id="work-4235",
+            status="done",
+            branch="issue-4235-fix-thing",
+            dispatched_at=0.0,
+            finished_at=1.0,
+            type="work",
+            mode=mode,
+        )
+
+    def _dispatch(self, work: Assignment) -> dict:
+        cfg = _two_machine_config()
+        board = Board(completed=[work])
+        mock_http = MagicMock()
+        mock_http.post.return_value.json.return_value = {"id": "fix-4235"}
+        mock_http.post.return_value.raise_for_status = MagicMock()
+
+        with patch("coord.auto_loop.record_dispatched_assignment"):
+            result = _dispatch_fix(
+                work, "Fix briefing.", board, cfg, iteration=1,
+                http_client=mock_http,
+                remote_branch_checker=lambda repo, branch: True,
+                status_fetcher=_reachable_status_fetcher,
+            )
+        assert result is not None
+        return mock_http.post.call_args.kwargs["json"]
+
+    def test_workflow_mode_work_leg_gets_workflow_true_fix(self) -> None:
+        payload = self._dispatch(self._work(MODE_WORKFLOW))
+        assert payload["workflow"] is True
+
+    def test_single_mode_work_leg_keeps_plain_fix(self) -> None:
+        payload = self._dispatch(self._work(MODE_SINGLE))
+        assert "workflow" not in payload
+
+    def test_workflow_degraded_work_leg_keeps_plain_fix(self) -> None:
+        payload = self._dispatch(self._work(MODE_WORKFLOW_DEGRADED))
+        assert "workflow" not in payload
+
+    def test_unset_mode_keeps_plain_fix(self) -> None:
+        """A row predating the `mode` column (`None`) reads as `"single"`
+        — same as every pre-#3681 leg."""
+        payload = self._dispatch(self._work(None))
+        assert "workflow" not in payload
 
 
 # ── #2538: persistent "database is locked" must decline, not crash ─────────
