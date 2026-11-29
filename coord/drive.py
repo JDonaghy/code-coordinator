@@ -4770,6 +4770,67 @@ def _decide_review(
     # failed). Bounded the same way as the WORK failed-retry loop in
     # `decide()` (usage-limit-aware wait, then a bounded re-dispatch).
     if state.review_status == "failed":
+        # #4257: the ATTRIBUTED review row (`state.review_aid` — the
+        # LATEST-dispatched review on this work id per `drive_state._latest`)
+        # can be the LOSER of a dispatch race against a different review
+        # that already recorded this leg's real verdict (worktree conflict,
+        # the "already has a recorded review verdict" refusal, ...). A
+        # later-dispatched loser always outranks an earlier-dispatched
+        # winner under `_latest`'s `dispatched_at` ordering, so every poll
+        # re-reads the SAME failed row, retry-counts it, and eventually
+        # dies with `_die()` below — discarding a green, already-approved
+        # row. `work_review_state == "done"` means SOME review already
+        # reached a terminal verdict for this work row (stamped there the
+        # instant it did, independent of which review row is "latest");
+        # read that verdict straight from the DB and resolve to it instead
+        # of treating this leg's own review state as unresolved.
+        if state.work_review_state == "done":
+            from coord.state import (  # noqa: PLC0415
+                build_board,
+                load_assignment_review_verdict,
+            )
+
+            _resolved_state, _resolved_verdict = load_assignment_review_verdict(
+                state.work_aid
+            )
+            if _resolved_state == "done" and _resolved_verdict == "approve":
+                # Approved under a different review row — fall through to
+                # merge exactly as the early `verdict == "approve"` check
+                # above would have, had `state.review_verdict` named the
+                # right row.
+                return None
+            if _resolved_state == "done" and _resolved_verdict == "request-changes":
+                from coord.review import recorded_review_for_work  # noqa: PLC0415
+
+                try:
+                    _real_board = build_board()
+                except Exception:  # noqa: BLE001 — fall through to the
+                    # ordinary failed-review handling below on any read
+                    # failure; a transient daemon hiccup must never be
+                    # mistaken for "no resolution exists".
+                    _real_board = None
+                _real_review = (
+                    recorded_review_for_work(_real_board, state.work_aid)
+                    if _real_board is not None
+                    else None
+                )
+                if _real_review is not None:
+                    # Re-enter with the row that actually recorded the
+                    # verdict so the existing request-changes arm below
+                    # (budgets, the #522/#1456 guards, the fix-dispatch
+                    # latch) runs against the REAL review id, not the
+                    # attributed loser's.
+                    return _decide_review(
+                        replace(
+                            state,
+                            review_status="done",
+                            review_verdict="request-changes",
+                            review_aid=_real_review.assignment_id,
+                        ),
+                        opts,
+                        counters,
+                        machine,
+                    )
         if is_usage_limit_reason(state.review_failure_reason):
             return Action(
                 kind=WAIT,

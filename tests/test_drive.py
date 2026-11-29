@@ -9851,7 +9851,6 @@ def test_a_non_refusal_run_failures_output_is_bounded(driver_factory, monkeypatc
     assert len(message) < _CAPTURED_OUTPUT_LIMIT * 2
 
 
-
 # ═══════════════════════════════════════════════════════════════════════════
 # A `coord review <work_aid>` retry that fails because the leg is ALREADY
 # reviewed — the refusal shapes `dispatch_review` prints when a terminal
@@ -9948,6 +9947,175 @@ def test_review_refusal_detector_matches_the_known_already_reviewed_shapes():
     assert not resolved("no capable machine advertises this repo")
     assert not resolved("worktree conflict: belongs to assignment 9ab8235fb607")
     assert not resolved("")
+
+
+def test_an_approve_recorded_under_a_different_review_lets_the_drive_merge(
+    driver_factory, monkeypatch, capsys,
+):
+    """#4257: the ATTRIBUTED review row (`r1`, the latest-dispatched review
+    on `w1` per `drive_state._latest`'s ``dispatched_at`` ordering) is
+    `failed` — it lost a dispatch race, e.g. a worktree conflict, exactly
+    like the incident's `9ab8235fb607`. Unlike the simpler warn-and-wait
+    case above, the board here NEVER produces a later `status="merged"`
+    snapshot — the point is that waiting for a fresher board read cannot
+    work: a LATER-dispatched loser always outranks an EARLIER-dispatched
+    winner under that same `dispatched_at` ordering, so every future poll
+    would keep re-selecting `r1`. The work row's own `review_state="done"`
+    is the only durable signal that some OTHER review already resolved
+    this leg, so `_decide_review` must read the real verdict straight from
+    the DB (mocked here) and resolve to it directly — proceeding to
+    dispatch `coord merge` in the very same poll, not through another
+    board read.
+    """
+    stuck = board(status="done", test_state="passed", review_state="done")
+    stuck["assignments"].append(
+        {
+            "repo_name": REPO,
+            "issue_number": ISSUE,
+            "type": "review",
+            "assignment_id": "r1",
+            "dispatched_at": 2.0,
+            "status": "failed",
+            "review_of_assignment_id": "w1",
+            "review_verdict": "",
+            "failure_reason": (
+                "the conflicting worktree .../r2 belongs to assignment r2 "
+                "(#3912 refuse)"
+            ),
+        }
+    )
+
+    monkeypatch.setattr(
+        "coord.state.load_assignment_review_verdict",
+        lambda aid: ("done", "approve") if aid == "w1" else (None, None),
+    )
+
+    driver = driver_factory(
+        [stuck],
+        opts=DriveOptions(
+            machine="precision", poll=1.0, max_work_retries=3,
+            deadline_mins=0.5 / 60.0,
+        ),
+    )
+
+    # Bounded by the deadline, not by the board ever reporting "merged" —
+    # the whole point is that it never does in this test.
+    assert driver.run() == EXIT_DEADLINE
+    assert driver.recorded, "expected at least one dispatched coord command"
+    assert any("merge" in cmd for cmd in driver.recorded)
+    assert not any(cmd and cmd[0] == "review" for cmd in driver.recorded)
+
+
+def test_a_request_changes_recorded_under_a_different_review_dispatches_fix(
+    driver_factory, monkeypatch, capsys,
+):
+    """Same race as the approve test above, but the review that actually
+    won recorded request-changes, not approve. `_decide_review` must
+    re-enter with the REAL review row (`r2`, found via
+    `coord.review.recorded_review_for_work`) — not the attributed loser
+    `r1` — so the fix dispatch below targets the review whose findings
+    actually exist.
+    """
+    from coord.models import Assignment, Board
+
+    stuck = board(status="done", test_state="passed", review_state="done")
+    stuck["assignments"].append(
+        {
+            "repo_name": REPO,
+            "issue_number": ISSUE,
+            "type": "review",
+            "assignment_id": "r1",
+            "dispatched_at": 2.0,
+            "status": "failed",
+            "review_of_assignment_id": "w1",
+            "review_verdict": "",
+            "failure_reason": (
+                "the conflicting worktree .../r2 belongs to assignment r2 "
+                "(#3912 refuse)"
+            ),
+        }
+    )
+
+    monkeypatch.setattr(
+        "coord.state.load_assignment_review_verdict",
+        lambda aid: ("done", "request-changes") if aid == "w1" else (None, None),
+    )
+    real_review = Assignment(
+        machine_name="precision", repo_name=REPO, issue_number=ISSUE,
+        issue_title="x", assignment_id="r2", type="review", status="done",
+        review_of_assignment_id="w1", review_verdict="request-changes",
+    )
+    monkeypatch.setattr(
+        "coord.state.build_board", lambda: Board(completed=[real_review])
+    )
+
+    driver = driver_factory(
+        [stuck],
+        opts=DriveOptions(
+            machine="precision", poll=1.0, max_work_retries=3,
+            deadline_mins=0.5 / 60.0,
+        ),
+    )
+
+    assert driver.run() == EXIT_DEADLINE
+    assert driver.recorded, "expected at least one dispatched coord command"
+    assert any("fix" in cmd and "r2" in cmd for cmd in driver.recorded)
+
+
+def test_auto_loop_review_in_flight_then_approved_drive_merges_without_a_second_dispatch(
+    driver_factory, monkeypatch, capsys,
+):
+    """Issue #4257 acceptance #1, from the drive's observable side: while
+    the auto-loop's own review (`auto-loop-r1`) is still RUNNING for this
+    work leg, `coord drive` must not dispatch a second one of its own — the
+    docstring on `_decide_review` is explicit that coord (the auto-loop)
+    dispatches reviews itself once the Test verdict lands, and the drive
+    only observes. It reaches its review step on every poll, waits while
+    the review is in flight, and once that SAME review's real verdict
+    (approve) lands, proceeds straight to merge. Across the whole run the
+    drive itself issues zero `coord review` commands — the auto-loop's one
+    dispatch is the only review ever created.
+    """
+    in_flight = board(status="done", test_state="passed")
+    in_flight["assignments"].append(
+        {
+            "repo_name": REPO,
+            "issue_number": ISSUE,
+            "type": "review",
+            "assignment_id": "auto-loop-r1",
+            "dispatched_at": 2.0,
+            "status": "running",
+            "review_of_assignment_id": "w1",
+            "review_verdict": "",
+        }
+    )
+    approved = board(status="done", test_state="passed")
+    approved["assignments"].append(
+        {
+            "repo_name": REPO,
+            "issue_number": ISSUE,
+            "type": "review",
+            "assignment_id": "auto-loop-r1",
+            "dispatched_at": 2.0,
+            "status": "done",
+            "review_of_assignment_id": "w1",
+            "review_verdict": "approve",
+        }
+    )
+
+    driver = driver_factory(
+        [in_flight, in_flight, approved],
+        opts=DriveOptions(
+            machine="precision", poll=1.0, deadline_mins=2.5 / 60.0,
+        ),
+    )
+
+    assert driver.run() == EXIT_DEADLINE
+    # The drive never dispatches a review of its own — the one review on
+    # the board throughout is entirely the auto-loop's.
+    assert not any(cmd and "review" in cmd for cmd in driver.recorded)
+    # Once the real verdict lands (poll 3), it proceeds to merge.
+    assert any("merge" in cmd for cmd in driver.recorded)
 
 
 def test_a_warn_on_error_action_keeps_looping(driver_factory, monkeypatch, capsys):
