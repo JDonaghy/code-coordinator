@@ -2299,6 +2299,91 @@ class TestCostCapture:
         assert row["cache_read_tokens"] == 600
 
 
+class TestWorkflowPhaseCapture:
+    """#4234 fix round: a workflow-mode leg's phase records / fallback
+    reason are carried on the agent's `/status` entry (`workflow_phases`/
+    `mode_degraded_reason`) — exactly like `claude_session_id` — and
+    persisted to the board DB from the COORDINATOR process, never written
+    by the agent itself."""
+
+    def test_phases_and_mode_persist_to_assignment_row(
+        self, coord_dir: Path, config: Config,
+    ) -> None:
+        _record("wf1")
+        agent_status = {
+            "active": [],
+            "completed": [_agent_completed(
+                "wf1", "advisory",
+                workflow_phases=[
+                    {"type": "implement", "cost_usd": 0.1, "duration_seconds": 1.0, "verdict": None},
+                    {"type": "review", "cost_usd": 0.2, "duration_seconds": 2.0, "verdict": "approve"},
+                ],
+            )],
+        }
+        with patch.object(notify_mod, "_agent_status", return_value=agent_status), \
+             patch("coord.dispatch.github_ops.post_issue_comment"):
+            notify_mod.run(config)
+
+        from coord.db import get_connection
+        row = get_connection().execute(
+            "SELECT phases_json, mode, mode_degraded_reason "
+            "FROM assignments WHERE assignment_id='wf1'"
+        ).fetchone()
+        assert row is not None
+        phases = json.loads(row["phases_json"])
+        assert [p["type"] for p in phases] == ["implement", "review"]
+        assert phases[1]["verdict"] == "approve"
+        assert row["mode"] == "workflow"
+        assert row["mode_degraded_reason"] is None
+
+    def test_degraded_reason_persists_to_assignment_row(
+        self, coord_dir: Path, config: Config,
+    ) -> None:
+        _record("wf2")
+        agent_status = {
+            "active": [],
+            "completed": [_agent_completed(
+                "wf2", "done",
+                mode_degraded_reason="implement phase dispatch failed: no capable machine",
+            )],
+        }
+        with patch.object(notify_mod, "_agent_status", return_value=agent_status), \
+             patch("coord.dispatch.github_ops.post_issue_comment"):
+            notify_mod.run(config)
+
+        from coord.db import get_connection
+        row = get_connection().execute(
+            "SELECT mode, mode_degraded_reason FROM assignments WHERE assignment_id='wf2'"
+        ).fetchone()
+        assert row is not None
+        assert row["mode"] == "workflow-degraded"
+        assert row["mode_degraded_reason"] == "implement phase dispatch failed: no capable machine"
+
+    def test_absent_workflow_fields_leave_row_untouched(
+        self, coord_dir: Path, config: Config,
+    ) -> None:
+        """An ordinary (non-workflow) leg's `/status` entry carries neither
+        field — the capture must be a true no-op, never raise or write a
+        row for a leg that never ran any phase."""
+        _record("wf3")
+        agent_status = {
+            "active": [],
+            "completed": [_agent_completed("wf3", "done")],
+        }
+        with patch.object(notify_mod, "_agent_status", return_value=agent_status), \
+             patch("coord.dispatch.github_ops.post_issue_comment"):
+            notify_mod.run(config)
+
+        from coord.db import get_connection
+        row = get_connection().execute(
+            "SELECT mode, mode_degraded_reason, phases_json "
+            "FROM assignments WHERE assignment_id='wf3'"
+        ).fetchone()
+        assert row is not None
+        assert row["mode"] == "single"
+        assert row["mode_degraded_reason"] is None
+
+
 # ── #3314: claude_session_id retry sweep ──────────────────────────────────────
 
 

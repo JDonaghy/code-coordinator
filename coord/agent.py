@@ -4250,6 +4250,17 @@ class AgentAssignment:
     # restart.  The coordinator reads it from the `/status` response and
     # writes it to the coordinator DB (see coord/notify.py).
     claude_session_id: str | None = None
+    # #4234: a workflow-mode leg's own phase records (JSON-safe
+    # `coord.models.PhaseRecord.to_dict()` shape) and fallback reason, kept
+    # IN-MEMORY on this assignment and exposed read-only via `/status` —
+    # exactly like `claude_session_id` above — rather than written to
+    # `coord.state`'s board DB from here. The agent process is not the
+    # board (see `claude_session_id`'s own comment): the coordinator is the
+    # one process that owns that DB, and captures these the same way it
+    # captures `claude_session_id` (`coord/notify.py`'s
+    # `_capture_workflow_phases`).
+    workflow_phases: list[dict] = field(default_factory=list)
+    mode_degraded_reason: str | None = None
     # #448: advisory reason when the worker exited cleanly (exit_code==0) but
     # pushed 0 commits.  None on all other status values.
     #
@@ -6355,23 +6366,7 @@ def _claude_md_system_prompt_suffix(repo_path: str) -> str:
     return "\n\n## Project rules (from CLAUDE.md)\n\n" + claude_md.strip() + "\n"
 
 
-def _workflow_default_branch(repo_path: Path) -> str:
-    """Best-effort default-branch name for a #4234 in-leg review phase's
-    ``git diff`` instructions.
-
-    Falls back to ``"main"`` when the worktree has no ``origin/HEAD``
-    symbolic ref (a bare local repo in a test fixture, a detached remote)
-    — a wrong fallback only costs the in-leg reviewer one extra
-    ``git branch -r`` to reorient itself, never a crash.
-    """
-    try:
-        ref = _git(repo_path, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
-    except _GitError:
-        return "main"
-    return ref.removeprefix("origin/") or "main"
-
-
-def _workflow_review_briefing(spec: "AssignmentSpec", repo_path: Path) -> str:
+def _workflow_review_briefing(spec: "AssignmentSpec") -> str:
     """#4234: the in-leg review phase's user-message briefing.
 
     Unlike the EXTERNAL Review leg (a different machine with no worktree of
@@ -6383,8 +6378,16 @@ def _workflow_review_briefing(spec: "AssignmentSpec", repo_path: Path) -> str:
     ``ClaudeProvider.build_command``/``default_worker_command``) already
     covers the review process and the ``REVIEW_VERDICT``/``END_REVIEW``
     format contract — this briefing only needs to say WHAT to look at.
+
+    Diffs against ``origin/{spec.branch or 'main'}`` — the SAME base
+    ``_setup_worktree``/``_commits_ahead``/``_reap`` already treat as this
+    leg's canonical one (#255: the worktree is cut from the origin ref, not
+    the local one), rather than re-deriving a second, independent answer
+    from ``refs/remotes/origin/HEAD`` that can disagree with it (a repo
+    configured with a non-``main`` ``default_branch:``, or simply a stale
+    local default-branch ref) and point the reviewer at the wrong base.
     """
-    default_branch = _workflow_default_branch(repo_path)
+    default_branch = f"origin/{spec.branch or 'main'}"
     return (
         f"Review the diff on the current git branch in this working "
         f"directory, for issue #{spec.issue_number}: {spec.issue_title}\n\n"
@@ -12326,37 +12329,82 @@ class AgentServer:
 
         Runs on its own background thread (started by `_spawn`, mirroring
         `_spawn_pty`) because every phase it dispatches blocks synchronously
-        in the calling thread. Drives implement -> review -> (fix ->
-        review)* via `coord.workflow_leg.run_workflow_leg`, recording each
-        phase as it completes (`coord.state.record_workflow_phase`), then
-        hands off to the EXACT SAME push/cleanup path (`_reap_guarded`)
-        every ordinary leg's spawned subprocess reaches once it exits —
-        reusing it rather than re-implementing worktree teardown, so the
-        #1424 per-assignment cleanup lock and the existing reap/push/
-        teardown ordering apply unchanged. The handoff passes the LAST
-        phase's own (already-exited) `Popen` and log file, so `_reap`'s own
-        wait-for-exit call returns immediately (`proc.wait()` on an already-
-        dead process returns the exit code at once) and its cost/session
-        parsing reads the transcript that actually produced the pushed
-        diff.
+        in the calling thread, with no caller to propagate an exception to
+        — so the whole body runs inside a guard that fails the assignment
+        (never leaves it stuck RUNNING) on any unexpected error. See
+        `_run_workflow_leg_body` for the actual orchestration.
+        """
+        try:
+            self._run_workflow_leg_body(assignment, repo_path)
+        except Exception:
+            _log.error(
+                "agent-workflow-%s: unhandled exception in _run_workflow_leg",
+                assignment.id,
+                exc_info=True,
+            )
+            with self._lock:
+                assignment.status = FAILED
+                assignment.error = "workflow-leg orchestration raised an exception (#4234)"
+                assignment.finished_at = time.time()
+            self._persist()
+            self._reap_complete_event(assignment.id).set()
+
+    def _run_workflow_leg_body(self, assignment: AgentAssignment, repo_path: Path) -> None:
+        """Drives implement -> review -> (fix -> review)* via
+        `coord.workflow_leg.run_workflow_leg`, then hands off to the EXACT
+        SAME push/cleanup path (`_reap_guarded`) every ordinary leg's
+        spawned subprocess reaches once it exits — reusing it rather than
+        re-implementing worktree teardown, so the #1424 per-assignment
+        cleanup lock and the existing reap/push/teardown ordering apply
+        unchanged.
+
+        Hands `_reap_guarded` the LAST phase that actually produced/pushed
+        a diff — an `implement` or `fix` phase, never a `review` turn, so
+        its cost/session parsing reads the transcript that actually
+        produced the pushed diff — tracked by `log_path`, since
+        `coord.workflow_leg.WorkflowLegResult.final_log_path` is the
+        authoritative pointer to which phase that was.
+
+        Phase records and any fallback reason live in-memory on
+        `assignment.workflow_phases`/`mode_degraded_reason`, exposed
+        read-only via `/status` for the coordinator to persist (see those
+        fields' own comment) — this method never calls `coord.state`
+        itself, since the agent process is not the board.
 
         On any phase-dispatch failure (`coord.workflow_leg.
         WorkflowLegResult.degraded_reason` set — see that field's docstring
-        for what counts), records `coord.state.record_mode_degraded` with
-        the reason and falls back to `_spawn_single_session` — the normal
-        Popen + `_reap_guarded` path `_spawn` itself would have taken had
-        `spec.workflow` been False.
+        for what counts), falls back to `_spawn_single_session` — the
+        normal Popen + `_reap_guarded` path `_spawn` itself would have
+        taken had `spec.workflow` been False. A leg cancelled mid-flight
+        (`coord stop`, between phases) instead stops immediately with
+        neither a fallback spawn nor a reap handoff — `cancel()` already
+        killed the in-flight phase, set the terminal status and torn down
+        the worktree; dispatching anything further here would either
+        resurrect a cancelled assignment or hand `_reap` a worktree that no
+        longer exists.
         """
-        from coord.state import record_mode_degraded, record_workflow_phase  # noqa: PLC0415
         from coord.workflow_leg import DEFAULT_MAX_FIX_ROUNDS, run_workflow_leg  # noqa: PLC0415
 
         spec = assignment.spec
         assignment_id = assignment.id
-        last_phase: dict[str, object] = {}
+        phase_procs: dict[str, subprocess.Popen] = {}
 
         with self._lock:
-            assignment.status = RUNNING
-            assignment.started_at = time.time()
+            # #4234: an operator can `coord stop` this assignment before
+            # this background thread even gets to run (it was only PENDING
+            # when `cancel()` ran) — never stomp that CANCELLED status back
+            # to RUNNING, which would resurrect it and let the loop below
+            # dispatch a brand-new paid session onto an assignment the
+            # operator already stopped.
+            if assignment.status == CANCELLED:
+                already_cancelled = True
+            else:
+                already_cancelled = False
+                assignment.status = RUNNING
+                assignment.started_at = time.time()
+        if already_cancelled:
+            self._reap_complete_event(assignment_id).set()
+            return
         self._persist()
 
         def _run_phase(phase_type: str, briefing: str, label: str):
@@ -12364,22 +12412,40 @@ class AgentServer:
                 assignment, repo_path,
                 phase_type=phase_type, briefing=briefing, label=label,
             )
-            if outcome.result.ok:
-                last_phase["proc"] = outcome.proc
-                last_phase["log_path"] = outcome.result.log_path
+            if outcome.result.ok and outcome.proc is not None and outcome.result.log_path:
+                phase_procs[outcome.result.log_path] = outcome.proc
             return outcome.result
+
+        def _record_phase(phase) -> None:
+            with self._lock:
+                assignment.workflow_phases.append(phase.to_dict())
+            self._persist()
+
+        def _should_stop() -> bool:
+            with self._lock:
+                return assignment.status == CANCELLED
 
         leg_result = run_workflow_leg(
             run_phase=_run_phase,
             implement_briefing=spec.briefing,
-            build_review_briefing=lambda: _workflow_review_briefing(spec, repo_path),
+            build_review_briefing=lambda: _workflow_review_briefing(spec),
             build_fix_briefing=lambda findings: _workflow_fix_briefing(spec, findings),
-            record_phase=lambda phase: record_workflow_phase(assignment_id, phase),
+            record_phase=_record_phase,
             max_fix_rounds=DEFAULT_MAX_FIX_ROUNDS,
+            should_stop=_should_stop,
         )
 
+        if leg_result.cancelled:
+            # `cancel()` already killed the in-flight phase, set
+            # CANCELLED/finished_at and torn down the worktree — nothing
+            # left for this thread to do except unblock any `wait_for`.
+            self._reap_complete_event(assignment_id).set()
+            return
+
         if leg_result.degraded_reason:
-            record_mode_degraded(assignment_id, leg_result.degraded_reason)
+            with self._lock:
+                assignment.mode_degraded_reason = leg_result.degraded_reason
+            self._persist()
             try:
                 with open(assignment.log_path, "a", encoding="utf-8") as fh:
                     fh.write(
@@ -12391,8 +12457,34 @@ class AgentServer:
             self._spawn_single_session(assignment, repo_path)
             return
 
-        proc = last_phase.get("proc")
-        log_path = last_phase.get("log_path") or assignment.log_path
+        if leg_result.bound_reached and leg_result.last_review_body:
+            # #4234: the in-leg review's own bound-reached findings never
+            # reach a production reader on their own — write them as a
+            # `### Summary` block into the MAIN log (not any phase's
+            # sidecar), the same shape/location `coord.progress.
+            # parse_completion_summary_from_log` already looks for and
+            # `coord.notify._capture_completion_summary` already persists
+            # to `Assignment.completion_summary` — which `build_review_
+            # briefing`'s `completion_summary` parameter feeds straight
+            # into the EXTERNAL Review leg's own prompt. `_reap` only ever
+            # appends plain `# reap: ...` comment lines to this file (never
+            # another `### Summary` heading), so this stays the last,
+            # unambiguous match.
+            try:
+                with open(assignment.log_path, "a", encoding="utf-8") as fh:
+                    fh.write(
+                        "\n### Summary\n"
+                        f"In-leg review reached the {DEFAULT_MAX_FIX_ROUNDS}-round "
+                        "fix/re-review bound with blocking findings still "
+                        "outstanding (#4234); pushing the diff as-is. "
+                        "In-leg reviewer's last findings, for the external "
+                        f"Review to judge:\n\n{leg_result.last_review_body}\n"
+                    )
+            except OSError:
+                pass
+
+        proc = phase_procs.get(leg_result.final_log_path) if leg_result.final_log_path else None
+        log_path = leg_result.final_log_path or assignment.log_path
         log_fh = open(log_path, "a", encoding="utf-8")  # noqa: SIM115 — closed by _reap
         with self._lock:
             if proc is not None:

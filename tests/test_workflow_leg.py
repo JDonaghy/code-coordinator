@@ -19,7 +19,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from coord.agent import (
+    CANCELLED,
     DONE,
+    FAILED,
     AgentServer,
     AssignmentSpec,
     _WorkflowPhaseOutcome,
@@ -386,6 +388,81 @@ def test_workflow_leg_result_defaults() -> None:
     assert result.degraded_reason is None
     assert result.approved is False
     assert result.bound_reached is False
+    assert result.cancelled is False
+
+
+class TestShouldStopHaltsBeforeTheNextPhase:
+    """#4234 fix round: `should_stop` is consulted before every phase
+    dispatch, never mid-phase — a leg cancelled between phases must not
+    have another phase dispatched, and must not be reported as a
+    dispatch failure (which would trigger the single-session fallback)."""
+
+    def test_cancelled_before_implement_dispatches_nothing(self) -> None:
+        runner = _ScriptedRunner(results=[])
+        result = run_workflow_leg(
+            run_phase=runner,
+            implement_briefing="implement this issue",
+            build_review_briefing=lambda: "review this diff",
+            build_fix_briefing=lambda findings: "fix it",
+            should_stop=lambda: True,
+        )
+        assert result.cancelled is True
+        assert result.degraded_reason is None
+        assert result.phases == []
+        assert runner.calls == []
+
+    def test_cancelled_after_implement_stops_before_the_review(self) -> None:
+        runner = _ScriptedRunner(results=[_approve_result("implement.log")])
+        calls_before_stop = {"n": 0}
+
+        def _should_stop() -> bool:
+            # False the first time (before implement), True from then on.
+            calls_before_stop["n"] += 1
+            return calls_before_stop["n"] > 1
+
+        result = run_workflow_leg(
+            run_phase=runner,
+            implement_briefing="implement this issue",
+            build_review_briefing=lambda: "review this diff",
+            build_fix_briefing=lambda findings: "fix it",
+            should_stop=_should_stop,
+        )
+        assert result.cancelled is True
+        assert result.degraded_reason is None
+        assert [p.type for p in result.phases] == [PHASE_TYPE_IMPLEMENT]
+        assert [c[0] for c in runner.calls] == [PHASE_TYPE_IMPLEMENT]
+
+    def test_cancelled_after_a_blocking_review_stops_before_the_fix(self) -> None:
+        runner = _ScriptedRunner(
+            results=[_approve_result("implement.log"), _approve_result("review1.log")]
+        )
+        parse = _fake_review_findings(
+            {
+                "review1.log": ReviewFindings(
+                    verdict="request-changes",
+                    body="## Blocking findings\n- bug\n## Non-blocking concerns\nNone\n## Nits\nNone\n",
+                ),
+            }
+        )
+        calls_before_stop = {"n": 0}
+
+        def _should_stop() -> bool:
+            calls_before_stop["n"] += 1
+            return calls_before_stop["n"] > 2
+
+        result = run_workflow_leg(
+            run_phase=runner,
+            implement_briefing="implement this issue",
+            build_review_briefing=lambda: "review this diff",
+            build_fix_briefing=lambda findings: "fix it",
+            parse_review_from_log=parse,
+            should_stop=_should_stop,
+        )
+        assert result.cancelled is True
+        assert result.degraded_reason is None
+        assert result.bound_reached is False
+        assert [p.type for p in result.phases] == [PHASE_TYPE_IMPLEMENT, PHASE_TYPE_REVIEW]
+        assert [c[0] for c in runner.calls] == [PHASE_TYPE_IMPLEMENT, PHASE_TYPE_REVIEW]
 
 
 def _init_repo(path: Path) -> Path:
@@ -447,11 +524,13 @@ class TestAgentServerWorkflowDispatch:
     AgentServer, by the classes above.
     """
 
-    def _fake_run_workflow_phase(self, server, scripts: dict[str, str]):
+    def _fake_run_workflow_phase(self, scripts: dict[str, str], pids: dict[str, int] | None = None):
         """Return a stand-in for `AgentServer._run_workflow_phase` that
         spawns a real (near-instant) subprocess — so the handoff to
         `_reap_guarded` gets a genuine, already-exited `Popen` — and writes
-        *scripts*[label] (or an empty file) as that phase's log."""
+        *scripts*[label] (or an empty file) as that phase's log. Records
+        each label's `Popen.pid` into *pids*, when given, so a test can
+        assert on exactly which phase's process the leg handed off."""
 
         def _run(assignment, repo_path, *, phase_type, briefing, label):
             from coord.workflow_leg import PhaseResult
@@ -460,6 +539,8 @@ class TestAgentServerWorkflowDispatch:
             Path(log_path).write_text(scripts.get(label, ""), encoding="utf-8")
             proc = subprocess.Popen([sys.executable, "-c", "pass"])
             proc.wait(timeout=5)
+            if pids is not None:
+                pids[label] = proc.pid
             return _WorkflowPhaseOutcome(
                 result=PhaseResult(ok=True, log_path=log_path, cost_usd=0.01, duration_seconds=0.01),
                 proc=proc,
@@ -467,27 +548,23 @@ class TestAgentServerWorkflowDispatch:
 
         return _run
 
-    def test_workflow_dispatch_approves_and_reaches_done(self, tmp_path, monkeypatch) -> None:
-        # #4234's recording contract (`coord.state.record_workflow_phase`)
-        # is covered end-to-end against a real DB by `tests/test_state.py`
-        # (part 1 of #4220); the autouse `coord_db` test fixture's in-memory
-        # connection is opened with sqlite's default `check_same_thread`,
-        # which a background thread (this leg's own #4234 workflow thread)
-        # can never satisfy regardless of which code calls it — stub it
-        # here so THIS test stays focused on the agent.py wiring.
-        recorded = []
-        monkeypatch.setattr(
-            "coord.state.record_workflow_phase",
-            lambda assignment_id, phase: recorded.append(phase),
-        )
+    def test_workflow_dispatch_approves_and_reaches_done(self, tmp_path) -> None:
+        # #4234 fix round: phase records now live on the in-memory
+        # `AgentAssignment.workflow_phases` (exposed read-only via
+        # `/status`, exactly like `claude_session_id`) rather than being
+        # written to `coord.state`'s board DB from inside the agent
+        # process — that persistence now happens in the COORDINATOR
+        # process (`coord.notify._capture_workflow_phases`), covered by
+        # `tests/test_notify.py`, not here.
         server = _workflow_server(tmp_path)
         approve_script = (
             "REVIEW_VERDICT: approve\nREVIEW_BODY:\n"
             "## Blocking findings\nNone\n## Non-blocking concerns\nNone\n## Nits\nNone\n"
             "END_REVIEW\n"
         )
+        pids: dict[str, int] = {}
         server._run_workflow_phase = self._fake_run_workflow_phase(
-            server, {"review": approve_script}
+            {"review": approve_script}, pids,
         )
 
         spec = _workflow_spec(Path(server.repo_paths["api"]))
@@ -499,15 +576,17 @@ class TestAgentServerWorkflowDispatch:
         # than DONE — what matters here is that the handoff reaches `_reap`
         # at all (never FAILED/stuck) and that both phases were recorded.
         assert status in (DONE, "advisory")
-        assert [p.type for p in recorded] == [PHASE_TYPE_IMPLEMENT, PHASE_TYPE_REVIEW]
-        assert recorded[1].verdict == "approve"
+        recorded = assignment.workflow_phases
+        assert [p["type"] for p in recorded] == [PHASE_TYPE_IMPLEMENT, PHASE_TYPE_REVIEW]
+        assert recorded[1]["verdict"] == "approve"
+        assert assignment.mode_degraded_reason is None
+        # The handoff to `_reap` uses the IMPLEMENT phase's own process —
+        # the last phase that actually produced the (pushed) diff — never
+        # the review's, even though the review ran last.
+        assert assignment.pid == pids["implement"]
+        assert assignment.pid != pids["review"]
 
-    def test_phase_dispatch_failure_falls_back_to_single_session(self, tmp_path, monkeypatch) -> None:
-        degraded: list[str] = []
-        monkeypatch.setattr(
-            "coord.state.record_mode_degraded",
-            lambda assignment_id, reason: degraded.append(reason),
-        )
+    def test_phase_dispatch_failure_falls_back_to_single_session(self, tmp_path) -> None:
         server = _workflow_server(tmp_path)
         calls: list[str] = []
 
@@ -536,12 +615,123 @@ class TestAgentServerWorkflowDispatch:
         status = _wait_for_terminal(server, assignment.id)
         assert calls == [PHASE_TYPE_IMPLEMENT]
         assert single_session_calls == [assignment.id]
-        assert len(degraded) == 1
-        assert "implement phase dispatch failed" in degraded[0]
+        assert assignment.mode_degraded_reason is not None
+        assert "implement phase dispatch failed" in assignment.mode_degraded_reason
         # The fallback ran the ordinary fake worker_command (`python -c
         # pass`) to completion — it has no git commits to push, but it must
         # still land on a real terminal status, never hang.
         assert status in (DONE, "advisory", "failed")
+
+    def test_bound_reached_forwards_findings_to_the_main_log(self, tmp_path) -> None:
+        """#4234 fix round: a leg that exhausts its fix-round bound still
+        pushes, and hands the in-leg reviewer's last findings to the
+        EXTERNAL Review via the same `### Summary` -> `completion_summary`
+        pipeline a worker's own final message uses (`coord.progress.
+        parse_completion_summary_from_log` / `coord.notify.
+        _capture_completion_summary`)."""
+        server = _workflow_server(tmp_path)
+        blocking_script = (
+            "REVIEW_VERDICT: request-changes\nREVIEW_BODY:\n"
+            "## Blocking findings\n- a distinctive unresolved bug\n"
+            "## Non-blocking concerns\nNone\n## Nits\nNone\nEND_REVIEW\n"
+        )
+        server._run_workflow_phase = self._fake_run_workflow_phase(
+            {
+                "review": blocking_script,
+                "review2": blocking_script,
+                "review3": blocking_script,
+            },
+        )
+
+        spec = _workflow_spec(Path(server.repo_paths["api"]))
+        assignment = server.assign(spec)
+
+        _wait_for_terminal(server, assignment.id)
+        assert assignment.mode_degraded_reason is None
+        log_text = Path(assignment.log_path).read_text(encoding="utf-8")
+        assert "### Summary" in log_text
+        assert "a distinctive unresolved bug" in log_text
+
+        from coord.progress import parse_completion_summary_from_log  # noqa: PLC0415
+
+        summary = parse_completion_summary_from_log(assignment.log_path)
+        assert summary is not None
+        assert "a distinctive unresolved bug" in summary
+
+    def test_cancel_mid_leg_stops_without_resurrecting_or_reaping(self, tmp_path) -> None:
+        """#4234 fix round: `coord stop` on a workflow leg must stop the
+        orchestrator loop itself, not just the in-flight phase's process —
+        otherwise the next phase gets dispatched into a worktree `cancel()`
+        already tore down, or (worse) a phase-dispatch failure against that
+        torn-down worktree degrades the leg into resurrecting it via
+        `_spawn_single_session`."""
+        import threading
+
+        server = _workflow_server(tmp_path)
+        implement_started = threading.Event()
+        release_implement = threading.Event()
+        calls: list[str] = []
+
+        def _run(assignment, repo_path, *, phase_type, briefing, label):
+            from coord.workflow_leg import PhaseResult
+
+            calls.append(phase_type)
+            implement_started.set()
+            release_implement.wait(timeout=5)
+            log_path = f"{assignment.log_path}.{label}"
+            Path(log_path).write_text("", encoding="utf-8")
+            proc = subprocess.Popen([sys.executable, "-c", "pass"])
+            proc.wait(timeout=5)
+            return _WorkflowPhaseOutcome(
+                result=PhaseResult(ok=True, log_path=log_path), proc=proc,
+            )
+
+        server._run_workflow_phase = _run
+
+        single_session_calls: list[str] = []
+        real_spawn_single_session = server._spawn_single_session
+
+        def _spy_spawn_single_session(assignment, repo_path):
+            single_session_calls.append(assignment.id)
+            return real_spawn_single_session(assignment, repo_path)
+
+        server._spawn_single_session = _spy_spawn_single_session
+
+        spec = _workflow_spec(Path(server.repo_paths["api"]))
+        assignment = server.assign(spec)
+
+        assert implement_started.wait(timeout=5)
+        server.cancel(assignment.id)
+        release_implement.set()
+
+        status = _wait_for_terminal(server, assignment.id)
+        assert status == CANCELLED
+        # Only the implement phase ever ran — cancellation stopped the loop
+        # before a review was ever dispatched.
+        assert calls == [PHASE_TYPE_IMPLEMENT]
+        assert single_session_calls == []
+        assert assignment.mode_degraded_reason is None
+
+    def test_phase_dispatch_crash_fails_the_assignment_rather_than_hanging(
+        self, tmp_path,
+    ) -> None:
+        """#4234 fix round: an unexpected exception anywhere in the
+        orchestration (not an ordinary `PhaseResult(ok=False)` dispatch
+        failure) must still reach a terminal status — never leave the
+        assignment stuck RUNNING with `wait_for` blocked forever."""
+        server = _workflow_server(tmp_path)
+
+        def _raising_run(assignment, repo_path, *, phase_type, briefing, label):
+            raise RuntimeError("boom")
+
+        server._run_workflow_phase = _raising_run
+
+        spec = _workflow_spec(Path(server.repo_paths["api"]))
+        assignment = server.assign(spec)
+
+        status = _wait_for_terminal(server, assignment.id)
+        assert status == FAILED
+        assert assignment.error is not None
 
     def test_tranche_leg_never_routes_through_the_in_leg_orchestrator(self, tmp_path) -> None:
         """#4128's canned tranche recipe also sets `spec.workflow=True`
