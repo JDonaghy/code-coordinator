@@ -7571,6 +7571,46 @@ def test_summarize_drive_queue_eligible_count_follows_live_truth_not_dep_state()
     assert with_truth.eligible == 1
 
 
+def test_summarize_drive_queue_ride_along_deferral_is_not_a_stall():
+    """#4245 part 7: a `waiting` row that is unsatisfied for a genuine,
+    unrelated reason AND also names a riding ride-along member in its
+    `after=` must land in `tranche_deferred` (work moving, just not its
+    own row), not plain `waiting`/non-eligible, once the bundle's
+    membership mapping is supplied — exactly like a tranche deferral.
+    Without the mapping, the SAME queue (whose only `waiting` row is this
+    one) wrongly reads `level == "stalled"`; with it, the deferral is
+    recognised and the level is no longer `"stalled"`."""
+    rider_key = entry_key(REPO, 2256)
+    anchor_key = entry_key(REPO, 2200)
+    unrelated_key = entry_key(REPO, 9999)
+    # `unrelated_key` has no entry either, but a live truth makes it
+    # genuinely unsatisfied on its own — this isolates the ride-along
+    # mapping's effect on `tranche_deferred`/`level` from the (separate,
+    # pre-existing) "absent dep reads as satisfied" default.
+    truth = {
+        unrelated_key: EntryTruth(
+            repo_name=REPO,
+            issue_number=9999,
+            next_action=NEXT_ACTION_ESCALATE,
+            escalate_probe_failure=False,
+        ),
+    }
+    # The rider has no entry of its own — it is riding, so its queue row
+    # was removed when the bundle formed.
+    entries = [
+        entry(2140, position=1, after=(unrelated_key, rider_key), state=STATE_WAITING),
+    ]
+    without_members = summarize_drive_queue(entries, prereq_truth=truth)
+    assert without_members.eligible == 0
+    assert without_members.level == "stalled"
+
+    with_members = summarize_drive_queue(
+        entries, prereq_truth=truth, ride_along_members={rider_key: anchor_key}
+    )
+    assert with_members.eligible == 0
+    assert with_members.level != "stalled"
+
+
 def test_prereq_truth_never_shadows_the_already_done_board_signal():
     """#3931's `already_done` ("premise-refused on the specific 'already
     implemented' finding") is a board-level signal `EntryTruth` does not

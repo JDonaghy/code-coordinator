@@ -2795,6 +2795,35 @@ def build_app(
             logger.debug("tranche prereq members unavailable", exc_info=True)
             return {}
 
+    def _read_ride_along_members() -> dict[str, str]:
+        """Which issues an in-flight ride-along bundle still has a say over,
+        mapped to its anchor's master key (#4245 part 7) — the ride-along
+        counterpart to ``_read_tranche_members`` above, passed to
+        ``summarize_drive_queue`` for the identical reason: a `waiting` row
+        whose pre-req is riding a bundle must not be counted as something a
+        tick could launch, so the dashboard/TUI queue summary and a live
+        tick's verdict are derived from the same membership (#2096).
+
+        ``{}`` under a fixture, ``{}`` on a thin client (the daemon exposes
+        no ride-along-row route) and ``{}`` on any read failure — same
+        best-effort posture as ``_read_tranche_members`` and
+        ``coord.commands.drive_queue._fetch_ride_along_prereq_members``.
+        """
+        if _fixture is not None:
+            return {}
+        try:
+            from coord.board_service import resolve as resolve_board_service
+            from coord.drive_queue import ride_along_prereq_members
+            from coord.state import load_riding_members
+
+            if resolve_board_service() is not None:
+                return {}
+
+            return ride_along_prereq_members(load_riding_members(["riding", "done"]))
+        except Exception:  # noqa: BLE001 — advisory; never fail the endpoint
+            logger.debug("ride-along prereq members unavailable", exc_info=True)
+            return {}
+
     def _read_leg_counts() -> dict[str, dict[str, int]]:
         """All-time per-issue assignment leg counts by type (#3060).
 
@@ -3557,11 +3586,12 @@ def build_app(
         ``GET /api/drive-queue?repo=web`` report ``level: "normal"`` while a
         DIFFERENT repo's entry actually holds the whole fleet queue, and could
         count a cross-repo ``after=`` dependency as eligible when the real
-        prerequisite is still pending, just filtered out of view. The one
-        pre-req shape that is NOT read as satisfied while absent from
-        ``entries`` is one riding an in-flight tranche row — see
-        ``_read_tranche_members``, whose mapping is passed to the summary
-        for exactly that reason. So the
+        prerequisite is still pending, just filtered out of view. The two
+        pre-req shapes that are NOT read as satisfied while absent from
+        ``entries`` are one riding an in-flight tranche row or an in-flight
+        ride-along bundle — see ``_read_tranche_members`` and
+        ``_read_ride_along_members``, whose mappings are passed to the
+        summary for exactly that reason. So the
         Queue panel sidebar's pending/running/waiting/eligible/blocked/held
         counts are always fleet-wide, exactly like the TUI's; only the visible
         row list narrows with ``?repo=``.
@@ -3600,7 +3630,9 @@ def build_app(
         repo = request.query_params.get("repo") or None
         rows = _read_drive_queue()
         summary = summarize_drive_queue(
-            entries_from_rows(rows), tranche_members=_read_tranche_members()
+            entries_from_rows(rows),
+            tranche_members=_read_tranche_members(),
+            ride_along_members=_read_ride_along_members(),
         )
         entries = [r for r in rows if r.get("repo_name") == repo] if repo else rows
         return JSONResponse({
