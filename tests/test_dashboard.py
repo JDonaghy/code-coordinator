@@ -1133,6 +1133,14 @@ class TestApproveAPI:
     # #749: board_service.read_board() tries load_board() before build_board()
     # — mock both so the real load_board() (which needs a live connection on
     # this thread) never runs.
+    #
+    # `rw_db`: dispatching a `type="work"` proposal reads the ride-along
+    # members bundled onto the issue straight through
+    # `coord.db.get_connection()`, which the autouse thread-bound
+    # `:memory:` connection cannot serve from the TestClient's worker
+    # thread. The fixture matches production's `check_same_thread=False`,
+    # so the read runs for real against an empty table (no riders) instead
+    # of being mocked away.
     @patch("coord.state.load_board", return_value=None)
     @patch("coord.state.build_board", return_value=Board())
     @patch("coord.state.save_board")
@@ -1145,6 +1153,7 @@ class TestApproveAPI:
     def test_approve_dispatches(
         self, mock_post, mock_briefing, mock_load_p, mock_load_d,
         mock_record, mock_clear, mock_save, mock_build, mock_load_board,
+        rw_db,
     ) -> None:
         mock_load_p.return_value = [
             Proposal(
@@ -1244,8 +1253,14 @@ def _work_proposal() -> Proposal:
 @patch("coord.dispatch.post_briefing")
 @patch("coord.dispatch.httpx.post")
 class TestApproveAPILivenessRouting:
+    # Every test here that lets the dispatch run to completion also takes
+    # `rw_db` — a `type="work"` dispatch reads its issue's ride-along
+    # members through `coord.db.get_connection()`, and the route runs on a
+    # TestClient worker thread the autouse `:memory:` connection refuses.
     def test_work_proposal_is_rerouted_off_an_unreachable_machine(
-        self, mock_post, mock_briefing, mock_load_p, *_mocks,
+        self, mock_post, mock_briefing, mock_load_p, mock_load_d,
+        mock_record, mock_clear, mock_save, mock_build, mock_load_board,
+        rw_db,
     ) -> None:
         """The #3349/coord-tui#79 shape, approved from the phone: `laptop`
         (what `coord plan` proposed) has been down for hours, `desktop`
@@ -1295,7 +1310,9 @@ class TestApproveAPILivenessRouting:
         mock_post.assert_not_called()
 
     def test_reachable_proposed_machine_dispatches_unchanged(
-        self, mock_post, mock_briefing, mock_load_p, *_mocks,
+        self, mock_post, mock_briefing, mock_load_p, mock_load_d,
+        mock_record, mock_clear, mock_save, mock_build, mock_load_board,
+        rw_db,
     ) -> None:
         """No regression for the ordinary case: when the proposed machine
         answers, nothing is rerouted and no reroute keys appear in the
@@ -1317,7 +1334,9 @@ class TestApproveAPILivenessRouting:
         assert "rerouted_from" not in result
 
     def test_each_machine_is_probed_once_per_request(
-        self, mock_post, mock_briefing, mock_load_p, *_mocks,
+        self, mock_post, mock_briefing, mock_load_p, mock_load_d,
+        mock_record, mock_clear, mock_save, mock_build, mock_load_board,
+        rw_db,
     ) -> None:
         """#3353 review: the route's preview reroute and `dispatch()`'s own
         internal gate both ask "is this machine up" for the same proposal.
@@ -1342,6 +1361,10 @@ class TestApproveAPILivenessRouting:
             r = client.post("/api/approve", json={"ids": [1]})
 
         assert r.status_code == 200
+        # The probe count only means anything if the dispatch actually ran
+        # to completion — a refusal part-way through would also leave one
+        # probe behind.
+        assert r.json()["results"][0]["ok"] is True
         assert probed == ["laptop"], (
             f"expected one probe of the proposed machine, got {probed}"
         )
@@ -1418,6 +1441,8 @@ class TestDiffAPI:
 
 class TestBriefingOverride:
     # #749: board_service.read_board() tries load_board() before build_board().
+    # `rw_db`: the work dispatch reads its issue's ride-along members through
+    # `coord.db.get_connection()` from the TestClient's worker thread.
     @patch("coord.state.load_board", return_value=None)
     @patch("coord.state.build_board", return_value=Board())
     @patch("coord.state.save_board")
@@ -1428,7 +1453,9 @@ class TestBriefingOverride:
     @patch("coord.dispatch.post_briefing")
     @patch("coord.dispatch.httpx.post")
     def test_briefing_override_applied(
-        self, mock_post, mock_briefing, mock_load_p, *_mocks,
+        self, mock_post, mock_briefing, mock_load_p, mock_load_d,
+        mock_record, mock_clear, mock_save, mock_build, mock_load_board,
+        rw_db,
     ) -> None:
         mock_load_p.return_value = [
             Proposal(id=1, machine_name="laptop", repo_name="api",
