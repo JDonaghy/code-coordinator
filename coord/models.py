@@ -274,6 +274,42 @@ class TrancheRepoConfig:
 
 
 @dataclass
+class RideAlongRepoConfig:
+    """Per-repo opt-in to ride-along (#4243, Phase 2 of the #4220
+    workflow-mode trial): bundling same-epic siblings into ONE
+    workflow-mode Work leg that runs its members SERIALLY, in dependency
+    order, instead of dispatching each as its own leg.
+
+    Distinct from :class:`TrancheRepoConfig`: a tranche row dispatches N
+    children in PARALLEL off one shared ``base_sha`` and needs at least
+    `coord.preflight_size.MIN_TRANCHE_MEMBERS`; ride-along runs serially
+    inside one leg, so two members (an anchor plus one rider) are enough,
+    and an ``after`` chain — which a tranche refuses outright
+    (``serial_recommended``) — is ride-along's main case.
+
+    ``enabled`` is ``False`` by default: an un-opted-in repo's
+    decomposition is completely unaffected, same posture as
+    :attr:`TrancheRepoConfig.enabled`. Nothing reads this field yet —
+    `coord.preflight_size.propose_ride_along` is pure and takes every
+    one of these knobs (already resolved) as plain arguments, never
+    config; the caller that resolves THIS dataclass into those arguments
+    is a separate, later slice (#4243 part 7).
+
+    ``max_members`` (riders only — the anchor is never counted against
+    it) and ``max_combined_score`` bound how large a bundled leg can
+    grow: ``max_members`` caps the rider COUNT, ``max_combined_score``
+    (when set) overrides the repo's own `SizeThresholds.triage_threshold`
+    as the `score_issue_size` budget the bundle's combined body size must
+    stay under. ``None`` (the default) means "use the resolved triage
+    threshold" — see `propose_ride_along`'s ``size_budget`` parameter.
+    """
+
+    enabled: bool = False
+    max_members: int = 3
+    max_combined_score: float | None = None
+
+
+@dataclass
 class Repo:
     name: str
     github: str
@@ -476,6 +512,9 @@ class Repo:
     # #4129/#4199: this repo's opt-in to the native tranche row kind. See
     # `TrancheRepoConfig.enabled` for the full rationale.
     tranche: TrancheRepoConfig = field(default_factory=TrancheRepoConfig)
+    # #4243: this repo's opt-in to ride-along. See
+    # `RideAlongRepoConfig.enabled` for the full rationale.
+    ride_along: RideAlongRepoConfig = field(default_factory=RideAlongRepoConfig)
 
     def unresolved_uat_preview_placeholder(
         self,

@@ -32,6 +32,7 @@ from coord.models import (
     Machine,
     QuietHours,
     Repo,
+    RideAlongRepoConfig,
     TrancheRepoConfig,
     WorkerPermissionsConfig,
 )
@@ -4204,6 +4205,7 @@ _KNOWN_REPO_KEYS = frozenset(
         "board_doctor",
         "precheck",
         "tranche",
+        "ride_along",
     }
 )
 
@@ -4565,6 +4567,13 @@ def _parse_repos(raw: Any) -> tuple[list[Repo], list[str]]:
         # repo — see `TrancheRepoConfig.enabled`'s docstring.
         tranche_cfg = _parse_tranche_repo_config(entry.get("tranche"), i)
 
+        # #4243: ride_along — this repo's opt-in to bundling same-epic
+        # siblings into one workflow-mode leg. Absent/False means today's
+        # behaviour (every sibling dispatched as its own leg) stays
+        # unchanged for this repo — see `RideAlongRepoConfig.enabled`'s
+        # docstring.
+        ride_along_cfg = _parse_ride_along_repo_config(entry.get("ride_along"), i)
+
         repos.append(
             Repo(
                 name=name,
@@ -4593,6 +4602,7 @@ def _parse_repos(raw: Any) -> tuple[list[Repo], list[str]]:
                 max_parallel=repo_max_parallel,
                 board_doctor=board_doctor_cfg,
                 tranche=tranche_cfg,
+                ride_along=ride_along_cfg,
             )
         )
     return repos, warnings
@@ -4808,6 +4818,59 @@ def _parse_tranche_repo_config(raw: Any, repo_index: int) -> TrancheRepoConfig:
         if not isinstance(auto, bool):
             raise ConfigError(f"repos[{repo_index}].tranche.auto must be a boolean")
         cfg.auto = auto
+    return cfg
+
+
+def _parse_ride_along_repo_config(raw: Any, repo_index: int) -> RideAlongRepoConfig:
+    """Parse the ``ride_along`` block for a single repo (#4243).
+
+    When *raw* is ``None`` (key absent from YAML), ``enabled`` stays at
+    its opt-in-required-default ``False`` and ``max_members``/
+    ``max_combined_score`` stay at :class:`RideAlongRepoConfig`'s own
+    defaults.
+    """
+    if raw is None:
+        return RideAlongRepoConfig()
+
+    if not isinstance(raw, dict):
+        raise ConfigError(f"repos[{repo_index}].ride_along must be a mapping")
+
+    unknown = sorted(set(raw) - {"enabled", "max_members", "max_combined_score"})
+    if unknown:
+        raise ConfigError(
+            f"repos[{repo_index}].ride_along has unknown key(s): {', '.join(unknown)}"
+        )
+
+    cfg = RideAlongRepoConfig()
+    if "enabled" in raw:
+        enabled = raw["enabled"]
+        if not isinstance(enabled, bool):
+            raise ConfigError(f"repos[{repo_index}].ride_along.enabled must be a boolean")
+        cfg.enabled = enabled
+    if "max_members" in raw:
+        max_members = raw["max_members"]
+        if isinstance(max_members, bool) or not isinstance(max_members, int):
+            raise ConfigError(
+                f"repos[{repo_index}].ride_along.max_members must be an integer"
+            )
+        if max_members < 1:
+            raise ConfigError(
+                f"repos[{repo_index}].ride_along.max_members must be 1 or more"
+            )
+        cfg.max_members = max_members
+    if "max_combined_score" in raw:
+        max_combined_score = raw["max_combined_score"]
+        if isinstance(max_combined_score, bool) or not isinstance(
+            max_combined_score, (int, float)
+        ):
+            raise ConfigError(
+                f"repos[{repo_index}].ride_along.max_combined_score must be a number"
+            )
+        if max_combined_score <= 0:
+            raise ConfigError(
+                f"repos[{repo_index}].ride_along.max_combined_score must be more than 0"
+            )
+        cfg.max_combined_score = float(max_combined_score)
     return cfg
 
 
