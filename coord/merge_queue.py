@@ -74,6 +74,7 @@ from coord.state import (
     comment_on_issue,
     dismiss_drive_escalation,
     get_merge_reservation,
+    load_ride_along_for_anchor,
     record_uat_verdict,
     release_merge_reservation,
     upsert_issue_comment,
@@ -11543,6 +11544,29 @@ def process(
                             "carries the epic/tracking label (#1318)"
                         )
 
+            # #4246 review: every rider this entry's PR carries a `Closes
+            # #M` line for inherits the SAME `issue_resolution` verdict as
+            # the anchor — `_find_or_open_pr`/`_ride_along_members_for_pr`
+            # never re-derive `ISSUE_RESOLUTION` per member, one worker and
+            # one verdict covers the whole leg's PR body. So when the
+            # anchor's own verdict isn't "resolved", every rider's line
+            # must downgrade too, not just the anchor's — computed here,
+            # once, so the `blocking` loop below can treat a rider number
+            # exactly like `entry.issue_number` for THIS reason only (a
+            # rider's own open-children/epic status is still decided
+            # independently, per-number, by that same loop).
+            _rider_issue_numbers: set[int] = set()
+            if entry.assignment_type in CLOSES_ISSUE_TYPES:
+                try:
+                    _rider_issue_numbers = {
+                        m.member_issue
+                        for m in load_ride_along_for_anchor(
+                            entry.repo_name, entry.issue_number
+                        )
+                    }
+                except Exception:  # noqa: BLE001 — best-effort, never block a merge on this
+                    _rider_issue_numbers = set()
+
             # #1196 hole 2 / #1318 / #3502: GitHub's own closing-keyword magic
             # reads the PR body directly at merge time and never calls
             # `github_ops.close_issue` — that chokepoint's open-children
@@ -11578,11 +11602,25 @@ def process(
                     # the two cannot disagree on `entry.issue_number`.
                     if n == entry.issue_number and issue_close_block_reason is not None:
                         blocking.add(n)
+                    # #4246 review: a rider inherits the anchor's SAME
+                    # `issue_resolution` verdict (never re-derived per
+                    # member), so a non-"resolved" verdict must downgrade
+                    # the rider's `Closes #M` line too — not only the
+                    # anchor's `Closes #A` line above.
+                    elif (
+                        n in _rider_issue_numbers
+                        and entry.assignment_type in CLOSES_ISSUE_TYPES
+                        and issue_resolution.value != "resolved"
+                    ):
+                        blocking.add(n)
                 if blocking:
                     new_body, downgraded = downgrade_closing_keywords(pr_body, blocking)
                     if downgraded:
                         issue_resolution_hit = (
-                            entry.issue_number in downgraded
+                            bool(
+                                ({entry.issue_number} | _rider_issue_numbers)
+                                & set(downgraded)
+                            )
                             and entry.assignment_type in CLOSES_ISSUE_TYPES
                             and issue_resolution.value != "resolved"
                         )

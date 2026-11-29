@@ -1328,6 +1328,63 @@ class TestProcess:
         # merge_pr must have been called AFTER the body was already rewritten.
         assert gh.merge_calls == [("acme/api", 100, "rebase")]
 
+    def test_existing_pr_body_downgrades_rider_line_alongside_anchor(self) -> None:
+        # #4246 review blocking finding: a rider's `Closes #M` line carries
+        # the SAME `ISSUE_RESOLUTION` verdict as the anchor's own line
+        # (`_find_or_open_pr` never re-derives it per member), so when the
+        # reviewer downgrades the leg to "partial" after the PR already
+        # existed, the rider's line must downgrade too — not just the
+        # anchor's `Closes #1`. Before this fix the anchor's line became
+        # `Refs #1` while `Closes #55` (the rider) stayed, so GitHub would
+        # still auto-close an issue the leg left unresolved.
+        from coord.models import Assignment, Board, IssueResolution, RideAlongMember
+        from coord.review import ReviewFindings
+        from coord.state import save_ride_along
+
+        save_ride_along(
+            "api", 1,
+            [
+                RideAlongMember(
+                    anchor_repo="api", anchor_issue=1, member_issue=55,
+                    title="Rider", position=0, state="riding",
+                ),
+            ],
+        )
+
+        work = Assignment(
+            machine_name="m1", repo_name="api", issue_number=1, issue_title="t",
+            assignment_id="a", type="work", status="done", branch="worker/a",
+            completion_summary="Fixed it outright.",
+        )
+        review = Assignment(
+            machine_name="m2", repo_name="api", issue_number=1, issue_title="t",
+            assignment_id="rev-a", type="review", status="done",
+            review_of_assignment_id="a", review_verdict="approve",
+        )
+        board = Board(active=[], completed=[work, review])
+        items = [_q("a", assignment_type="work", pr=100)]
+        gh = FakeGh(pr_bodies={100: "Closes #1\nCloses #55\n\nAutomated merge."})
+
+        findings = ReviewFindings(
+            verdict="approve",
+            body="ISSUE_RESOLUTION: partial — reviewer caught it",
+            issue_resolution=IssueResolution(
+                "partial", "reviewer caught it", explicit=True
+            ),
+        )
+        with patch(
+            "coord.review.fetch_review_findings_from_github_many",
+            return_value={"rev-a": findings},
+        ):
+            events = process(items, gh, board=board)
+
+        assert items[0].state == MERGED
+        assert gh.close_calls == []
+        assert gh.pr_bodies[100] == "Refs #1\nRefs #55\n\nAutomated merge."
+        downgraded_events = [e for e in events if e.kind == "pr_body_downgraded"]
+        assert downgraded_events, [e.kind for e in events]
+        assert "ISSUE_RESOLUTION" in downgraded_events[0].message
+
     def test_existing_pr_body_with_closing_keyword_not_touched_when_resolved(
         self,
     ) -> None:

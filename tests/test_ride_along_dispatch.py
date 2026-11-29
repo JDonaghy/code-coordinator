@@ -362,3 +362,63 @@ class TestRideAlongPrBody:
             f"Closes #{ANCHOR}\n\n"
             f"Automated PR opened by coordinator for review of issue #{ANCHOR}."
         )
+
+    def test_released_member_is_excluded_from_pr_body(
+        self, pr_config, coord_db,
+    ) -> None:
+        """#4246 review blocking finding: a `state="released"` member's
+        bundle never landed in this leg (`_release_ride_along_members`
+        re-enqueues it as an ordinary `waiting` row to be worked
+        independently), so the PR must not close it — the same
+        `state="riding"` filter the Work briefing used to tell the worker
+        which members to implement."""
+        released_member = MEMBER + 1
+        save_ride_along(
+            REPO, ANCHOR,
+            [
+                RideAlongMember(
+                    anchor_repo=REPO, anchor_issue=ANCHOR, member_issue=MEMBER,
+                    title=MEMBER_TITLE, position=0, state="riding",
+                ),
+                RideAlongMember(
+                    anchor_repo=REPO, anchor_issue=ANCHOR, member_issue=released_member,
+                    title="Released sibling", position=1, state="released",
+                ),
+            ],
+        )
+        completed = _completed_assignment(
+            completion_summary="ISSUE_RESOLUTION: resolved — all done",
+        )
+        created: dict = {}
+        pr = self._run(pr_config, completed, created)
+        assert pr is not None
+        body = created["body"]
+        assert f"Closes #{MEMBER}" in body
+        assert f"#{released_member}" not in body
+
+    def test_non_work_type_gets_no_ride_along_lines(
+        self, pr_config, coord_db,
+    ) -> None:
+        """A `mock-author`/`test-author` assignment can share an issue
+        number with a ride-along anchor's milestone-tracking issue, but
+        that leg never implemented the riders — its PR must not pick up
+        even a non-closing `Refs #M` line for them (#4246 review,
+        non-blocking concern 5)."""
+        save_ride_along(
+            REPO, ANCHOR,
+            [
+                RideAlongMember(
+                    anchor_repo=REPO, anchor_issue=ANCHOR, member_issue=MEMBER,
+                    title=MEMBER_TITLE, position=0, state="riding",
+                ),
+            ],
+        )
+        completed = _completed_assignment(
+            type="mock-author",
+            completion_summary="ISSUE_RESOLUTION: resolved — all done",
+        )
+        created: dict = {}
+        pr = self._run(pr_config, completed, created)
+        assert pr is not None
+        body = created["body"]
+        assert f"#{MEMBER}" not in body

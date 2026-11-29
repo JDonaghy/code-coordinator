@@ -2746,6 +2746,56 @@ def test_dispatch_review_uses_feature_branch_for_opted_in_milestone(
     assert payload["branch"] == "feature/ms-42"
 
 
+def test_dispatch_review_pr_lookup_includes_riding_members_only(
+    two_machine_config: Config, coord_db,
+) -> None:
+    """#4246 review blocking finding: `dispatch_review`'s own `pr_lookup`
+    call opens/finds a PR exactly like `open_pr_for_completed_work` does,
+    so it must resolve the SAME ride-along members — otherwise a PR opened
+    down this path (the early #2844 open didn't happen: no repo config, a
+    transient `gh` failure, `dispatch_pending_pr_opens` hasn't ticked) would
+    close the anchor only and leave every rider silently open on merge. A
+    `state="released"` member (one whose bundle never landed) must be
+    excluded, same filter `coord.dispatch.dispatch()` applies to the Work
+    briefing."""
+    from coord.models import RideAlongMember
+    from coord.state import save_ride_along
+
+    save_ride_along(
+        "api", 1,
+        [
+            RideAlongMember(
+                anchor_repo="api", anchor_issue=1, member_issue=55,
+                title="Rider", position=0, state="riding",
+            ),
+            RideAlongMember(
+                anchor_repo="api", anchor_issue=1, member_issue=56,
+                title="Released rider", position=1, state="released",
+            ),
+        ],
+    )
+    board = Board()
+    completed = _completed_assignment(machine="laptop")
+    client = _FakeHTTPClient({"id": "review-id-1"})
+    pr_lookup_calls = []
+
+    def _pr_lookup(repo_github, **kw):
+        pr_lookup_calls.append(kw)
+        return {"number": 42, "url": "https://github.com/acme/api/pull/42", "existed": True}
+
+    dispatch_review(
+        completed, board, two_machine_config,
+        http_client=client,
+        pr_lookup=_pr_lookup,
+        claude_md_reader=lambda p: None,
+        issue_body_fetcher=lambda repo, num: "",
+        now=123.0,
+        remote_branch_checker=lambda repo, branch: True,
+    )
+
+    assert pr_lookup_calls[0]["ride_along_members"] == [55]
+
+
 def test_dispatch_review_milestone_fetcher_not_consulted_for_base_branch_when_not_opted_in(
     two_machine_config: Config,
 ) -> None:
