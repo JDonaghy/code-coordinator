@@ -5262,6 +5262,32 @@ def claim_review_item_dispatch_gate(
     return True, None
 
 
+def recorded_review_for_work(board: Board, work_assignment_id: str) -> Assignment | None:
+    """The review row that actually recorded *work_assignment_id*'s terminal
+    verdict — as opposed to whichever review row `coord.drive_state`'s own
+    "latest by ``dispatched_at``" projection surfaces as the leg's attributed
+    review.
+
+    #3670 guarantees at most one review ever carries a non-empty
+    ``review_verdict`` for a given work id, so the first match is the only
+    one. ``coord.drive._decide_review`` uses this to resolve a work leg
+    whose attributed review assignment itself failed (a worktree conflict,
+    the "already has a recorded review verdict" refusal, ...) while a
+    DIFFERENT, earlier-dispatched review row already won the dispatch race
+    and recorded the real verdict — dispatched_at ordering can never surface
+    that earlier winner over a later-dispatched loser, so this scans for the
+    verdict directly instead of trusting that ordering.
+    """
+    for a in list(board.active) + list(board.completed):
+        if (
+            a.type == "review"
+            and a.review_of_assignment_id == work_assignment_id
+            and a.review_verdict
+        ):
+            return a
+    return None
+
+
 def dispatch_review(
     completed: Assignment,
     board: Board,
