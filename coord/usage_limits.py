@@ -605,11 +605,14 @@ class PaceDecision:
     any caller — never as license to assume either "behind" or "ahead".
     ``"behind"``/``"ahead"``/``"on_pace"`` are the three real readings.
 
-    ``near_session_limit`` is independent of ``status`` — the weekly curve
-    can be ``"behind"`` while the account is simultaneously about to hit the
-    5h session wall, in which case :attr:`preferred_mode` and
-    :attr:`allow_tranche_or_workflow` reflect the session limit (never start
-    a long leg that might hit the wall mid-run), not the weekly reading.
+    ``near_session_limit`` is INFORMATIONAL ONLY (#4242, per the operator's
+    ruling on #4206) — ``coord drive-queue status --json`` still publishes
+    it under ``pace``, but it no longer changes :attr:`preferred_mode` or
+    :attr:`allow_tranche_or_workflow`; those two reflect the weekly reading
+    alone. A `evaluate_pace` call that previously forced
+    ``preferred_mode=PACE_MODE_SINGLE`` / ``allow_tranche_or_workflow=False``
+    whenever the account was near its 5h session wall no longer does —
+    only the weekly gap decides those two fields now.
     """
 
     status: str  # "disabled" | "unknown" | "behind" | "ahead" | "on_pace"
@@ -705,13 +708,13 @@ def evaluate_pace(
       - Otherwise → ``"on_pace"``: :data:`PACE_MODE_UNCONSTRAINED`, no
         concurrency change — today's issue-shape heuristic decides.
     - Independently of the weekly reading: ``limits.session_pct >=
-      pacing_cfg.session_near_limit_pct`` forces
-      ``near_session_limit=True``, which overrides :attr:`PaceDecision.
-      preferred_mode` to :data:`PACE_MODE_SINGLE` and
-      :attr:`~PaceDecision.allow_tranche_or_workflow` to ``False`` — a long
-      workflow/tranche leg must never be preferred (or allowed to
-      auto-form, #4226) while close enough to the 5h wall that it could hit
-      it mid-run, no matter how far behind the weekly curve the account is.
+      pacing_cfg.session_near_limit_pct`` sets
+      :attr:`PaceDecision.near_session_limit` — INFORMATIONAL ONLY (#4242,
+      per the operator's ruling on #4206). It no longer overrides
+      :attr:`~PaceDecision.preferred_mode` or
+      :attr:`~PaceDecision.allow_tranche_or_workflow`; both reflect the
+      weekly reading alone, regardless of how close the account is to the
+      5h session wall.
     """
     if not pacing_cfg.enabled:
         return _no_signal_decision("disabled", "pacing is disabled (pacing.enabled: false)")
@@ -758,18 +761,13 @@ def evaluate_pace(
         allow_weekly = True
         weekly_note = f"on weekly pace (target {target:.0f}%, actual {actual:.0f}%)"
 
-    if near_session_limit:
-        preferred_mode = PACE_MODE_SINGLE
-        allow = False
-        message = (
-            f"{weekly_note}; session usage {limits.session_pct:.0f}% is at/above "
-            f"the near-limit threshold ({pacing_cfg.session_near_limit_pct:.0f}%) — "
-            "holding back long workflow/tranche starts regardless of weekly pace"
-        )
-    else:
-        preferred_mode = weekly_mode
-        allow = allow_weekly
-        message = weekly_note
+    # #4242: `near_session_limit` is informational only (surfaced on
+    # `PaceDecision` and `to_dict()` for `coord drive-queue status --json`)
+    # — it no longer overrides `preferred_mode`/`allow_tranche_or_workflow`.
+    # Those two fields reflect the weekly reading alone.
+    preferred_mode = weekly_mode
+    allow = allow_weekly
+    message = weekly_note
 
     return PaceDecision(
         status=status,
@@ -782,6 +780,27 @@ def evaluate_pace(
         allow_tranche_or_workflow=allow,
         message=message,
     )
+
+
+def current_pace_decision(pacing_cfg: "PacingConfig") -> PaceDecision:
+    """The ONE probe-then-evaluate pace reading every caller that needs a
+    live pace decision shares (#4242) — ``coord.dispatch``'s per-dispatch
+    mode choice (:func:`coord.preflight_size.choose_work_mode`'s *pace*
+    argument) and ``coord.commands.drive_queue``'s tick/``status`` reading
+    both call this instead of each re-deriving "probe, then
+    :func:`evaluate_pace`" themselves — #2096's "one question, one answer":
+    two independent probe-and-evaluate call sites would otherwise be free
+    to disagree the moment either one drifts.
+
+    Skips the ``/usage`` probe entirely when ``pacing_cfg.enabled`` is
+    ``False`` — :func:`evaluate_pace`'s own disabled branch never inspects
+    its ``limits`` argument, so there is no reason to pay that round trip
+    for a fleet that has not opted in (``pacing.enabled`` defaults to
+    ``False``).
+    """
+    if not pacing_cfg.enabled:
+        return evaluate_pace(PlanLimits(status="unknown"), pacing_cfg)
+    return evaluate_pace(get_plan_limits(), pacing_cfg)
 
 
 def format_pace_decision(decision: PaceDecision) -> str:

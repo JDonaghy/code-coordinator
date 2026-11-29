@@ -252,13 +252,17 @@ class TestEvaluatePace:
         assert decision.concurrency_multiplier == 1.0
         assert decision.allow_tranche_or_workflow is True
 
-    def test_near_session_limit_blocks_long_starts_even_when_behind(self) -> None:
+    def test_near_session_limit_is_informational_only(self) -> None:
+        """#4242, per the operator's ruling on #4206: a probe at/above the
+        old near-limit threshold still sets `near_session_limit=True`, but
+        no longer changes `preferred_mode`/`allow_tranche_or_workflow` —
+        those two reflect the weekly reading alone now."""
         limits = PlanLimits(status="ok", session_pct=80.0, week_pct=5.0)
         decision = evaluate_pace(limits, _SATURDAY_RESET, now=self.NOW)
         assert decision.status == "behind"  # weekly reading is unchanged
         assert decision.near_session_limit is True
-        assert decision.preferred_mode == PACE_MODE_SINGLE
-        assert decision.allow_tranche_or_workflow is False
+        assert decision.preferred_mode == PACE_MODE_TRANCHE_OR_WORKFLOW
+        assert decision.allow_tranche_or_workflow is True
 
     def test_message_and_formatting_are_non_empty(self) -> None:
         limits = PlanLimits(status="ok", session_pct=10.0, week_pct=5.0)

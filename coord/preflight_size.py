@@ -47,7 +47,10 @@ import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
+
+if TYPE_CHECKING:
+    from coord.usage_limits import PaceDecision
 
 from coord.milestone_order import (
     WorkOrder,
@@ -73,6 +76,9 @@ __all__ = [
     "SizeScore",
     "DEFAULT_THRESHOLDS",
     "score_issue_size",
+    "COORD_SINGLE_LABEL",
+    "WorkModeDecision",
+    "choose_work_mode",
     "SplitVerification",
     "SealedAmendment",
     "sealed_amendment_numbers",
@@ -182,6 +188,132 @@ class SizeScore:
     triage_worthy: bool
     signals: tuple[SizeSignal, ...]
     reason: str
+
+
+# ── #4242: workflow-vs-single mode choice ───────────────────────────────────
+#
+# Phase 2 of the #4220 workflow-mode trial: today labels are the ONLY way a
+# `type="work"` leg becomes a workflow leg (`coord.agent.is_workflow_leg`).
+# `choose_work_mode` below adds a free second path — the size heuristic
+# above — while keeping every label-driven answer exactly as it was.
+
+#: The label that forces a `type="work"` leg to run single-leg even when its
+#: own score sits inside the size-threshold workflow band. Resolved here
+#: (not in `coord.agent`, alongside `WORKFLOW_LEG_LABEL`) because the
+#: override only ever matters to the size-based decision this module makes —
+#: `is_workflow_leg` itself is not edited and knows nothing about this label.
+COORD_SINGLE_LABEL = "coord:single"
+
+
+@dataclass(frozen=True)
+class WorkModeDecision:
+    """:func:`choose_work_mode`'s verdict for one `type="work"` dispatch.
+
+    ``mode`` is ``"workflow"`` or ``"single"`` — the same two values
+    ``coord.dispatch`` threads onto the wire ``AssignmentSpec.workflow``
+    payload and ``coord.audit``'s ``work_mode_chosen`` event record.
+    ``reason`` is a short, grep-able tag (``label:<name>``,
+    ``label-conflict:<name>``, ``default``, ``below-threshold:size=<total>``,
+    ``triage-pending:size=<total>``, ``preflight:size=<total>``,
+    ``pace:<status>``) — informational only, never parsed back into a
+    decision by any caller.
+    """
+
+    mode: str
+    reason: str
+
+
+def choose_work_mode(
+    *,
+    proposal_type: str,
+    issue_labels: list[str] | None,
+    score: "SizeScore | None",
+    triage_cleared: bool,
+    pace: "PaceDecision | None",
+    workflow_threshold: float | None,
+) -> WorkModeDecision:
+    """Pure #4242 decision: should THIS ``type="work"`` leg run as a
+    multi-agent workflow or a single leg?
+
+    Labels decide first, the free size heuristic decides next, and pace
+    only ever gets to VETO a size-chosen workflow — it can never promote a
+    leg to workflow by itself, and it never overrides a label. In order,
+    each rung short-circuiting the ones below it:
+
+    1. **Workflow labels win.** :func:`coord.agent.is_workflow_leg` — the
+       existing ``coord:workflow``/``ultracode``/``coord:tranche`` check,
+       NOT re-derived here — decides ``mode="workflow"``. ``reason`` names
+       the matching label, UNLESS the issue also carries
+       :data:`COORD_SINGLE_LABEL`, in which case the workflow label still
+       wins but ``reason="label-conflict:<name>"`` makes the conflict
+       visible rather than silently resolving it. This keeps
+       ``is_workflow_leg``'s own contract intact — nothing downstream ever
+       classifies this leg differently than it does.
+    2. **`coord:single` forces single** when no workflow label matched —
+       ``reason="label:coord:single"``.
+    3. **No `workflow_threshold`, or no score to evaluate, means no size
+       rule at all** — ``mode="single"``, ``reason="default"``. This is
+       byte-identical to today's label-only behaviour for a repo with the
+       preflight guard off, or with no ``workflow_threshold`` configured.
+    4. **The size band.** ``score.total < workflow_threshold`` is
+       ``mode="single"``, ``reason="below-threshold:size=<total>"``.
+       Otherwise, when ``score.triage_worthy`` is `True` and
+       *triage_cleared* is `False` — in the (paid) triage-worthy range but
+       not yet cleared, either because no triage review has run for this
+       issue yet or one is still in flight — ``mode="single"``,
+       ``reason="triage-pending:size=<total>"``. Otherwise ``mode=
+       "workflow"``, ``reason="preflight:size=<total>"``. The reachable
+       band is therefore not just ``[workflow_threshold,
+       triage_threshold)``: a triage-cleared issue scoring at or above
+       ``workflow_threshold`` also qualifies, even when
+       ``workflow_threshold >= triage_threshold`` and the below-triage half
+       of the band is empty.
+    5. **Pace can only veto.** When step 4 chose ``"workflow"`` and *pace*
+       is not `None` and ``pace.allow_tranche_or_workflow`` is `False`, the
+       mode becomes ``"single"`` with ``reason="pace:<status>"``.
+    """
+    from coord.agent import (  # noqa: PLC0415 — this module stays free of a
+        # module-level dependency on the (much heavier) `coord.agent`; the
+        # workflow-label vocabulary itself still lives there.
+        TRANCHE_LEG_LABEL,
+        ULTRACODE_LABEL,
+        WORKFLOW_LEG_LABEL,
+        is_workflow_leg,
+    )
+
+    labels = issue_labels or []
+    has_single_label = COORD_SINGLE_LABEL in labels
+
+    if is_workflow_leg(proposal_type, issue_labels):
+        matched = next(
+            name
+            for name in (WORKFLOW_LEG_LABEL, ULTRACODE_LABEL, TRANCHE_LEG_LABEL)
+            if name in labels
+        )
+        if has_single_label:
+            return WorkModeDecision("workflow", f"label-conflict:{matched}")
+        return WorkModeDecision("workflow", f"label:{matched}")
+
+    if has_single_label:
+        return WorkModeDecision("single", "label:coord:single")
+
+    if workflow_threshold is None or score is None:
+        return WorkModeDecision("single", "default")
+
+    if score.total < workflow_threshold:
+        return WorkModeDecision("single", f"below-threshold:size={score.total:g}")
+
+    if score.triage_worthy and not triage_cleared:
+        # In the (paid) triage-worthy range but not yet cleared — either
+        # no triage review has run for this issue yet, or one is still in
+        # flight. Distinct from "below-threshold" above: the score alone
+        # would qualify, triage is what's withholding it.
+        return WorkModeDecision("single", f"triage-pending:size={score.total:g}")
+
+    if pace is not None and not pace.allow_tranche_or_workflow:
+        return WorkModeDecision("single", f"pace:{pace.status}")
+
+    return WorkModeDecision("workflow", f"preflight:size={score.total:g}")
 
 
 # ── label extraction ────────────────────────────────────────────────────────
