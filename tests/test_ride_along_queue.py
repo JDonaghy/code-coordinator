@@ -24,6 +24,7 @@ import pytest
 from click.testing import CliRunner
 
 from coord.cli import main
+from coord.dao import TERMINAL_STATUSES
 from coord.drive_queue import (
     STATE_BLOCKED,
     STATE_DONE,
@@ -292,6 +293,28 @@ class TestPreStartHook:
         assert restored["state"] == STATE_WAITING
         assert restored["after_json"] == [f"{REPO}#{OTHER_SIBLING_DEP}"]
 
+    def test_the_rider_dequeue_is_recorded_as_an_automated_removal(
+        self, cli, coord_db, launches, github_stub,
+    ):
+        # #4245 (review round 2): the hook's own removal of the member's
+        # never-launched queue row must read back as `actor="system"`, not
+        # `actor="operator"` — the same automated-removal convention every
+        # other non-human `dequeue_drive_queue` caller follows (#3944), so
+        # `coord.board_doctor`'s stranded-prereq guard never mistakes this
+        # for a human veto of the dependency.
+        from coord.audit import query_audit_log
+
+        cli("add", REPO, str(MEMBER), "--after", f"{REPO}#{OTHER_SIBLING_DEP}")
+        cli("add", REPO, str(ANCHOR))
+        cli("tick")
+
+        assert _member_row() is None
+        log = query_audit_log(event_type="drive_queue_removed", repo=REPO, issue=MEMBER)
+        entries = log["entries"]
+        assert len(entries) == 1
+        assert entries[0]["actor"] == "system"
+        assert entries[0]["details"]["operator"] is False
+
 
 class TestPreStartHookNoOps:
     def test_does_nothing_when_ride_along_is_disabled(
@@ -337,8 +360,7 @@ class TestPreStartHookNoOps:
         assert len(load_ride_along_for_anchor(REPO, ANCHOR)) == 1
         comments_after_first = len(github_stub["comments"])
 
-        # Simulate a death + relaunch: attempts > 0 is what marks this as
-        # no longer the anchor's first launch.
+        # Simulate a death + relaunch.
         from coord.state import update_drive_queue_entry
 
         update_drive_queue_entry(
@@ -348,6 +370,39 @@ class TestPreStartHookNoOps:
 
         # Still exactly one bundle, and no second advisory comment.
         assert len(load_ride_along_for_anchor(REPO, ANCHOR)) == 1
+        assert len(github_stub["comments"]) == comments_after_first
+
+    def test_does_not_re_propose_or_wipe_members_when_attempts_resets_to_zero(
+        self, cli, coord_db, launches, github_stub,
+    ):
+        # #4245 (review round 2): several already-launched resume paths
+        # reset `attempts` back to `0` on an anchor that already has a
+        # saved bundle (#2362/#2756, #3695, #4004, #2230). The gate must
+        # key on "a bundle is already recorded for this anchor", not on
+        # `attempts == 0`, or a re-proposal here would fence the EXISTING
+        # rider out as already-claimed, pick up nothing new, and
+        # `save_ride_along`'s delete-then-reinsert would wipe the
+        # existing member's row with no queue row left to release it to.
+        cli("add", REPO, str(ANCHOR))
+        cli("tick")
+        members_before = load_ride_along_for_anchor(REPO, ANCHOR)
+        assert len(members_before) == 1
+        comments_after_first = len(github_stub["comments"])
+
+        from coord.state import update_drive_queue_entry
+
+        update_drive_queue_entry(
+            REPO, ANCHOR, state=STATE_WAITING, attempts=0, session_name=None,
+        )
+        cli("tick")
+
+        # The existing bundle survives untouched, and no second advisory
+        # comment was posted — the hook recognized the already-recorded
+        # bundle and skipped re-proposing entirely.
+        members_after = load_ride_along_for_anchor(REPO, ANCHOR)
+        assert len(members_after) == 1
+        assert members_after[0].member_issue == members_before[0].member_issue
+        assert members_after[0].state == "riding"
         assert len(github_stub["comments"]) == comments_after_first
 
     def test_does_nothing_when_a_sibling_is_already_running(
@@ -693,3 +748,76 @@ class TestPureHelpers:
         assert ride_along_settlement(STATE_FAILED) == "released"
         assert ride_along_settlement(STATE_DONE) == "done"
         assert ride_along_settlement(STATE_WAITING) is None
+
+
+# ── _ride_along_triage_cleared: must match coord.dispatch's own predicate ──
+
+
+class TestTriageClearedPredicate:
+    """#4245 (review round 2): `_ride_along_triage_cleared` must reproduce
+    `coord.dispatch.enforce_preflight_guard`'s exact ``matches and
+    in_flight is None`` predicate, not a second, independently-derived
+    answer to "has this issue's size triage already cleared" (#2096)."""
+
+    def _board_with(self, *assignments):
+        from coord.models import Board, Repo
+
+        board = Board(repos=[Repo(name=REPO, github="john/api")], machines=[])
+        for a in assignments:
+            (board.active if a.status not in TERMINAL_STATUSES else board.completed).append(a)
+        return board
+
+    def test_terminal_plus_in_flight_is_not_cleared(self, monkeypatch) -> None:
+        # One terminal triage assignment AND one still in-flight re-dispatch
+        # for the SAME issue: `coord.dispatch`'s own predicate reads this as
+        # NOT cleared (`in_flight is not None`), and the hook must agree —
+        # disagreeing here is exactly what let a bundle form, delete the
+        # riders' queue rows, and settle them `"done"` on an anchor whose
+        # triage was never actually resolved.
+        from coord.decomposition_chat import size_triage_review_target_for
+        from coord.models import Assignment
+
+        target = size_triage_review_target_for(ANCHOR)
+        board = self._board_with(
+            Assignment(
+                machine_name="dellserver", repo_name=REPO, issue_number=ANCHOR,
+                issue_title="size triage", status="done", type="review",
+                review_target=target,
+            ),
+            Assignment(
+                machine_name="dellserver", repo_name=REPO, issue_number=ANCHOR,
+                issue_title="size triage", status="running", type="review",
+                review_target=target,
+            ),
+        )
+        monkeypatch.setattr("coord.board_service.read_board", lambda: board)
+
+        from coord.commands.drive_queue import _ride_along_triage_cleared
+
+        assert _ride_along_triage_cleared(REPO, ANCHOR) is False
+
+    def test_terminal_only_is_cleared(self, monkeypatch) -> None:
+        from coord.decomposition_chat import size_triage_review_target_for
+        from coord.models import Assignment
+
+        target = size_triage_review_target_for(ANCHOR)
+        board = self._board_with(
+            Assignment(
+                machine_name="dellserver", repo_name=REPO, issue_number=ANCHOR,
+                issue_title="size triage", status="done", type="review",
+                review_target=target,
+            ),
+        )
+        monkeypatch.setattr("coord.board_service.read_board", lambda: board)
+
+        from coord.commands.drive_queue import _ride_along_triage_cleared
+
+        assert _ride_along_triage_cleared(REPO, ANCHOR) is True
+
+    def test_never_triaged_is_not_cleared(self, monkeypatch) -> None:
+        board = self._board_with()
+        monkeypatch.setattr("coord.board_service.read_board", lambda: board)
+
+        from coord.commands.drive_queue import _ride_along_triage_cleared
+
+        assert _ride_along_triage_cleared(REPO, ANCHOR) is False
