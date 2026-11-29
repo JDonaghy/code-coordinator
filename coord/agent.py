@@ -6386,15 +6386,43 @@ def _workflow_review_briefing(spec: "AssignmentSpec") -> str:
     from ``refs/remotes/origin/HEAD`` that can disagree with it (a repo
     configured with a non-``main`` ``default_branch:``, or simply a stale
     local default-branch ref) and point the reviewer at the wrong base.
+
+    #4247 (part 9 of #4220 Phase 2): when `spec.briefing` carries a
+    ``## Riding along`` section (`coord.dispatch.ride_along_briefing_block`,
+    #4246), this adds one instruction naming every rider — judge the diff
+    against the anchor's acceptance AND each rider's own, and emit one
+    ``RIDE_ALONG:`` line per rider in the review body. `coord.workflow_leg.
+    decide_review_verdict` reads those lines (`parse_ride_along_coverage`)
+    and fails closed when one is missing, so a rider whose acceptance the
+    diff never touched can never ride an in-leg approve to a close.
     """
+    from coord.workflow_leg import parse_riding_along  # noqa: PLC0415
+
     default_branch = f"origin/{spec.branch or 'main'}"
+    riders = parse_riding_along(spec.briefing)
+    rider_instruction = ""
+    if riders:
+        rider_list = ", ".join(f"#{member}" for member in riders)
+        rider_instruction = (
+            "\n\nThis leg's briefing also carries ride-along member(s) "
+            f"{rider_list} (#4246/#4247) — see its own \"## Riding along\" "
+            "section for each one's full acceptance criteria. Judge the "
+            "diff against the ANCHOR issue's acceptance AND every listed "
+            "member's acceptance, not just the anchor's. For EVERY member "
+            "listed there, emit exactly one line in your review body: "
+            "`RIDE_ALONG: #M addressed` if the diff satisfies that "
+            "member's own acceptance, or `RIDE_ALONG: #M unaddressed: "
+            "<what is missing>` otherwise — a member you say nothing "
+            "about is treated as unaddressed, so do not omit any."
+        )
     return (
         f"Review the diff on the current git branch in this working "
         f"directory, for issue #{spec.issue_number}: {spec.issue_title}\n\n"
         f"Run `git diff {default_branch}...HEAD` (and `git log "
         f"{default_branch}..HEAD` for the commit history) to see the full "
         "diff under review — it is NOT included in this message. Follow "
-        "your system prompt's review process and format contract exactly.\n\n"
+        "your system prompt's review process and format contract exactly."
+        f"{rider_instruction}\n\n"
         "Original issue briefing, for context on what this diff is meant "
         f"to do:\n\n{spec.briefing}"
     )
@@ -6404,8 +6432,25 @@ def _workflow_fix_briefing(spec: "AssignmentSpec", findings: object | None) -> s
     """#4234: the in-leg fix phase's user-message briefing — the adversarial
     review's own findings, verbatim, the same way any other fix leg's
     briefing elsewhere in this codebase carries forward a prior review's
-    findings."""
+    findings.
+
+    #4247: when the leg carries ride-along members, names every one the
+    prior review left uncovered (no `RIDE_ALONG: #M addressed` line) ahead
+    of the findings body — `decide_review_verdict` already forced this fix
+    round for exactly that reason, so the worker needs to know WHICH
+    member(s), not just that the review was blocking.
+    """
+    from coord.workflow_leg import (  # noqa: PLC0415
+        parse_ride_along_coverage,
+        parse_riding_along,
+    )
+
     body = getattr(findings, "body", None) if findings is not None else None
+    riders = parse_riding_along(spec.briefing)
+    uncovered: tuple[int, ...] = ()
+    if riders:
+        coverage = parse_ride_along_coverage(body or "")
+        uncovered = tuple(member for member in riders if not coverage.get(member, False))
     if not body:
         body = (
             "(No structured findings were captured from the in-leg review "
@@ -6413,11 +6458,21 @@ def _workflow_fix_briefing(spec: "AssignmentSpec", findings: object | None) -> s
             "yourself and fix anything that looks wrong before pushing "
             "again."
         )
+    uncovered_notice = ""
+    if uncovered:
+        member_list = ", ".join(f"#{member}" for member in uncovered)
+        uncovered_notice = (
+            "The in-leg review could not confirm acceptance coverage for "
+            f"ride-along member(s) {member_list} (#4246/#4247) — address "
+            "each one's own acceptance criteria (see this leg's \"## "
+            "Riding along\" briefing section) in addition to the findings "
+            "below.\n\n"
+        )
     return (
         f"An adversarial review of your diff for issue #{spec.issue_number}: "
         f"{spec.issue_title} requested changes. Address every blocking "
         "finding below, then commit and push your fix to this SAME branch "
-        "before ending your session.\n\n" + body
+        "before ending your session.\n\n" + uncovered_notice + body
     )
 
 
@@ -12457,7 +12512,9 @@ class AgentServer:
             self._spawn_single_session(assignment, repo_path)
             return
 
-        if leg_result.bound_reached and leg_result.last_review_body:
+        if leg_result.bound_reached and (
+            leg_result.last_review_body or leg_result.unaddressed_riders
+        ):
             # #4234: the in-leg review's own bound-reached findings never
             # reach a production reader on their own — write them as a
             # `### Summary` block into the MAIN log (not any phase's
@@ -12470,16 +12527,37 @@ class AgentServer:
             # appends plain `# reap: ...` comment lines to this file (never
             # another `### Summary` heading), so this stays the last,
             # unambiguous match.
+            #
+            # #4247: when any rider is still `unaddressed_riders` at the
+            # bound, the block ENDS with one `ISSUE_RESOLUTION: partial`
+            # line per rider — `coord.models.parse_issue_resolution` reads
+            # the LAST marker line in the text, so this becomes the
+            # `completion_summary`'s effective resolution: `partial`, never
+            # the worker's own `resolved` claim, so the PR this leg feeds
+            # (#4246, part 8) opens with `Refs` instead of `Closes` and the
+            # external Review sees a blocking partial rather than silently
+            # auto-closing a rider the diff never touched.
+            summary_text = (
+                "\n### Summary\n"
+                f"In-leg review reached the {DEFAULT_MAX_FIX_ROUNDS}-round "
+                "fix/re-review bound with blocking findings still "
+                "outstanding (#4234); pushing the diff as-is."
+            )
+            if leg_result.last_review_body:
+                summary_text += (
+                    " In-leg reviewer's last findings, for the external "
+                    f"Review to judge:\n\n{leg_result.last_review_body}\n"
+                )
+            else:
+                summary_text += "\n"
+            for member in leg_result.unaddressed_riders:
+                summary_text += (
+                    f"\nISSUE_RESOLUTION: partial: #{member} acceptance "
+                    "not addressed in-leg\n"
+                )
             try:
                 with open(assignment.log_path, "a", encoding="utf-8") as fh:
-                    fh.write(
-                        "\n### Summary\n"
-                        f"In-leg review reached the {DEFAULT_MAX_FIX_ROUNDS}-round "
-                        "fix/re-review bound with blocking findings still "
-                        "outstanding (#4234); pushing the diff as-is. "
-                        "In-leg reviewer's last findings, for the external "
-                        f"Review to judge:\n\n{leg_result.last_review_body}\n"
-                    )
+                    fh.write(summary_text)
             except OSError:
                 pass
 

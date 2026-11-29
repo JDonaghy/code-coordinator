@@ -26,11 +26,13 @@ from coord.agent import (
     AssignmentSpec,
     _WorkflowPhaseOutcome,
 )
+from coord.dispatch import ride_along_briefing_block
 from coord.models import (
     PHASE_TYPE_FIX,
     PHASE_TYPE_IMPLEMENT,
     PHASE_TYPE_REVIEW,
     PhaseRecord,
+    parse_issue_resolution,
 )
 from coord.review import ReviewFindings, classify_blocking_evidence, parse_review_from_log
 from coord.workflow_leg import (
@@ -38,6 +40,8 @@ from coord.workflow_leg import (
     PhaseResult,
     WorkflowLegResult,
     decide_review_verdict,
+    parse_ride_along_coverage,
+    parse_riding_along,
     run_workflow_leg,
 )
 
@@ -297,6 +301,116 @@ class TestDecideReviewVerdict:
         assert decide_review_verdict(findings) == ("approve", False)
 
 
+class TestDecideReviewVerdictWithRiders:
+    """#4247 (part 9 of #4220 Phase 2): a rider's own `RIDE_ALONG:` coverage
+    line folds into the verdict, even overriding an `approve`."""
+
+    def test_missing_ride_along_line_is_blocking_even_on_approve(self) -> None:
+        findings = ReviewFindings(verdict="approve", body="## Blocking findings\nNone\n")
+        assert decide_review_verdict(findings, riders=(101,)) == ("request-changes", True)
+
+    def test_unaddressed_rider_is_blocking_even_on_approve(self) -> None:
+        findings = ReviewFindings(
+            verdict="approve",
+            body=(
+                "## Blocking findings\nNone\n\n"
+                "RIDE_ALONG: #101 unaddressed: diff never touched the member's file\n"
+            ),
+        )
+        assert decide_review_verdict(findings, riders=(101,)) == ("request-changes", True)
+
+    def test_addressed_rider_lets_approve_through(self) -> None:
+        findings = ReviewFindings(
+            verdict="approve",
+            body="## Blocking findings\nNone\n\nRIDE_ALONG: #101 addressed\n",
+        )
+        assert decide_review_verdict(findings, riders=(101,)) == ("approve", False)
+
+    def test_one_addressed_one_missing_is_still_blocking(self) -> None:
+        findings = ReviewFindings(
+            verdict="approve",
+            body="## Blocking findings\nNone\n\nRIDE_ALONG: #101 addressed\n",
+        )
+        assert decide_review_verdict(findings, riders=(101, 102)) == (
+            "request-changes", True,
+        )
+
+    def test_unaddressed_rider_overrides_confirmed_absent_blocking_too(self) -> None:
+        findings = ReviewFindings(
+            verdict="request-changes",
+            body=(
+                "## Blocking findings\nNone\n## Non-blocking concerns\nNone\n"
+                "## Nits\n- nit\n\nRIDE_ALONG: #101 unaddressed: missing\n"
+            ),
+        )
+        assert decide_review_verdict(findings, riders=(101,)) == ("request-changes", True)
+
+    def test_no_riders_matches_todays_behaviour_for_approve(self) -> None:
+        findings = ReviewFindings(verdict="approve", body="## Blocking findings\nNone\n")
+        assert decide_review_verdict(findings, riders=()) == decide_review_verdict(findings)
+        assert decide_review_verdict(findings, riders=()) == ("approve", False)
+
+    def test_no_riders_matches_todays_behaviour_for_nits_only_request_changes(self) -> None:
+        findings = ReviewFindings(
+            verdict="request-changes",
+            body="## Blocking findings\nNone\n## Non-blocking concerns\nNone\n## Nits\n- nit\n",
+        )
+        assert decide_review_verdict(findings, riders=()) == decide_review_verdict(findings)
+        assert decide_review_verdict(findings, riders=()) == ("approve", False)
+
+    def test_no_riders_matches_todays_behaviour_for_blocking_request_changes(self) -> None:
+        findings = ReviewFindings(
+            verdict="request-changes",
+            body="## Blocking findings\n- real issue\n## Non-blocking concerns\nNone\n## Nits\nNone\n",
+        )
+        assert decide_review_verdict(findings, riders=()) == decide_review_verdict(findings)
+        assert decide_review_verdict(findings, riders=()) == ("request-changes", True)
+
+
+class TestParseRidingAlong:
+    """#4247: `parse_riding_along` reads the `## Riding along` briefing
+    section `coord.dispatch.ride_along_briefing_block` (#4246) writes."""
+
+    def test_returns_members_in_briefing_order(self) -> None:
+        block = ride_along_briefing_block(
+            [
+                (101, "First member", "## What\n\nDo first thing.\n\n## Acceptance\n\n- [ ] first done\n"),
+                (102, "Second member", "## What\n\nDo second thing.\n\n## Acceptance\n\n- [ ] second done\n"),
+            ]
+        )
+        briefing = "## What\n\nAnchor stuff.\n\n## Acceptance\n\n- [ ] anchor done\n" + block
+        assert parse_riding_along(briefing) == (101, 102)
+
+    def test_no_section_returns_empty_tuple(self) -> None:
+        assert parse_riding_along("## What\n\nJust an ordinary briefing.\n") == ()
+
+    def test_empty_briefing_returns_empty_tuple(self) -> None:
+        assert parse_riding_along("") == ()
+
+    def test_empty_members_list_builds_no_section(self) -> None:
+        assert ride_along_briefing_block([]) == ""
+        assert parse_riding_along("## What\n\nordinary briefing\n" + ride_along_briefing_block([])) == ()
+
+
+class TestParseRideAlongCoverage:
+    def test_addressed_and_unaddressed_lines(self) -> None:
+        body = (
+            "RIDE_ALONG: #101 addressed\n"
+            "RIDE_ALONG: #102 unaddressed: still missing the migration\n"
+        )
+        assert parse_ride_along_coverage(body) == {101: True, 102: False}
+
+    def test_no_lines_returns_empty_dict(self) -> None:
+        assert parse_ride_along_coverage("## Blocking findings\nNone\n") == {}
+
+    def test_empty_body_returns_empty_dict(self) -> None:
+        assert parse_ride_along_coverage("") == {}
+
+    def test_last_occurrence_wins(self) -> None:
+        body = "RIDE_ALONG: #101 unaddressed: nope\nRIDE_ALONG: #101 addressed\n"
+        assert parse_ride_along_coverage(body) == {101: True}
+
+
 class TestReplayOf4174ShapeAgainstRealParsing:
     """#4174: a worker added a function with no production caller — the
     external reviewer flagged it as blocking dead code. This exercises the
@@ -495,6 +609,32 @@ def _workflow_spec(repo_path: Path) -> AssignmentSpec:
         issue_number=1,
         issue_title="t",
         briefing="implement the thing",
+        branch="main",
+        type="work",
+        workflow=True,
+    )
+
+
+def _workflow_spec_with_rider(
+    repo_path: Path, member: int = 101, title: str = "Member slice",
+) -> AssignmentSpec:
+    """#4247: a Work leg's spec whose briefing carries a `## Riding along`
+    section (`coord.dispatch.ride_along_briefing_block`, #4246) naming one
+    rider — the exact shape `coord.dispatch.dispatch()` builds for an
+    anchor with a sibling rider still in state `"riding"`."""
+    briefing = (
+        "implement the anchor thing\n\n## Acceptance\n\n- [ ] anchor thing done\n"
+        + ride_along_briefing_block(
+            [(member, title, "## What\n\nDo the member's own thing.\n\n"
+              "## Acceptance\n\n- [ ] member thing done\n")]
+        )
+    )
+    return AssignmentSpec(
+        repo_name="api",
+        repo_path=str(repo_path),
+        issue_number=1,
+        issue_title="t",
+        briefing=briefing,
         branch="main",
         type="work",
         workflow=True,
@@ -749,3 +889,141 @@ class TestAgentServerWorkflowDispatch:
 
         _wait_for_terminal(server, assignment.id)
         assert calls == []
+
+
+class TestRideAlongCoverageInLegReview:
+    """#4247 (part 9 of #4220 Phase 2): a leg whose briefing carries a
+    `## Riding along` section (#4246) must have its in-leg review judge
+    the diff against the rider's own acceptance too, via the same
+    `AgentServer._run_workflow_leg` path `TestAgentServerWorkflowDispatch`
+    exercises above — just with a rider-bearing spec."""
+
+    def _fake_run_workflow_phase(
+        self,
+        scripts: dict[str, str],
+        briefings: dict[str, str] | None = None,
+    ):
+        """Like `TestAgentServerWorkflowDispatch._fake_run_workflow_phase`,
+        but also records each phase's own *briefing* argument (keyed by
+        label) so a test can assert on exactly what a dispatched fix/review
+        phase was told."""
+
+        def _run(assignment, repo_path, *, phase_type, briefing, label):
+            from coord.workflow_leg import PhaseResult
+
+            if briefings is not None:
+                briefings[label] = briefing
+            log_path = f"{assignment.log_path}.{label}"
+            Path(log_path).write_text(scripts.get(label, ""), encoding="utf-8")
+            proc = subprocess.Popen([sys.executable, "-c", "pass"])
+            proc.wait(timeout=5)
+            return _WorkflowPhaseOutcome(
+                result=PhaseResult(ok=True, log_path=log_path, cost_usd=0.01, duration_seconds=0.01),
+                proc=proc,
+            )
+
+        return _run
+
+    def test_approve_missing_ride_along_line_dispatches_a_fix_naming_the_rider(
+        self, tmp_path,
+    ) -> None:
+        server = _workflow_server(tmp_path)
+        approve_no_coverage = (
+            "REVIEW_VERDICT: approve\nREVIEW_BODY:\n"
+            "## Blocking findings\nNone\n## Non-blocking concerns\nNone\n## Nits\nNone\n"
+            "END_REVIEW\n"
+        )
+        approve_with_coverage = (
+            "REVIEW_VERDICT: approve\nREVIEW_BODY:\n"
+            "## Blocking findings\nNone\n## Non-blocking concerns\nNone\n## Nits\nNone\n"
+            "RIDE_ALONG: #101 addressed\nEND_REVIEW\n"
+        )
+        briefings: dict[str, str] = {}
+        server._run_workflow_phase = self._fake_run_workflow_phase(
+            {"review": approve_no_coverage, "review2": approve_with_coverage},
+            briefings=briefings,
+        )
+
+        spec = _workflow_spec_with_rider(Path(server.repo_paths["api"]), member=101)
+        assignment = server.assign(spec)
+
+        status = _wait_for_terminal(server, assignment.id)
+        assert status in (DONE, "advisory")
+        recorded = assignment.workflow_phases
+        assert [p["type"] for p in recorded] == [
+            PHASE_TYPE_IMPLEMENT, PHASE_TYPE_REVIEW, PHASE_TYPE_FIX, PHASE_TYPE_REVIEW,
+        ]
+        # The first review's own verdict line said `approve`, but it never
+        # emitted a `RIDE_ALONG: #101` line at all — fail-closed, so the
+        # EFFECTIVE verdict recorded here is `request-changes`.
+        assert recorded[1]["verdict"] == "request-changes"
+        assert recorded[3]["verdict"] == "approve"
+        assert assignment.mode_degraded_reason is None
+        # The review briefing itself names the rider, and so does the
+        # fix briefing dispatched because of the missing coverage line.
+        assert "#101" in briefings["review"]
+        assert "#101" in briefings["fix1"]
+
+    def test_bound_reached_with_rider_still_unaddressed_writes_partial(
+        self, tmp_path,
+    ) -> None:
+        unaddressed_script = (
+            "REVIEW_VERDICT: approve\nREVIEW_BODY:\n"
+            "## Blocking findings\nNone\n## Non-blocking concerns\nNone\n## Nits\nNone\n"
+            "RIDE_ALONG: #101 unaddressed: diff never touched the member's own file\n"
+            "END_REVIEW\n"
+        )
+        server = _workflow_server(tmp_path)
+        server._run_workflow_phase = self._fake_run_workflow_phase(
+            {
+                "review": unaddressed_script,
+                "review2": unaddressed_script,
+                "review3": unaddressed_script,
+            },
+        )
+
+        spec = _workflow_spec_with_rider(Path(server.repo_paths["api"]), member=101)
+        assignment = server.assign(spec)
+
+        _wait_for_terminal(server, assignment.id)
+        assert assignment.mode_degraded_reason is None
+        log_text = Path(assignment.log_path).read_text(encoding="utf-8")
+        assert "### Summary" in log_text
+        assert "ISSUE_RESOLUTION: partial" in log_text
+        assert "#101" in log_text
+
+        from coord.progress import parse_completion_summary_from_log  # noqa: PLC0415
+
+        summary = parse_completion_summary_from_log(assignment.log_path)
+        assert summary is not None
+        assert "#101" in summary
+        resolution = parse_issue_resolution(summary)
+        assert resolution.value == "partial"
+
+    def test_no_riders_produces_the_same_phases_and_summary_as_today(
+        self, tmp_path,
+    ) -> None:
+        """#4247 acceptance: a leg with no riders is unaffected — same
+        phases, briefing contract and summary shape as
+        `TestAgentServerWorkflowDispatch.test_workflow_dispatch_approves_and_reaches_done`."""
+        server = _workflow_server(tmp_path)
+        approve_script = (
+            "REVIEW_VERDICT: approve\nREVIEW_BODY:\n"
+            "## Blocking findings\nNone\n## Non-blocking concerns\nNone\n## Nits\nNone\n"
+            "END_REVIEW\n"
+        )
+        briefings: dict[str, str] = {}
+        server._run_workflow_phase = self._fake_run_workflow_phase(
+            {"review": approve_script}, briefings=briefings,
+        )
+
+        spec = _workflow_spec(Path(server.repo_paths["api"]))
+        assignment = server.assign(spec)
+
+        status = _wait_for_terminal(server, assignment.id)
+        assert status in (DONE, "advisory")
+        recorded = assignment.workflow_phases
+        assert [p["type"] for p in recorded] == [PHASE_TYPE_IMPLEMENT, PHASE_TYPE_REVIEW]
+        assert recorded[1]["verdict"] == "approve"
+        assert "## Riding along" not in briefings["review"]
+        assert "RIDE_ALONG" not in briefings["review"]

@@ -23,9 +23,10 @@ without a real ``claude -p`` binary.
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, Protocol
+from typing import TYPE_CHECKING, Callable, Protocol, Sequence
 
 from coord.models import (
     PHASE_TYPE_FIX,
@@ -42,6 +43,99 @@ if TYPE_CHECKING:
 # "request-changes", the orchestrator gives up, pushes the diff as it
 # stands, and leaves the verdict for the external Review leg to re-judge.
 DEFAULT_MAX_FIX_ROUNDS = 2
+
+
+# #4247 (part 9 of #4220 Phase 2): matches the `## Riding along` heading
+# `coord.dispatch.ride_along_briefing_block` (#4246) writes into a Work
+# leg's own briefing, and each rider's `### #M: <title>` member heading
+# underneath it.
+_RIDING_ALONG_SECTION_RE = re.compile(r"^##[ \t]+Riding along[ \t]*$", re.MULTILINE)
+_RIDING_ALONG_MEMBER_HEADING_RE = re.compile(r"^###[ \t]+#(?P<number>\d+):", re.MULTILINE)
+
+
+def parse_riding_along(briefing: str) -> tuple[int, ...]:
+    """Return every rider issue number named in *briefing*'s own
+    ``## Riding along`` section, in the order they appear there.
+
+    `briefing` is `AssignmentSpec.briefing` itself — the ONLY input this
+    needs, since `coord.dispatch.ride_along_briefing_block` (#4246, part 8
+    of #4220) already bakes the whole rider list into it as a
+    ``### #M: <title>`` heading per member, right before dispatch; there is
+    no separate wire field to read instead. Returns ``()`` when the
+    section is absent — an anchor with no riders, or an ordinary
+    (non-workflow) leg's briefing — so every existing caller of a
+    workflow leg's briefing is completely unaffected.
+
+    Deliberately does NOT look for a heading that ends the section:
+    `ride_along_briefing_block` appends ``## Riding along`` as the LAST
+    thing in the briefing, and each member's OWN embedded ``## What``/
+    ``## Acceptance`` sections (`coord.dispatch._ride_along_member_section`)
+    are themselves ``##``-level headings nested inside it — so "stop at
+    the next ``## `` heading" would truncate the section after the FIRST
+    member's own body instead of reaching a second member's ``### #M:``
+    heading. Scanning to the end of *briefing* for ``### #M:`` headings
+    only, rather than any ``##`` heading, avoids that trap.
+    """
+    if not briefing:
+        return ()
+    section_match = _RIDING_ALONG_SECTION_RE.search(briefing)
+    if section_match is None:
+        return ()
+    section = briefing[section_match.end():]
+    return tuple(
+        int(m.group("number"))
+        for m in _RIDING_ALONG_MEMBER_HEADING_RE.finditer(section)
+    )
+
+
+# #4247: tolerates the same markdown decoration (bold/backtick/heading
+# prefixes, optional trailing colon before the reason text)
+# `coord.models._ISSUE_RESOLUTION_RE` already tolerates around its own
+# marker — reviewers wrap both markers in prose the same way.
+_RIDE_ALONG_LINE_RE = re.compile(
+    r"^[ \t>*_#+`-]*RIDE_ALONG:[ \t*_`]*#(?P<number>\d+)[ \t*_`:]*"
+    r"(?P<status>addressed|unaddressed)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def parse_ride_along_coverage(body: str) -> dict[int, bool]:
+    """Extract every ``RIDE_ALONG: #M addressed``/``RIDE_ALONG: #M
+    unaddressed: <...>`` line an in-leg review's own findings *body* is
+    instructed to emit (``_workflow_review_briefing``, #4247) into
+    ``{member_issue_number: addressed}``.
+
+    Last occurrence per member wins when a reviewer repeats or revises a
+    line mid-body — the same "last match wins" precedent
+    `coord.models.parse_issue_resolution` applies to its own marker.
+    Returns ``{}`` for an empty/unparseable *body*; never raises.
+    """
+    coverage: dict[int, bool] = {}
+    if not body:
+        return coverage
+    for match in _RIDE_ALONG_LINE_RE.finditer(body):
+        coverage[int(match.group("number"))] = (
+            match.group("status").lower() == "addressed"
+        )
+    return coverage
+
+
+def _uncovered_riders(
+    findings: "ReviewFindings | None", riders: "Sequence[int]"
+) -> tuple[int, ...]:
+    """Every member of *riders* NOT marked ``addressed`` in *findings.body*
+    (#4247) — fail closed: a rider with no ``RIDE_ALONG`` line at all, or
+    no *findings* at all (an unparseable review), counts as uncovered,
+    same as a line that explicitly says ``unaddressed``. Shared by
+    `decide_review_verdict` (did this review clear every rider?) and
+    `run_workflow_leg`'s bound-reached branch (which riders does the
+    external Review still need to know are unaddressed?) so the two can
+    never disagree about which members that is.
+    """
+    if not riders:
+        return ()
+    coverage = parse_ride_along_coverage(findings.body) if findings is not None else {}
+    return tuple(member for member in riders if not coverage.get(member, False))
 
 
 @dataclass
@@ -97,9 +191,17 @@ class WorkflowLegResult:
     # (which triggers the single-session fallback) — a cancelled leg must
     # never spawn a replacement session or push/reap a torn-down worktree.
     cancelled: bool = False
+    # #4247: every rider (`parse_riding_along(implement_briefing)`) still
+    # missing or `unaddressed` in the LAST review's `RIDE_ALONG:` coverage
+    # when the loop stopped. Non-empty only alongside `bound_reached=True`
+    # — an approved leg has, by construction, zero uncovered riders left
+    # (see `decide_review_verdict`'s own fail-closed rule).
+    unaddressed_riders: tuple[int, ...] = ()
 
 
-def decide_review_verdict(findings: "ReviewFindings | None") -> tuple[str, bool]:
+def decide_review_verdict(
+    findings: "ReviewFindings | None", riders: "Sequence[int]" = ()
+) -> tuple[str, bool]:
     """Return ``(effective_verdict, is_blocking)`` for one parsed review.
 
     The SAME decision ``coord.auto_loop``'s #476/#1456 gate applies to an
@@ -112,10 +214,25 @@ def decide_review_verdict(findings: "ReviewFindings | None") -> tuple[str, bool]
     (no further fix round); anything else — including a verdict this
     fail-closed check cannot confirm as nits-only, or no parseable findings
     at all — is blocking.
+
+    *riders* (#4247, part 9 of #4220 Phase 2) — the issue numbers a
+    ride-along (#4245/#4246) Work leg's briefing names under its own
+    ``## Riding along`` section (`parse_riding_along`) — are each required
+    to have their own ``RIDE_ALONG: #M addressed`` line in *findings.body*
+    (`parse_ride_along_coverage`). A rider marked ``unaddressed``, or with
+    no ``RIDE_ALONG`` line at all (fail closed: a missing line never reads
+    as covered), forces ``("request-changes", True)`` even when
+    ``findings.verdict == "approve"`` or `classify_blocking_evidence`
+    confirms zero blocking findings — a diff that never touched a rider's
+    own acceptance must not get a free pass to close it. With
+    ``riders=()`` (no rider on this leg) this check never fires, and the
+    result is byte-identical to before #4247.
     """
     from coord.review import classify_blocking_evidence  # noqa: PLC0415
 
     if findings is None:
+        return "request-changes", True
+    if _uncovered_riders(findings, riders):
         return "request-changes", True
     if findings.verdict == "approve":
         return "approve", False
@@ -173,6 +290,11 @@ def run_workflow_leg(
     if _parse is None:
         from coord.review import parse_review_from_log as _parse  # noqa: PLC0415
 
+    # #4247: every rider this leg's own briefing names, so each review in
+    # the loop below judges the diff against the anchor's acceptance AND
+    # every rider's, never just the anchor's.
+    riders = parse_riding_along(implement_briefing)
+
     result = WorkflowLegResult()
 
     def _record(phase: PhaseRecord) -> None:
@@ -222,7 +344,7 @@ def run_workflow_leg(
             )
             return result
         findings = _parse(res.log_path) if res.log_path else None
-        verdict, blocking = decide_review_verdict(findings)
+        verdict, blocking = decide_review_verdict(findings, riders)
         _record(
             PhaseRecord(
                 type=PHASE_TYPE_REVIEW,
@@ -245,6 +367,7 @@ def run_workflow_leg(
             result.last_review_body = (
                 findings.body if findings is not None else None
             )
+            result.unaddressed_riders = _uncovered_riders(findings, riders)
             return result
 
         if _cancelled():
