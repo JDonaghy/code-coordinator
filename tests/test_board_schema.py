@@ -216,11 +216,12 @@ def test_json_encoded_columns_arrive_decoded(tmp_path: Path) -> None:
 
     assert json_fields(BoardAssignment) == {
         "files_allowed", "files_forbidden", "required_gates",
-        "plan", "smoke_tests", "test_plan",
+        "plan", "smoke_tests", "test_plan", "phases_json",
     }
     for row in payload["assignments"]:
         assert isinstance(row["files_allowed"], list)
         assert row["review_findings"] is None or isinstance(row["review_findings"], str)
+        assert row["phases_json"] is None or isinstance(row["phases_json"], list)
     for row in payload["drive_queue"]:
         assert isinstance(row["after_json"], list)
     for row in payload["machines"]:

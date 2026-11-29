@@ -69,7 +69,7 @@ def _fmt_hms(secs: float | None) -> str:
 
 def format_waste_report(report, *, verbose: bool = False) -> str:
     """Human-readable rendering of a :class:`coord.leg_waste.WasteReport`."""
-    from coord.leg_waste import LEG_KINDS  # noqa: PLC0415
+    from coord.leg_waste import LEG_KINDS, MODES  # noqa: PLC0415
 
     t = report.totals
     repo_label = report.repo_filter or "(all repos)"
@@ -85,6 +85,18 @@ def format_waste_report(report, *, verbose: bool = False) -> str:
         f" zero_commit_fix_rounds={t['avoidable']['zero_commit_fix_rounds']}"
         f" test_reruns_on_known_broken_sha={t['avoidable']['test_reruns_on_known_broken_sha']}"
         f"   (total={t['avoidable_total']})",
+        # #4236: single vs. true workflow vs. workflow-degraded — orthogonal
+        # to "Legs by type" above, since one workflow-mode leg replaces what
+        # used to take several separate work/fix rows.
+        "Legs by mode:  "
+        + " ".join(f"{m}={t['mode_counts'][m]}" for m in MODES)
+        + f"   (total={t['mode_counts_total']})",
+        "In-leg rounds (workflow legs): "
+        f"review={t['in_leg_rounds']['review_phases']}"
+        f" (approve={t['in_leg_rounds']['approve_phases']}"
+        f" request_changes={t['in_leg_rounds']['request_changes_phases']})"
+        f" fix={t['in_leg_rounds']['fix_phases']}"
+        f"   (total={t['in_leg_rounds']['total']})",
         f"Cost + wall-clock: {_fmt_usd(t['cost_total'])} / {_fmt_hms(t['duration_secs'])}"
         f"   (captured={_fmt_usd(t['cost_captured'])} estimated={_fmt_usd(t['cost_est'])}"
         f" unknown_model_legs={t['unknown_model_legs']})",
@@ -112,17 +124,28 @@ def format_waste_report(report, *, verbose: bool = False) -> str:
                 f"time={_fmt_hms(g['duration_secs'])}"
             )
 
+    if t["cost_by_mode"]:
+        lines.append("")
+        lines.append("Cost by mode (#4236):")
+        for mode, g in sorted(t["cost_by_mode"].items(), key=lambda kv: -kv[1]["cost_total"]):
+            lines.append(
+                f"  {mode:<16} legs={g['legs']:<4} cost={_fmt_usd(g['cost_total']):<9} "
+                f"time={_fmt_hms(g['duration_secs'])}"
+            )
+
     if verbose:
         lines.append("")
         lines.append(
             f"{'REPO':<10}{'#':<8}{'LEGS':<8}{'AVOIDABLE':<11}{'COST':<9}"
-            f"{'FAIL->GREEN':<12}{'UNKNOWN_MODEL':<13}"
+            f"{'FAIL->GREEN':<12}{'UNKNOWN_MODEL':<13}{'MODE(WF/DEG)':<13}"
         )
         for issue in report.issues:
+            mode_label = f"{issue.mode_counts.workflow}/{issue.mode_counts.workflow_degraded}"
             lines.append(
                 f"{issue.repo_name:<10}#{issue.issue_number:<7}{issue.legs.total:<8}"
                 f"{issue.avoidable.total:<11}{_fmt_usd(issue.cost_total):<9}"
                 f"{_fmt_hms(issue.failure_to_green_secs):<12}{issue.unknown_model_legs:<13}"
+                f"{mode_label:<13}"
             )
 
     return "\n".join(lines)
