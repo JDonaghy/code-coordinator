@@ -23,7 +23,6 @@ without a real ``claude -p`` binary.
 
 from __future__ import annotations
 
-import logging
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable, Protocol
@@ -37,8 +36,6 @@ from coord.models import (
 
 if TYPE_CHECKING:
     from coord.review import ReviewFindings
-
-log = logging.getLogger(__name__)
 
 # #4234: default bound on in-leg fix+re-review rounds. Each round is one
 # fix phase followed by one re-review. After this many rounds still end in
@@ -94,6 +91,12 @@ class WorkflowLegResult:
     approved: bool = False
     bound_reached: bool = False
     last_review_body: str | None = None
+    # #4234 fix round: True when *should_stop* reported the assignment was
+    # cancelled before the next phase would have dispatched. The caller must
+    # treat this as a THIRD terminal shape, distinct from `degraded_reason`
+    # (which triggers the single-session fallback) — a cancelled leg must
+    # never spawn a replacement session or push/reap a torn-down worktree.
+    cancelled: bool = False
 
 
 def decide_review_verdict(findings: "ReviewFindings | None") -> tuple[str, bool]:
@@ -131,6 +134,7 @@ def run_workflow_leg(
     record_phase: Callable[[PhaseRecord], None] | None = None,
     max_fix_rounds: int = DEFAULT_MAX_FIX_ROUNDS,
     parse_review_from_log: "Callable[[str], ReviewFindings | None] | None" = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> WorkflowLegResult:
     """Run one workflow-mode leg's implement -> review -> fix -> re-review
     loop (#4234).
@@ -155,6 +159,15 @@ def run_workflow_leg(
     dispatching another fix — the diff as it stands (already pushed by the
     last fix/implement phase's own session) is left for the external Review
     leg to judge.
+
+    *should_stop*, when given, is checked immediately before EVERY phase
+    dispatch (implement, each review, each fix) — never mid-phase, since
+    *run_phase* already blocks until that phase's own subprocess exits. A
+    True result stops the loop at once with ``cancelled=True`` and dispatches
+    nothing further: an operator-cancelled assignment must never have a
+    replacement session spawned on top of it, nor its (already torn-down)
+    worktree handed to a push/reap step — both of which a phase dispatched
+    one beat later, into a cancelled leg, would otherwise risk.
     """
     _parse = parse_review_from_log
     if _parse is None:
@@ -167,7 +180,15 @@ def run_workflow_leg(
         if record_phase is not None:
             record_phase(phase)
 
+    def _cancelled() -> bool:
+        if should_stop is not None and should_stop():
+            result.cancelled = True
+            return True
+        return False
+
     # ---- implement ----
+    if _cancelled():
+        return result
     t0 = time.monotonic()
     res = run_phase(PHASE_TYPE_IMPLEMENT, implement_briefing, "implement")
     if not res.ok:
@@ -190,6 +211,8 @@ def run_workflow_leg(
 
     round_num = 0
     while True:
+        if _cancelled():
+            return result
         label = "review" if round_num == 0 else f"review{round_num + 1}"
         t0 = time.monotonic()
         res = run_phase(PHASE_TYPE_REVIEW, build_review_briefing(), label)
@@ -224,6 +247,8 @@ def run_workflow_leg(
             )
             return result
 
+        if _cancelled():
+            return result
         round_num += 1
         label = f"fix{round_num}"
         t0 = time.monotonic()

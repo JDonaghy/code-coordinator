@@ -4566,6 +4566,48 @@ def _capture_claude_session_id(transition: Transition, entry: dict) -> None:
         )
 
 
+def _capture_workflow_phases(transition: Transition, entry: dict) -> None:
+    """#4234: persist a workflow-mode leg's phase records / fallback reason
+    to the coordinator's own board DB.
+
+    ``coord.agent.AgentServer`` tracks ``workflow_phases``/
+    ``mode_degraded_reason`` on the ``AgentAssignment`` itself and exposes
+    them read-only via ``/status`` (``entry`` here) — mirroring
+    ``claude_session_id`` above — rather than calling
+    ``coord.state.record_workflow_phase``/``record_mode_degraded`` from
+    inside the agent process. Those writers resolve ``assignment_id``
+    against the LOCAL board DB; the agent is not the board (only the
+    coordinator, running this function, is), so this runs here, at the
+    same completion-transition moment ``_capture_claude_session_id`` does.
+    Best-effort throughout; one bad phase/entry never blocks the rest.
+    """
+    from coord.models import PhaseRecord  # noqa: PLC0415
+    from coord.state import record_mode_degraded, record_workflow_phase  # noqa: PLC0415
+
+    phases = entry.get("workflow_phases")
+    if isinstance(phases, list):
+        for raw in phases:
+            if not isinstance(raw, dict):
+                continue
+            try:
+                record_workflow_phase(transition.assignment_id, PhaseRecord.from_dict(raw))
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "_capture_workflow_phases: failed to record a phase for %s: %s",
+                    transition.assignment_id, exc,
+                )
+
+    degraded_reason = entry.get("mode_degraded_reason")
+    if isinstance(degraded_reason, str) and degraded_reason:
+        try:
+            record_mode_degraded(transition.assignment_id, degraded_reason)
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "_capture_workflow_phases: failed to record the degraded reason for %s: %s",
+                transition.assignment_id, exc,
+            )
+
+
 # #3314: how long a still-missing claude_session_id stays worth retrying.
 # The agent's own live /status response only reports a session id for an
 # assignment it still remembers — bounded so `retry_pending_claude_session_id_
@@ -4670,6 +4712,11 @@ def post_transition(transition: Transition, record: dict, entry: dict) -> None:
     # #315: persist the worker's claude session ID so chat-continue can
     # pass --resume to the next worker.  Best-effort; silent on failure.
     _capture_claude_session_id(transition, entry)
+    # #4234: persist a workflow-mode leg's own phase records / fallback
+    # reason — the agent only ever holds these in-memory, exposed via
+    # `/status` like `claude_session_id` above.  Best-effort; silent on
+    # failure.
+    _capture_workflow_phases(transition, entry)
     common = dict(
         assignment_id=transition.assignment_id,
         machine_name=transition.machine_name,
