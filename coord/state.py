@@ -61,6 +61,7 @@ from coord.models import (
     Board,
     PhaseRecord,
     Proposal,
+    RideAlongMember,
     SplitChunk,
     SplitProposal,
     TrancheChild,
@@ -835,6 +836,141 @@ def delete_tranche_row(row_id: int) -> None:
     with conn:
         sql.execute(conn, "DELETE FROM tranche_children WHERE tranche_row_id = ?", (row_id,))
         sql.execute(conn, "DELETE FROM tranche_rows WHERE id = ?", (row_id,))
+
+
+# ── Ride-along members (#4243 part 7) ──────────────────────────────────────
+#
+# Persistence only -- see `coord.models.RideAlongMember`'s docstring for the
+# member shape and lifecycle, and `coord.commands.drive_queue`'s pre-start
+# hook for what actually proposes/saves/settles a bundle. Unlike
+# `tranche_rows`/`tranche_children`, there is no separate "bundle row" --
+# the bundle's own identity is the anchor's drive-queue row, keyed on
+# `anchor_repo`/`anchor_issue`, so every function here is keyed on that pair
+# directly rather than on a row id.
+
+
+def save_ride_along(
+    anchor_repo: str, anchor_issue: int, members: Sequence[RideAlongMember]
+) -> None:
+    """Replace every `ride_along_members` row for (*anchor_repo*,
+    *anchor_issue*) with *members* -- delete-all/reinsert, the same posture
+    :func:`save_tranche_row` takes for `tranche_children`, since there is no
+    stable per-member identity yet for a partial update to key on.
+
+    Wrapped in :func:`coord.db.retry_on_locked` like every other write in
+    this module: a transient SQLite lock from a concurrent writer resolves
+    instead of raising.
+    """
+
+    def _write() -> None:
+        conn = get_connection()
+        with conn:
+            sql.execute(
+                conn,
+                "DELETE FROM ride_along_members WHERE anchor_repo = ? AND anchor_issue = ?",
+                (anchor_repo, anchor_issue),
+            )
+            for member in members:
+                sql.execute(
+                    conn,
+                    "INSERT INTO ride_along_members "
+                    "(anchor_repo, anchor_issue, member_issue, title, position, "
+                    " state, reason, created_at, original_after, original_position) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        anchor_repo,
+                        anchor_issue,
+                        member.member_issue,
+                        member.title,
+                        member.position,
+                        member.state,
+                        member.reason,
+                        member.created_at if member.created_at is not None else time.time(),
+                        json.dumps(list(member.original_after))
+                        if member.original_after is not None
+                        else None,
+                        member.original_position,
+                    ),
+                )
+
+    retry_on_locked(_write)
+
+
+def _ride_along_member_from_sql_row(sql_row: Any) -> RideAlongMember:
+    """Build a :class:`RideAlongMember` from one ``ride_along_members`` row
+    -- shared by every load function below so there is exactly one place
+    that maps the SQL shape onto the dataclass."""
+    original_after = _json_loads(sql_row["original_after"])
+    return RideAlongMember(
+        id=sql_row["id"],
+        anchor_repo=sql_row["anchor_repo"],
+        anchor_issue=sql_row["anchor_issue"],
+        member_issue=sql_row["member_issue"],
+        title=sql_row["title"] or "",
+        position=sql_row["position"] or 0,
+        state=sql_row["state"] or "riding",
+        reason=sql_row["reason"] or "",
+        created_at=sql_row["created_at"],
+        original_after=tuple(original_after) if original_after is not None else None,
+        original_position=sql_row["original_position"],
+    )
+
+
+def load_ride_along_for_anchor(repo_name: str, issue_number: int) -> list[RideAlongMember]:
+    """Every member bundled onto (*repo_name*, *issue_number*)'s own
+    ride-along, oldest id first -- `[]` when nothing was ever bundled onto
+    it."""
+    conn = get_connection()
+    rows = sql.execute(
+        conn,
+        "SELECT * FROM ride_along_members WHERE anchor_repo = ? AND anchor_issue = ? "
+        "ORDER BY id",
+        (repo_name, issue_number),
+    ).fetchall()
+    return [_ride_along_member_from_sql_row(r) for r in rows]
+
+
+def load_riding_members(states: Sequence[str]) -> list[RideAlongMember]:
+    """Every `ride_along_members` row whose ``state`` is one of *states*,
+    oldest id first, across every anchor -- the read a periodic tick needs
+    to settle/release a bundle or render `coord drive-queue status`'s
+    ride-along block. Returns `[]` for an empty *states* rather than every
+    row, the same "empty filter means nothing selected" rule
+    :func:`load_tranche_rows_in_states` uses.
+    """
+    if not states:
+        return []
+    conn = get_connection()
+    placeholders = ", ".join("?" for _ in states)
+    rows = sql.execute(
+        conn,
+        f"SELECT * FROM ride_along_members WHERE state IN ({placeholders}) ORDER BY id",
+        tuple(states),
+    ).fetchall()
+    return [_ride_along_member_from_sql_row(r) for r in rows]
+
+
+def set_ride_along_state(repo_name: str, anchor_issue: int, state: str) -> None:
+    """Transition every member of (*repo_name*, *anchor_issue*)'s own
+    ride-along bundle to *state* in one write -- the whole bundle settles
+    or releases together, never member-by-member (see `coord.models.
+    RideAlongMember`'s docstring for the three states).
+
+    Wrapped in :func:`coord.db.retry_on_locked`, same posture as every
+    other write in this section.
+    """
+
+    def _write() -> None:
+        conn = get_connection()
+        with conn:
+            sql.execute(
+                conn,
+                "UPDATE ride_along_members SET state = ? WHERE anchor_repo = ? "
+                "AND anchor_issue = ?",
+                (state, repo_name, anchor_issue),
+            )
+
+    retry_on_locked(_write)
 
 
 # ── Dispatched-assignment ledger ──────────────────────────────────────────────

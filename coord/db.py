@@ -1211,7 +1211,10 @@ def retry_on_locked(
 # column (see the CREATE TABLE comment above).
 # #4233: bumped 33 -> 34 for the new `assignments.mode_degraded_reason` /
 # `assignments.phases_json` columns (see the CREATE TABLE comment above).
-_DB_SCHEMA_VERSION = 34
+# #4245: bumped 34 -> 35 for the new `ride_along_members` TABLE below (not a
+# column -- same table-only shape as #3113/#3333/#2468/#3889/#3992/#4077/
+# #4199 above).
+_DB_SCHEMA_VERSION = 35
 
 
 def _read_schema_version(conn: sqlite3.Connection) -> int:
@@ -1510,6 +1513,29 @@ _SCHEMA_SQL = """
             title TEXT NOT NULL DEFAULT '',
             state TEXT NOT NULL DEFAULT 'pending',
             result TEXT
+        );
+
+        -- #4243 part 7: `ride_along_members` -- one row per sibling bundled
+        -- onto an anchor's workflow-mode leg (`coord.preflight_size.
+        -- propose_ride_along`). There is no separate "bundle row" table the
+        -- way `tranche_rows` has one -- the bundle's own identity is the
+        -- anchor's drive-queue row, keyed on `anchor_repo`/`anchor_issue`
+        -- (see `coord.models.RideAlongMember`'s docstring for the full
+        -- shape and lifecycle). `original_after`/`original_position` are
+        -- NULL for a member that had no drive-queue row of its own before
+        -- it was bundled.
+        CREATE TABLE IF NOT EXISTS ride_along_members (
+            id __AUTOPK_DDL__,
+            anchor_repo TEXT NOT NULL,
+            anchor_issue INTEGER NOT NULL,
+            member_issue INTEGER NOT NULL,
+            title TEXT NOT NULL DEFAULT '',
+            position INTEGER NOT NULL DEFAULT 0,
+            state TEXT NOT NULL DEFAULT 'riding',
+            reason TEXT NOT NULL DEFAULT '',
+            created_at REAL,
+            original_after TEXT,
+            original_position INTEGER
         );
 
         CREATE TABLE IF NOT EXISTS merge_queue (
@@ -2371,6 +2397,10 @@ _SCHEMA_SQL = """
             ON tranche_rows(repo_name, issue_number);
         CREATE INDEX IF NOT EXISTS idx_tranche_children_row
             ON tranche_children(tranche_row_id);
+        -- #4243 part 7: `coord.state.load_ride_along_for_anchor`'s hot read
+        -- is "every member row for one anchor".
+        CREATE INDEX IF NOT EXISTS idx_ride_along_members_anchor
+            ON ride_along_members(anchor_repo, anchor_issue);
 """
 
 

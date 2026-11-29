@@ -125,6 +125,7 @@ from coord.models import (
     DEFAULT_ISSUE_RESOLUTION,
     SEALED_PATH_AUTHOR_TYPES,
     WORK_LIKE_TYPES,
+    RideAlongMember,
     TrancheChild,
     TrancheRow,
     is_merge_landed_reason,
@@ -2967,6 +2968,7 @@ def _after_satisfied(
     all_entries: Sequence[QueueEntry],
     prereq_truth: Mapping[str, "EntryTruth"] | None = None,
     tranche_members: Mapping[str, str] | None = None,
+    ride_along_members: Mapping[str, str] | None = None,
 ) -> bool:
     """Is *entry*'s `after=` list satisfied by the queue it sits in?
 
@@ -3005,10 +3007,25 @@ def _after_satisfied(
     Checked first, before the gate and live-truth readings, since neither
     has a row to read for a key with no `QueueEntry` at all. A key absent
     here (or the mapping being ``None``) is the pre-#4227 behaviour.
+
+    *ride_along_members* (#4245 part 7) is the identical exception, for a
+    pre-req riding (or anchoring) a ride-along bundle
+    (:func:`ride_along_prereq_members`) — same reasoning, same priority,
+    EXCEPT when the mapped anchor's own row already reads
+    :data:`STATE_DONE_LIKE`: a `"done"` member's anchor has landed, so the
+    edge is satisfied rather than deferred (see that function's own
+    docstring).
     """
     for key in entry.after:
         if (tranche_members or {}).get(key) is not None:
             return False
+        ride_along_anchor = (ride_along_members or {}).get(key)
+        if ride_along_anchor is not None:
+            anchor_state = next(
+                (other.state for other in all_entries if other.key == ride_along_anchor), None
+            )
+            if anchor_state not in STATE_DONE_LIKE:
+                return False
         if any(other.key == key and _entry_is_holding(other) for other in all_entries):
             return False
         truth = (prereq_truth or {}).get(key)
@@ -3064,6 +3081,7 @@ def summarize_drive_queue(
     entries: Sequence[QueueEntry],
     prereq_truth: Mapping[str, "EntryTruth"] | None = None,
     tranche_members: Mapping[str, str] | None = None,
+    ride_along_members: Mapping[str, str] | None = None,
 ) -> DriveQueueSummary:
     """Summarise *entries* — pure, no clock, no DB. See :class:`DriveQueueSummary`.
 
@@ -3076,16 +3094,22 @@ def summarize_drive_queue(
     launch it (:func:`_resolve_prereqs`' matching check). Such a row does
     NOT make the queue read `"stalled"` either: see `tranche_deferred`
     below for why a tranche in flight is work moving, not a stall.
+
+    *ride_along_members* (#4243 part 7) is the identical exception for a
+    pre-req riding (or anchoring) an in-flight ride-along bundle — same
+    reasoning, counted into the same `tranche_deferred` bucket below (both
+    answer "is this waiting row held back by work that is moving, just not
+    as a `QueueEntry`").
     """
     pending = sum(1 for e in entries if _entry_is_pending(e))
     held = sum(1 for e in entries if _entry_is_holding(e))
     fleet_held = sum(1 for e in entries if _entry_stops_fleet(e))
     running = waiting = blocked = eligible = 0
-    # #4227: `waiting` rows held back ONLY because a pre-req is riding an
-    # in-flight tranche. Not `eligible` (a tick would refuse to launch
-    # them), but not a stall either — the tranche row IS the work they are
-    # waiting on, and it is moving, it just isn't a `QueueEntry` this
-    # summary can count under `running`.
+    # #4227/#4243: `waiting` rows held back ONLY because a pre-req is riding
+    # an in-flight tranche or ride-along bundle. Not `eligible` (a tick
+    # would refuse to launch them), but not a stall either — the bundle IS
+    # the work they are waiting on, and it is moving, it just isn't a
+    # `QueueEntry` this summary can count under `running`.
     tranche_deferred = 0
     for e in entries:
         if not _entry_is_pending(e):
@@ -3096,9 +3120,12 @@ def summarize_drive_queue(
             blocked += 1
         elif e.state == STATE_WAITING:
             waiting += 1
-            if _after_satisfied(e, entries, prereq_truth, tranche_members):
+            if _after_satisfied(e, entries, prereq_truth, tranche_members, ride_along_members):
                 eligible += 1
-            elif any((tranche_members or {}).get(dep) for dep in e.after):
+            elif any(
+                (tranche_members or {}).get(dep) or (ride_along_members or {}).get(dep)
+                for dep in e.after
+            ):
                 tranche_deferred += 1
         # An unrecognised state from a newer daemon: counted in `pending`
         # above (it is not `done`) but never as waiting/eligible/running/
@@ -4742,6 +4769,7 @@ def _resolve_prereqs(
     prereq_truth: Mapping[str, "EntryTruth"] | None = None,
     dep_interventions: Mapping[str, Mapping[str, Any]] | None = None,
     tranche_members: Mapping[str, str] | None = None,
+    ride_along_members: Mapping[str, str] | None = None,
 ) -> _Verdict:
     """Decide whether *entry* may launch now.
 
@@ -4860,6 +4888,12 @@ def _resolve_prereqs(
     a closing PR outstanding, and not one tick longer. A key ABSENT here
     (or the mapping being ``None`` — the shape every caller that has no
     tranche rows to read passes) is the pre-#4227 behaviour exactly.
+
+    *ride_along_members* (#4243 part 7) is the identical exception for a
+    dep riding (or anchoring) an in-flight ride-along bundle instead of a
+    tranche row — :func:`ride_along_prereq_members`, checked right after
+    *tranche_members* for the same reasons, with its own reason text
+    (:func:`ride_along_prereq_reason`).
     """
     if entry.key in cycle_keys:
         return _Verdict(False, True, cycle_keys[entry.key])
@@ -4966,6 +5000,18 @@ def _resolve_prereqs(
             # outranks every remaining reading below, and why a live
             # terminal re-check still wins over it.
             return _Verdict(False, False, tranche_prereq_reason(dep, tranche_master))
+        ride_along_anchor = (ride_along_members or {}).get(dep)
+        if ride_along_anchor is not None and not (live_prereq_terminal or {}).get(dep):
+            # #4245 part 7: the identical exception, for *dep* riding (or
+            # anchoring) a ride-along bundle instead of a tranche row — see
+            # :func:`ride_along_prereq_members`. Unlike the tranche case,
+            # presence here does not automatically mean "defer": a `"done"`
+            # member's anchor has already landed (`states.get`, the SAME
+            # live snapshot `dep_state` above was read from), so the edge
+            # reads as satisfied, same as `dep_state in STATE_DONE_LIKE`.
+            if states.get(ride_along_anchor) in STATE_DONE_LIKE:
+                continue
+            return _Verdict(False, False, ride_along_prereq_reason(dep, ride_along_anchor))
         dep_truth = (prereq_truth or {}).get(dep)
         if dep_truth is not None:
             truth_verdict = _prereq_truth_verdict(dep, dep_truth)
@@ -5091,6 +5137,7 @@ def diagnose_blocked_after(
     prereq_truth: Mapping[str, "EntryTruth"] | None = None,
     dep_interventions: Mapping[str, Mapping[str, Any]] | None = None,
     tranche_members: Mapping[str, str] | None = None,
+    ride_along_members: Mapping[str, str] | None = None,
 ) -> BlockedAfterDiagnosis:
     """Re-check a `blocked`/`failed` row's `after=` graph against the CURRENT
     board, fresh on every render (#2183).
@@ -5170,6 +5217,10 @@ def diagnose_blocked_after(
     becomes an ordinary tranche deferral, which is not unsatisfiable, so
     the row returns to `waiting` instead of needing an operator
     remove+add.
+
+    *ride_along_members* (#4243 part 7) is the identical pass-through for a
+    named pre-req riding (or anchoring) an in-flight ride-along bundle
+    instead of a tranche row.
     """
     live_terminal = live_prereq_terminal or {}
     truth_map = prereq_truth or {}
@@ -5191,6 +5242,7 @@ def diagnose_blocked_after(
         prereq_truth=prereq_truth,
         dep_interventions=dep_interventions,
         tranche_members=tranche_members,
+        ride_along_members=ride_along_members,
     )
     return BlockedAfterDiagnosis(
         unsatisfied,
@@ -5923,6 +5975,7 @@ def _reconcile_blocked_after(
     prereq_truth: Mapping[str, "EntryTruth"] | None = None,
     dep_interventions: Mapping[str, Mapping[str, Any]] | None = None,
     tranche_members: Mapping[str, str] | None = None,
+    ride_along_members: Mapping[str, str] | None = None,
 ) -> Reconcile | None:
     """#2362: resume a `blocked` entry whose ONLY cause was an unsatisfiable
     `after=` pre-req, once every named pre-req has since landed. #2756:
@@ -6001,6 +6054,10 @@ def _reconcile_blocked_after(
     deferral itself — rather than leaving it terminal behind a tranche
     that is going to close that dep.
 
+    *ride_along_members* (#4243 part 7) is threaded through the same way,
+    for the identical reason when the dep is riding (or anchoring) an
+    in-flight ride-along bundle instead of a tranche row.
+
     On resume: `state` flips to `waiting`, `attempts` resets to 0 (a fresh
     start, exactly like #2230's gate-cleared resume — nothing about being
     blocked on a now-landed pre-req should cost this entry its launch
@@ -6018,7 +6075,7 @@ def _reconcile_blocked_after(
         return None
     diagnosis = diagnose_blocked_after(
         entry, board, states, cycle_keys, live_prereq_terminal, dep_reasons,
-        prereq_truth, dep_interventions, tranche_members,
+        prereq_truth, dep_interventions, tranche_members, ride_along_members,
     )
     if diagnosis.unsatisfiable:
         return None
@@ -9754,6 +9811,128 @@ def tranche_requeue_plan(row: TrancheRow) -> TrancheRequeuePlan:
     )
 
 
+# ── ride-along members: presentation + `after=` edges (#4243 part 7) ───────
+#
+# A `RideAlongMember` (#4243 part 6) has no queue row of its own while it
+# rides — same reason as a `TrancheChild` riding an in-flight `TrancheRow`
+# (see the module comment above this one): `coord.preflight_size.
+# propose_ride_along` only ever reads a candidate off the epic's own `##
+# Work order`, never off the drive queue, and the pre-start hook (part 7,
+# `coord.commands.drive_queue`) removes a never-launched `waiting` row for
+# exactly that reason before saving the bundle. So, same as tranche
+# members, both an operator reading `status` and a dependent's `after=`
+# edge need an answer this module computes rather than re-derives twice.
+
+
+def ride_along_anchor_key(member: RideAlongMember) -> str:
+    """The `entry_key`-shaped identity of *member*'s own anchor — its
+    `anchor_repo`/`anchor_issue` pair, mirroring :func:`tranche_master_key`.
+    """
+    return entry_key(member.anchor_repo, member.anchor_issue)
+
+
+def ride_along_member_key(member: RideAlongMember) -> str:
+    """The `entry_key`-shaped identity of *member* itself — same repo as
+    its anchor (a ride-along only ever bundles same-epic siblings), its own
+    `member_issue`.
+    """
+    return entry_key(member.anchor_repo, member.member_issue)
+
+
+def ride_along_riding_members(records: Sequence[RideAlongMember]) -> dict[str, str]:
+    """Map every currently-``"riding"`` member's own key
+    (:func:`ride_along_member_key`) to its anchor's key
+    (:func:`ride_along_anchor_key`), across every record in *records* —
+    the ride-along counterpart to :func:`tranche_riding_members`.
+
+    The one place "is this issue actually riding a ride-along bundle right
+    now" is answered (#2096) — any renderer or caller that needs that
+    membership reads it from here rather than re-deriving it from
+    `member.state` a second way. A ``"done"``/``"released"`` record is
+    deliberately EXCLUDED: by the time a member reaches either of those
+    states it has already settled (nothing left to wait on) or been handed
+    back to the ordinary queue as a plain row (something to wait on again,
+    but not this).
+    """
+    riding: dict[str, str] = {}
+    for member in records:
+        if member.state != "riding":
+            continue
+        riding[ride_along_member_key(member)] = ride_along_anchor_key(member)
+    return riding
+
+
+def ride_along_prereq_members(records: Sequence[RideAlongMember]) -> dict[str, str]:
+    """Map every issue key a ride-along bundle still has a say over —
+    ``"riding"`` OR ``"done"``, never ``"released"`` (which has an
+    ordinary queue row of its own again, and answers for itself) — to its
+    anchor's key, PLUS each such anchor's own key — the ride-along
+    counterpart to :func:`tranche_prereq_members`.
+
+    Unlike that function, presence in this map does NOT by itself mean
+    "defer": a ``"done"`` member's anchor has already landed, so the
+    `after=` edge naming it must read as SATISFIED, not merely in flight.
+    :func:`_after_satisfied`/:func:`_resolve_prereqs` make that call by
+    cross-referencing the mapped anchor's own CURRENT row state
+    (:data:`STATE_DONE_LIKE`) — this map only answers "is *dep* still
+    something a ride-along bundle claims", the one place that question is
+    answered (#2096).
+
+    Keyed the same `repo#N` way `QueueEntry.key`/`entry.after` already are,
+    so a caller holding an `after=` list looks a dep up directly.
+    """
+    members: dict[str, str] = {}
+    for member in records:
+        if member.state not in ("riding", "done"):
+            continue
+        anchor = ride_along_anchor_key(member)
+        members[ride_along_member_key(member)] = anchor
+        members.setdefault(anchor, anchor)
+    return members
+
+
+def ride_along_prereq_reason(dep: str, anchor_key: str) -> str:
+    """The deferral text for an `after=` edge naming *dep* while *dep* is
+    still part of the ride-along bundle anchored by *anchor_key* (#4243
+    part 7) — the ride-along counterpart to :func:`tranche_prereq_reason`.
+
+    Two shapes, for the same reason that function has two: *dep* IS the
+    anchor (its own row has not reached `done` yet), or *dep* is one of the
+    members riding it (resolved by the anchor's row, not its own).
+
+    Deliberately phrased as an ordinary deferral, with none of
+    :func:`_is_unsatisfiable_prereq_reason`'s marker text: a ride-along
+    bundle in flight is the most plausibly-clearing pre-req there is, so a
+    dependent on one keeps its queue position rather than blocking.
+    """
+    if dep == anchor_key:
+        return f"waiting on {dep} (ride-along anchor — its row has not reached done yet)"
+    return (
+        f"waiting on {dep} (riding with anchor {anchor_key} — resolved when "
+        "that anchor's row reaches done)"
+    )
+
+
+def ride_along_settlement(anchor_state: str | None) -> str | None:
+    """What becomes of a ride-along bundle's members (#4243 part 7), given
+    the anchor's OWN current drive-queue row state — ``None`` when the
+    anchor's row no longer exists (removed).
+
+    ``"done"`` once the anchor reaches :data:`STATE_DONE_LIKE` — the
+    members' own work landed WITH it, so there is nothing left to hand
+    back to the ordinary queue. ``"released"`` once the anchor reaches
+    :data:`STATE_FAILED`, or has no row at all (removed) — the bundle
+    never landed, so every member goes back to the ordinary queue as a
+    plain `waiting` row. ``None`` (do nothing yet) for every other state —
+    the anchor's leg is still in flight.
+    """
+    if anchor_state is None or anchor_state == STATE_FAILED:
+        return "released"
+    if anchor_state in STATE_DONE_LIKE:
+        return "done"
+    return None
+
+
 # ── the tick ─────────────────────────────────────────────────────────────────
 
 
@@ -9795,6 +9974,7 @@ def plan_tick(
     live_credential_routing_reason: Mapping[str, str] | None = None,
     prereq_truth: Mapping[str, "EntryTruth"] | None = None,
     tranche_members: Mapping[str, str] | None = None,
+    ride_along_members: Mapping[str, str] | None = None,
 ) -> TickPlan:
     """Decide one tick.  Pure; the caller executes the returned plan.
 
@@ -10153,6 +10333,12 @@ def plan_tick(
     (or dead) for want of a `QueueEntry` of its own. ``None``/empty is
     the pre-#4227 behaviour, and is what a tick with no tranche rows
     passes.
+
+    *ride_along_members* (#4243 part 7) is the identical mapping for an
+    in-flight ride-along bundle (:func:`ride_along_prereq_members`, built
+    by the shell from this tick's riding `ride_along_members` rows) —
+    threaded to the same `after=` checks, for the same reason.
+    ``None``/empty is what a tick with no riding members passes.
 
     *fix_round_config_default* (#2972) is ``pipeline.max_fix_rounds`` — the
     SAME value the shell also hands ``_launch_argv`` to compute the actual
@@ -10601,6 +10787,7 @@ def plan_tick(
                 prereq_truth,
                 effective_interventions,
                 tranche_members,
+                ride_along_members,
             )
             if blocked_reconcile is None:
                 # #3695: re-check a Test-stage routing dead end (no
@@ -11315,6 +11502,7 @@ def plan_tick(
                 prereq_truth,
                 effective_interventions,
                 tranche_members,
+                ride_along_members,
             )
             updates = _refresh_only(verdict.reason, entry.last_reason)
             if not updates:
@@ -11540,6 +11728,7 @@ def plan_tick(
                 prereq_truth,
                 effective_interventions,
                 tranche_members,
+                ride_along_members,
             )
             if not verdict.satisfied:
                 deferrals.append(
@@ -11662,6 +11851,7 @@ def plan_tick(
             prereq_truth,
             effective_interventions,
             tranche_members,
+            ride_along_members,
         )
         if verdict.unsatisfiable:
             blocked.append(
