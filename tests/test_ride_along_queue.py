@@ -604,6 +604,68 @@ class TestSchemaMigration:
         assert row is not None
 
 
+# ── dashboard summary wiring ────────────────────────────────────────────────
+#
+# `GET /api/drive-queue`'s `summary` must count a row waiting on a riding
+# ride-along member the same way a live tick does — the dashboard-server
+# counterpart to `tests/test_tranche_after_edges_4227.py`'s
+# `TestDashboardQueueSummary` for tranches.
+
+
+class TestDashboardQueueSummary:
+    @pytest.fixture
+    def rw_db(self, tmp_path):
+        """A thread-safe (file-backed) ``coord.db`` override — `TestClient`
+        runs the handler on a worker thread, which the autouse in-memory
+        connection cannot be shared with."""
+        import sqlite3
+
+        from coord import db
+        from coord.db import _ensure_schema
+
+        conn = sqlite3.connect(str(tmp_path / "rw.db"), check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        _ensure_schema(conn)
+        db.override_connection(conn)
+        yield conn
+
+    def test_eligible_excludes_a_row_waiting_on_a_riding_member(
+        self, rw_db, monkeypatch
+    ) -> None:
+        from starlette.testclient import TestClient
+
+        from coord.config import Config
+        from coord.dashboard.server import build_app
+        from coord.models import Machine, Repo
+        from coord.state import enqueue_drive_queue
+
+        monkeypatch.setattr(
+            "coord.dashboard.server.WEBAPP_DIST", Path("/nonexistent/dist"),
+        )
+        config = Config(
+            repos=[Repo(name=REPO, github="acme/api")],
+            machines=[Machine(
+                name="laptop", host="laptop.tailnet", repos=[REPO],
+                repo_paths={REPO: "/tmp/api"},
+            )],
+        )
+        enqueue_drive_queue(REPO, 900, after=[f"{REPO}#{MEMBER}"])
+        client = TestClient(build_app(config))
+
+        before = client.get("/api/drive-queue").json()["summary"]
+        assert before["eligible"] == 1
+
+        save_ride_along(REPO, ANCHOR, [
+            RideAlongMember(
+                anchor_repo=REPO, anchor_issue=ANCHOR, member_issue=MEMBER,
+                state="riding",
+            ),
+        ])
+        after = client.get("/api/drive-queue").json()["summary"]
+        assert after["eligible"] == 0
+        assert after["level"] == "normal"
+
+
 # ── pure functions: unit coverage over the models directly ─────────────────
 
 
