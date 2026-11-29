@@ -1781,27 +1781,21 @@ def dispatch(
         artifact_paths = list(repo.artifact_paths)
 
     # #4246 (part 8, #4220 Phase 2): every rider still `state="riding"` on
-    # THIS anchor (`coord.state.load_ride_along_for_anchor`, part 7's own
-    # table) — loaded ONCE here so the `## Riding along` briefing section
-    # below and the `payload["workflow"]` override further down both read
-    # the identical list, rather than two independent DB reads that could
-    # disagree mid-dispatch. Ordered by `position` — the member's index in
+    # THIS anchor — loaded ONCE here via `coord.state.riding_members_for_anchor`
+    # (the SAME helper `coord.review`'s PR-body closing lines use, #4246
+    # review) so the `## Riding along` briefing section below and the
+    # `payload["workflow"]` override further down both read the identical
+    # list, rather than two independent DB reads that could disagree
+    # mid-dispatch. Already ordered by `position` — the member's index in
     # `RideAlongProposal.ordered_issue_numbers`, the dependency order the
     # anchor's own leg is meant to work through them in (see
     # `RideAlongMember`'s docstring) — NOT insertion order.
     riding_members: list["RideAlongMember"] = []
     if proposal.type == "work" and proposal.issue_number and repo is not None:
-        from coord.state import load_ride_along_for_anchor  # noqa: PLC0415
+        from coord.state import riding_members_for_anchor  # noqa: PLC0415
 
-        riding_members = sorted(
-            (
-                m
-                for m in load_ride_along_for_anchor(
-                    proposal.repo_name, proposal.issue_number
-                )
-                if m.state == "riding"
-            ),
-            key=lambda m: m.position,
+        riding_members = riding_members_for_anchor(
+            proposal.repo_name, proposal.issue_number
         )
 
     # #352: resolve new-issue guidance for new-issue-chat assignments.

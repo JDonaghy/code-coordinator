@@ -930,6 +930,27 @@ def load_ride_along_for_anchor(repo_name: str, issue_number: int) -> list[RideAl
     return [_ride_along_member_from_sql_row(r) for r in rows]
 
 
+def riding_members_for_anchor(repo_name: str, issue_number: int) -> list[RideAlongMember]:
+    """(*repo_name*, *issue_number*)'s own ride-along members that are still
+    actively bundled onto this leg -- ``state="riding"`` only, ordered by
+    `position` (the member's index in `RideAlongProposal.ordered_issue_numbers`,
+    the dependency order the anchor's leg is meant to work through them in)
+    rather than :func:`load_ride_along_for_anchor`'s raw ``ORDER BY id``.
+
+    #4246 review: the ONE place "which members is this leg carrying" is
+    answered, shared by `coord.dispatch`'s Work-briefing ``## Riding
+    along`` section and `coord.review`'s PR-body closing-keyword lines --
+    a `"released"` member (one whose bundle never landed, see
+    `RideAlongMember`'s docstring) is excluded from both, so a transient
+    `gh` failure that leaves a member released before a retried PR-open can
+    no longer make the PR close an issue nobody implemented.
+    """
+    return sorted(
+        (m for m in load_ride_along_for_anchor(repo_name, issue_number) if m.state == "riding"),
+        key=lambda m: m.position,
+    )
+
+
 def load_riding_members(states: Sequence[str]) -> list[RideAlongMember]:
     """Every `ride_along_members` row whose ``state`` is one of *states*,
     oldest id first, across every anchor -- the read a periodic tick needs
