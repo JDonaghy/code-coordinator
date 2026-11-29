@@ -6740,6 +6740,30 @@ def newest_done_work_leg(
     return max(legs, key=lambda a: (a.dispatched_at or 0.0, a.assignment_id or ""))
 
 
+def superseding_work_leg(c: Assignment, board: Board) -> Assignment | None:
+    """The newer work-like leg on *c*'s issue that has superseded it, or
+    ``None`` when *c* is itself the newest (#4257).
+
+    One question, one answer: :func:`bulk_review_eligibility_blockers` and
+    :func:`coord.auto_loop.run_for_fix_transition` both need to know whether
+    *c* is still the newest done work-like leg on its issue before treating
+    it as review-eligible — a stale leg left at ``review_state in (None,
+    "pending")`` after a later leg on the same issue completed must defer
+    to that later leg rather than getting its own review dispatched and
+    anchoring ``review_of_assignment_id`` to the wrong round. Sharing this
+    helper means both call sites can never disagree about which leg that
+    is.
+    """
+    from coord.models import effective_issue_number  # noqa: PLC0415
+
+    if c.type not in WORK_LIKE_TYPES or not c.assignment_id:
+        return None
+    newest = newest_done_work_leg(board, c.repo_name, effective_issue_number(c))
+    if newest is not None and newest.assignment_id != c.assignment_id:
+        return newest
+    return None
+
+
 def review_could_have_seen_head(review: Assignment, work: Assignment) -> bool:
     """Whether *review* was dispatched late enough to have actually read
     *work*'s head — the one-line discriminator a scoped re-review relies on
@@ -6950,8 +6974,8 @@ def bulk_review_eligibility_blockers(
     # `review_of_assignment_id` naming the newest leg from the moment of
     # dispatch — no later re-parent required.
     if c.type in WORK_LIKE_TYPES and c.assignment_id:
-        newest = newest_done_work_leg(board, c.repo_name, effective_issue_number(c))
-        if newest is not None and newest.assignment_id != c.assignment_id:
+        newest = superseding_work_leg(c, board)
+        if newest is not None:
             reasons.append(
                 f"superseded by newer work leg {newest.assignment_id} on the "
                 "same issue — reviewing this leg's head would target the "
