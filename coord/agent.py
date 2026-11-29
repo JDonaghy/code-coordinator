@@ -6438,19 +6438,21 @@ def _workflow_fix_briefing(spec: "AssignmentSpec", findings: object | None) -> s
     prior review left uncovered (no `RIDE_ALONG: #M addressed` line) ahead
     of the findings body — `decide_review_verdict` already forced this fix
     round for exactly that reason, so the worker needs to know WHICH
-    member(s), not just that the review was blocking.
+    member(s), not just that the review was blocking. Calls
+    `coord.workflow_leg._uncovered_riders` — the SAME helper
+    `decide_review_verdict` and `run_workflow_leg`'s bound-reached branch
+    use — rather than re-deriving the answer, so all three can never name
+    a different member set for the same review (#2096: one question, one
+    answer).
     """
     from coord.workflow_leg import (  # noqa: PLC0415
-        parse_ride_along_coverage,
+        _uncovered_riders,
         parse_riding_along,
     )
 
     body = getattr(findings, "body", None) if findings is not None else None
     riders = parse_riding_along(spec.briefing)
-    uncovered: tuple[int, ...] = ()
-    if riders:
-        coverage = parse_ride_along_coverage(body or "")
-        uncovered = tuple(member for member in riders if not coverage.get(member, False))
+    uncovered = _uncovered_riders(findings, riders)
     if not body:
         body = (
             "(No structured findings were captured from the in-leg review "
