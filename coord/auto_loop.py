@@ -49,7 +49,11 @@ import httpx
 from coord import sql
 from coord.config import Config
 from coord.db import is_lock_contention_error
-from coord.dispatch import AGENT_PORT, ASSIGN_POST_TIMEOUT_SECS
+from coord.dispatch import (
+    AGENT_PORT,
+    ASSIGN_POST_TIMEOUT_SECS,
+    fix_leg_should_run_as_workflow,
+)
 from coord.failure_classifier import classify_failure
 from coord import github_ops
 from coord.models import (
@@ -2289,6 +2293,19 @@ def _dispatch_fix(
         # commits (quadraui#166 hit this hard).
         "target_branch": work.branch,
     }
+    # #4235 (part 3 of #4220): a workflow-mode issue's fix round must run
+    # through the #4234 in-leg orchestrator too, not a plain single
+    # session (#4174) — gated to `fix_type == "work"` the same way
+    # `coord.agent.is_workflow_leg` gates every OTHER workflow opt-in to
+    # `type == "work"`, and the same way `_run_workflow_leg`'s own dispatch
+    # gate (`coord/agent.py`) requires `spec.type == "work"` before it ever
+    # reads this flag — a sealed-path-author fix (test-author/mock-author)
+    # keeps running single regardless of the original leg's mode. Only
+    # sent when True — never False — same "don't 400 an older agent on an
+    # unknown kwarg" discipline the `workflow` field already carries on
+    # every other dispatch door onto it (`coord.dispatch.dispatch`).
+    if fix_type == "work" and fix_leg_should_run_as_workflow(work.mode):
+        payload["workflow"] = True
     if fix_type == "test-author":
         # `agent.py`'s dispatch table has no `elif spec.type == "test-author"`
         # branch — it relies on the caller supplying `system_prompt`
