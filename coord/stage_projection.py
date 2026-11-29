@@ -94,6 +94,7 @@ class _AssignmentLike(Protocol):
     uat_state: str | None
     uat_reason: str | None
     issue_title: str | None
+    failure_reason: str | None
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────
@@ -154,6 +155,44 @@ def _review_verdict_events(assignments_for_issue: list, work_ids: set[str]) -> l
             or a.assignment_id in work_ids
         )
     ]
+
+
+def _is_presession_review_failure(a: Any) -> bool:
+    """#4258: True iff *a* is a ``type="review"``-stage row that failed
+    before any review session ever ran — a worktree/provisioning setup
+    failure the agent hit while preparing the leg, never a reviewer's own
+    verdict. Picking a row like this as "the latest review" in
+    :func:`stage_status_for` painted a standing ``approve`` on the same
+    head red, because the generic latest-by-dispatch rule has no way to
+    tell "ran and rejected" apart from "never got the chance to run" —
+    both are bare ``status="failed"`` with no ``review_verdict``.
+
+    Requires ALL three: ``status == "failed"``, no ``review_verdict`` (a
+    review that ran and produced any verdict, including a rejection, is
+    never this), and a ``failure_reason`` that
+    :func:`coord.failure_class.classify_failure` recognises as
+    :data:`coord.failure_class.KIND_SETUP` — the agent's own pre-spawn
+    setup failure (worktree checkout / dependency pull), anchored on the
+    literal prefixes ``AgentServer.assign``/``_pull_then_spawn`` write, so
+    this can never mistake a genuine reviewer crash or a worker's own prose
+    for a setup failure (#812 behaviour: a review that ran and ended
+    without a verdict for any OTHER reason still paints red, since it falls
+    through to the ordinary ``status == "failed"`` branch unfiltered).
+
+    Local import (not module-level) because this module's own docstring
+    commits to staying pure/I/O-free and importable without pulling in
+    ``coord.failure_class``'s heavier dependents unless this path actually
+    runs — mirrors the same local import in ``coord.state.
+    _reclassify_infra_test_failure`` for the identical "one question, one
+    answer" reuse of :func:`classify_failure` rather than a second,
+    independently-tuned regex here (#2096).
+    """
+    if a.status != "failed" or a.review_verdict:
+        return False
+    from coord.failure_class import KIND_SETUP, classify_failure  # noqa: PLC0415
+
+    classification = classify_failure(failure_reason=getattr(a, "failure_reason", None))
+    return classification.kind == KIND_SETUP
 
 
 def assignments_for_stage(
@@ -717,6 +756,14 @@ def stage_status_for(
             a for a in _review_verdict_events(assignments_for_issue, work_ids)
             if id(a) not in seen and a.type != "review"
         ]
+        # #4258: a leg that failed before any review session ran (worktree/
+        # provisioning setup, no verdict) is not a candidate for "the
+        # review leg that decides the colour" — drop it so a standing
+        # approve on an older leg isn't outranked by dispatch order alone.
+        # A review that ran and failed WITHOUT a verdict for any other
+        # reason is untouched and still falls through to the ordinary
+        # `status == "failed"` branch below (#812 behaviour stays).
+        matching = [a for a in matching if not _is_presession_review_failure(a)]
     # #1566: "finalizing" is a review row whose agent finished but whose
     # verdict hasn't been parsed + persisted yet (`coord notify`'s slower,
     # separate step — see `coord.reconcile.reconcile_completed_assignments`).

@@ -121,6 +121,42 @@ def test_stage_status_review_finalizing_is_active_not_failed():
     assert sp.stage_status_for(a, "review", stage_names=["work", "review"], is_closed=False, require_plan=False) == sp.ACTIVE
 
 
+def test_stage_status_review_presession_setup_failure_ignored_for_standing_approve():
+    """#4258: an approve stands; a NEWER review leg that failed at worktree
+    setup before any session ran (no verdict) must not outrank it by
+    dispatch order alone — the stage still projects Done/green."""
+    a = [
+        _review(status="done", review_verdict="approve", dispatched_at=1.0),
+        _review(
+            status="failed",
+            review_verdict=None,
+            dispatched_at=2.0,
+            failure_reason="worktree setup failed: branch already checked out",
+        ),
+    ]
+    assert sp.stage_status_for(
+        a, "review", stage_names=["work", "review"], is_closed=False, require_plan=False
+    ) == sp.DONE
+
+
+def test_stage_status_review_ran_without_verdict_still_failed():
+    """#812/#4258: a newer review leg that actually ran (no setup signature)
+    and ended without a verdict still paints red — the presession-setup
+    skip must not swallow a genuine dead end."""
+    a = [
+        _review(status="done", review_verdict="approve", dispatched_at=1.0),
+        _review(
+            status="failed",
+            review_verdict=None,
+            dispatched_at=2.0,
+            failure_reason="claude -p exited 1: unexpected error",
+        ),
+    ]
+    assert sp.stage_status_for(
+        a, "review", stage_names=["work", "review"], is_closed=False, require_plan=False
+    ) == sp.FAILED
+
+
 def test_stage_status_no_assignment_open_issue_is_pending():
     assert sp.stage_status_for([], "review", stage_names=["work", "review"], is_closed=False, require_plan=False) == sp.PENDING
 
