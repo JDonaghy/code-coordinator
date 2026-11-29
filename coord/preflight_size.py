@@ -98,6 +98,10 @@ __all__ = [
     "MAX_TRANCHE_MEMBERS",
     "propose_tranche",
     "render_tranche_advisory",
+    "RideAlongMember",
+    "RideAlongProposal",
+    "propose_ride_along",
+    "render_ride_along_advisory",
 ]
 
 #: #4175: `coord.audit.record_audit`'s `category=`/`event_type=` for every
@@ -1568,6 +1572,15 @@ class SiblingIssue:
     default to "available" (``open=True``, the other two ``False``) since
     most callers build these from a live board where a sibling simply
     absent from any claim/row listing IS available.
+
+    ``queued`` (#4243) is a FOURTH, independent way a sibling can be
+    unavailable — but only to :func:`propose_ride_along`, never to
+    :func:`propose_tranche`: :attr:`available` is left untouched by it on
+    purpose, since `propose_tranche` already depends on `available`'s
+    current meaning. Ride-along requires both ``available`` and ``not
+    queued``; what counts as "queued" (e.g. already sitting in a
+    drive-queue row) is entirely the caller's call — this dataclass just
+    carries the bit.
     """
 
     issue_number: int
@@ -1576,6 +1589,7 @@ class SiblingIssue:
     open: bool = True
     claimed: bool = False
     in_other_tranche: bool = False
+    queued: bool = False
 
     @property
     def available(self) -> bool:
@@ -1899,4 +1913,371 @@ def render_tranche_advisory(proposal: TrancheProposal) -> str:
             "`tranche.auto` is off for this repo — no row was formed. An "
             "operator can form one by hand, or enable `tranche.auto`."
         )
+    return "\n".join(lines)
+
+
+# ── #4243: ride-along (a) — pure candidate selection for same-epic siblings ─
+#
+# Part 6 of #4220 (Phase 2 of the workflow-mode trial). `propose_tranche`
+# above is the wrong shape for this: it builds PARALLEL tranches off one
+# base, refuses `after` chains (`serial_recommended`), and needs at least
+# `MIN_TRANCHE_MEMBERS = 3`. Ride-along instead bundles same-epic siblings
+# into ONE workflow-mode Work leg that runs its members SERIALLY, in
+# dependency order — so two members are fine, and an `after` chain is the
+# MAIN case, not a reason to refuse.
+#
+# PURE, NO DISPATCH, NO CONFIG READS — same posture as `propose_tranche`:
+# every piece of live state (`enabled`, `anchor_is_workflow`, the size
+# budget, the sibling map) is a plain argument the caller already resolved.
+# `propose_ride_along` never touches `Repo.ride_along` itself; the caller
+# (part 7, out of scope here) reads that config and decides what to DO with
+# the result — save/dispatch it, or post :func:`render_ride_along_advisory`.
+
+
+def _after_neighbors(work_order: WorkOrder, issue_number: int) -> tuple[int, ...]:
+    """Every node directly connected to *issue_number* by an ``after`` edge
+    in either direction — the ``after``-only half of
+    :meth:`WorkOrder.adjacent` (that method also folds in ``group`` peers,
+    which :func:`propose_ride_along` walks as a SEPARATE, later pass; see
+    its own docstring for why the two must stay distinguishable).
+    """
+    node = work_order.node(issue_number)
+    if node is None:
+        return ()
+    neighbors: set[int] = set(node.after)
+    neighbors.update(n.issue_number for n in work_order.nodes if issue_number in n.after)
+    neighbors.discard(issue_number)
+    return tuple(sorted(neighbors))
+
+
+def _after_chain_order(
+    work_order: WorkOrder, anchor_issue_number: int
+) -> tuple[tuple[int, int], ...]:
+    """Every node in the anchor's ``after``-edge connected component,
+    walked OUTWARD breadth-first from the anchor, as ``(issue_number,
+    first_discovering_parent)`` pairs in walk order.
+
+    Distance from the anchor is the primary sort key (the chain is walked
+    outward, nearest first); issue number is the tie-break for nodes at
+    the same distance — both for which parent gets credit when a node is
+    reachable from more than one node at the same distance (the
+    lowest-numbered one, since each BFS level is visited in ascending
+    order) and for the final walk order itself. Structural only — this
+    does not look at sibling availability at all; the caller filters that
+    afterwards, same as :meth:`WorkOrder.adjacent`'s own posture.
+    """
+    distance: dict[int, int] = {anchor_issue_number: 0}
+    parent_of: dict[int, int] = {}
+    frontier = [anchor_issue_number]
+    level = 0
+    while frontier:
+        next_frontier: list[int] = []
+        for n in sorted(frontier):
+            for neighbor in _after_neighbors(work_order, n):
+                if neighbor in distance:
+                    continue
+                distance[neighbor] = level + 1
+                parent_of[neighbor] = n
+                next_frontier.append(neighbor)
+        frontier = next_frontier
+        level += 1
+    ordered = sorted(
+        (n for n in distance if n != anchor_issue_number),
+        key=lambda n: (distance[n], n),
+    )
+    return tuple((n, parent_of[n]) for n in ordered)
+
+
+def _topo_order(
+    work_order: WorkOrder, member_numbers: set[int], anchor_issue_number: int
+) -> tuple[int, ...]:
+    """Kahn's-algorithm topological order of *member_numbers* over the
+    work order's ``after`` edges confined to that set — a member that
+    another kept member's ``after`` names comes first, so a rider the
+    anchor itself depends on is ordered BEFORE the anchor. Ties (no edge
+    between two ready members yet) break on the lower issue number, for a
+    deterministic order. *anchor_issue_number* is accepted for symmetry
+    with the rest of this module's call shape but needs no special
+    handling here — it's just one more member of *member_numbers*.
+    """
+    del anchor_issue_number  # no special-casing needed; see docstring
+    successors: dict[int, set[int]] = {m: set() for m in member_numbers}
+    indegree: dict[int, int] = {m: 0 for m in member_numbers}
+    for m in member_numbers:
+        node = work_order.node(m)
+        if node is None:
+            continue
+        for target in node.after:
+            if target in member_numbers:
+                successors[target].add(m)
+                indegree[m] += 1
+
+    ready = sorted(n for n, d in indegree.items() if d == 0)
+    result: list[int] = []
+    while ready:
+        ready.sort()
+        n = ready.pop(0)
+        result.append(n)
+        for succ in successors[n]:
+            indegree[succ] -= 1
+            if indegree[succ] == 0:
+                ready.append(succ)
+    return tuple(result)
+
+
+@dataclass(frozen=True)
+class RideAlongMember:
+    """One sibling :func:`propose_ride_along` picked to ride alongside the
+    anchor — carrying WHY, via the same free-text ``reason`` convention
+    :class:`TrancheCandidate.reason` uses, except here it's a plain field
+    (there's exactly one reason per member, decided at selection time, not
+    a composite of independent signals to render on demand).
+
+    ``reason`` is one of ``"after #A"`` (an ``after``-edge connection to
+    issue ``#A`` — ``A`` may be the anchor or another rider the walk
+    reached first; :attr:`RideAlongProposal.ordered_issue_numbers` is the
+    authoritative source for actual dependency DIRECTION, this is just
+    naming the edge partner), ``"group G"`` (a shared ``{group: G}``
+    annotation with the anchor), or ``"files: a, b"`` (declared-file
+    overlap with the anchor, with no work-order adjacency at all).
+    """
+
+    issue_number: int
+    title: str = ""
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class RideAlongProposal:
+    """:func:`propose_ride_along`'s full verdict: the anchor issue plus
+    every rider it picked, in dependency order, and the combined size
+    score the budget walk stopped at.
+
+    Unlike :class:`TrancheProposal`, there is no ``formed`` flag — a
+    ride-along proposal is never itself a thing to persist; part 7 (out
+    of scope here) is what actually dispatches a bundled workflow-mode
+    leg from it.
+    """
+
+    repo_name: str
+    tracking_issue_number: int
+    tracking_issue_title: str
+    anchor_issue_number: int
+    anchor_issue_title: str
+    riders: tuple[RideAlongMember, ...]
+    ordered_issue_numbers: tuple[int, ...]
+    combined_score: float
+    rationale: str
+
+    @property
+    def member_issue_numbers(self) -> tuple[int, ...]:
+        return (self.anchor_issue_number,) + tuple(r.issue_number for r in self.riders)
+
+
+def propose_ride_along(
+    *,
+    repo_name: str,
+    anchor_issue_number: int,
+    anchor_issue_title: str,
+    anchor_body: str | None,
+    tracking_issue_number: int,
+    tracking_issue_title: str,
+    tracking_issue_body: str | None,
+    siblings: Mapping[int, SiblingIssue],
+    enabled: bool,
+    anchor_is_workflow: bool,
+    size_budget: float,
+    thresholds: SizeThresholds,
+    max_members: int = 3,
+) -> RideAlongProposal | None:
+    """Propose bundling same-epic siblings into the anchor's workflow-mode
+    leg (#4243), or ``None`` when there is nothing worth proposing.
+
+    *enabled* and *anchor_is_workflow* are both already-resolved by the
+    caller (``repos[].ride_along.enabled`` and "is this leg actually
+    running in workflow mode" respectively) — ``False`` on either one is
+    an immediate ``None``, before anything else is even parsed.
+
+    *tracking_issue_body* is the epic's own body, parsed via
+    :func:`~coord.milestone_order.parse_work_order` exactly like
+    `propose_tranche`. ``None`` when the body has no (or an unparseable)
+    `## Work order` block, or when the anchor isn't itself a node of it.
+
+    *siblings* is every OTHER node's live state the caller already holds
+    (see :class:`SiblingIssue`) — a sibling absent from this mapping, or
+    present but not both :attr:`~SiblingIssue.available` and NOT
+    :attr:`~SiblingIssue.queued`, never qualifies. Nor does a sibling
+    that isn't itself a node of *this* work order, even when present in
+    *siblings* (e.g. one that belongs to a different epic entirely).
+
+    Candidate selection, over the qualifying siblings, three passes in
+    this fixed order (a sibling already picked by an earlier pass is
+    never reconsidered by a later one):
+
+    1. **``after`` chain.** Every node in the anchor's ``after``-edge
+       connected component (either direction), walked outward
+       breadth-first (:func:`_after_chain_order`) — adjacency ALONE is
+       enough here, unlike `propose_tranche`'s file-coupling requirement,
+       since these members are going to run serially in one leg anyway.
+    2. **``{group:}`` peers.** Every other node sharing the anchor's own
+       ``group`` annotation, ascending issue number.
+    3. **File-overlap-only.** Every remaining work-order node whose own
+       declared files overlap the anchor's
+       (:func:`~coord.overlap_predict.predict_overlap`, the same
+       `parse_declared_files`/`Footprint` calls `propose_tranche` makes),
+       ascending issue number — counted even with no work-order adjacency
+       at all.
+
+    The budget walk then adds qualifying candidates in that fixed order,
+    stopping (not skipping) at the first one that would either push the
+    rider count past *max_members* (the anchor itself is never counted
+    against this cap) or bring :func:`score_issue_size` of the anchor's
+    and all riders-so-far's bodies, joined, to *size_budget* or above.
+    Returns ``None`` when the walk adds no rider at all — e.g. no sibling
+    qualified, or even the very first candidate alone would cross the
+    budget.
+
+    :attr:`RideAlongProposal.ordered_issue_numbers` is a topological order
+    (:func:`_topo_order`) of the anchor and kept riders over the work
+    order's ``after`` edges — so a rider the anchor itself depends on is
+    ordered before it, not after.
+    """
+    if not enabled or not anchor_is_workflow:
+        return None
+
+    try:
+        work_order = parse_work_order(tracking_issue_body or "")
+    except WorkOrderError:
+        return None
+
+    anchor_node = work_order.node(anchor_issue_number)
+    if anchor_node is None:
+        return None
+
+    def _qualifying_sibling(number: int) -> SiblingIssue | None:
+        sibling = siblings.get(number)
+        if sibling is None or not sibling.available or sibling.queued:
+            return None
+        return sibling
+
+    ordered_candidates: list[RideAlongMember] = []
+    used: set[int] = {anchor_issue_number}
+
+    # Pass 1: the `after`-edge connected component, outward BFS from the anchor.
+    for number, parent in _after_chain_order(work_order, anchor_issue_number):
+        sibling = _qualifying_sibling(number)
+        if sibling is None:
+            continue
+        ordered_candidates.append(RideAlongMember(number, sibling.title, f"after #{parent}"))
+        used.add(number)
+
+    # Pass 2: `{group:}` peers of the anchor.
+    if anchor_node.group:
+        for node in sorted(work_order.nodes, key=lambda n: n.issue_number):
+            if node.issue_number in used or node.group != anchor_node.group:
+                continue
+            sibling = _qualifying_sibling(node.issue_number)
+            if sibling is None:
+                continue
+            ordered_candidates.append(
+                RideAlongMember(node.issue_number, sibling.title, f"group {anchor_node.group}")
+            )
+            used.add(node.issue_number)
+
+    # Pass 3: declared-file overlap, no adjacency required.
+    anchor_files = tuple(parse_declared_files(anchor_body))
+    anchor_footprint = Footprint(
+        key=f"#{anchor_issue_number}",
+        issue_number=anchor_issue_number,
+        files=anchor_files,
+    )
+    for node in sorted(work_order.nodes, key=lambda n: n.issue_number):
+        if node.issue_number in used:
+            continue
+        sibling = _qualifying_sibling(node.issue_number)
+        if sibling is None:
+            continue
+        sibling_files = tuple(parse_declared_files(sibling.body))
+        prediction = predict_overlap(sibling_files, (anchor_footprint,))
+        coupled_files = prediction.overlaps[0].files if prediction.overlaps else ()
+        if not coupled_files:
+            continue
+        ordered_candidates.append(
+            RideAlongMember(
+                node.issue_number, sibling.title, f"files: {', '.join(coupled_files)}"
+            )
+        )
+        used.add(node.issue_number)
+
+    if not ordered_candidates:
+        return None
+
+    riders: list[RideAlongMember] = []
+    bodies = [anchor_body or ""]
+    for member in ordered_candidates:
+        if len(riders) + 1 > max_members:
+            break
+        trial_bodies = bodies + [siblings[member.issue_number].body or ""]
+        trial_score = score_issue_size(
+            body="\n\n".join(trial_bodies), thresholds=thresholds
+        ).total
+        if trial_score >= size_budget:
+            break
+        riders.append(member)
+        bodies = trial_bodies
+
+    if not riders:
+        return None
+
+    combined_score = score_issue_size(body="\n\n".join(bodies), thresholds=thresholds).total
+
+    member_numbers = {anchor_issue_number, *(r.issue_number for r in riders)}
+    ordered_issue_numbers = _topo_order(work_order, member_numbers, anchor_issue_number)
+
+    rationale = (
+        f"#{anchor_issue_number} is bundled with {len(riders)} sibling(s) from "
+        f"#{tracking_issue_number}'s work order ({', '.join(f'#{r.issue_number}' for r in riders)}); "
+        f"combined size score {combined_score:g} (budget {size_budget:g})."
+    )
+
+    return RideAlongProposal(
+        repo_name=repo_name,
+        tracking_issue_number=tracking_issue_number,
+        tracking_issue_title=tracking_issue_title,
+        anchor_issue_number=anchor_issue_number,
+        anchor_issue_title=anchor_issue_title,
+        riders=tuple(riders),
+        ordered_issue_numbers=ordered_issue_numbers,
+        combined_score=combined_score,
+        rationale=rationale,
+    )
+
+
+def render_ride_along_advisory(proposal: RideAlongProposal) -> str:
+    """Markdown comment body for a :class:`RideAlongProposal` — the
+    ride-along counterpart to :func:`render_tranche_advisory`. Part 7 (out
+    of scope here) is what actually posts this on the anchor issue.
+
+    Deliberately prose, same posture as `render_tranche_advisory`: nothing
+    reads this comment back, it exists for a human deciding whether to
+    bundle the leg by hand or enable `ride_along.enabled`/`auto` for next
+    time.
+    """
+    riders_by_number = {r.issue_number: r for r in proposal.riders}
+    lines = [
+        f"**Ride-along candidate found for #{proposal.anchor_issue_number}** "
+        f"(epic #{proposal.tracking_issue_number} — {proposal.tracking_issue_title})",
+        "",
+        proposal.rationale,
+        "",
+        "Members (dependency order):",
+    ]
+    for number in proposal.ordered_issue_numbers:
+        if number == proposal.anchor_issue_number:
+            lines.append(f"- #{number} — {proposal.anchor_issue_title} (anchor)")
+        else:
+            rider = riders_by_number[number]
+            lines.append(f"- #{number} — {rider.title}: {rider.reason}")
+    lines.append("")
+    lines.append(f"Combined size score: {proposal.combined_score:g}")
     return "\n".join(lines)
