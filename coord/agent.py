@@ -1448,14 +1448,24 @@ def _is_non_fast_forward_push_failure(message: str) -> bool:
 
 
 def _git(cwd: Path, *args: str, timeout: float = 15.0) -> str:
-    result = subprocess.run(
-        ["git", *args],
-        cwd=str(cwd),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=timeout,
-    )
+    try:
+        result = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        # Every caller treats `_GitError` as the one "this git command
+        # didn't work" signal — a hung process (e.g. a slow `origin`) is
+        # exactly as transient as a non-zero exit, so it raises the same
+        # type rather than a bare `subprocess.TimeoutExpired` that would
+        # skip every `except _GitError` call site.
+        raise _GitError(
+            f"git {' '.join(args)} timed out after {timeout}s: {exc}"
+        ) from exc
     if result.returncode != 0:
         raise _GitError(f"git {' '.join(args)} failed: {result.stderr.strip()}")
     return result.stdout.strip()

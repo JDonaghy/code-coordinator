@@ -8198,6 +8198,103 @@ def test_smoke_leg_with_missing_target_branch_still_refused(
         server.shutdown()
 
 
+# ── a hung `git fetch` during worktree setup must not surface as an
+# uncaught `subprocess.TimeoutExpired` ──────────────────────────────────────
+
+
+def test_git_timeout_expired_raises_git_error() -> None:
+    """`_git` converts a `subprocess.TimeoutExpired` into a `_GitError` —
+    every call site already treats `_GitError` as the one "this git command
+    didn't work" signal (many even list both in the same `except` tuple), so
+    a slow/hung process must raise the same type rather than escaping
+    uncaught past every `except _GitError`."""
+
+    def fake_run(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs.get("timeout"))
+
+    import coord.agent as agent_module
+
+    real_run = agent_module.subprocess.run
+    agent_module.subprocess.run = fake_run  # type: ignore[assignment]
+    try:
+        with pytest.raises(_GitError, match="timed out"):
+            agent._git(Path("/tmp"), "fetch", "origin", "--prune", timeout=15.0)
+    finally:
+        agent_module.subprocess.run = real_run
+
+
+class TestFetchTimeoutDuringWorktreeSetup:
+    """`_setup_worktree`'s `git fetch origin --prune` is best-effort: a
+    failure there is swallowed (`origin_has_branch` is cross-checked via
+    `ls-remote` regardless of whether the fetch landed), and `_git` raises
+    `_GitError` for both a non-zero exit and a `subprocess.TimeoutExpired`,
+    so a slow `origin` hits that same best-effort path instead of
+    propagating out of `assign()` uncaught."""
+
+    def test_assign_succeeds_despite_fetch_timeout(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        clone, _origin = _init_repo_with_origin(tmp_path)
+        real_run = subprocess.run
+
+        def fake_run(cmd, **kwargs):
+            if list(cmd)[:2] == ["git", "fetch"]:
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs.get("timeout"))
+            return real_run(cmd, **kwargs)
+
+        monkeypatch.setattr(agent.subprocess, "run", fake_run)
+
+        server = _server(tmp_path, repo_path=clone)
+        spec = _spec(clone, issue_number=4265, issue_title="slow origin fetch")
+        try:
+            a = server.assign(spec)  # must not raise
+            final = server.wait_for(a.id, timeout=10)
+            assert final.status != FAILED, final.error
+            assert final.branch
+            branch_sha = subprocess.run(
+                ["git", "rev-parse", final.branch], cwd=str(clone),
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+            assert branch_sha
+        finally:
+            server.shutdown()
+
+    def test_setup_worktree_falls_back_to_ls_remote_cross_check(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Even with the fetch timing out, a branch that already exists on
+        `origin` (so a retry/continuation can find it) is still picked up —
+        `_setup_worktree` cross-checks `origin_has_branch` with its own
+        `git ls-remote --heads` call, independent of whether the preceding
+        fetch refreshed the local `refs/remotes/origin/<branch>` ref."""
+        clone, origin = _init_repo_with_origin(tmp_path)
+        subprocess.run(
+            ["git", "push", "origin", "HEAD:refs/heads/issue-4265-retry"],
+            cwd=str(clone), check=True, capture_output=True,
+        )
+        real_run = subprocess.run
+
+        def fake_run(cmd, **kwargs):
+            if list(cmd)[:2] == ["git", "fetch"]:
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs.get("timeout"))
+            return real_run(cmd, **kwargs)
+
+        monkeypatch.setattr(agent.subprocess, "run", fake_run)
+
+        server = _server(tmp_path, repo_path=clone)
+        spec = _spec(
+            clone, issue_number=4265, issue_title="retry after a slow fetch",
+            target_branch="issue-4265-retry",
+        )
+        try:
+            a = server.assign(spec)
+            final = server.wait_for(a.id, timeout=10)
+            assert final.status != FAILED, final.error
+            assert final.branch == "issue-4265-retry"
+        finally:
+            server.shutdown()
+
+
 class TestPullDependencyRetry:
     """A transient `.git/index.lock` (or similar) failure on a
     `pull_repos` dependency pull is retried with backoff instead of
