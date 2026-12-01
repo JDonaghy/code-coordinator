@@ -186,6 +186,71 @@ def test_ratchet_signal() -> None:
     assert evidence.signals.ratchet is True
 
 
+# ── #4262: ratchet / readme_truth / wire-types staleness ───────────────────
+
+
+def test_backend_loc_ratchet_over_row_is_a_ratchet_signal() -> None:
+    """quadraui#2452: `scripts/backend_loc_ratchet.py`'s own tabular
+    failure row, never matched by the "may only shrink|grew from N to N"
+    wording."""
+    log = (
+        "running scripts/backend_loc_ratchet.py\n"
+        "path                          loc    min    max\n"
+        "quadraui-binding-core/src 15537 15496 15536 OVER\n"
+    )
+    evidence = extract_failure_evidence(log)
+    assert evidence.signals.ratchet is True
+    assert evidence.signals.compile_error is False
+    assert evidence.signals.generated_stale is False
+
+
+def test_backend_loc_ratchet_under_row_is_also_a_ratchet_signal() -> None:
+    log = "some/crate 100 50 200 UNDER\n"
+    evidence = extract_failure_evidence(log)
+    assert evidence.signals.ratchet is True
+
+
+def test_readme_truth_doesnt_contain_is_a_ratchet_signal() -> None:
+    """quadraui#2452: `tests/readme_truth.rs` failed with `doesn't contain
+    "60 primitive"` — a generated-count-vs-README drift, the same
+    ratchet-shaped signal as the tabular row above."""
+    log = (
+        "running 1 test\n"
+        "thread 'readme_matches_source' panicked at tests/readme_truth.rs:12:5:\n"
+        "README.md doesn't contain \"60 primitive\"\n"
+        "test result: FAILED. 0 passed; 1 failed; finished in 0.01s\n"
+    )
+    evidence = extract_failure_evidence(log)
+    assert evidence.signals.ratchet is True
+
+
+def test_wire_types_staleness_check_name_is_generated_stale_signal() -> None:
+    """quadraui#3200: CI's only red check was "Wire types (generated .pyi /
+    .d.ts) staleness + type-check", fixed by one `gen_wire_types.py` run."""
+    log = (
+        "##[group]Run python3 scripts/gen_wire_types.py --check\n"
+        "Wire types (generated .pyi / .d.ts) staleness + type-check\n"
+        "generated/types.pyi is out of date\n"
+        "##[error]Process completed with exit code 1.\n"
+    )
+    evidence = extract_failure_evidence(log)
+    assert evidence.signals.generated_stale is True
+    assert evidence.signals.ratchet is False
+
+
+def test_wire_types_staleness_generic_wording_is_generated_stale_signal() -> None:
+    log = "generated/types.d.ts is stale — run scripts/gen_wire_types.py\n"
+    evidence = extract_failure_evidence(log)
+    assert evidence.signals.generated_stale is True
+
+
+def test_generated_stale_signal_round_trips_through_to_dict() -> None:
+    evidence = extract_failure_evidence("generated/types.pyi is out of date\n")
+    assert evidence.signals.to_dict()["generated_stale"] is True
+    restored = FailureSignals.from_dict(evidence.signals.to_dict())
+    assert restored == evidence.signals
+
+
 def test_lint_signal_from_clippy_lint_id() -> None:
     log = (
         "=== stage: cargo clippy --all-targets -- -D warnings ===\n"

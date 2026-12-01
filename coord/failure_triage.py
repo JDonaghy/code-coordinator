@@ -39,8 +39,9 @@ DETERMINISTIC TIERS FIRST. :func:`triage_failure` tries, in order:
    all, so it is ``infra`` too, by the same reasoning as tier 1 — just a
    signature :mod:`coord.failure_class` doesn't carry, matched directly
    against *failure_reason*/*terminal_reason* here instead.
-3. **Mechanical** — a ``compile_error``, ``ratchet``, or ``lint`` signal
-   (:class:`coord.failure_evidence.FailureSignals`) with a SMALL number of
+3. **Mechanical** — a ``compile_error``, ``ratchet``, ``lint``, or
+   ``generated_stale`` signal (:class:`coord.failure_evidence.
+   FailureSignals`) with a SMALL number of
    error sites, each one confined to a file of the same kind the branch diff
    (or the issue's own ``## Files``) already touches. A rote, well-scoped fix
    needs no model judgement to recognise.
@@ -339,11 +340,12 @@ _PYTEST_FAILED_PATH_RE = re.compile(r"^FAILED\s+(?!STAGES\b)(\S+?)(?:::|\s|$)", 
 def _count_error_sites(errors: str, signals: FailureSignals) -> int:
     """How many distinct 'error sites' the mechanical rule's 'small count'
     gate measures. ``compile_error`` can fire multiple times (one rustc
-    diagnostic per bad call site); ``ratchet``/``lint`` are boolean findings
-    (one tripped ratchet IS one finding, regardless of how many lines its
-    message spans), so each contributes exactly one. ``max(..., 1)`` so a
-    compile error whose per-site header got cut by the evidence extractor's
-    own byte budget still counts as "at least one", rather than zero.
+    diagnostic per bad call site); ``ratchet``/``lint``/``generated_stale``
+    are boolean findings (one tripped ratchet IS one finding, regardless of
+    how many lines its message spans), so each contributes exactly one.
+    ``max(..., 1)`` so a compile error whose per-site header got cut by the
+    evidence extractor's own byte budget still counts as "at least one",
+    rather than zero.
     """
     count = 0
     if signals.compile_error:
@@ -351,6 +353,8 @@ def _count_error_sites(errors: str, signals: FailureSignals) -> int:
     if signals.ratchet:
         count += 1
     if signals.lint:
+        count += 1
+    if signals.generated_stale:
         count += 1
     return max(count, 1)
 
@@ -394,8 +398,9 @@ def _confined_to_known_files(implicated: Sequence[str], known_files: Sequence[st
     plausibly caused in a file it already changed, not merely a failure in
     the same language elsewhere in the tree.
 
-    Vacuously True when *implicated* is empty — a ratchet/lint finding with
-    no per-file location to check has nothing to be unconfined FROM. False
+    Vacuously True when *implicated* is empty — a ratchet/lint/
+    generated_stale finding with no per-file location to check has nothing
+    to be unconfined FROM. False
     (never classified mechanical) when *implicated* is non-empty but
     *known_files* is empty — there is nothing to confirm confinement
     against, so this falls through to the model tier instead of guessing.
@@ -437,6 +442,34 @@ def _infer_repro_capability(
     return None
 
 
+#: #4262: a well-known command for a given mechanical signal — this module
+#: has no `Config`/`coordinator.yml` access of its own (same "no config
+#: access" discipline as `coord.preflight_size`), and the file-regeneration
+#: half of a per-repo map already exists as `coord.models.
+#: IntegrationSurface.regen` for the merge-conflict route, which has config
+#: access this module deliberately does not take on. This is the fallback
+#: every triage-first edge gets regardless: a short, repo-agnostic hint
+#: appended to the verdict's own diagnosis so the dispatched mechanic leg's
+#: briefing names a command to try FIRST rather than starting from nothing.
+#: Best-effort only — a repo whose own regen command differs gets no hint,
+#: never a wrong one; the leg still gets the raw evidence text either way.
+_MECHANICAL_FIX_HINTS: dict[str, str] = {
+    "ratchet": (
+        "A ratchet/count-truth check (e.g. a LOC ratchet, "
+        "`tests/readme_truth.rs`) failed because a tracked count drifted "
+        "out of sync with the source. Re-run that check's own script and "
+        "let it recompute/rewrite its own baseline or count — never "
+        "hand-edit the asserted number."
+    ),
+    "generated_stale": (
+        "A generated-file staleness check failed. Re-run this repo's own "
+        "generation script (e.g. `python3 scripts/gen_wire_types.py`) and "
+        "commit the regenerated output — never hand-edit the generated "
+        "file directly."
+    ),
+}
+
+
 def _mechanical_verdict(
     evidence: FailureEvidence,
     diff_stat: DiffStat,
@@ -450,6 +483,7 @@ def _mechanical_verdict(
             ("compile_error", signals.compile_error),
             ("ratchet", signals.ratchet),
             ("lint", signals.lint),
+            ("generated_stale", signals.generated_stale),
         )
         if hit
     ]
@@ -477,6 +511,9 @@ def _mechanical_verdict(
         "already touches. No model call was needed — the signal and file "
         "confinement are sufficient on their own."
     )
+    hints = [_MECHANICAL_FIX_HINTS[name] for name in which if name in _MECHANICAL_FIX_HINTS]
+    if hints:
+        diagnosis += " " + " ".join(hints)
     if capability:
         diagnosis += f" Reproducible on a '{capability}' machine."
     return TriageVerdict(
