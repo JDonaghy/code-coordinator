@@ -21,6 +21,7 @@ import pytest
 from coord import queue_diagnose, state
 from coord import board_doctor_followthrough as ft
 from coord.board_doctor import (
+    ACTION_ALREADY_DONE_VERIFIED_CLOSED,
     ACTION_BRANCH_MERGED_GUARD_FALSE_POSITIVE_REQUEUED,
     ALERT_SKIPPED,
     CAUSE_BASELINE_RED,
@@ -45,7 +46,9 @@ from coord.board_doctor import (
     TEST_FAILURE_EDGE_COUNTER_NAMESPACE,
     TIER_ALERT,
     TIER_AUTO,
+    AlreadyDoneVerification,
     StuckRow,
+    _already_done_premise_candidates,
     _ceiling_blocked_ci_pending_candidates,
     _ceiling_blocked_integration_red_candidates,
     _dispatch_base_sync_fix,
@@ -56,6 +59,8 @@ from coord.board_doctor import (
     _reclassify_merge_never_attempted,
     _refresh_ceiling_blocked_settled_rows,
     _resolve_test_failure_evidence,
+    acceptance_test_targets,
+    already_done_premise_evidence,
     baseline_red_rows,
     branch_merged_guard_rows,
     build_refile_candidate,
@@ -72,6 +77,7 @@ from coord.board_doctor import (
     next_action_unperformed_rows,
     no_progress_rows,
     predicted_after_target_drop_reason,
+    run_already_done_verify_sweep,
     run_base_sync_fix_ceiling_sweep,
     run_conflict_fix_ceiling_pending_sweep,
     run_followthrough_sweep,
@@ -12281,3 +12287,565 @@ class TestRunTestFailureEdgeSweep:
 
         assert len(declines) == 1
         assert [d.action for d in report.decisions] == ["auto-dispatch-noop"]
+
+
+class TestAcceptanceTestTargets:
+    """#4261: coord.board_doctor.acceptance_test_targets -- pulls test file
+    paths named in an issue's own ``## Acceptance`` section, so the already-
+    done verification pass can run them in addition to the repo's
+    configured ``test_command``."""
+
+    def test_no_body_returns_nothing(self) -> None:
+        assert acceptance_test_targets(None) == ()
+        assert acceptance_test_targets("") == ()
+
+    def test_no_acceptance_section_returns_nothing(self) -> None:
+        body = "## Problem\nsomething broke\n\n## Files\n- coord/x.py\n"
+        assert acceptance_test_targets(body) == ()
+
+    def test_names_test_files_in_the_acceptance_section_only(self) -> None:
+        body = (
+            "## Problem\nSee `coord/board_doctor.py`.\n\n"
+            "## Acceptance\n"
+            "Unit tests over the sweep:\n"
+            "- `tests/test_board_doctor.py::TestFoo::test_bar`\n"
+            "- `tests/test_board_doctor_policy.py`\n\n"
+            "## Files\n- coord/board_doctor.py\n"
+        )
+        assert acceptance_test_targets(body) == (
+            "tests/test_board_doctor.py::TestFoo::test_bar",
+            "tests/test_board_doctor_policy.py",
+        )
+
+    def test_deduplicates_in_first_seen_order(self) -> None:
+        body = (
+            "## Acceptance\n"
+            "- `tests/test_board_doctor.py`\n"
+            "- `tests/test_board_doctor.py`\n"
+            "- `tests/test_board_doctor_policy.py`\n"
+        )
+        assert acceptance_test_targets(body) == (
+            "tests/test_board_doctor.py",
+            "tests/test_board_doctor_policy.py",
+        )
+
+
+class TestAlreadyDoneVerifyCommand:
+    """#4261: coord.board_doctor._already_done_verify_command -- augments a
+    pytest-shaped test_command with named acceptance files, leaving any
+    other command untouched (appending unknown args to an arbitrary shell
+    command risks breaking it rather than narrowing it)."""
+
+    def test_no_targets_is_a_no_op(self) -> None:
+        import coord.board_doctor as board_doctor_mod
+
+        assert board_doctor_mod._already_done_verify_command(
+            "pytest tests/", (),
+        ) == "pytest tests/"
+
+    def test_pytest_command_gets_targets_appended(self) -> None:
+        import coord.board_doctor as board_doctor_mod
+
+        assert board_doctor_mod._already_done_verify_command(
+            "pytest", ("tests/test_x.py", "tests/test_y.py::test_z"),
+        ) == "pytest tests/test_x.py tests/test_y.py::test_z"
+
+    def test_non_pytest_command_is_left_unchanged(self) -> None:
+        import coord.board_doctor as board_doctor_mod
+
+        assert board_doctor_mod._already_done_verify_command(
+            "make test", ("tests/test_x.py",),
+        ) == "make test"
+
+
+class TestAlreadyDonePremiseEvidence:
+    """#4261: coord.board_doctor.already_done_premise_evidence -- reads the
+    worker's own #3164 refused_premise comment back off GitHub and
+    re-classifies it with the SAME classifier the reap used, rather than a
+    second, independently-maintained guess."""
+
+    @staticmethod
+    def _config() -> Config:
+        return Config(repos=[Repo(name="acme/widgets", github="acme/widgets")], machines=[])
+
+    def test_an_already_done_marker_reads_already_done(self) -> None:
+        from coord.comments import format_refused_premise
+
+        body = format_refused_premise(
+            assignment_id="a1", machine_name="laptop", repo_name="acme/widgets",
+            issue_number=65,
+            reason=(
+                "WORK_OUTCOME: already-done — already implemented and "
+                "merged by #63; both acceptance bullets confirmed, tests pass."
+            ),
+        )
+        with patch("coord.github_ops.get_issue_comments", return_value=[{"body": body}]):
+            outcome, note = already_done_premise_evidence(
+                "acme/widgets", 65, config=self._config(),
+            )
+
+        assert outcome == "already_done"
+        assert "already implemented and merged by #63" in note
+
+    def test_a_missing_prerequisite_never_reads_already_done(self) -> None:
+        from coord.comments import format_refused_premise
+
+        body = format_refused_premise(
+            assignment_id="a2", machine_name="laptop", repo_name="acme/widgets",
+            issue_number=66,
+            reason="The prerequisite does not exist yet on main.",
+        )
+        with patch("coord.github_ops.get_issue_comments", return_value=[{"body": body}]):
+            outcome, note = already_done_premise_evidence(
+                "acme/widgets", 66, config=self._config(),
+            )
+
+        assert outcome != "already_done"
+        assert "prerequisite" in note
+
+    def test_no_refused_premise_comment_is_no_evidence(self) -> None:
+        with patch("coord.github_ops.get_issue_comments", return_value=[]):
+            outcome, note = already_done_premise_evidence(
+                "acme/widgets", 67, config=self._config(),
+            )
+
+        assert outcome is None
+        assert note == ""
+
+    def test_an_unreadable_comment_history_is_no_evidence(self) -> None:
+        with patch(
+            "coord.github_ops.get_issue_comments",
+            side_effect=RuntimeError("gh unreachable"),
+        ):
+            outcome, note = already_done_premise_evidence(
+                "acme/widgets", 68, config=self._config(),
+            )
+
+        assert outcome is None
+        assert note == ""
+
+    def test_the_last_matching_comment_wins(self) -> None:
+        from coord.comments import format_refused_premise
+
+        first = format_refused_premise(
+            assignment_id="a3", machine_name="laptop", repo_name="acme/widgets",
+            issue_number=69, reason="The prerequisite does not exist yet.",
+        )
+        second = format_refused_premise(
+            assignment_id="a4", machine_name="laptop", repo_name="acme/widgets",
+            issue_number=69,
+            reason="WORK_OUTCOME: already-done — shipped already in #63.",
+        )
+        with patch(
+            "coord.github_ops.get_issue_comments",
+            return_value=[{"body": first}, {"body": second}],
+        ):
+            outcome, note = already_done_premise_evidence(
+                "acme/widgets", 69, config=self._config(),
+            )
+
+        assert outcome == "already_done"
+        assert "shipped already in #63" in note
+
+
+class TestAlreadyDonePremiseCandidates:
+    """#4261: coord.board_doctor._already_done_premise_candidates -- only a
+    drive-queue CAUSE_PREMISE_REFUSAL row whose repo opted into
+    board_doctor.auto_close_already_done is a candidate; the opt-in is
+    checked before any gh call this sweep would otherwise spend."""
+
+    def test_opted_in_premise_refusal_row_is_a_candidate(self) -> None:
+        config = Config(repos=[
+            Repo(
+                name="acme/widgets", github="acme/widgets",
+                board_doctor=BoardDoctorRepoConfig(auto_close_already_done=True),
+            ),
+        ], machines=[])
+        row = _row("acme/widgets#65", queue_diagnose.CAUSE_PREMISE_REFUSAL)
+
+        assert _already_done_premise_candidates([row], config=config) == [
+            ("acme/widgets", 65),
+        ]
+
+    def test_not_opted_in_repo_is_never_a_candidate(self) -> None:
+        config = Config(repos=[Repo(name="acme/widgets", github="acme/widgets")], machines=[])
+        row = _row("acme/widgets#65", queue_diagnose.CAUSE_PREMISE_REFUSAL)
+
+        assert _already_done_premise_candidates([row], config=config) == []
+
+    def test_a_different_cause_is_never_a_candidate(self) -> None:
+        config = Config(repos=[
+            Repo(
+                name="acme/widgets", github="acme/widgets",
+                board_doctor=BoardDoctorRepoConfig(auto_close_already_done=True),
+            ),
+        ], machines=[])
+        row = _row("acme/widgets#65", queue_diagnose.CAUSE_NEEDS_DECOMPOSITION)
+
+        assert _already_done_premise_candidates([row], config=config) == []
+
+    def test_a_merge_queue_row_is_never_a_candidate(self) -> None:
+        config = Config(repos=[
+            Repo(
+                name="acme/widgets", github="acme/widgets",
+                board_doctor=BoardDoctorRepoConfig(auto_close_already_done=True),
+            ),
+        ], machines=[])
+        row = _row(
+            "acme/widgets#65", queue_diagnose.CAUSE_PREMISE_REFUSAL, queue="merge-queue",
+        )
+
+        assert _already_done_premise_candidates([row], config=config) == []
+
+
+class TestVerifyAlreadyDonePremise:
+    """#4261: coord.board_doctor.verify_already_done_premise -- always
+    independently re-runs the suite via the confirm seam (default
+    coord.confirm_test.confirm_branch) rather than trusting the worker's
+    own claim; never acts on an unconfirmed premise."""
+
+    @staticmethod
+    def _config() -> Config:
+        return Config(repos=[Repo(name="acme/widgets", github="acme/widgets")], machines=[])
+
+    def test_a_confirmed_result_reports_the_sha_and_command(self, monkeypatch) -> None:
+        import coord.board_doctor as board_doctor_mod
+
+        captured: dict = {}
+
+        def _confirm(repo_name, branch, config, *, runner=None):
+            captured["repo_name"] = repo_name
+            captured["branch"] = branch
+            return SimpleNamespace(confirmed=True, command="pytest", reason="")
+
+        monkeypatch.setattr(
+            "coord.github_ops.get_branch_sha", lambda repo, branch: "deadbeef1234",
+        )
+
+        result = board_doctor_mod.verify_already_done_premise(
+            "acme/widgets", 65, config=self._config(), confirm=_confirm,
+        )
+
+        assert result.confirmed is True
+        assert result.commit_sha == "deadbeef1234"
+        assert "pytest" in result.detail
+        assert "origin/main" in result.detail
+        assert captured == {"repo_name": "acme/widgets", "branch": "main"}
+
+    def test_names_acceptance_targets_in_the_detail(self, monkeypatch) -> None:
+        import coord.board_doctor as board_doctor_mod
+
+        def _confirm(repo_name, branch, config, *, runner=None):
+            return SimpleNamespace(confirmed=True, command="pytest", reason="")
+
+        monkeypatch.setattr(
+            "coord.github_ops.get_branch_sha", lambda repo, branch: "",
+        )
+
+        result = board_doctor_mod.verify_already_done_premise(
+            "acme/widgets", 65, config=self._config(),
+            issue_body="## Acceptance\n- `tests/test_x.py`\n",
+            confirm=_confirm,
+        )
+
+        assert result.confirmed is True
+        assert "tests/test_x.py" in result.detail
+
+    def test_an_unconfirmed_result_is_never_treated_as_a_pass(self) -> None:
+        import coord.board_doctor as board_doctor_mod
+
+        def _confirm(repo_name, branch, config, *, runner=None):
+            return SimpleNamespace(
+                confirmed=False, command="pytest", reason="2 tests failed",
+            )
+
+        result = board_doctor_mod.verify_already_done_premise(
+            "acme/widgets", 65, config=self._config(), confirm=_confirm,
+        )
+
+        assert result.confirmed is False
+        assert "2 tests failed" in result.detail
+
+    def test_the_runner_seam_augments_confirm_branchs_own_resolved_command(
+        self,
+    ) -> None:
+        """The wrapped runner must run the command *confirm_branch* itself
+        resolved (``ci_command`` precedence included) plus acceptance
+        targets -- never a second, independently re-derived command."""
+        import coord.board_doctor as board_doctor_mod
+
+        seen_commands: list[str] = []
+
+        def _confirm(repo_name, branch, config, *, runner=None):
+            result = runner("pytest tests/", "/tmp/doesnotmatter", 60)
+            seen_commands.append("recorded")
+            return SimpleNamespace(confirmed=result.returncode == 0, command="pytest tests/", reason="")
+
+        def _fake_shell_runner(command, cwd, timeout):
+            seen_commands.append(command)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with patch("coord.revalidate._shell_runner", _fake_shell_runner):
+            result = board_doctor_mod.verify_already_done_premise(
+                "acme/widgets", 65, config=self._config(),
+                issue_body="## Acceptance\n- `tests/test_x.py`\n",
+                confirm=_confirm,
+            )
+
+        assert result.confirmed is True
+        assert seen_commands[0] == "pytest tests/ tests/test_x.py"
+
+
+class TestRunAlreadyDoneVerifySweep:
+    """#4261's own acceptance bullets, at the sweep level: an already-done
+    refusal in an opted-in repo with a passing verification closes +
+    dequeues + audits; a failing verification or missing evidence keeps
+    today's alert; a non-opted-in repo is untouched; dry run reports
+    would-close."""
+
+    @staticmethod
+    def _config(*, opted_in: bool = True) -> Config:
+        return Config(repos=[
+            Repo(
+                name="acme/widgets", github="acme/widgets",
+                board_doctor=BoardDoctorRepoConfig(auto_close_already_done=opted_in),
+            ),
+        ], machines=[])
+
+    @staticmethod
+    def _row() -> StuckRow:
+        return _row("acme/widgets#65", queue_diagnose.CAUSE_PREMISE_REFUSAL)
+
+    def test_already_done_plus_passing_verification_closes_dequeues_and_audits(
+        self,
+    ) -> None:
+        closed: list[tuple] = []
+        removed: list[tuple] = []
+        recorded: list[dict] = []
+
+        results = run_already_done_verify_sweep(
+            [self._row()], config=self._config(), dry_run=False,
+            evidence_fetcher=lambda repo, issue: ("already_done", "shipped in #63; tests pass"),
+            verifier=lambda repo, issue, body: AlreadyDoneVerification(
+                True, "ran `pytest` at origin/main (abc123) and it passed", "abc123",
+            ),
+            closer=lambda repo, issue, comment: closed.append((repo, issue, comment)),
+            remover=lambda repo, issue: removed.append((repo, issue)),
+            record=lambda entry: recorded.append(entry),
+        )
+
+        assert results == [{
+            "repo": "acme/widgets", "issue": 65, "action": "closed",
+            "detail": (
+                "acme/widgets#65: already-done premise refusal verified — "
+                "ran `pytest` at origin/main (abc123) and it passed"
+            ),
+        }]
+        assert len(closed) == 1
+        assert closed[0][:2] == ("acme/widgets", 65)
+        assert "shipped in #63; tests pass" in closed[0][2]
+        assert removed == [("acme/widgets", 65)]
+        assert len(recorded) == 1
+        assert recorded[0]["action"] == ACTION_ALREADY_DONE_VERIFIED_CLOSED
+        assert recorded[0]["cause"] == queue_diagnose.CAUSE_PREMISE_REFUSAL
+        assert recorded[0]["key"] == "acme/widgets#65"
+
+    def test_a_failing_verification_alerts_and_never_closes(self) -> None:
+        closed: list[tuple] = []
+        removed: list[tuple] = []
+        recorded: list[dict] = []
+
+        results = run_already_done_verify_sweep(
+            [self._row()], config=self._config(), dry_run=False,
+            evidence_fetcher=lambda repo, issue: ("already_done", "shipped in #63"),
+            verifier=lambda repo, issue, body: AlreadyDoneVerification(
+                False, "2 tests failed at origin/main",
+            ),
+            closer=lambda repo, issue, comment: closed.append((repo, issue)),
+            remover=lambda repo, issue: removed.append((repo, issue)),
+            record=lambda entry: recorded.append(entry),
+        )
+
+        assert results == [{
+            "repo": "acme/widgets", "issue": 65, "action": "verify-failed",
+            "detail": "2 tests failed at origin/main",
+        }]
+        assert closed == []
+        assert removed == []
+        assert recorded == []
+
+    def test_a_missing_prerequisite_is_never_acted_on(self) -> None:
+        verifier_calls: list[tuple] = []
+
+        results = run_already_done_verify_sweep(
+            [self._row()], config=self._config(), dry_run=False,
+            evidence_fetcher=lambda repo, issue: ("premise", "the dependency is not landed yet"),
+            verifier=lambda repo, issue, body: verifier_calls.append((repo, issue)) or (
+                AlreadyDoneVerification(True, "ran and passed", "abc123")
+            ),
+        )
+
+        assert results == []
+        assert verifier_calls == []
+
+    def test_no_evidence_at_all_is_never_acted_on(self) -> None:
+        results = run_already_done_verify_sweep(
+            [self._row()], config=self._config(), dry_run=False,
+            evidence_fetcher=lambda repo, issue: (None, ""),
+        )
+
+        assert results == []
+
+    def test_a_repo_that_is_not_opted_in_is_never_acted_on(self) -> None:
+        verifier_calls: list[tuple] = []
+
+        results = run_already_done_verify_sweep(
+            [self._row()], config=self._config(opted_in=False), dry_run=False,
+            evidence_fetcher=lambda repo, issue: ("already_done", "shipped in #63"),
+            verifier=lambda repo, issue, body: verifier_calls.append((repo, issue)) or (
+                AlreadyDoneVerification(True, "ran and passed", "abc123")
+            ),
+        )
+
+        assert results == []
+        assert verifier_calls == []
+
+    def test_dry_run_reports_would_close_and_mutates_nothing(self) -> None:
+        closed: list[tuple] = []
+        removed: list[tuple] = []
+        recorded: list[dict] = []
+
+        results = run_already_done_verify_sweep(
+            [self._row()], config=self._config(), dry_run=True,
+            evidence_fetcher=lambda repo, issue: ("already_done", "shipped in #63"),
+            verifier=lambda repo, issue, body: AlreadyDoneVerification(
+                True, "ran `pytest` at origin/main and it passed", "abc123",
+            ),
+            closer=lambda repo, issue, comment: closed.append((repo, issue)),
+            remover=lambda repo, issue: removed.append((repo, issue)),
+            record=lambda entry: recorded.append(entry),
+        )
+
+        assert len(results) == 1
+        assert results[0]["action"] == "would-close"
+        assert closed == []
+        assert removed == []
+        assert recorded == []
+
+    def test_a_failed_close_is_reported_and_never_dequeues(self) -> None:
+        removed: list[tuple] = []
+
+        def _closer(repo, issue, comment):
+            raise RuntimeError("gh issue close failed")
+
+        results = run_already_done_verify_sweep(
+            [self._row()], config=self._config(), dry_run=False,
+            evidence_fetcher=lambda repo, issue: ("already_done", "shipped in #63"),
+            verifier=lambda repo, issue, body: AlreadyDoneVerification(
+                True, "ran and passed", "abc123",
+            ),
+            closer=_closer,
+            remover=lambda repo, issue: removed.append((repo, issue)),
+        )
+
+        assert results == [{
+            "repo": "acme/widgets", "issue": 65, "action": "close-failed",
+            "detail": "gh issue close failed",
+        }]
+        assert removed == []
+
+
+class TestRunSweepAlreadyDoneIntegration:
+    """#4261: coord.board_doctor.run_sweep withdraws a row this round's
+    already-done verify sweep actually closed from the ordinary alert
+    path -- the same "withdraw only what this round confirmed" rule
+    run_base_sync_fix_ceiling_sweep's own wiring follows -- and leaves
+    every other premise-refusal row (verification failed, no evidence,
+    not opted in) exactly on today's alert tier."""
+
+    @staticmethod
+    def _config(*, opted_in: bool = True) -> Config:
+        return Config(repos=[
+            Repo(
+                name="acme/widgets", github="acme/widgets",
+                board_doctor=BoardDoctorRepoConfig(auto_close_already_done=opted_in),
+            ),
+        ], machines=[])
+
+    def test_a_closed_row_never_reaches_the_alert_dispatcher(self, monkeypatch) -> None:
+        import coord.board_doctor as board_doctor_mod
+
+        row = _row("acme/widgets#65", queue_diagnose.CAUSE_PREMISE_REFUSAL)
+        monkeypatch.setattr(
+            board_doctor_mod, "_collect_rows_with_board",
+            lambda **_: ([row], Board()),
+        )
+        alerted: list[StuckRow] = []
+
+        report = board_doctor_mod.run_sweep(
+            config=self._config(),
+            alert_dispatcher=lambda r: alerted.append(r) or True,
+            already_done_verify_sweep=lambda rows, **kw: [
+                {"repo": "acme/widgets", "issue": 65, "action": "closed", "detail": "closed"},
+            ],
+            auto_refile=False, followthrough=False,
+            drop_predicted_after_edges=False, hold_merged_partial_dependents=False,
+            conflict_fix_ceiling_requeue=False, config_drift_autofix_apply=False,
+            base_sync_fix_ceiling_dispatch=False,
+        )
+
+        assert alerted == []
+        assert report.already_done_verify == [
+            {"repo": "acme/widgets", "issue": 65, "action": "closed", "detail": "closed"},
+        ]
+
+    def test_a_verify_failed_row_still_reaches_the_alert_dispatcher(self, monkeypatch) -> None:
+        import coord.board_doctor as board_doctor_mod
+
+        row = _row("acme/widgets#66", queue_diagnose.CAUSE_PREMISE_REFUSAL)
+        monkeypatch.setattr(
+            board_doctor_mod, "_collect_rows_with_board",
+            lambda **_: ([row], Board()),
+        )
+        alerted: list[StuckRow] = []
+
+        report = board_doctor_mod.run_sweep(
+            config=self._config(),
+            alert_dispatcher=lambda r: alerted.append(r) or True,
+            already_done_verify_sweep=lambda rows, **kw: [
+                {"repo": "acme/widgets", "issue": 66, "action": "verify-failed", "detail": "failed"},
+            ],
+            auto_refile=False, followthrough=False,
+            drop_predicted_after_edges=False, hold_merged_partial_dependents=False,
+            conflict_fix_ceiling_requeue=False, config_drift_autofix_apply=False,
+            base_sync_fix_ceiling_dispatch=False,
+        )
+
+        assert [r.key for r in alerted] == ["acme/widgets#66"]
+        assert report.already_done_verify == [
+            {"repo": "acme/widgets", "issue": 66, "action": "verify-failed", "detail": "failed"},
+        ]
+
+    def test_dry_run_still_reports_would_close_through_the_real_sweep(self, monkeypatch) -> None:
+        import coord.board_doctor as board_doctor_mod
+
+        row = _row("acme/widgets#67", queue_diagnose.CAUSE_PREMISE_REFUSAL)
+        monkeypatch.setattr(
+            board_doctor_mod, "_collect_rows_with_board",
+            lambda **_: ([row], Board()),
+        )
+
+        report = board_doctor_mod.run_sweep(
+            config=self._config(), dry_run=True,
+            already_done_verify_sweep=lambda rows, **kw: [
+                {"repo": "acme/widgets", "issue": 67, "action": "would-close", "detail": "would close"},
+            ],
+            auto_refile=False, followthrough=False,
+            drop_predicted_after_edges=False, hold_merged_partial_dependents=False,
+            conflict_fix_ceiling_requeue=False, config_drift_autofix_apply=False,
+            base_sync_fix_ceiling_dispatch=False,
+        )
+
+        assert report.already_done_verify == [
+            {"repo": "acme/widgets", "issue": 67, "action": "would-close", "detail": "would close"},
+        ]

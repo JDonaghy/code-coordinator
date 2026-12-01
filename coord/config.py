@@ -4784,6 +4784,14 @@ def _parse_board_doctor_repo_config(raw: Any, repo_index: int) -> BoardDoctorRep
                 "a positive integer"
             )
         cfg.mechanic_leg_cap = mechanic_leg_cap
+    if "auto_close_already_done" in raw:
+        auto_close_already_done = raw["auto_close_already_done"]
+        if not isinstance(auto_close_already_done, bool):
+            raise ConfigError(
+                f"repos[{repo_index}].board_doctor.auto_close_already_done "
+                "must be a boolean"
+            )
+        cfg.auto_close_already_done = auto_close_already_done
     return cfg
 
 

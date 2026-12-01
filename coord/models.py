@@ -217,6 +217,22 @@ class BoardDoctorRepoConfig:
     ordinary throughput and should not scale with the repo's normal
     concurrency. `coord.board_doctor_policy._at_mechanic_leg_capacity`
     reads this.
+
+    ``auto_close_already_done`` (#4261) is this repo's opt-in to
+    verifying and closing a parked #3164 premise-refusal row whose own
+    worker evidence tags it #3931 already-done (the requested work was
+    found already shipped, not a missing prerequisite) — instead of
+    paging the same `cause=premise-refusal tier=alert` finding every
+    sweep until an operator closes it by hand. `False` (the default)
+    leaves such a row exactly as before: alert-only, same as every other
+    premise refusal. `coord.board_doctor.run_already_done_verify_sweep`
+    is the single function that reads this; it still independently
+    re-runs the repo's own `test_command` against the default branch
+    HEAD before acting — the opt-in alone never closes anything, it only
+    permits the verified close once that run (and the named `##
+    Acceptance` test files, if any) actually passes. A premise refusal
+    whose own evidence names a missing prerequisite, rather than
+    already-done work, is never eligible here regardless of this flag.
     """
 
     investigate: bool = False
@@ -227,6 +243,7 @@ class BoardDoctorRepoConfig:
     auto_refile: bool = False
     auto_split: bool = False
     config_drift_autofix: bool = False
+    auto_close_already_done: bool = False
     mechanic: bool = False
     triage: bool = False
     mechanic_leg_cap: int = 1
