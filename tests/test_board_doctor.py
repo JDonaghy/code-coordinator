@@ -12630,7 +12630,7 @@ class TestRunAlreadyDoneVerifySweep:
                 True, "ran `pytest` at origin/main (abc123) and it passed", "abc123",
             ),
             closer=lambda repo, issue, comment: closed.append((repo, issue, comment)),
-            remover=lambda repo, issue: removed.append((repo, issue)),
+            remover=lambda repo, issue: (removed.append((repo, issue)), True)[1],
             record=lambda entry: recorded.append(entry),
         )
 
@@ -12640,6 +12640,7 @@ class TestRunAlreadyDoneVerifySweep:
                 "acme/widgets#65: already-done premise refusal verified — "
                 "ran `pytest` at origin/main (abc123) and it passed"
             ),
+            "removed": True,
         }]
         assert len(closed) == 1
         assert closed[0][:2] == ("acme/widgets", 65)
@@ -12649,6 +12650,7 @@ class TestRunAlreadyDoneVerifySweep:
         assert recorded[0]["action"] == ACTION_ALREADY_DONE_VERIFIED_CLOSED
         assert recorded[0]["cause"] == queue_diagnose.CAUSE_PREMISE_REFUSAL
         assert recorded[0]["key"] == "acme/widgets#65"
+        assert recorded[0]["removed"] is True
 
     def test_a_failing_verification_alerts_and_never_closes(self) -> None:
         closed: list[tuple] = []
@@ -12753,6 +12755,42 @@ class TestRunAlreadyDoneVerifySweep:
             "detail": "gh issue close failed",
         }]
         assert removed == []
+
+    def test_the_default_remover_dequeues_as_an_automated_self_heal(
+        self, monkeypatch,
+    ) -> None:
+        """The default remover must pass `operator=False` to `coord.state.
+        dequeue_drive_queue` -- it records an automated sweep's own self-
+        heal, not a human operator's decision, which is what the stranded-
+        prereq guard reads back."""
+        dequeue_calls: list[tuple] = []
+
+        def _fake_dequeue(repo_name, issue_number, *, operator=True):
+            dequeue_calls.append((repo_name, issue_number, operator))
+            return {"removed": True}
+
+        monkeypatch.setattr("coord.state.dequeue_drive_queue", _fake_dequeue)
+        monkeypatch.setattr(
+            "coord.github_ops.close_issue", lambda *a, **k: None,
+        )
+        monkeypatch.setattr(
+            "coord.github_ops.get_issue", lambda *a, **k: {},
+        )
+        recorded: list[dict] = []
+
+        results = run_already_done_verify_sweep(
+            [self._row()], config=self._config(), dry_run=False,
+            evidence_fetcher=lambda repo, issue: ("already_done", "shipped in #63"),
+            verifier=lambda repo, issue, body: AlreadyDoneVerification(
+                True, "ran and passed", "abc123",
+            ),
+            record=lambda entry: recorded.append(entry),
+        )
+
+        assert dequeue_calls == [("acme/widgets", 65, False)]
+        assert results[0]["action"] == "closed"
+        assert results[0]["removed"] is True
+        assert recorded[0]["removed"] is True
 
 
 class TestRunSweepAlreadyDoneIntegration:
