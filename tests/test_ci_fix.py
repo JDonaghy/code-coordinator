@@ -28,6 +28,7 @@ from coord.ci_fix import (
     refund_noop_ci_fix,
     sealed_stuck_from_last_fix,
     sealed_stuck_paths_in_text,
+    triage_ci_failure,
 )
 from coord.ci_github import _extract_relevant_log_lines
 from coord.ci_store import CheckRun, CIFailureDetail, JobRun, JobStep
@@ -833,6 +834,38 @@ class TestDispatchCiFix:
 # ── #4097: triage-first routing for the CI-red edge ──────────────────────────
 
 
+class TestTriageCiFailureEvidenceReachability:
+    """#4262 (quadraui#3200): the failing check/job's own NAME must reach
+    the classifier even when ``coord.ci_github._extract_relevant_log_lines``
+    filtered the job's log excerpt down to nothing recognisable — a plain
+    stdout line from a non-Rust regen/ratchet script carries neither a
+    ``##[error]`` annotation nor a rustc/rust-test-harness shape, so the
+    excerpt alone is empty, and a classifier fed only that excerpt would
+    never even attempt triage."""
+
+    def test_wire_types_check_name_classifies_mechanical_with_empty_excerpt(
+        self,
+    ) -> None:
+        detail = CIFailureDetail(
+            check_name="Wire types (generated .pyi / .d.ts) staleness + type-check",
+            job_name="wire-types",
+            step_name="Run python3 scripts/gen_wire_types.py --check",
+            log_excerpt="",
+            no_diagnostics_matched=True,
+        )
+        verdict = triage_ci_failure(detail=detail)
+        assert verdict is not None
+        assert verdict.bucket == "mechanical"
+        assert "generated_stale" in verdict.via
+
+    def test_no_check_job_or_log_text_returns_none(self) -> None:
+        detail = CIFailureDetail(
+            check_name="", job_name="", step_name="", log_excerpt="",
+        )
+        assert triage_ci_failure(detail=detail) is None
+        assert triage_ci_failure(detail=None) is None
+
+
 class TestDispatchCiFixTriageMechanical:
     """A CI-red failure whose log is a small, confined clippy/compile-error
     signal routes to the #4094 mechanic leg instead of a full ci-fix
@@ -953,6 +986,100 @@ class TestDispatchCiFixTriageMechanical:
         assert result.issue_title.startswith(CI_FIX_TITLE_PREFIX)
         _, payload = client.calls[0]
         assert "## Triage diagnosis" in payload["briefing"]
+
+
+class TestDispatchCiFixCeilingBypass:
+    """#4262 (quadraui#3200): once `entry.ci_fix_dispatches` already hit
+    `MAX_CI_FIX_DISPATCHES`, a `mechanical` verdict must still reach a
+    mechanic leg — the ceiling never gates that route — while a
+    `substantive`/no-verdict failure still gets nothing, exactly as the
+    ceiling intends."""
+
+    @pytest.fixture(autouse=True)
+    def _triage_enabled(self, two_machine_config: Config) -> None:
+        two_machine_config.repo("api").board_doctor.triage = True
+
+    def test_mechanical_verdict_bypasses_ceiling_already_spent(
+        self, two_machine_config: Config, coord_db,
+    ) -> None:
+        board = Board()
+        board.completed.append(_work_assignment())
+        entry = _entry()
+        entry.branch_head_sha = "sha123"
+        entry.ci_fix_dispatches = MAX_CI_FIX_DISPATCHES
+        detail = CIFailureDetail(
+            check_name="Wire types (generated .pyi / .d.ts) staleness + type-check",
+            job_name="wire-types", step_name="Run python3 scripts/gen_wire_types.py",
+            log_excerpt="generated/types.pyi is out of date\n",
+        )
+        mechanic_fix = Assignment(
+            machine_name="laptop", repo_name="api", issue_number=1,
+            issue_title="Fix the thing", assignment_id="mech-ceiling",
+            status="pending", type="work", branch="issue-1-fix",
+        )
+
+        def _fake_dispatch(
+            repo_name, issue_number, b, cfg, *,
+            verdict, branch_sha, cause=None, evidence=(), http_client=None,
+        ):
+            assert verdict.bucket == "mechanical"
+            b.active.append(mechanic_fix)
+            return True
+
+        with (
+            patch("coord.ci_fix.github_ops.get_issue", return_value={"body": ""}),
+            patch("coord.ci_fix.github_ops.get_compare_diff", return_value=None),
+            patch(
+                "coord.board_doctor_policy.dispatch_mechanic_leg_for_triage",
+                side_effect=_fake_dispatch,
+            ) as mech_dispatch,
+        ):
+            result = dispatch_ci_fix(
+                entry, board, two_machine_config, detail=detail,
+                http_client=_FakeHTTPClient({"id": "would-not-fire"}),
+            )
+
+        mech_dispatch.assert_called_once()
+        assert result is mechanic_fix
+        assert result.issue_title.startswith(CI_MECHANIC_TITLE_PREFIX)
+        # #4262: a ceiling-bypass mechanic leg spends neither the ceiling
+        # counter nor the infra-rerun budget — it is bounded only by its
+        # own one-per-SHA budget.
+        assert entry.ci_fix_dispatches == MAX_CI_FIX_DISPATCHES
+
+    def test_substantive_failure_at_ceiling_gets_no_dispatch(
+        self, two_machine_config: Config, coord_db,
+    ) -> None:
+        board = Board()
+        board.completed.append(_work_assignment())
+        entry = _entry()
+        entry.branch_head_sha = "sha123"
+        entry.ci_fix_dispatches = MAX_CI_FIX_DISPATCHES
+        detail = CIFailureDetail(
+            check_name="tests", job_name="tests", step_name="pytest",
+            log_excerpt=(
+                "FAILED tests/test_widget.py::test_shape - AssertionError: "
+                "widget shape is wrong\n"
+            ),
+        )
+        client = _FakeHTTPClient({"id": "would-not-fire"})
+
+        with (
+            patch("coord.ci_fix.github_ops.get_issue", return_value={"body": ""}),
+            patch("coord.ci_fix.github_ops.get_compare_diff", return_value=None),
+            patch("subprocess.run") as mock_run,
+        ):
+            mock_run.return_value = type(
+                "Result", (), {"returncode": 1, "stdout": "", "stderr": "no claude binary"},
+            )()
+            result = dispatch_ci_fix(
+                entry, board, two_machine_config, detail=detail, http_client=client,
+            )
+
+        assert result is None
+        assert entry.ci_fix_dispatches == MAX_CI_FIX_DISPATCHES
+        assert not board.active
+        assert not client.calls
 
 
 class TestDispatchCiFixTriageInfra:

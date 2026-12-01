@@ -166,6 +166,71 @@ def _ci_log_infra_signature(log_excerpt: str) -> str | None:
     return match.group(0) if match else None
 
 
+def _ci_triage_text(detail: CIFailureDetail) -> str:
+    """The text #4097/#4262's triage-first classifier actually sees for a
+    CI-red failure — *detail*'s own failing check/job/step NAME, prepended
+    to its log excerpt, never the excerpt alone.
+
+    ``detail.log_excerpt`` is already filtered down to the shapes
+    :func:`coord.ci_github._extract_relevant_log_lines` recognises
+    (``##[error]`` annotations, rust test-harness panics, rustc
+    diagnostics, warnings) — a plain stdout line a non-Rust regen/ratchet
+    script prints (quadraui#3200's own CI check: "Wire types (generated
+    .pyi / .d.ts) staleness + type-check", or a `scripts/
+    backend_loc_ratchet.py` table row) carries none of those shapes and is
+    dropped before it ever reaches this function; when nothing else
+    matched either, the excerpt is ``""`` and a caller fed only the
+    excerpt would never even attempt triage. The check/job/step name is
+    read straight off the CheckRun/JobRun by
+    :func:`coord.ci_github.build_ci_failure_detail` — never through that
+    log filter — so it survives regardless, and names the failing
+    check/script (and therefore the right mechanical signal) even when
+    the excerpt alone says nothing. Prepended, not appended, so a later
+    :data:`coord.failure_evidence.MAX_ERROR_BYTES` budget cut never drops
+    it in favour of a long filtered excerpt.
+    """
+    header = "\n".join(p for p in (detail.check_name, detail.job_name, detail.step_name) if p)
+    excerpt = detail.log_excerpt or ""
+    if header and excerpt:
+        return f"{header}\n{excerpt}"
+    return header or excerpt
+
+
+def _triage_ci_entry(
+    entry: QueuedMerge,
+    detail: CIFailureDetail | None,
+    config: Config,
+    *,
+    issue_body: str | None = None,
+) -> TriageVerdict | None:
+    """Run :func:`triage_ci_failure` for *entry*, or ``None`` when there is
+    nothing to triage at all (#4262) — shared by :func:`dispatch_ci_fix`'s
+    main flow and its ceiling-blocked mechanical-only bypass so both derive
+    the SAME verdict from the SAME inputs (#2096), never two independent
+    triage calls for one failure.
+
+    *issue_body* lets a caller that already fetched it (the main flow,
+    which needs it for the briefing too) skip a second ``gh`` round trip;
+    the ceiling-blocked bypass has no other use for it, so it fetches its
+    own.
+    """
+    if (
+        detail is None
+        or not _ci_triage_text(detail).strip()
+        or not _triage_tier_enabled(entry.repo_name, config)
+    ):
+        return None
+
+    from coord.overlap_predict import parse_declared_files  # noqa: PLC0415
+
+    body = issue_body if issue_body is not None else _fetch_issue_body(entry)
+    return triage_ci_failure(
+        detail=detail,
+        diff_stat=_diff_stat_for_entry(entry),
+        declared_files=parse_declared_files(body),
+    )
+
+
 def triage_ci_failure(
     *,
     detail: CIFailureDetail | None,
@@ -178,12 +243,19 @@ def triage_ci_failure(
 
     *detail* is the structured failing-job/step/log-excerpt data
     :func:`coord.ci_github.build_ci_failure_detail` already fetched through
-    the CI seam at dispatch time — ``detail.log_excerpt`` IS "the failed
-    job's log" this function triages. Returns ``None`` — "nothing to
-    triage" — when there is no log text at all (no *detail*, no job
-    matched the check, the log fetch failed/was throttled/empty): a caller
-    must fall back to the pre-#4097 unconditional ci-fix dispatch, never
-    guess a bucket from nothing.
+    the CI seam at dispatch time. Returns ``None`` — "nothing to triage" —
+    when there is no usable text at all (no *detail*, no job matched the
+    check, the log fetch failed/was throttled/empty, AND no check/job/step
+    name either): a caller must fall back to the pre-#4097 unconditional
+    ci-fix dispatch, never guess a bucket from nothing.
+
+    Triages :func:`_ci_triage_text` (#4262) — *detail*'s own check/job/step
+    NAME prepended to its log excerpt, never the excerpt alone: a failing
+    check's log excerpt is already filtered down to rustc/`##[error]`
+    shapes (`coord.ci_github._extract_relevant_log_lines`), so a
+    non-Rust regen/ratchet script's plain stdout line (quadraui#3200's own
+    "Wire types (generated .pyi / .d.ts) staleness + type-check" check)
+    would otherwise never reach this classifier at all.
 
     Tries, in order: :func:`_ci_log_infra_signature` (a known CI-infra log
     phrase — deterministic, no model call, no evidence extraction needed);
@@ -196,11 +268,11 @@ def triage_ci_failure(
     """
     if detail is None:
         return None
-    log_excerpt = detail.log_excerpt or ""
-    if not log_excerpt.strip():
+    triage_text = _ci_triage_text(detail)
+    if not triage_text.strip():
         return None
 
-    infra_signature = _ci_log_infra_signature(log_excerpt)
+    infra_signature = _ci_log_infra_signature(triage_text)
     if infra_signature is not None:
         return TriageVerdict(
             bucket=BUCKET_INFRA,
@@ -216,7 +288,7 @@ def triage_ci_failure(
             via="deterministic:infra:ci_log",
         )
 
-    evidence = extract_failure_evidence(log_excerpt)
+    evidence = extract_failure_evidence(triage_text)
     if evidence.is_empty:
         return None
 
@@ -1126,6 +1198,21 @@ def dispatch_ci_fix(
     :func:`coord.auto_loop._dispatch_fix` with ``rework_guard_checked=True``
     so that path does not re-ask the same live question a second time in
     the same call.
+
+    #4262: once ``entry.ci_fix_dispatches`` has already reached
+    :data:`MAX_CI_FIX_DISPATCHES`, every check below this point would
+    decline (``dispatch_precheck`` returns ``None`` for exactly that
+    reason) — but a ``mechanical`` verdict must still reach a mechanic leg
+    even then (quadraui#3200: the row that logged this incident was
+    already at the ceiling). So the ceiling is checked FIRST, and when
+    it's already spent, this function tries ONLY the mechanical route
+    (:func:`_dispatch_mechanic_leg_for_ci`) and returns — it does not fall
+    through to the ordinary worker dispatch, which the ceiling is still
+    meant to block. A successful ceiling-bypass dispatch spends neither
+    ``entry.ci_fix_dispatches`` nor the infra-rerun budget, since a
+    mechanic leg is bounded by its own one-per-SHA budget
+    (`coord.board_doctor_permissions._mechanic_leg_already_attempted_at_sha`),
+    never by this ceiling.
     """
     from coord.drive_queue import may_dispatch_rework  # noqa: PLC0415
 
@@ -1139,38 +1226,48 @@ def dispatch_ci_fix(
         )
         return None
 
+    if entry.ci_fix_dispatches >= MAX_CI_FIX_DISPATCHES:
+        if _has_active_fix(board, entry):
+            return None
+        verdict = _triage_ci_entry(entry, detail, config)
+        if verdict is None or verdict.bucket != BUCKET_MECHANICAL:
+            return None
+        mech_fix = _dispatch_mechanic_leg_for_ci(
+            entry, board, config, verdict, detail, http_client=http_client,
+        )
+        if mech_fix is None:
+            return None
+        from coord.audit import record_audit  # noqa: PLC0415
+
+        record_audit(
+            tier="operational",
+            category="merge",
+            event_type="ci_fix_triage_mechanical",
+            actor="daemon",
+            summary=(
+                "ci-fix triage classified mechanical past the fix-round "
+                f"ceiling (#4262), mechanic leg dispatched: "
+                f"{entry.repo_name}#{entry.issue_number} -> "
+                f"{mech_fix.machine_name}"
+            ),
+            repo=entry.repo_name,
+            issue=entry.issue_number,
+            assignment_id=mech_fix.assignment_id,
+            machine=mech_fix.machine_name,
+            details={
+                "via": verdict.via, "diagnosis": verdict.diagnosis,
+                "ceiling_bypassed": True,
+            },
+        )
+        return mech_fix
+
     work = dispatch_precheck(entry, board)
     if work is None:
         return None
 
     summary = checks_summary or entry.error or "CI checks failed"
     issue_body = _fetch_issue_body(entry)
-
-    # #4097: `_diff_stat_for_entry`/`parse_declared_files` each cost a `gh`
-    # call or a parse — skip both entirely when there is no log text to
-    # triage at all (`detail` is `None`/empty), the common case for every
-    # pre-#4097 caller/test that never passes `detail`. `triage_ci_failure`
-    # would return `None` for this input regardless; this just avoids
-    # paying for its inputs when the answer is already known.
-    # #4100: also skip when the entry's own repo has not opted into
-    # triage-first routing (or the fleet kill switch is off) — the one
-    # gate every triage-first edge reads before ever calling the
-    # classifier (`coord.board_doctor_policy._triage_tier_enabled`), read
-    # fresh here on every call since *config* is passed in fresh by the
-    # caller each tick.
-    verdict: TriageVerdict | None = None
-    if (
-        detail is not None
-        and (detail.log_excerpt or "").strip()
-        and _triage_tier_enabled(entry.repo_name, config)
-    ):
-        from coord.overlap_predict import parse_declared_files  # noqa: PLC0415
-
-        verdict = triage_ci_failure(
-            detail=detail,
-            diff_stat=_diff_stat_for_entry(entry),
-            declared_files=parse_declared_files(issue_body),
-        )
+    verdict = _triage_ci_entry(entry, detail, config, issue_body=issue_body)
 
     if verdict is not None and verdict.bucket == BUCKET_INFRA:
         if (

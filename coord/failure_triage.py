@@ -40,11 +40,10 @@ DETERMINISTIC TIERS FIRST. :func:`triage_failure` tries, in order:
    signature :mod:`coord.failure_class` doesn't carry, matched directly
    against *failure_reason*/*terminal_reason* here instead.
 3. **Mechanical** — a ``compile_error``, ``ratchet``, ``lint``, or
-   ``generated_stale`` signal (:class:`coord.failure_evidence.
-   FailureSignals`) with a SMALL number of
-   error sites, each one confined to a file of the same kind the branch diff
-   (or the issue's own ``## Files``) already touches. A rote, well-scoped fix
-   needs no model judgement to recognise.
+   ``generated_stale`` signal (:class:`coord.failure_evidence.FailureSignals`)
+   with a SMALL number of error sites, each one confined to a file of the
+   same kind the branch diff (or the issue's own ``## Files``) already
+   touches. A rote, well-scoped fix needs no model judgement to recognise.
 4. Otherwise, **one cheap ``claude -p`` call** (haiku by default, configurable
    — see :func:`triage_failure`'s ``model=``). It sees the already-extracted
    evidence record and the diff stat, NEVER the raw log, and must reply with
@@ -455,11 +454,15 @@ def _infer_repro_capability(
 #: never a wrong one; the leg still gets the raw evidence text either way.
 _MECHANICAL_FIX_HINTS: dict[str, str] = {
     "ratchet": (
-        "A ratchet/count-truth check (e.g. a LOC ratchet, "
-        "`tests/readme_truth.rs`) failed because a tracked count drifted "
-        "out of sync with the source. Re-run that check's own script and "
-        "let it recompute/rewrite its own baseline or count — never "
-        "hand-edit the asserted number."
+        "A ratchet/count-truth check failed because a tracked count "
+        "drifted out of sync with the source. For a LOC/size ratchet "
+        "(e.g. `backend_loc_ratchet.py`'s own OVER/UNDER row), the fix is "
+        "to shrink the code back under the bound, or deliberately raise "
+        "the bound if the growth is intentional — never just edit the "
+        "number to match. For a count-truth check (e.g. "
+        "`tests/readme_truth.rs`), re-run that check's own script and let "
+        "it recompute/rewrite the count it asserts — never hand-edit the "
+        "asserted number directly."
     ),
     "generated_stale": (
         "A generated-file staleness check failed. Re-run this repo's own "

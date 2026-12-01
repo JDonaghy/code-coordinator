@@ -3437,6 +3437,133 @@ def _sealed_confined_lines(
     return failing_files
 
 
+def _ci_red_mechanic_bypass(row: StuckRow, repo_name: str, issue_number: int) -> bool:
+    """quadraui#3200's shape (#4262): a `CAUSE_CI_RED`/`CAUSE_INTEGRATION_RED`
+    row whose drive-queue entry already hit the #2972 fix-round ceiling —
+    and has no fresh #3847 environmental evidence to rebudget on — still
+    gets ONE #4094 mechanic leg when its CURRENT live CI failure triages
+    `BUCKET_MECHANICAL` (a ratchet/readme_truth/wire-types-staleness shape
+    a regeneration script fixes in one run, never the design decision the
+    ceiling exists to stop blindly relaunching).
+
+    Triages the SAME way `coord.ci_fix.triage_ci_failure` triages the
+    merge-queue's own CI-red edge (#2096: one classifier, fed the same
+    `coord.ci_github.build_ci_failure_detail` evidence) — never a second,
+    independently-derived verdict for the identical question. Resolves
+    *repo_name*#*issue_number*'s own branch/PR/CI-store the same best-effort
+    way :func:`_sealed_confined_lines` already does: no branch recorded, no
+    open PR, no CI store configured, no failing job, or any `gh`/network
+    read failing along the way all degrade to ``False`` — "no mechanic leg
+    fired", never a crash, and never a different outcome than if this
+    function did not exist.
+
+    Spends NEITHER the #3847 lifetime rebudget NOR `coord.ci_fix.
+    MAX_CI_FIX_DISPATCHES` — bounded only by `coord.board_doctor_
+    permissions._mechanic_leg_already_attempted_at_sha` (one mechanic leg
+    per head SHA), enforced inside :func:`dispatch_mechanic_leg_for_triage`
+    itself, the one gated entry point every triage-first edge shares.
+    Caller (:func:`_investigate`) must call this BEFORE consulting
+    :func:`_fixit_rebudget_eligible`, and fall straight through to that
+    existing rebudget-or-alert decision on a ``False`` return, exactly as
+    if this function did not exist.
+    """
+    if row.cause not in _CI_SHAPED_INVESTIGATE_CAUSES:
+        return False
+
+    try:
+        from coord.commands._common import resolve_and_load_config  # noqa: PLC0415
+
+        config = resolve_and_load_config(None)
+    except Exception:  # noqa: BLE001 — best-effort; see docstring
+        return False
+    if not _triage_tier_enabled(repo_name, config):
+        return False
+
+    try:
+        from coord import github_ops  # noqa: PLC0415
+        from coord.branch_model import resolve_base_branch_for_issue_number  # noqa: PLC0415
+        from coord.ci_fix import DiffStat, triage_ci_failure  # noqa: PLC0415
+        from coord.ci_github import build_ci_failure_detail  # noqa: PLC0415
+        from coord.ci_store import build_ci_store  # noqa: PLC0415
+        from coord.overlap_predict import parse_declared_files  # noqa: PLC0415
+        from coord.state import build_board  # noqa: PLC0415
+
+        repo_cfg = config.repo(repo_name)
+        if repo_cfg is None or not getattr(repo_cfg, "github", None):
+            return False
+        branch = _issue_branch(build_board(), repo_name, issue_number)
+        if not branch:
+            return False
+        pr = github_ops.find_pr_for_branch(repo_cfg.github, branch)
+        pr_number = pr.get("number") if pr else None
+        if not pr_number:
+            return False
+        branch_sha = github_ops.get_pr_head_sha(repo_cfg.github, int(pr_number))
+        if not branch_sha:
+            return False
+        ci_cfg = config.ci_store
+        ci_store = build_ci_store(
+            ci_cfg.type or "github", host=ci_cfg.host, token_env=ci_cfg.token_env,
+        )
+        detail = build_ci_failure_detail(ci_store, repo_cfg.github, int(pr_number))
+        if detail is None or not (detail.log_excerpt or "").strip():
+            return False
+
+        target_branch = resolve_base_branch_for_issue_number(
+            repo_cfg, repo_cfg.github, issue_number,
+        )
+        diff_text = github_ops.get_compare_diff(repo_cfg.github, target_branch, branch)
+        files = tuple(github_ops.diff_file_paths(diff_text)) if diff_text else ()
+        issue_body = str((github_ops.get_issue(repo_cfg.github, issue_number) or {}).get("body") or "")
+        declared_files = parse_declared_files(issue_body)
+
+        verdict = triage_ci_failure(
+            detail=detail, diff_stat=DiffStat(files=files), declared_files=declared_files,
+        )
+    except Exception:  # noqa: BLE001 — best-effort; see docstring
+        return False
+
+    from coord.failure_triage import BUCKET_MECHANICAL  # noqa: PLC0415
+
+    if verdict is None or verdict.bucket != BUCKET_MECHANICAL:
+        return False
+
+    board = build_board()
+    dispatched = dispatch_mechanic_leg_for_triage(
+        repo_name, issue_number, board, config,
+        verdict=verdict, branch_sha=branch_sha, cause=CAUSE_CI_TRIAGE_MECHANICAL,
+    )
+    if not dispatched:
+        return False
+
+    import click  # noqa: PLC0415
+
+    from coord.audit import record_audit  # noqa: PLC0415
+
+    record_audit(
+        tier="operational",
+        category="board_doctor",
+        event_type="ci_fix_triage_mechanical",
+        actor="daemon",
+        summary=(
+            f"board-doctor bypassed the fix-round ceiling for a mechanical "
+            f"{row.cause} verdict: {repo_name}#{issue_number}"
+        ),
+        repo=repo_name,
+        issue=issue_number,
+        details={"via": verdict.via, "diagnosis": verdict.diagnosis, "branch_sha": branch_sha},
+    )
+    click.echo(
+        f"warning: board-doctor bypassed the fix-round ceiling for "
+        f"{repo_name}#{issue_number} — its current live {row.cause} failure "
+        "triaged BUCKET_MECHANICAL (#4262); dispatched one mechanic leg "
+        "(#4094) bounded by the one-per-SHA budget, spending neither the "
+        "#3847 rebudget nor MAX_CI_FIX_DISPATCHES",
+        err=True,
+    )
+    return True
+
+
 def _design_decision_options(sealed_lines: tuple[str, ...]) -> tuple[DiagnosisOption, ...]:
     """#3883 point 4's two choices — never a mechanical fix, since a sealed
     oracle only EVER changes for a human-approved reason (#944). Neither is
@@ -3671,6 +3798,15 @@ def _investigate(row: StuckRow) -> bool:
 
     ceiling_bypassed = False
     if fix_round_ceiling_blocked_for_issue(repo_name, issue_number):
+        # #4262: a mechanical verdict on the row's CURRENT live CI failure
+        # bypasses the ceiling unconditionally, checked BEFORE
+        # `_fixit_rebudget_eligible` — it spends neither that lifetime
+        # rebudget nor `MAX_CI_FIX_DISPATCHES`, so it must fire even for a
+        # row the rebudget check below would otherwise refuse (the
+        # quadraui#3200 shape: already ceiling-blocked AND already spent
+        # its one lifetime rebudget leg).
+        if _ci_red_mechanic_bypass(row, repo_name, issue_number):
+            return True
         if not _fixit_rebudget_eligible(row, repo_name, issue_number):
             if _run_mechanical_action(
                 "auto_split", row, lambda: _try_auto_split(repo_name, issue_number),

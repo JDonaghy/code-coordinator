@@ -48,7 +48,9 @@ from coord.board_doctor_permissions import SweepPermissionError
 from coord.board_doctor_policy import (
     ALLOWLIST,
     AUTO_DISPATCHERS,
+    CAUSE_CI_TRIAGE_MECHANICAL,
     INVESTIGATE_CAUSES,
+    _ci_red_mechanic_bypass,
     _clear_stale_latch,
     _dispatch_conflict_fix,
     _fixit_rebudget_eligible,
@@ -68,6 +70,7 @@ from coord.board_doctor_policy import (
     policy_tier_of,
     write_drive_escalation,
 )
+from coord.ci_store import CIFailureDetail
 from coord.config import Config
 from coord.drive_queue import (
     Blocked,
@@ -5135,6 +5138,138 @@ class TestInvestigateTestFailedAtCeiling:
         escalation = state.get_drive_escalation("acme/widgets", 40)
         assert escalation is not None
         assert escalation["stage"] == "board-doctor:drive-queue"
+
+
+class TestCiRedMechanicalCeilingBypass:
+    """#4262 (quadraui#3200): a `CAUSE_CI_RED` row whose drive-queue entry
+    already hit the #2972 ceiling, and has already spent its one lifetime
+    #3847 rebudget leg on this issue, still gets ONE #4094 mechanic leg
+    when its CURRENT live CI failure triages `BUCKET_MECHANICAL` — checked
+    BEFORE `_fixit_rebudget_eligible`, which this exact shape (ceiling-
+    blocked AND rebudget already spent) would otherwise refuse."""
+
+    def _row(self) -> StuckRow:
+        return StuckRow(
+            queue="drive-queue", key="acme/widgets#40", state="blocked",
+            cause=queue_diagnose.CAUSE_CI_RED,
+            confidence=queue_diagnose.CONFIDENCE_HIGH,
+            evidence=("gh pr checks: failing — Wire types",), fresh=True,
+            suppressed=True,
+        )
+
+    def _patch_resolution(
+        self, monkeypatch, *, detail: CIFailureDetail, pr_number: int = 7,
+        branch_sha: str = "sha-ci-red",
+    ) -> None:
+        repo = Repo(name="acme/widgets", github="acme/widgets", default_branch="main")
+        config = Config(repos=[repo], machines=[])
+        monkeypatch.setattr(common, "resolve_and_load_config", lambda *a, **k: config)
+        monkeypatch.setattr(board_doctor_policy, "_triage_tier_enabled", lambda *a, **k: True)
+        monkeypatch.setattr(board_doctor_policy, "_issue_branch", lambda *a, **k: "issue-40-fix")
+        monkeypatch.setattr(state, "build_board", lambda: object())
+
+        import coord.branch_model as branch_model
+        import coord.ci_github as ci_github
+        import coord.ci_store as ci_store
+        import coord.github_ops as github_ops
+
+        monkeypatch.setattr(
+            github_ops, "find_pr_for_branch", lambda *a, **k: {"number": pr_number},
+        )
+        monkeypatch.setattr(github_ops, "get_pr_head_sha", lambda *a, **k: branch_sha)
+        monkeypatch.setattr(github_ops, "get_compare_diff", lambda *a, **k: None)
+        monkeypatch.setattr(github_ops, "get_issue", lambda *a, **k: {"body": ""})
+        monkeypatch.setattr(
+            branch_model, "resolve_base_branch_for_issue_number", lambda *a, **k: "main",
+        )
+        monkeypatch.setattr(ci_store, "build_ci_store", lambda *a, **k: object())
+        monkeypatch.setattr(ci_github, "build_ci_failure_detail", lambda *a, **k: detail)
+
+    def test_mechanical_verdict_bypasses_ceiling_and_spent_rebudget(
+        self, monkeypatch,
+    ) -> None:
+        monkeypatch.setattr(
+            "coord.drive_queue.fix_round_ceiling_blocked_for_issue",
+            lambda repo_name, issue_number: True,
+        )
+        detail = CIFailureDetail(
+            check_name="Wire types (generated .pyi / .d.ts) staleness + type-check",
+            job_name="wire-types", step_name="Run python3 scripts/gen_wire_types.py",
+            log_excerpt="generated/types.pyi is out of date\n",
+        )
+        self._patch_resolution(monkeypatch, detail=detail)
+        # The #3847 lifetime rebudget is already spent for this issue — the
+        # exact quadraui#3200 refusal shape — so `_fixit_rebudget_eligible`
+        # alone would refuse; the mechanical bypass must still fire.
+        monkeypatch.setattr(
+            "coord.state.board_doctor_fixit_rebudget_spent", lambda *a, **k: True,
+        )
+
+        dispatched: list[tuple] = []
+
+        def fake_mech_dispatch(
+            repo_name, issue_number, b, cfg, *, verdict, branch_sha, cause=None, **k,
+        ):
+            dispatched.append((repo_name, issue_number, verdict.bucket, branch_sha, cause))
+            return True
+
+        monkeypatch.setattr(
+            board_doctor_policy, "dispatch_mechanic_leg_for_triage", fake_mech_dispatch,
+        )
+
+        def dispatch_must_not_run(*a, **k):
+            raise AssertionError("ordinary dispatch_sweep_action must not run")
+
+        monkeypatch.setattr(board_doctor_policy, "dispatch_sweep_action", dispatch_must_not_run)
+
+        row = self._row()
+        assert _investigate(row) is True
+        assert dispatched == [
+            ("acme/widgets", 40, "mechanical", "sha-ci-red", CAUSE_CI_TRIAGE_MECHANICAL),
+        ]
+        assert state.list_drive_escalations() == []
+
+    def test_substantive_verdict_falls_through_to_rebudget_refusal(
+        self, monkeypatch,
+    ) -> None:
+        monkeypatch.setattr(
+            "coord.drive_queue.fix_round_ceiling_blocked_for_issue",
+            lambda repo_name, issue_number: True,
+        )
+        detail = CIFailureDetail(
+            check_name="tests", job_name="tests", step_name="pytest",
+            log_excerpt=(
+                "FAILED tests/test_widget.py::test_shape\n"
+                "E   AssertionError: widget shape is wrong\n"
+            ),
+        )
+        self._patch_resolution(monkeypatch, detail=detail)
+
+        import subprocess
+
+        monkeypatch.setattr(
+            subprocess, "run",
+            lambda *a, **k: type(
+                "Result", (), {"returncode": 1, "stdout": "", "stderr": "no claude binary"},
+            )(),
+        )
+
+        def dispatch_must_not_run(*a, **k):
+            raise AssertionError("no mechanic leg for a substantive verdict")
+
+        monkeypatch.setattr(
+            board_doctor_policy, "dispatch_mechanic_leg_for_triage", dispatch_must_not_run,
+        )
+
+        row = self._row()
+        assert _ci_red_mechanic_bypass(row, "acme/widgets", 40) is False
+        # CAUSE_CI_RED is not in the #3847 environmental-causes set, so
+        # `_fixit_rebudget_eligible` refuses too — `_investigate` falls
+        # through to its alert fallback exactly like any other
+        # ceiling-blocked, non-environmental cause.
+        assert _investigate(row) is False
+        escalation = state.get_drive_escalation("acme/widgets", 40)
+        assert escalation is not None
 
 
 class TestNeedsDecompositionReplayEscapedThreeChildVerdict:

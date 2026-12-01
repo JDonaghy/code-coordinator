@@ -223,8 +223,16 @@ _LOC_RATCHET_ROW_RE = re.compile(r"^\S+\s+\d+\s+\d+\s+\d+\s+(?:OVER|UNDER)\s*$",
 #: `doesn't contain "60 primitive"`) — a generated-count-vs-README drift,
 #: the same "a tracked count/baseline fell out of sync with source" shape
 #: as the ratchet row above, just phrased as a quoted-string assertion
-#: rather than a tabular row.
-_README_TRUTH_RE = re.compile(r"doesn't contain\s+\"[^\"]*\"")
+#: rather than a tabular row. Anchored to a nearby "readme"/"readme_truth"
+#: mention (the panic's own `tests/readme_truth.rs:LINE:COL:` location, or
+#: the assertion message itself naming "README") within a bounded,
+#: newline-spanning window — a plain `assert!(out.contains("x"), "output
+#: doesn't contain {:?}", "x")` in an unrelated behavioural test shares
+#: this exact wording but never that context, and must not register as a
+#: ratchet.
+_README_TRUTH_RE = re.compile(
+    r"readme(?:_truth)?.{0,200}?doesn't contain\s+\"[^\"]*\"", re.IGNORECASE | re.DOTALL,
+)
 
 # Deliberately narrow: a stage merely NAMED "cargo fmt --check"/"rustfmt" in
 # a runner's own stage header is not evidence of a lint failure (every
