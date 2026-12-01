@@ -9837,6 +9837,93 @@ def test_sweep_reports_a_dropped_edge_even_with_nothing_else_stuck(cli, monkeypa
     assert f"edge dropped: {REPO}#9997 (predicted, target dequeued)" in result.output
 
 
+# ── already-done verify (#4261): the CLI must surface `would-close`/`closed` ─
+#
+# `run_already_done_verify_sweep` itself (git checkout, `confirm_branch`,
+# evidence parsing) is covered at the unit level in test_board_doctor.py;
+# here `board_doctor.run_sweep` is stubbed wholesale, the same "the world,
+# not logic" boundary this file's module docstring already draws around
+# `gh`/tmux, so these tests exercise only what the CLI actually does with
+# `SweepReport.already_done_verify` once the sweep hands it back.
+
+
+def _stub_already_done_report(outcomes, *, dry_run=False):
+    from coord.board_doctor import SweepReport
+
+    def _fake_run_sweep(**kwargs):
+        return SweepReport(
+            sweep_id="s-already-done", dry_run=dry_run,
+            rows_observed=1, already_done_verify=list(outcomes),
+        )
+
+    return _fake_run_sweep
+
+
+def test_sweep_dry_run_reports_would_close_for_an_already_done_refusal(
+    cli, monkeypatch,
+):
+    monkeypatch.setattr(
+        "coord.board_doctor.run_sweep",
+        _stub_already_done_report(
+            [{
+                "repo": REPO, "issue": 65, "action": "would-close",
+                "detail": f"{REPO}#65: already-done premise refusal verified — ran and passed",
+            }],
+            dry_run=True,
+        ),
+    )
+
+    result = cli("sweep", "--dry-run")
+
+    assert result.exit_code == 0, result.output
+    assert "nothing stuck" not in result.output
+    assert "already-done premise refusal(s) verified:" in result.output
+    assert f"{REPO}#65 action=would-close" in result.output
+
+
+def test_sweep_reports_closed_for_a_verified_already_done_refusal(cli, monkeypatch):
+    """A real (non-dry-run) run that closed an already-done refusal and
+    touched nothing else must not fall through to "nothing stuck" — it
+    just closed a GitHub issue."""
+    monkeypatch.setattr(
+        "coord.board_doctor.run_sweep",
+        _stub_already_done_report([{
+            "repo": REPO, "issue": 65, "action": "closed",
+            "detail": f"{REPO}#65: already-done premise refusal verified — ran and passed",
+            "removed": True,
+        }]),
+    )
+
+    result = cli("sweep")
+
+    assert result.exit_code == 0, result.output
+    assert "nothing stuck" not in result.output
+    assert "already-done premise refusal(s) verified:" in result.output
+    assert f"{REPO}#65 action=closed" in result.output
+    assert "row(s) observed and decided" in result.output
+
+
+def test_sweep_json_includes_already_done_verify(cli, monkeypatch):
+    monkeypatch.setattr(
+        "coord.board_doctor.run_sweep",
+        _stub_already_done_report([{
+            "repo": REPO, "issue": 65, "action": "closed",
+            "detail": f"{REPO}#65: already-done premise refusal verified — ran and passed",
+            "removed": True,
+        }]),
+    )
+
+    result = cli("sweep", "--json")
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["already_done_verify"] == [{
+        "repo": REPO, "issue": 65, "action": "closed",
+        "detail": f"{REPO}#65: already-done premise refusal verified — ran and passed",
+        "removed": True,
+    }]
+
+
 def test_doctor_log_reads_back_recorded_decisions(cli):
     """The durable decision log, read through the CLI the same shape
     `sweep` writes it in — filterable, and summarizable."""

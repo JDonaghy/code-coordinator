@@ -2422,7 +2422,7 @@ def run_already_done_verify_sweep(
     evidence_fetcher: Callable[[str, int], tuple[str | None, str]] | None = None,
     verifier: Callable[[str, int, str | None], AlreadyDoneVerification] | None = None,
     closer: Callable[[str, int, str], None] | None = None,
-    remover: Callable[[str, int], None] | None = None,
+    remover: Callable[[str, int], bool] | None = None,
     record: Callable[[dict], None] | None = None,
 ) -> list[dict]:
     """#4261: for every opted-in, premise-refusal candidate (:func:`_already
@@ -2475,10 +2475,14 @@ def run_already_done_verify_sweep(
     def _default_close(repo_name: str, issue_number: int, comment: str) -> None:
         github_ops.close_issue(_github_slug(repo_name, config), issue_number, comment=comment)
 
-    def _default_remove(repo_name: str, issue_number: int) -> None:
+    def _default_remove(repo_name: str, issue_number: int) -> bool:
         from coord.state import dequeue_drive_queue  # noqa: PLC0415
 
-        dequeue_drive_queue(repo_name, issue_number)
+        # operator=False: this is an automated sweep's own self-heal, not a
+        # human's decision -- the stranded-prereq guard reads this record to
+        # tell the two apart.
+        result = dequeue_drive_queue(repo_name, issue_number, operator=False)
+        return bool(result.get("removed"))
 
     close = closer or _default_close
     remove = remover or _default_remove
@@ -2537,12 +2541,12 @@ def run_already_done_verify_sweep(
             })
             continue
         try:
-            remove(repo_name, issue_number)
+            removed = remove(repo_name, issue_number)
         except Exception:  # noqa: BLE001 — best-effort: the issue is already
             # closed; a stray drive-queue row is a smaller problem than a
             # failed close, and the next sweep's own absence check (the
             # issue reads closed) still clears it without this sweep's help.
-            pass
+            removed = False
         do_record({
             "queue": "drive-queue",
             "key": key,
@@ -2554,10 +2558,11 @@ def run_already_done_verify_sweep(
             "confidence": queue_diagnose.CONFIDENCE_HIGH,
             "evidence": [verification.detail, note],
             "dry_run": False,
+            "removed": removed,
         })
         results.append({
             "repo": repo_name, "issue": issue_number,
-            "action": "closed", "detail": detail,
+            "action": "closed", "detail": detail, "removed": removed,
         })
     return results
 
@@ -3008,8 +3013,10 @@ class SweepReport:
     #: independent of `collect_rows`'s own classification walk.
     held_merged_partial_dependents: list[str] = field(default_factory=list)
     #: #4261: one dict per candidate :func:`run_already_done_verify_sweep`
-    #: evaluated this round — ``{"repo", "issue", "action", "detail"}``.
-    #: Same "not a tier/auto_dispatchers/convergence decision" shape as
+    #: evaluated this round — ``{"repo", "issue", "action", "detail"}``, plus
+    #: ``"removed"`` (whether the drive-queue dequeue actually took, not
+    #: just attempted) when *action* is ``"closed"``. Same "not a tier/
+    #: auto_dispatchers/convergence decision" shape as
     #: *base_sync_fix_ceiling_dispatch* above.
     already_done_verify: list[dict] = field(default_factory=list)
 

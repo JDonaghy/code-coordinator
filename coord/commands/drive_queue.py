@@ -4129,6 +4129,7 @@ def drive_queue_sweep(
                         report.conflict_fix_ceiling_pending
                     ),
                     "config_drift_fix": list(report.config_drift_fix),
+                    "already_done_verify": list(report.already_done_verify),
                 }
             )
         )
@@ -4142,6 +4143,7 @@ def drive_queue_sweep(
         and not report.dropped_predicted_after_edges
         and not report.conflict_fix_ceiling_pending
         and not report.config_drift_fix
+        and not report.already_done_verify
     ):
         if mechanical_only:
             # #4027 review: this invocation deliberately dropped every
@@ -4252,6 +4254,17 @@ def drive_queue_sweep(
                 f"requeued={outcome.get('requeued')} "
                 f"refunded={outcome.get('refunded')}: {outcome.get('detail')}"
             )
+    # #4261: an already-done premise refusal that board-doctor independently
+    # re-verified — closed (or, under --dry-run, would-close) rather than
+    # the tier/`Decision` loop's plain alert, same "own section, may be the
+    # ONLY thing this round touched" shape as *config_drift_fix* above.
+    if report.already_done_verify:
+        click.echo("\nalready-done premise refusal(s) verified:")
+        for outcome in report.already_done_verify:
+            click.echo(
+                f"  {outcome.get('repo')}#{outcome.get('issue')} "
+                f"action={outcome.get('action')}: {outcome.get('detail')}"
+            )
     if dry_run:
         if report.followthrough or report.refile:
             click.echo(
@@ -4269,6 +4282,7 @@ def drive_queue_sweep(
         or report.refile_closed
         or report.conflict_fix_ceiling_pending
         or report.config_drift_fix
+        or report.already_done_verify
     ):
         click.echo(
             f"{report.rows_observed} row(s) observed and decided — read the log later with "
