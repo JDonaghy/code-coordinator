@@ -1042,6 +1042,24 @@ class TestTerminalParkAlert:
         assert queue_diagnose.CAUSE_NEEDS_DECOMPOSITION in DECOMPOSITION_CAUSES
         assert policy_tier_of(queue_diagnose.CAUSE_NEEDS_DECOMPOSITION) == TIER_AUTO
 
+    def test_premise_refusals_default_tier_is_unaffected_by_4261(self) -> None:
+        """#4261's auto-close-already-done opt-in acts OUTSIDE this
+        module's tier/auto_dispatchers loop entirely (a pre-`sweep()`
+        withdrawal, mirroring `coord.board_doctor.run_base_sync_fix_
+        ceiling_sweep`'s own shape) — never by promoting
+        ``CAUSE_PREMISE_REFUSAL`` onto an auto-tier route the way #3986
+        did for ``CAUSE_NEEDS_DECOMPOSITION``. `policy_tier_of` cannot see
+        a row's own opt-in (it is keyed on the cause string alone), so a
+        row whose evidence does not confirm already-done — the common
+        case, and the only one this test's own cause label can represent —
+        must always keep reading plain `TIER_ALERT`, opted in or not."""
+        assert queue_diagnose.CAUSE_PREMISE_REFUSAL not in ALLOWLIST
+        assert queue_diagnose.CAUSE_PREMISE_REFUSAL not in INVESTIGATE_CAUSES
+        from coord.board_doctor_policy import DECOMPOSITION_CAUSES
+
+        assert queue_diagnose.CAUSE_PREMISE_REFUSAL not in DECOMPOSITION_CAUSES
+        assert policy_tier_of(queue_diagnose.CAUSE_PREMISE_REFUSAL) == TIER_ALERT
+
 
 class TestClassifyEnvProbeOutput:
     """The text classifier behind the baseline-red env diagnosis."""

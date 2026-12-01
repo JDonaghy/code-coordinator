@@ -2163,6 +2163,405 @@ def run_pending_refile_close_sweep(
     return results
 
 
+# ── #4261: verify-and-close an already-done premise refusal ────────────────
+#
+# A #3164 premise refusal is parked terminal — `_alert_resolution` pages it
+# every sweep forever, since nothing on the board signals when the named
+# prerequisite lands. #3931 folded in a NARROWER shape of the same refusal:
+# the worker's own finding that the requested behaviour is already shipped,
+# not that a prerequisite is missing. That shape needs no operator judgement
+# at all, only verification — so this section independently re-confirms it
+# (never trusts the worker's own say-so) and, only on a confirmed pass,
+# closes the issue and clears the row — the two-week overnight stall this
+# issue is about.
+
+#: :func:`run_already_done_verify_sweep`'s own `board_doctor_log` action for
+#: a row it actually closed. Distinct from `ACTION_REFILE_SUPERSEDED` and
+#: friends in `coord.board_doctor_followthrough` — this disposition belongs
+#: to this module, not that one, since it never reads/writes a followthrough
+#: plan.
+ACTION_ALREADY_DONE_VERIFIED_CLOSED = "already-done-verified-closed"
+
+#: The heading `coord.comments.format_refused_premise` appends the worker's
+#: own final message under, when one was given. Read back here rather than
+#: re-deriving a second time how that comment is laid out (#2096: one
+#: question, one answer) — `coord.comments` owns the WRITE side, this is the
+#: matching READ.
+_WORKER_NOTE_HEADING_RE = re.compile(r"^###\s*Worker note\s*$\n(?P<note>.*)", re.MULTILINE | re.DOTALL)
+
+#: An issue's own `## Acceptance` section, up to the next top-level heading
+#: (or end of body). Used only to pull out test file paths the issue itself
+#: names, so verification can run them in addition to the repo's configured
+#: `test_command` — never to re-derive acceptance semantics beyond that.
+_ACCEPTANCE_SECTION_RE = re.compile(
+    r"^##\s*Acceptance\b(?P<section>.*?)(?=^##\s|\Z)", re.MULTILINE | re.DOTALL,
+)
+#: A path-shaped token ending in `.py`, optionally with a `::NodeId` pytest
+#: selector — e.g. `tests/test_board_doctor.py` or
+#: `tests/test_board_doctor.py::TestFoo::test_bar`.
+_ACCEPTANCE_TEST_PATH_RE = re.compile(r"[\w./-]+\.py(?:::[\w:\[\]-]+)?")
+
+
+def _premise_refusal_worker_note(repo_name: str, issue_number: int, *, config: Any) -> str | None:
+    """The worker's own final message from the LAST #3164 `refused_premise`
+    GitHub comment on *repo_name*#*issue_number*, or ``None`` when no such
+    comment exists (or it carries no "### Worker note" section — a refusal
+    whose worker gave no reason text at all, which
+    :func:`coord.comments.format_refused_premise` never appends a heading
+    for).
+
+    Reads the issue's live comments (`coord.github_ops.get_issue_comments`)
+    rather than any board/queue column: the worker's own reason text
+    (`coord.notify`'s `entry.get("premise_refusal_reason")`) is posted to
+    GitHub at refusal time and nowhere else durable survives the reap tick
+    that produced it — the drive-queue row's own `last_reason` is only the
+    generic `coord.drive.decide` park message, never the worker's prose (see
+    this module's own module docstring for the #4261 incident this gap
+    caused). Last match wins, same "a restated final message overrides an
+    earlier one" precedent as `coord.worker_events.parse_work_outcome`.
+    """
+    from coord import github_ops  # noqa: PLC0415
+    from coord.comments import EVENT_REFUSED_PREMISE, parse_marker  # noqa: PLC0415
+
+    github_repo = _github_slug(repo_name, config)
+    try:
+        comments = github_ops.get_issue_comments(github_repo, issue_number)
+    except Exception:  # noqa: BLE001 — unreachable reads as "no evidence"
+        return None
+
+    note: str | None = None
+    for comment in comments:
+        body = comment.get("body") or ""
+        marker = parse_marker(body)
+        if marker is None or marker.event != EVENT_REFUSED_PREMISE:
+            continue
+        match = _WORKER_NOTE_HEADING_RE.search(body)
+        note = match.group("note").strip() if match else None
+    return note or None
+
+
+def already_done_premise_evidence(
+    repo_name: str, issue_number: int, *, config: Any,
+) -> tuple[str | None, str]:
+    """``(outcome, note)`` for *repo_name*#*issue_number*'s most recent
+    #3164 premise refusal (#4261).
+
+    *outcome* is whatever :func:`coord.worker_events.classify_zero_commit_
+    outcome` returns for the worker's own note text — re-running the SAME
+    classifier the original reap used on the SAME text it used, rather than
+    a second, independently-maintained "does this look already-done" guess
+    (#2096: one question, one answer). ``"already_done"`` is the only value
+    this sweep ever acts on; every other value (``"premise"`` — a named
+    missing prerequisite, ``None`` — no comment, no note, or an unreadable
+    comment) means "keep today's alert", per #4261's own fix description.
+
+    *note* is the worker's own text (possibly empty), returned alongside so
+    a caller can quote it verbatim into the closing comment without a
+    second GitHub read.
+    """
+    from coord.worker_events import classify_zero_commit_outcome  # noqa: PLC0415
+
+    note = _premise_refusal_worker_note(repo_name, issue_number, config=config)
+    if not note:
+        return None, ""
+    return classify_zero_commit_outcome(note), note
+
+
+def acceptance_test_targets(issue_body: str | None) -> tuple[str, ...]:
+    """Test file paths (optionally ``::NodeId``-qualified) named inside
+    *issue_body*'s own ``## Acceptance`` section, de-duplicated and in
+    first-seen order — ``()`` when there is no such section or it names no
+    test file (#4261).
+    """
+    if not issue_body:
+        return ()
+    match = _ACCEPTANCE_SECTION_RE.search(issue_body)
+    if not match:
+        return ()
+    seen: list[str] = []
+    for found in _ACCEPTANCE_TEST_PATH_RE.finditer(match.group("section")):
+        path = found.group(0)
+        if path not in seen:
+            seen.append(path)
+    return tuple(seen)
+
+
+def _already_done_verify_command(test_command: str, targets: Sequence[str]) -> str:
+    """*test_command*, with *targets* appended as extra arguments when both
+    are non-empty and *test_command* looks like a ``pytest`` invocation —
+    the one test runner in this fleet (and this repo) that accepts specific
+    file paths alongside its normal discovery run. A *test_command* that
+    does not mention ``pytest`` is returned unchanged: appending unknown
+    arguments to an arbitrary shell command (e.g. a ``make``/``cargo``
+    target) risks breaking it rather than narrowing it, and this function
+    must never turn a real verification into a false refutation.
+    """
+    if not targets or "pytest" not in test_command:
+        return test_command
+    import shlex  # noqa: PLC0415
+
+    extra = " ".join(shlex.quote(t) for t in targets)
+    return f"{test_command} {extra}"
+
+
+@dataclass(frozen=True)
+class AlreadyDoneVerification:
+    """One #4261 independent re-confirmation of an already-done premise
+    refusal. ``confirmed`` mirrors
+    :attr:`coord.confirm_test.ConfirmationResult.confirmed` exactly — it is
+    never set from the worker's own claim, only from a build+test run this
+    function itself just took."""
+
+    confirmed: bool
+    detail: str
+    commit_sha: str = ""
+
+
+def verify_already_done_premise(
+    repo_name: str,
+    issue_number: int,
+    *,
+    config: Any,
+    issue_body: str | None = None,
+    confirm: Callable[..., Any] | None = None,
+) -> AlreadyDoneVerification:
+    """Independently re-run *repo_name*'s own build+test at its default
+    branch HEAD — plus, when named, the issue's own ``## Acceptance`` test
+    files — before #4261 ever lets a sweep close an issue on a worker's
+    say-so.
+
+    Delegates the actual checkout/build/test lifecycle to
+    :func:`coord.confirm_test.confirm_branch` (default; *confirm* is the
+    test seam) — the SAME out-of-band confirmation `coord.notify` already
+    uses to check a worker's claimed Test-stage verdict, run here against
+    the repo's *default_branch* instead of a feature branch. Never
+    re-derives `ci_command`/`test_command` precedence itself: the shell-
+    runner seam `confirm_branch` already threads through
+    (`coord.revalidate._shell_runner`'s own shape) hands this function the
+    command confirm_branch itself resolved, so :func:`_already_done_verify_
+    command` only ever augments that SAME string with the acceptance
+    targets, never a second, independently-resolved one.
+
+    ``confirmed=False`` for every outcome `confirm_branch` itself would not
+    call `confirmed` — a setup failure (no repo config, no local checkout,
+    no `test_command`), a timeout, or a genuine build/suite failure — fails
+    CLOSED, same posture as every other "may this sweep act" gate in this
+    module.
+    """
+    from coord.confirm_test import confirm_branch  # noqa: PLC0415
+    from coord.revalidate import _shell_runner  # noqa: PLC0415
+
+    confirm_fn = confirm or confirm_branch
+    repo_cfg = config.repo(repo_name) if config is not None else None
+    branch = (getattr(repo_cfg, "default_branch", None) or "main") if repo_cfg is not None else "main"
+    targets = acceptance_test_targets(issue_body)
+
+    def _runner(command: str, cwd: Any, timeout: int):
+        return _shell_runner(_already_done_verify_command(command, targets), cwd, timeout)
+
+    result = confirm_fn(repo_name, branch, config, runner=_runner)
+    if not result.confirmed:
+        return AlreadyDoneVerification(
+            False,
+            result.reason or (
+                f"{repo_name}#{issue_number}: verification did not confirm "
+                "the suite passing"
+            ),
+        )
+
+    from coord import github_ops  # noqa: PLC0415
+
+    try:
+        sha = github_ops.get_branch_sha(_github_slug(repo_name, config), branch) or ""
+    except Exception:  # noqa: BLE001 — a missing sha never invalidates a confirmed pass
+        sha = ""
+    extra = f" plus named acceptance file(s) {', '.join(targets)}" if targets else ""
+    detail = (
+        f"independently re-ran `{result.command or 'the suite'}` at "
+        f"origin/{branch}{extra} and it passed"
+    )
+    return AlreadyDoneVerification(True, detail, sha)
+
+
+def _already_done_premise_candidates(
+    rows: Sequence[StuckRow], *, config: Any,
+) -> list[tuple[str, int]]:
+    """``(repo_name, issue_number)`` for every drive-queue row in *rows*
+    parked by :data:`queue_diagnose.CAUSE_PREMISE_REFUSAL` whose repo has
+    opted into ``board_doctor.auto_close_already_done`` (#4261) —
+    deduplicated, same shape as :func:`_ceiling_blocked_integration_red_
+    candidates`. The opt-in is checked HERE, before any `gh` call this
+    sweep would otherwise spend confirming already-done evidence — a repo
+    that has not opted in gets exactly today's alert-only behaviour with
+    zero extra reads.
+    """
+    from coord.drive_queue import parse_key as _parse_row_key  # noqa: PLC0415
+
+    seen: set[tuple[str, int]] = set()
+    candidates: list[tuple[str, int]] = []
+    for row in rows:
+        if row.queue != "drive-queue" or row.cause != queue_diagnose.CAUSE_PREMISE_REFUSAL:
+            continue
+        parsed = _parse_row_key(row.key)
+        if parsed is None or parsed in seen:
+            continue
+        repo_name, _issue_number = parsed
+        repo_cfg = config.repo(repo_name) if config is not None else None
+        if repo_cfg is None or not repo_cfg.board_doctor.auto_close_already_done:
+            continue
+        seen.add(parsed)
+        candidates.append(parsed)
+    return candidates
+
+
+def run_already_done_verify_sweep(
+    rows: Sequence[StuckRow],
+    *,
+    config: Any,
+    dry_run: bool = False,
+    evidence_fetcher: Callable[[str, int], tuple[str | None, str]] | None = None,
+    verifier: Callable[[str, int, str | None], AlreadyDoneVerification] | None = None,
+    closer: Callable[[str, int, str], None] | None = None,
+    remover: Callable[[str, int], None] | None = None,
+    record: Callable[[dict], None] | None = None,
+) -> list[dict]:
+    """#4261: for every opted-in, premise-refusal candidate (:func:`_already
+    _done_premise_candidates`), read the worker's own evidence and, ONLY
+    when it tags the refusal already-done, independently re-verify it —
+    closing the issue, clearing the drive-queue row, and recording an audit
+    row only on a confirmed pass.
+
+    Never acts on a candidate whose evidence is absent or names a missing
+    prerequisite instead (*evidence_fetcher* returns anything other than
+    ``"already_done"``) — that row is left exactly where it was for the
+    ordinary alert tier, per #4261's own fix description ("a premise
+    refusal that says a prerequisite is missing stays alert-only").
+
+    *dry_run* still runs the (read-only) evidence fetch and verification —
+    unlike the hard `dry_run` skips elsewhere in this module, there is a
+    real dry-run answer to give here — but reports ``"would-close"``
+    instead of calling *closer*/*remover*/*record*, mirroring
+    :func:`run_pending_refile_close_sweep`'s own ``"would-close"`` posture.
+
+    Returns one dict per candidate whose evidence reads already-done —
+    ``{"repo", "issue", "action", "detail"}`` with *action* one of
+    ``"closed"``, ``"would-close"``, ``"verify-failed"``, ``"close-
+    failed"``. Reported onto :attr:`SweepReport.already_done_verify` by
+    :func:`run_sweep`, which withdraws only the ``"closed"`` keys from the
+    ordinary tier/alert path — exactly the same "withdraw only what this
+    round confirmed" rule :func:`run_base_sync_fix_ceiling_sweep` already
+    follows.
+
+    *evidence_fetcher*/*verifier*/*closer*/*remover*/*record* default to
+    :func:`already_done_premise_evidence`/:func:`verify_already_done_
+    premise`/`coord.github_ops.close_issue`/`coord.state.
+    dequeue_drive_queue`/`coord.state.record_board_doctor_decision`; all
+    five are injectable so a test never needs a live `gh` call, a real git
+    checkout, or a real drive-queue write.
+    """
+    from coord import github_ops  # noqa: PLC0415
+
+    fetch_evidence = evidence_fetcher or (
+        lambda repo_name, issue_number: already_done_premise_evidence(
+            repo_name, issue_number, config=config,
+        )
+    )
+    verify = verifier or (
+        lambda repo_name, issue_number, issue_body: verify_already_done_premise(
+            repo_name, issue_number, config=config, issue_body=issue_body,
+        )
+    )
+
+    def _default_close(repo_name: str, issue_number: int, comment: str) -> None:
+        github_ops.close_issue(_github_slug(repo_name, config), issue_number, comment=comment)
+
+    def _default_remove(repo_name: str, issue_number: int) -> None:
+        from coord.state import dequeue_drive_queue  # noqa: PLC0415
+
+        dequeue_drive_queue(repo_name, issue_number)
+
+    close = closer or _default_close
+    remove = remover or _default_remove
+
+    from coord.state import record_board_doctor_decision  # noqa: PLC0415
+
+    do_record = record or record_board_doctor_decision
+
+    results: list[dict] = []
+    for repo_name, issue_number in _already_done_premise_candidates(rows, config=config):
+        outcome, note = fetch_evidence(repo_name, issue_number)
+        if outcome != "already_done":
+            # #4261 fix: no already-done evidence (no comment, no note, or
+            # a named missing prerequisite instead) — keep today's alert.
+            continue
+
+        key = f"{repo_name}#{issue_number}"
+        try:
+            issue = github_ops.get_issue(_github_slug(repo_name, config), issue_number)
+        except Exception:  # noqa: BLE001 — best-effort body fetch only
+            issue = {}
+        issue_body = issue.get("body") if isinstance(issue, dict) else None
+
+        verification = verify(repo_name, issue_number, issue_body)
+        if not verification.confirmed:
+            results.append({
+                "repo": repo_name, "issue": issue_number,
+                "action": "verify-failed", "detail": verification.detail,
+            })
+            continue
+
+        detail = f"{key}: already-done premise refusal verified — {verification.detail}"
+        if dry_run:
+            results.append({
+                "repo": repo_name, "issue": issue_number,
+                "action": "would-close", "detail": detail,
+            })
+            continue
+
+        comment = (
+            "## Board doctor: verified already-done\n\n"
+            "A worker's own `refused_premise` finding on this issue reported "
+            "the work is already done. Board-doctor independently "
+            f"re-confirmed that at this repo's default branch HEAD"
+            f"{f' (`{verification.commit_sha}`)' if verification.commit_sha else ''}: "
+            f"{verification.detail}\n\n"
+            "### Worker's own evidence\n"
+            f"{note}\n"
+        )
+        try:
+            close(repo_name, issue_number, comment)
+        except Exception as exc:  # noqa: BLE001 — recorded, never raised; the row stays for a human
+            results.append({
+                "repo": repo_name, "issue": issue_number,
+                "action": "close-failed", "detail": str(exc),
+            })
+            continue
+        try:
+            remove(repo_name, issue_number)
+        except Exception:  # noqa: BLE001 — best-effort: the issue is already
+            # closed; a stray drive-queue row is a smaller problem than a
+            # failed close, and the next sweep's own absence check (the
+            # issue reads closed) still clears it without this sweep's help.
+            pass
+        do_record({
+            "queue": "drive-queue",
+            "key": key,
+            "cause": queue_diagnose.CAUSE_PREMISE_REFUSAL,
+            "tier": TIER_AUTO,
+            "action": ACTION_ALREADY_DONE_VERIFIED_CLOSED,
+            "count": 0,
+            "escalated": False,
+            "confidence": queue_diagnose.CONFIDENCE_HIGH,
+            "evidence": [verification.detail, note],
+            "dry_run": False,
+        })
+        results.append({
+            "repo": repo_name, "issue": issue_number,
+            "action": "closed", "detail": detail,
+        })
+    return results
+
+
 #: Default ceiling on how many eligible ``merged-partial`` rows
 #: :func:`run_followthrough_sweep` will actually dispatch a plan leg for
 #: in ONE call, when the caller passes no *max_rows* of its own. Each
@@ -2608,6 +3007,11 @@ class SweepReport:
     #: *dropped_predicted_after_edges* above — it runs over the raw queue,
     #: independent of `collect_rows`'s own classification walk.
     held_merged_partial_dependents: list[str] = field(default_factory=list)
+    #: #4261: one dict per candidate :func:`run_already_done_verify_sweep`
+    #: evaluated this round — ``{"repo", "issue", "action", "detail"}``.
+    #: Same "not a tier/auto_dispatchers/convergence decision" shape as
+    #: *base_sync_fix_ceiling_dispatch* above.
+    already_done_verify: list[dict] = field(default_factory=list)
 
 
 def merge_queue_rows(
@@ -7379,6 +7783,10 @@ def run_sweep(
     base_sync_fix_ceiling_sweep: Callable[..., list[dict]] = (
         run_base_sync_fix_ceiling_sweep
     ),
+    auto_close_already_done: bool = True,
+    already_done_verify_sweep: Callable[..., list[dict]] = (
+        run_already_done_verify_sweep
+    ),
 ) -> SweepReport:
     """Production entry point: :func:`collect_rows` then :func:`sweep` (#3758).
 
@@ -7532,6 +7940,26 @@ def run_sweep(
     gated by *base_sync_fix_ceiling_dispatch*, the same kind of fleet-wide
     kill switch *conflict_fix_ceiling_requeue* is.
 
+    #4261: *already_done_verify_sweep* (default :func:`run_already_done_
+    verify_sweep`) runs the same way — BEFORE the row loop below, since a
+    premise refusal does not self-clear either — for every
+    :data:`queue_diagnose.CAUSE_PREMISE_REFUSAL` row whose repo opted into
+    ``board_doctor.auto_close_already_done`` AND whose own worker evidence
+    tags the refusal #3931 already-done rather than a missing
+    prerequisite. Unlike *base_sync_fix_ceiling_sweep*/*config_drift_fix_
+    sweep*, *dry_run* is NOT a hard skip here — gated by
+    *auto_close_already_done*, the same kind of fleet-wide kill switch
+    *base_sync_fix_ceiling_dispatch* is, but the sweep itself still runs on
+    a dry-run call and reports ``"would-close"`` instead of mutating
+    anything, since the verification it performs is already read-only.
+    Only the keys it actually confirmed ``action="closed"`` are withdrawn
+    from the tier/alert path — dropped entirely (never ``suppressed=True``:
+    the issue is closed and its drive-queue row is gone, so there is
+    nothing left for a later sweep to un-suppress). A candidate whose
+    evidence never confirms already-done, or whose verification fails,
+    is left in the ordinary row walk so the #3164 alert keeps firing
+    exactly as it did before this opt-in existed.
+
     #4210: this call always passes ``resolve_test_failure_evidence=
     mechanical_causes is None`` to :func:`_collect_rows_with_board` —
     the plain (unfiltered) call resolves live Test-failure evidence from
@@ -7631,6 +8059,36 @@ def run_sweep(
         for outcome in base_sync_fix_results
         if outcome.get("dispatched")
     )
+    # #4261: like *base_sync_fix_ceiling_sweep* above, this runs BEFORE
+    # `sweep()` sees *rows* — a premise refusal does not self-clear either.
+    # Unlike that pass (and *config_drift_fix_sweep* below), *dry_run* is
+    # NOT a hard skip here: the verification itself is read-only, and
+    # #4261's own fix description requires a dry run to report
+    # ``"would-close"`` rather than silently doing nothing.
+    already_done_results: list[dict] = []
+    if auto_close_already_done and mechanical_causes is None:
+        try:
+            already_done_results = already_done_verify_sweep(
+                rows, config=config, dry_run=dry_run,
+            )
+        except Exception:  # noqa: BLE001 — advisory, same posture as every
+            # other best-effort pass in this function: a failed attempt
+            # this round never takes the rest of this report down, and the
+            # row stays exactly as `drive_queue_rows` found it for the next
+            # sweep (or an operator) to act on.
+            _log.warning(
+                "board-doctor: already-done verify sweep failed this round",
+                exc_info=True,
+            )
+    # Only a key THIS round's attempt actually confirmed `"closed"` is
+    # withdrawn from the ordinary alert path below — never a merely
+    # attempted or dry-run ``"would-close"`` outcome, same "withdraw only
+    # what this round confirmed" rule *base_sync_fix_keys* above follows.
+    already_done_closed_keys = frozenset(
+        (outcome["repo"], outcome["issue"])
+        for outcome in already_done_results
+        if outcome.get("action") == "closed"
+    )
     # #4048: run the Apply+Refund+requeue attempt BEFORE `sweep()` sees
     # *rows* at all — never after, unlike *conflict_fix_ceiling_sweep*
     # (which only ever waits on live CI, never mutates a second git
@@ -7692,6 +8150,19 @@ def run_sweep(
             parsed = _parse_row_key(r.key)
             if parsed is not None and parsed in base_sync_fix_keys:
                 other_rows.append(replace(r, suppressed=True))
+                continue
+        if (
+            r.cause == queue_diagnose.CAUSE_PREMISE_REFUSAL
+            and r.queue == "drive-queue"
+        ):
+            from coord.drive_queue import parse_key as _parse_row_key  # noqa: PLC0415
+
+            parsed = _parse_row_key(r.key)
+            if parsed is not None and parsed in already_done_closed_keys:
+                # #4261: the issue is closed and the drive-queue row is
+                # gone — dropped entirely, same as `CAUSE_MERGED_PARTIAL`/
+                # `CAUSE_BRANCH_MERGED_GUARD` above, never `suppressed=True`
+                # (there is no row left for a later sweep to un-suppress).
                 continue
         other_rows.append(r)
     if mechanical_causes is not None:
@@ -7759,6 +8230,7 @@ def run_sweep(
         report.rows_observed = len(rows)
     report.config_drift_fix = config_drift_fix_results
     report.base_sync_fix_ceiling_dispatch = base_sync_fix_results
+    report.already_done_verify = already_done_results
     if followthrough and followthrough_rows:
         try:
             report.followthrough = followthrough_sweep(
