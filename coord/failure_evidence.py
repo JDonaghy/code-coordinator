@@ -209,11 +209,44 @@ def _apply_budget(blocks: list[tuple[int, str]], budget: int) -> str:
 # ── Signals ───────────────────────────────────────────────────────────────
 
 _RATCHET_RE = re.compile(r"may only shrink|grew from \d+ to \d+")
+
+#: `scripts/backend_loc_ratchet.py`'s own tabular failure row — `<path>
+#: <loc> <min> <max> OVER|UNDER` (quadraui#2452's own log: `quadraui-
+#: binding-core/src 15537 15496 15536 OVER`). Never matched by
+#: :data:`_RATCHET_RE`'s "may only shrink|grew from N to N" wording, since
+#: that script reports its own OVER/UNDER verdict in a fixed-width table,
+#: not that phrasing — a distinct ratchet shape, same underlying meaning
+#: ("a tracked count drifted past its allowed bound").
+_LOC_RATCHET_ROW_RE = re.compile(r"^\S+\s+\d+\s+\d+\s+\d+\s+(?:OVER|UNDER)\s*$", re.MULTILINE)
+
+#: `tests/readme_truth.rs`'s own assertion wording (quadraui#2452:
+#: `doesn't contain "60 primitive"`) — a generated-count-vs-README drift,
+#: the same "a tracked count/baseline fell out of sync with source" shape
+#: as the ratchet row above, just phrased as a quoted-string assertion
+#: rather than a tabular row.
+_README_TRUTH_RE = re.compile(r"doesn't contain\s+\"[^\"]*\"")
+
 # Deliberately narrow: a stage merely NAMED "cargo fmt --check"/"rustfmt" in
 # a runner's own stage header is not evidence of a lint failure (every
 # fixture's clean-pass stage list says "cargo fmt" whether or not it found
 # anything) — only an actual clippy lint id or a real rustfmt diff does.
 _LINT_RE = re.compile(r"clippy::|^Diff in ", re.MULTILINE)
+
+#: Wire-types / generated-file staleness (quadraui#3200's CI check: "Wire
+#: types (generated .pyi / .d.ts) staleness + type-check", fixed by one
+#: `python3 scripts/gen_wire_types.py` run). Matches the check's own name,
+#: the well-known regeneration script, or the generic "a generated
+#: artifact is out of date" wording a `--check`-style regen script prints
+#: — whichever the log actually carries. Anchored to "generated"/"wire
+#: types"/a known extension rather than a bare "stale"/"out of date" alone,
+#: which would false-positive on an unrelated cache/dependency message.
+_GENERATED_STALE_RE = re.compile(
+    r"wire types\s*\(generated"
+    r"|gen_wire_types\.py"
+    r"|generated[^\n]{0,80}\b(?:out[- ]of[- ]date|stale)\b"
+    r"|\b(?:\.pyi|\.d\.ts)\b[^\n]{0,80}\b(?:out[- ]of[- ]date|stale)\b",
+    re.IGNORECASE,
+)
 #: Per-target "ran zero tests" counterparts — every cargo workspace prints
 #: one of these per target (a `src/main.rs` bin, a doc-test pass with no
 #: examples, an empty integration binary routinely says `running 0 tests`
@@ -233,6 +266,11 @@ class FailureSignals:
     ratchet: bool = False
     lint: bool = False
     no_tests_ran: bool = False
+    #: A generated-file/wire-types staleness check failed (#4262) — distinct
+    #: from `ratchet` (a drifted COUNT) even though both are the same
+    #: "mechanical, re-run the regen script" shape: this one names a stale
+    #: ARTIFACT, never a number to re-baseline.
+    generated_stale: bool = False
 
     def to_dict(self) -> dict[str, bool]:
         return {
@@ -241,6 +279,7 @@ class FailureSignals:
             "ratchet": self.ratchet,
             "lint": self.lint,
             "no_tests_ran": self.no_tests_ran,
+            "generated_stale": self.generated_stale,
         }
 
     @classmethod
@@ -252,6 +291,7 @@ class FailureSignals:
             ratchet=bool(d.get("ratchet", False)),
             lint=bool(d.get("lint", False)),
             no_tests_ran=bool(d.get("no_tests_ran", False)),
+            generated_stale=bool(d.get("generated_stale", False)),
         )
 
 
@@ -280,12 +320,18 @@ def _compute_signals(log: str) -> FailureSignals:
         or _PYTEST_FAILED_RE.search(log)
         or "AssertionError" in log
     )
+    ratchet = bool(
+        _RATCHET_RE.search(log)
+        or _LOC_RATCHET_ROW_RE.search(log)
+        or _README_TRUTH_RE.search(log)
+    )
     return FailureSignals(
         compile_error=compile_error,
         test_assertion=test_assertion,
-        ratchet=bool(_RATCHET_RE.search(log)),
+        ratchet=ratchet,
         lint=bool(_LINT_RE.search(log)),
         no_tests_ran=_no_tests_ran(log),
+        generated_stale=bool(_GENERATED_STALE_RE.search(log)),
     )
 
 

@@ -263,6 +263,73 @@ class TestMechanicalRule:
         assert verdict.bucket == BUCKET_SUBSTANTIVE
 
 
+# ── #4262: ratchet OVER/UNDER, readme_truth, and wire-types staleness ──────
+
+
+class TestRatchetAndGeneratedStaleMechanicalFixtures:
+    """The epic's #4262 acceptance fixtures: a `backend_loc_ratchet.py`
+    OVER row, a `tests/readme_truth.rs` count assertion (both quadraui#2452),
+    and a wire-types staleness check (quadraui#3200) — none of these
+    registered as a ratchet/mechanical signal before #4262, so each burned a
+    full fix round instead of the one-line regen fix that actually closed
+    it."""
+
+    def test_backend_loc_ratchet_over_row_is_mechanical_no_model_call(self) -> None:
+        log = (
+            "running scripts/backend_loc_ratchet.py\n"
+            "quadraui-binding-core/src 15537 15496 15536 OVER\n"
+        )
+        evidence = extract_failure_evidence(log)
+        with patch("subprocess.run") as mock_run:
+            verdict = triage_failure(evidence=evidence)
+        mock_run.assert_not_called()
+        assert verdict.bucket == BUCKET_MECHANICAL
+        assert verdict.confidence == 1.0
+        assert "ratchet" in verdict.via
+
+    def test_readme_truth_doesnt_contain_is_mechanical_no_model_call(self) -> None:
+        log = (
+            "thread 'readme_matches_source' panicked at tests/readme_truth.rs:12:5:\n"
+            "README.md doesn't contain \"60 primitive\"\n"
+        )
+        evidence = extract_failure_evidence(log)
+        with patch("subprocess.run") as mock_run:
+            verdict = triage_failure(evidence=evidence)
+        mock_run.assert_not_called()
+        assert verdict.bucket == BUCKET_MECHANICAL
+        assert "ratchet" in verdict.via
+
+    def test_wire_types_staleness_is_mechanical_no_model_call(self) -> None:
+        log = (
+            "##[group]Run python3 scripts/gen_wire_types.py --check\n"
+            "Wire types (generated .pyi / .d.ts) staleness + type-check\n"
+            "generated/types.pyi is out of date\n"
+            "##[error]Process completed with exit code 1.\n"
+        )
+        evidence = extract_failure_evidence(log)
+        with patch("subprocess.run") as mock_run:
+            verdict = triage_failure(evidence=evidence)
+        mock_run.assert_not_called()
+        assert verdict.bucket == BUCKET_MECHANICAL
+        assert "generated_stale" in verdict.via
+        assert "gen_wire_types.py" in verdict.diagnosis
+
+    def test_a_substantive_failure_is_not_misclassified_by_the_new_signals(self) -> None:
+        """A plain assertion failure carries none of #4262's new signals —
+        must still fall through to the model tier exactly as before."""
+        log = "E       assert 80 == 100\n"
+        evidence = extract_failure_evidence(log)
+        assert evidence.signals.ratchet is False
+        assert evidence.signals.generated_stale is False
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value = subprocess.CompletedProcess(
+                args=["claude"], returncode=1, stdout="", stderr="boom",
+            )
+            verdict = triage_failure(evidence=evidence, diff_stat=DiffStat(files=("a.py",)))
+        mock_run.assert_called_once()
+        assert verdict.bucket == BUCKET_SUBSTANTIVE
+
+
 # ── model tier ───────────────────────────────────────────────────────────────
 
 
