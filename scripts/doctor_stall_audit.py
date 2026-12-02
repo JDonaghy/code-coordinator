@@ -30,10 +30,17 @@ Data sources (all three already exist; this script adds no new table):
   this script uses to name the SPECIFIC remedy when the doctor itself
   didn't grade the resolution (every action other than auto-dispatch/
   alert never gets an ``outcome`` at all).
-  - ``drive-queue remove``/``add`` — ``("drive_queue", "drive_queue_removed")``.
-  - ``review-reaffirm`` — ``("review", "review_reaffirmed")``.
-  - ``merge`` (incl. ``merge --only``, ``merge --override-human-required``)
-    — ``("merge", "merged")`` / ``("merge", "human_required_override")``.
+  - ``drive-queue remove``/``add`` — ``("drive_queue", "drive_queue_removed")``,
+    ``actor="operator"`` only (board-doctor removals use the SAME event
+    type with ``actor="system"`` — see :data:`REMEDY_EVENTS`'s comment).
+  - ``review-reaffirm`` — ``("review", "review_reaffirmed")``,
+    ``actor="user"`` only (the finisher-leg self-bless path uses the same
+    event type with ``actor="daemon"``).
+  - ``merge --override-human-required`` — ``("merge",
+    "human_required_override")``, always ``actor="user"``.
+  - A plain ``merge`` (incl. ``merge --only``, or the merge queue's own
+    routine auto-drain) — ``("merge", "merged")`` — is recorded too, but
+    NOT attributed to the operator: see :data:`MERGE_EVENT`'s comment.
 - ``issues``/``assignments`` — read directly for the two remedies that, as
   of this writing, leave no ``audit_log`` row at all: an issue close
   (``issues.state``) and ``coord drive-queue clear-refusal``
@@ -103,21 +110,45 @@ MISCLASSIFYING_ACTIONS = frozenset({"converged-noop", "alert-skipped"})
 #: `evidence=(f"drive_queue.state={entry.state}", ...)` convention.
 BLOCKED_STATES = frozenset({"blocked", "parked"})
 
-#: (category, event_type) `audit_log` rows -> a human-readable remedy name,
-#: in the order they are tried (first match wins for a given key/window).
-REMEDY_EVENTS: tuple[tuple[str, str, str], ...] = (
-    ("drive_queue", "drive_queue_removed", "drive-queue remove/add"),
-    ("review", "review_reaffirmed", "review-reaffirm"),
-    ("merge", "human_required_override", "merge --override-human-required"),
-    ("merge", "merged", "merge"),
+#: (category, event_type, actor) `audit_log` rows that are written ONLY for
+#: a genuine human-typed command -> a human-readable remedy name, in the
+#: order they are tried (first match wins for a given key/window). *actor*
+#: is load-bearing: each of these (category, event_type) pairs is ALSO
+#: written by an automated path, under a DIFFERENT actor value, for its own
+#: non-operator action — crediting that as a manual remedy would be the
+#: opposite of the truth (#4270 review):
+#: - ``drive_queue``/``drive_queue_removed``: `coord.state.
+#:   _dequeue_drive_queue_local` writes ``actor="operator" if operator else
+#:   "system"`` — every board-doctor removal passes ``operator=False``
+#:   (`coord/board_doctor_permissions.py`, `coord/board_doctor_followthrough.py`),
+#:   so only ``actor="operator"`` is a human command; ``"system"`` is the
+#:   doctor's own marker that a human did NOT make this removal.
+#: - ``review``/``review_reaffirmed``: `coord.state.record_review_reaffirm`
+#:   defaults to ``actor="user"`` for the CLI (`coord review-reaffirm`), but
+#:   the finisher-leg self-bless path (`coord/board_doctor_permissions.py`)
+#:   passes ``actor="daemon"`` for its own automated reaffirm — only
+#:   ``actor="user"`` is a human command.
+#: - ``merge``/``human_required_override``: `coord/commands/merge.py`'s
+#:   ``--override-human-required`` always writes ``actor="user"`` — no
+#:   automated caller exists for this event type.
+REMEDY_EVENTS: tuple[tuple[str, str, str, str], ...] = (
+    ("drive_queue", "drive_queue_removed", "operator", "drive-queue remove/add"),
+    ("review", "review_reaffirmed", "user", "review-reaffirm"),
+    ("merge", "human_required_override", "user", "merge --override-human-required"),
 )
 
-#: Actors that count as "a human typed a command" rather than the tick/
-#: daemon itself. `mark_assignment_merged`'s own `actor="coordinator"` is
-#: deliberately included — a merge event is the one remedy-shaped signal
-#: this script has for `coord merge`/`coord merge --only`, no matter which
-#: process ran it (see the module docstring's "merge" bullet).
-HUMAN_ACTORS = frozenset({"operator", "user", "system", "coordinator"})
+#: ``("merge", "merged")`` is deliberately NOT in :data:`REMEDY_EVENTS`:
+#: `coord.state.mark_assignment_merged`'s audit row — written from exactly
+#: one call site, `coord.reconcile`'s own sweep — always writes
+#: ``actor="coordinator"``, whether the underlying merge was a human-typed
+#: ``coord merge``/``coord merge --only`` or the merge queue's own routine
+#: auto-drain. No actor value distinguishes the two, so there is no way to
+#: credit it as an operator remedy without also crediting every ordinary
+#: auto-merge as manual intervention (#4270 review). A merge event instead
+#: resolves a row to ``resolved_by="merged"`` — informational, and never
+#: counted by :meth:`Report.manual_resolutions`.
+MERGE_EVENT = ("merge", "merged")
+MERGE_REMEDY_LABEL = "merge"
 
 STALL_MINUTES_THRESHOLD = 60.0
 
@@ -228,7 +259,7 @@ class AuditEvent:
 
 @dataclass
 class Resolution:
-    resolved_by: str  # "doctor" | "operator" | "unresolved"
+    resolved_by: str  # "doctor" | "operator" | "merged" | "unresolved"
     remedy: str | None  # e.g. "drive-queue remove/add", or None
     resolved_at_ts: float | None
     note: str = ""
@@ -316,15 +347,19 @@ def _find_remedy_event(
     can land after this row's last doctor sweep but before the NEXT one
     runs — there is no reason to also require it predate some other row's
     most recent sweep.
+
+    Matches on actor too (see :data:`REMEDY_EVENTS`'s own comment): a
+    matching ``(category, event_type)`` written by the wrong actor is an
+    automated action wearing a human remedy's clothes, not a human remedy.
     """
     best: AuditEvent | None = None
-    for category, event_type, _label in REMEDY_EVENTS:
+    for category, event_type, expected_actor, _label in REMEDY_EVENTS:
         for ev in audit_events:
             if ev.key != key:
                 continue
             if ev.category != category or ev.event_type != event_type:
                 continue
-            if ev.actor not in HUMAN_ACTORS:
+            if ev.actor != expected_actor:
                 continue
             if ev.ts <= after_ts:
                 continue
@@ -336,10 +371,32 @@ def _find_remedy_event(
 
 
 def _remedy_label(event: AuditEvent) -> str:
-    for category, event_type, label in REMEDY_EVENTS:
+    for category, event_type, _actor, label in REMEDY_EVENTS:
         if event.category == category and event.event_type == event_type:
             return label
     return f"{event.category}:{event.event_type}"
+
+
+def _find_merge_event(
+    audit_events: Sequence[AuditEvent], key: str, *, after_ts: float
+) -> AuditEvent | None:
+    """The earliest ``("merge", "merged")`` event for *key* strictly after
+    *after_ts* — see :data:`MERGE_EVENT`'s comment for why this is kept
+    separate from :func:`_find_remedy_event` rather than actor-filtered the
+    same way: every merge writes the same actor, automated or not, so there
+    is no actor value to filter on here at all.
+    """
+    best: AuditEvent | None = None
+    for ev in audit_events:
+        if ev.key != key:
+            continue
+        if (ev.category, ev.event_type) != MERGE_EVENT:
+            continue
+        if ev.ts <= after_ts:
+            continue
+        if best is None or ev.ts < best.ts:
+            best = ev
+    return best
 
 
 def classify_resolution(
@@ -356,14 +413,17 @@ def classify_resolution(
     Checked in order: (1) the doctor's own confirmed action
     (``outcome == "progressed"``); (2) a specific operator remedy with a
     durable signal — an :data:`REMEDY_EVENTS` audit row, a
-    ``clear-refusal`` premise recheck, or an issue close; (3) the doctor's
-    own ``progressed_by_other`` flag with no specific remedy identified;
-    (4) still genuinely open — this row's last decision IS the most recent
-    sweep anywhere in the loaded window (*latest_sweep_ts*), so nothing
-    proves it ever left the stuck list; (5) otherwise it must have
-    resolved sometime before a LATER sweep (of some other row) ran, but
-    nothing durable says how — reported as unattributed rather than
-    guessed.
+    ``clear-refusal`` premise recheck, or an issue close; (3) a
+    ``("merge", "merged")`` event — informational ``resolved_by="merged"``,
+    never credited to ``"operator"`` (see :data:`MERGE_EVENT`'s comment: the
+    audit row is identical whether a human or the merge queue's own
+    auto-drain landed it); (4) the doctor's own ``progressed_by_other`` flag
+    with no specific remedy identified; (5) still genuinely open — this
+    row's last decision IS the most recent sweep anywhere in the loaded
+    window (*latest_sweep_ts*), so nothing proves it ever left the stuck
+    list; (6) otherwise it must have resolved sometime before a LATER sweep
+    (of some other row) ran, but nothing durable says how — reported as
+    unattributed rather than guessed.
     """
     last = decisions[-1]
     first_ts = decisions[0].recorded_at_ts
@@ -374,6 +434,18 @@ def classify_resolution(
     event = _find_remedy_event(audit_events, decisions[0].key, after_ts=first_ts)
     if event is not None:
         return Resolution("operator", _remedy_label(event), event.ts, "")
+
+    merge_event = _find_merge_event(audit_events, decisions[0].key, after_ts=first_ts)
+    if merge_event is not None:
+        return Resolution(
+            "merged",
+            MERGE_REMEDY_LABEL,
+            merge_event.ts,
+            "a merge landed the row — a human-typed `coord merge`/`coord "
+            "merge --only` and the merge queue's own routine auto-drain "
+            "both write this identical signal, so it is not credited as an "
+            "operator remedy",
+        )
 
     if premise_rechecked_at is not None and premise_rechecked_at > first_ts:
         return Resolution(
