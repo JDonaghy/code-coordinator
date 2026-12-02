@@ -90,8 +90,8 @@ from coord.failure_triage import (
     BUCKET_INFRA,
     BUCKET_MECHANICAL,
     DiffStat,
-    ProposedScope,
     TriageVerdict,
+    ci_log_infra_verdict,
     triage_failure,
 )
 from coord.merge_queue import MAX_CI_INFRA_RERUNS, QueuedMerge, _chain_work_ids
@@ -136,34 +136,6 @@ CI_MECHANIC_TITLE_PREFIX = "[ci-mechanic]"
 # mechanic leg dispatched off a BUCKET_MECHANICAL merge-failure triage
 # verdict instead of a full conflict-fix worker.
 CONFLICT_MECHANIC_TITLE_PREFIX = "[conflict-mechanic]"
-
-# #4097: known CI-infrastructure phrases a failed job's own log can carry
-# even when the job ran real steps and reported a genuine completed/failure
-# conclusion — the shape `coord.merge_queue._ci_infra_reason` cannot see,
-# since that check only reads CheckRun/JobRun STATUS/CONCLUSION metadata,
-# never log content. Complements that check rather than re-deriving it
-# (#2096): the metadata check answers "did this job report a verdict at
-# all"; this answers "does the log the job DID produce say its own
-# environment failed it." Deliberately narrow and anchored to known
-# GitHub-Actions-runner/transport wording — a false positive here means a
-# real regression gets re-run instead of fixed, so this stays a short,
-# literal allow-list, never a catch-all.
-_CI_INFRA_LOG_RE = re.compile(
-    r"the\s+operation\s+was\s+canceled"
-    r"|runner\s+has\s+received\s+a\s+shutdown\s+signal"
-    r"|lost\s+communication\s+with\s+the\s+(?:server|runner)"
-    r"|no\s+hosted\s+runner\s+(?:was\s+)?(?:ever\s+)?(?:acquired|available)"
-    r"|could\s+not\s+resolve\s+host"
-    r"|failed\s+to\s+start\s+the\s+container",
-    re.IGNORECASE,
-)
-
-
-def _ci_log_infra_signature(log_excerpt: str) -> str | None:
-    """The matched :data:`_CI_INFRA_LOG_RE` phrase in *log_excerpt*, or
-    ``None`` when it carries none (#4097)."""
-    match = _CI_INFRA_LOG_RE.search(log_excerpt)
-    return match.group(0) if match else None
 
 
 def _ci_triage_text(detail: CIFailureDetail) -> str:
@@ -257,14 +229,19 @@ def triage_ci_failure(
     "Wire types (generated .pyi / .d.ts) staleness + type-check" check)
     would otherwise never reach this classifier at all.
 
-    Tries, in order: :func:`_ci_log_infra_signature` (a known CI-infra log
-    phrase — deterministic, no model call, no evidence extraction needed);
-    then :func:`coord.failure_evidence.extract_failure_evidence` plus
-    :func:`coord.failure_triage.triage_failure` over the extracted
-    evidence — the SAME extractor/classifier the Test-stage triage-first
-    route uses, never a second independent one (#2096). *diff_stat*/
-    *declared_files* feed that classifier's mechanical-confinement check
-    exactly as they do for a Test-stage failure.
+    Tries, in order: :func:`coord.failure_triage.ci_log_infra_verdict` (a
+    known CI-infra log phrase, OR *detail.verdictless_job*'s own job/step
+    metadata signal — deterministic, no model call, no evidence extraction
+    needed, and the SAME classifier ``coord.board_doctor_policy.
+    _ci_red_infra_rerun_bypass`` calls for the identical question, #2096 —
+    never a second, independently-maintained copy that can drift and
+    disagree with this one); then :func:`coord.failure_evidence.
+    extract_failure_evidence` plus :func:`coord.failure_triage.
+    triage_failure` over the extracted evidence — the SAME extractor/
+    classifier the Test-stage triage-first route uses, never a second
+    independent one (#2096). *diff_stat*/*declared_files* feed that
+    classifier's mechanical-confinement check exactly as they do for a
+    Test-stage failure.
     """
     if detail is None:
         return None
@@ -272,21 +249,11 @@ def triage_ci_failure(
     if not triage_text.strip():
         return None
 
-    infra_signature = _ci_log_infra_signature(triage_text)
-    if infra_signature is not None:
-        return TriageVerdict(
-            bucket=BUCKET_INFRA,
-            diagnosis=(
-                "CI log carries a known infra signature "
-                f"({infra_signature!r}) — the job/runner itself failed "
-                "before producing a verdict about the code, not a defect "
-                "in the work (#4097). No model call was needed."
-            ),
-            repro_capability=None,
-            proposed_scope=ProposedScope(),
-            confidence=1.0,
-            via="deterministic:infra:ci_log",
-        )
+    infra_verdict = ci_log_infra_verdict(
+        triage_text, verdictless_job=detail.verdictless_job,
+    )
+    if infra_verdict is not None:
+        return infra_verdict
 
     evidence = extract_failure_evidence(triage_text)
     if evidence.is_empty:

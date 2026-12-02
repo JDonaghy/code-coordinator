@@ -315,6 +315,51 @@ class TestBuildCiFailureDetail:
         assert detail.truncated is False
         assert detail.no_diagnostics_matched is False
 
+    def test_verdictless_job_shape_sets_verdictless_job_true(self) -> None:
+        """quadraui#3204's own shape (#4282): a job that never got past
+        "Set up job" is `is_verdictless_job`-true — decided from job/step
+        METADATA, carried straight through to `CIFailureDetail` so a
+        caller never has to re-derive it from the (possibly empty, once
+        filtered) log excerpt."""
+        check = _failed_check()
+        job = JobRun(
+            name=check.name, conclusion="failure", runner_name="GitHub Actions 1",
+            steps=[JobStep(name="Set up job", conclusion="failure")],
+            job_id="456",
+        )
+        store = _StubCiStore(checks=[check], jobs_by_run={"999": [job]})
+
+        with patch("coord.ci_github.github_ops.get_job_log", return_value=""):
+            detail = build_ci_failure_detail(store, "acme/api", 42)
+
+        assert detail is not None
+        assert detail.verdictless_job is True
+
+    def test_real_failing_step_sets_verdictless_job_false(self) -> None:
+        """A job that ran a real "Run tests" step is NOT verdictless, even
+        though its (relevance-filtered) log excerpt can independently come
+        back empty for an unrelated reason (#4282 review) — the two
+        questions are decided separately."""
+        check = _failed_check()
+        job = JobRun(
+            name=check.name, conclusion="failure", runner_name="GitHub Actions 1",
+            steps=[
+                JobStep(name="Set up job", conclusion="success"),
+                JobStep(name="Run tests", conclusion="failure"),
+            ],
+            job_id="456",
+        )
+        store = _StubCiStore(checks=[check], jobs_by_run={"999": [job]})
+
+        with patch(
+            "coord.ci_github.github_ops.get_job_log",
+            return_value="FAILED tests/test_widget.py::test_shape\n",
+        ):
+            detail = build_ci_failure_detail(store, "acme/api", 42)
+
+        assert detail is not None
+        assert detail.verdictless_job is False
+
     def test_no_matching_job_leaves_job_and_step_empty(self) -> None:
         check = _failed_check()
         store = _StubCiStore(checks=[check], jobs_by_run={"999": []})

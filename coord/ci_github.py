@@ -27,6 +27,7 @@ from coord.ci_store import (
     RerunOutcome,
     RunSummary,
     failed_checks,
+    is_verdictless_job,
 )
 from coord.forge_availability import record_ci_check_fetch
 
@@ -428,6 +429,15 @@ def build_ci_failure_detail(
             f"https://github.com/{repo}/actions/runs/{check.run_id}"
             if check.run_id else ""
         )
+        # #4282: decide "did this job ever produce a verdict about the
+        # code" from job/step METADATA (`is_verdictless_job`, #1892's own
+        # two known never-assigned-a-runner/died-on-setup signatures),
+        # never from whether `log_excerpt` happens to be empty — that
+        # excerpt is already filtered down to rustc/`##[error]`/Rust-test-
+        # harness shapes by `_extract_relevant_log_lines` above, so a real
+        # failure in any other framework (pytest, jest, go test, mypy,
+        # ruff, ...) comes back empty too and must not read as "no verdict".
+        verdictless_job = is_verdictless_job(check, job)
         return CIFailureDetail(
             check_name=check.name,
             job_name=job.name if job is not None else "",
@@ -436,6 +446,7 @@ def build_ci_failure_detail(
             run_url=run_url,
             truncated=truncated,
             no_diagnostics_matched=no_diagnostics_matched,
+            verdictless_job=verdictless_job,
         )
     except Exception:  # noqa: BLE001 — best-effort enrichment (#3114), same
         # posture as `_ci_infra_reason`'s classification-only catch: a

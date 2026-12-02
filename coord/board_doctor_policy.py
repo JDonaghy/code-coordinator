@@ -3720,10 +3720,16 @@ def _ci_red_infra_rerun_bypass(row: StuckRow, repo_name: str, issue_number: int)
     or any `gh`/network read failing along the way all degrade to
     ``False`` — "no rerun fired", never a crash, and never a different
     outcome than if this function did not exist. Classifies via
-    :func:`coord.failure_triage.ci_log_infra_verdict` over the SAME
-    check/job/step name + log excerpt shape :func:`_ci_red_mechanic_bypass`
-    builds for `triage_ci_failure` — never a second, independently-derived
-    "is this infra" guess (#2096).
+    :func:`coord.failure_triage.ci_log_infra_verdict` — the SAME
+    classifier `coord.ci_fix.triage_ci_failure` calls for the identical
+    question (#2096) — fed *detail*'s own check/job/step name + log
+    excerpt text AND its `verdictless_job` field (job/step METADATA,
+    #1892/#4282: "never assigned a runner" or "died on the first `Set up
+    job` step"), never a log-text-emptiness guess: a failing check's log
+    excerpt is already filtered down to rustc/`##[error]`/Rust-test-
+    harness shapes (`coord.ci_github._extract_relevant_log_lines`), so a
+    real failure in any other framework matches none of those and comes
+    back empty too — emptiness alone would misclassify it as infra.
 
     Past :data:`_CI_INFRA_RERUN_NAMESPACE`'s per-head-SHA cap
     (`coord.merge_queue.MAX_CI_INFRA_RERUNS`), escalates ONCE via
@@ -3788,7 +3794,7 @@ def _ci_red_infra_rerun_bypass(row: StuckRow, repo_name: str, issue_number: int)
             p for p in (detail.check_name, detail.job_name, detail.step_name, detail.log_excerpt)
             if p
         )
-        verdict = ci_log_infra_verdict(log_text)
+        verdict = ci_log_infra_verdict(log_text, verdictless_job=detail.verdictless_job)
         if verdict is None or verdict.bucket != BUCKET_INFRA:
             return False
 

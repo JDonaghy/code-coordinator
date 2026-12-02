@@ -211,6 +211,23 @@ class CIFailureDetail:
     fetched (non-empty) but nothing in any priority tier matched it —
     distinct from ``log_excerpt == ""`` meaning "no log was fetched at
     all", which says nothing either way.
+
+    ``verdictless_job`` (#4282) is :func:`is_verdictless_job` applied to the
+    SAME check/job pair this detail was built from — "the job never
+    produced a verdict about the code" (never assigned a runner, or died
+    on the very first "Set up job" step), decided from job/step METADATA,
+    never from ``log_excerpt``'s content or emptiness. That distinction
+    matters because ``log_excerpt`` is already filtered down to rustc/
+    ``##[error]``/Rust-test-harness shapes by
+    :func:`coord.ci_github._extract_relevant_log_lines` — a non-Rust
+    framework's real failure (a pytest ``FAILED``/``AssertionError``, a
+    jest/go-test failure, a mypy/ruff finding) matches none of those and
+    comes back empty too, so "the excerpt is empty" is not proof the job
+    never ran a build or test step. Default ``False`` so every pre-#4282
+    stored ``ci_fix_detail_json`` row — and any hand-built
+    ``CIFailureDetail(...)`` missing this kwarg — decodes/constructs
+    unchanged and reads as "carries a verdict" (#1892's own false-negative
+    bias).
     """
 
     check_name: str
@@ -220,6 +237,7 @@ class CIFailureDetail:
     run_url: str = ""
     truncated: bool = False
     no_diagnostics_matched: bool = False
+    verdictless_job: bool = False
 
 
 def ci_failure_detail_to_json(detail: "CIFailureDetail | None") -> str:

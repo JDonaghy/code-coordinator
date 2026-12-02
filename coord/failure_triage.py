@@ -74,7 +74,6 @@ from coord.failure_class import classify_failure as _classify_environmental
 from coord.failure_evidence import (
     FailureEvidence,
     FailureSignals,
-    extract_failure_evidence,
     infra_log_signature,
 )
 
@@ -337,13 +336,17 @@ def _timeout_verdict(
 # ── tier 1d: CI-job-log infra (#4282) ─────────────────────────────────────
 
 
-def ci_log_infra_verdict(log_text: str | None) -> TriageVerdict | None:
-    """Deterministic infra verdict for a CI JOB's raw log — distinct from
+def ci_log_infra_verdict(
+    log_text: str | None, *, verdictless_job: bool = False,
+) -> TriageVerdict | None:
+    """Deterministic infra verdict for a CI JOB — distinct from
     :func:`_infra_verdict` (which reads a Test-stage WORKER's own exit
-    metadata — *failure_reason*/*terminal_reason*/etc — never log content)
-    and from ``coord.ci_fix.triage_ci_failure`` (the merge-queue's own
-    CI-red classifier, #4097), which this module cannot import without a
-    circular dependency (that module already imports FROM here).
+    metadata — *failure_reason*/*terminal_reason*/etc — never log content).
+    This IS the one classifier both ``coord.ci_fix.triage_ci_failure`` (the
+    merge-queue's own CI-red route, #4097) and ``coord.board_doctor_policy.
+    _ci_red_infra_rerun_bypass`` (the board-doctor's, #4282) call for this
+    question (#2096) — ``ci_fix`` can import this module without a
+    circular dependency (this module imports nothing from ``ci_fix``).
 
     #4282: quadraui#3204's three red required jobs (``tui + win —
     windows-latest``, ``wheel (ubuntu-24.04-arm)``, ``wheel (macos-
@@ -354,22 +357,29 @@ def ci_log_infra_verdict(log_text: str | None) -> TriageVerdict | None:
     tried in order, never a model call (there is nothing here needing
     judgement):
 
-    1. A known GitHub-Actions-runner/transport phrase
+    1. A known GitHub-Actions-runner/transport phrase in *log_text*
        (:func:`coord.failure_evidence.infra_log_signature`) — "the
        operation was canceled", "lost communication with the
        server/runner", etc.
-    2. *log_text* run through :func:`coord.failure_evidence.
-       extract_failure_evidence` carries NO compile/test/lint/ratchet/
-       generated-stale signal and no extracted error block at all
-       (:attr:`~coord.failure_evidence.FailureEvidence.is_empty`) — the
-       "setup-only, no error" shape quadraui#3204's three jobs all share:
-       whatever DID run never got far enough to leave evidence of a real
-       build or test failure.
+    2. *verdictless_job* is ``True`` — the caller has already run the
+       failing check/job pair through :func:`coord.ci_store.
+       is_verdictless_job` (#1892's own job/step METADATA signatures: never
+       assigned a runner, or died on the very first "Set up job" step).
 
-    Returns ``None`` — "not infra, by this classifier" — when *log_text*
-    carries real evidence of either kind; the caller routes to its
-    ordinary CI-fix/fix-it-leg path exactly as if this function did not
-    exist. Never raises.
+    Deliberately NOT a third tier of "*log_text* carries no compile/test/
+    lint/ratchet evidence" — a failing job's log excerpt is routinely
+    pre-filtered down to rustc/``##[error]``/Rust-test-harness shapes
+    before it ever reaches here (:func:`coord.ci_github.
+    _extract_relevant_log_lines`), so a REAL failure in any other
+    framework (pytest, jest, go test, mypy, ruff, ...) matches none of
+    those shapes and comes back just as empty — "no evidence in a
+    filtered excerpt" is not proof that no build or test ran. Only
+    *verdictless_job*, derived from job/step METADATA rather than log
+    text, may stand in for that question.
+
+    Returns ``None`` — "not infra, by this classifier" — when neither
+    signal fires; the caller routes to its ordinary CI-fix/fix-it-leg path
+    exactly as if this function did not exist. Never raises.
     """
     text = log_text or ""
     signature = infra_log_signature(text)
@@ -387,20 +397,20 @@ def ci_log_infra_verdict(log_text: str | None) -> TriageVerdict | None:
             confidence=1.0,
             via="deterministic:infra:ci_log_signature",
         )
-    if extract_failure_evidence(text).is_empty:
+    if verdictless_job:
         return TriageVerdict(
             bucket=BUCKET_INFRA,
             diagnosis=(
-                "CI job log carries no compile/test/lint/ratchet evidence "
-                "and no extracted error block at all (#4282) — the job "
-                "stopped after runner setup with no build or test step "
-                "ever starting, the same shape a lost/cancelled runner "
-                "leaves behind. No model call was needed."
+                "the failing check/job never produced a verdict about the "
+                "code, per #1892's job/step metadata signatures (never "
+                "assigned a runner, or died on the first \"Set up job\" "
+                "step) — a lost/cancelled runner, not a defect in the "
+                "work (#4282). No model call was needed."
             ),
             repro_capability=None,
             proposed_scope=ProposedScope(),
             confidence=1.0,
-            via="deterministic:infra:ci_log_empty",
+            via="deterministic:infra:ci_job_verdictless",
         )
     return None
 
