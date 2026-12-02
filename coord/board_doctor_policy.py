@@ -6043,9 +6043,20 @@ def dismiss_resolved_escalation(queue: str, key: str) -> None:
     `plan.blocked`) is left untouched, since its cause has nothing to do
     with the board-doctor row going away. Never raises — a best-effort
     cleanup failing must not take the sweep down with it.
+
+    #4264: also clears the stalled-root guarantee's own
+    ``(stalled-root:<repo>)`` bookkeeping row for this exact ``(repo_name,
+    issue_number)``, if one exists — `coord.notify.ensure_stalled_root_push`
+    stamps it under the SAME issue number as the real row, never a
+    synthetic one, specifically so this lookup can find it. Without this, a
+    root that stops being stuck (fixed, removed, or simply outlived) would
+    leave a "stalled root" escalation open forever in `escalate list`,
+    `drive-queue status` and the PWA, none of which would ever learn it
+    resolved.
     """
     import click  # noqa: PLC0415
 
+    from coord.notify import STALLED_ROOT_GUARD_REPO_PREFIX  # noqa: PLC0415
     from coord.state import dismiss_drive_escalation, get_drive_escalation  # noqa: PLC0415
 
     parsed = _parse_row_key(key)
@@ -6059,6 +6070,19 @@ def dismiss_resolved_escalation(queue: str, key: str) -> None:
             dismiss_drive_escalation(repo_name, issue_number)
     except Exception as exc:  # noqa: BLE001 — best-effort, never crash the sweep
         click.echo(f"warning: could not dismiss board-doctor escalation: {exc}", err=True)
+
+    try:
+        guard_repo = f"{STALLED_ROOT_GUARD_REPO_PREFIX}{repo_name})"
+        guard_existing = get_drive_escalation(guard_repo, issue_number)
+        if (
+            guard_existing is not None
+            and guard_existing.get("stage") == "board-doctor:stalled-root"
+        ):
+            dismiss_drive_escalation(guard_repo, issue_number)
+    except Exception as exc:  # noqa: BLE001 — best-effort, never crash the sweep
+        click.echo(
+            f"warning: could not dismiss #4264 stalled-root escalation: {exc}", err=True,
+        )
 
 
 # ── #3881: a starting recommendation for the investigator session ──────────

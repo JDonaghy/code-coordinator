@@ -1152,6 +1152,26 @@ def _default_stalled_root_notifier(title: str, body: str) -> bool:
         return False
 
 
+#: The synthetic ``repo_name`` prefix :func:`ensure_stalled_root_push` files
+#: its own bookkeeping row under (``(stalled-root:<repo>)``) — never a real
+#: repo, so it can never collide with the root's own ``(repo, issue)`` slot
+#: or `idle-fleet-root`'s own synthetic key. Exported so
+#: `coord.notifier.collect.halted_drives` can recognize and skip it: that
+#: row exists purely to remember when THIS function last delivered a push
+#: directly to the transport (see its own docstring) — it is not a fresh
+#: escalation waiting for the notifier's async tick to page on, and reading
+#: it back as one would send a second, redundant push for the same root
+#: every tick after the first (#4264).
+STALLED_ROOT_GUARD_REPO_PREFIX = "(stalled-root:"
+
+
+def is_stalled_root_guard_repo(repo_name: str) -> bool:
+    """Is *repo_name* :func:`ensure_stalled_root_push`'s own synthetic
+    bookkeeping key rather than a real repo? See
+    :data:`STALLED_ROOT_GUARD_REPO_PREFIX`."""
+    return repo_name.startswith(STALLED_ROOT_GUARD_REPO_PREFIX)
+
+
 #: The ``gate_readings`` key :func:`ensure_stalled_root_push` stamps its
 #: own delivery clock under — see that function's docstring for why this
 #: reads back a value it wrote itself rather than `drive_escalations`'
@@ -1238,7 +1258,7 @@ def ensure_stalled_root_push(
         else board_doctor_policy.STALLED_ROOT_REDELIVER_INTERVAL_HOURS
     )
 
-    guard_repo = f"(stalled-root:{repo_name})"
+    guard_repo = f"{STALLED_ROOT_GUARD_REPO_PREFIX}{repo_name})"
     try:
         existing = state.get_drive_escalation(guard_repo, issue_number)
     except Exception:  # noqa: BLE001 — degrade to "never delivered", never crash
@@ -1297,8 +1317,8 @@ def ensure_stalled_root_push(
         # A failed bookkeeping write must not turn a CONFIRMED delivery
         # into a reported failure — the operator's phone already buzzed.
         # It does mean the next sweep may re-push early (no recorded
-        # `created_at` to compare against), which is the safe direction to
-        # fail in for a "guarantee delivery" feature.
+        # `delivered_at` to compare against), which is the safe direction
+        # to fail in for a "guarantee delivery" feature.
         import click  # noqa: PLC0415
 
         click.echo(

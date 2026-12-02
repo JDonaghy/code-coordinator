@@ -646,3 +646,31 @@ def test_a_board_doctor_diagnosis_survives_unabridged_into_a_halted_drive():
     assert drive.proposed_command == "coord status"
 
     state.dismiss_drive_escalation("acme/widgets", 77)
+
+
+# ── #4264: the stalled-root guarantee's own bookkeeping row never pages ────
+#
+# `coord.notify.ensure_stalled_root_push` already delivers its push straight
+# to the transport and only THEN writes a `(stalled-root:<repo>)` row to
+# remember it did. That row must never be read back by `halted_drives` as a
+# fresh escalation — the next notifier tick would build and page a SECOND
+# `drive:(stalled-root:...) — drive halted` event for the exact same root,
+# breaking "exactly one delivered operator push per root".
+
+
+def test_the_stalled_root_guard_row_never_becomes_a_halted_drive():
+    from coord import notify as notify_mod
+    from coord.board_doctor import StuckRow
+
+    row = StuckRow(
+        queue="drive-queue", key="quadraui#2695", state="blocked",
+        cause="premise-refusal", confidence="high", evidence=("blocked for 8h",),
+    )
+    delivered = notify_mod.ensure_stalled_root_push(
+        row, blocked_dependents=3, now=1_000.0,
+        notifier=lambda title, body: True,
+    )
+    assert delivered is True
+
+    out = collect.halted_drives(notifier_state=NotifierState(), now=NOW)
+    assert out == []

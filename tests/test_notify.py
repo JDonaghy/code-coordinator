@@ -6656,11 +6656,21 @@ class TestEnsureStalledRootPush:
         assert result is False
 
     def test_the_default_notifier_is_not_delivered_when_notifications_are_disabled(
-        self,
+        self, monkeypatch: pytest.MonkeyPatch, config: Config,
     ) -> None:
         """No ``notifications:`` block (or an explicit `enabled: false`) —
         today's default — must behave exactly as before this guarantee
-        existed: never a push, never an exception."""
+        existed: never a push, never an exception.
+
+        Stubs `resolve_and_load_config` with the `config` fixture (defaults
+        to no `notifications:` block) rather than calling through to the
+        real one, which reads `$COORD_CONFIG`/``~/.coord/coordinator.yml``
+        and would send a REAL ntfy push — and then fail this assertion —
+        on any machine whose live config has notifications enabled."""
+        import coord.commands._common as common_mod
+
+        monkeypatch.setattr(common_mod, "resolve_and_load_config", lambda path: config)
+
         result = notify_mod.ensure_stalled_root_push(
             self._row(), blocked_dependents=1, now=1_000.0,
         )
