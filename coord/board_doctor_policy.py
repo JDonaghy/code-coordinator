@@ -3506,7 +3506,7 @@ def _ci_red_mechanic_bypass(row: StuckRow, repo_name: str, issue_number: int) ->
             ci_cfg.type or "github", host=ci_cfg.host, token_env=ci_cfg.token_env,
         )
         detail = build_ci_failure_detail(ci_store, repo_cfg.github, int(pr_number))
-        if detail is None or not (detail.log_excerpt or "").strip():
+        if detail is None:
             return False
 
         target_branch = resolve_base_branch_for_issue_number(
@@ -3520,48 +3520,50 @@ def _ci_red_mechanic_bypass(row: StuckRow, repo_name: str, issue_number: int) ->
         verdict = triage_ci_failure(
             detail=detail, diff_stat=DiffStat(files=files), declared_files=declared_files,
         )
+
+        from coord.failure_triage import BUCKET_MECHANICAL  # noqa: PLC0415
+
+        if verdict is None or verdict.bucket != BUCKET_MECHANICAL:
+            return False
+
+        board = build_board()
+        dispatched = dispatch_mechanic_leg_for_triage(
+            repo_name, issue_number, board, config,
+            verdict=verdict, branch_sha=branch_sha, cause=CAUSE_CI_TRIAGE_MECHANICAL,
+        )
+        if not dispatched:
+            return False
+
+        import click  # noqa: PLC0415
+
+        from coord.audit import record_audit  # noqa: PLC0415
+
+        record_audit(
+            tier="operational",
+            category="board_doctor",
+            event_type="ci_fix_triage_mechanical",
+            actor="daemon",
+            summary=(
+                f"board-doctor bypassed the fix-round ceiling for a mechanical "
+                f"{row.cause} verdict: {repo_name}#{issue_number}"
+            ),
+            repo=repo_name,
+            issue=issue_number,
+            details={
+                "via": verdict.via, "diagnosis": verdict.diagnosis, "branch_sha": branch_sha,
+            },
+        )
+        click.echo(
+            f"warning: board-doctor bypassed the fix-round ceiling for "
+            f"{repo_name}#{issue_number} — its current live {row.cause} failure "
+            "triaged BUCKET_MECHANICAL (#4262); dispatched one mechanic leg "
+            "(#4094) bounded by the one-per-SHA budget, spending neither the "
+            "#3847 rebudget nor MAX_CI_FIX_DISPATCHES",
+            err=True,
+        )
+        return True
     except Exception:  # noqa: BLE001 — best-effort; see docstring
         return False
-
-    from coord.failure_triage import BUCKET_MECHANICAL  # noqa: PLC0415
-
-    if verdict is None or verdict.bucket != BUCKET_MECHANICAL:
-        return False
-
-    board = build_board()
-    dispatched = dispatch_mechanic_leg_for_triage(
-        repo_name, issue_number, board, config,
-        verdict=verdict, branch_sha=branch_sha, cause=CAUSE_CI_TRIAGE_MECHANICAL,
-    )
-    if not dispatched:
-        return False
-
-    import click  # noqa: PLC0415
-
-    from coord.audit import record_audit  # noqa: PLC0415
-
-    record_audit(
-        tier="operational",
-        category="board_doctor",
-        event_type="ci_fix_triage_mechanical",
-        actor="daemon",
-        summary=(
-            f"board-doctor bypassed the fix-round ceiling for a mechanical "
-            f"{row.cause} verdict: {repo_name}#{issue_number}"
-        ),
-        repo=repo_name,
-        issue=issue_number,
-        details={"via": verdict.via, "diagnosis": verdict.diagnosis, "branch_sha": branch_sha},
-    )
-    click.echo(
-        f"warning: board-doctor bypassed the fix-round ceiling for "
-        f"{repo_name}#{issue_number} — its current live {row.cause} failure "
-        "triaged BUCKET_MECHANICAL (#4262); dispatched one mechanic leg "
-        "(#4094) bounded by the one-per-SHA budget, spending neither the "
-        "#3847 rebudget nor MAX_CI_FIX_DISPATCHES",
-        err=True,
-    )
-    return True
 
 
 def _design_decision_options(sealed_lines: tuple[str, ...]) -> tuple[DiagnosisOption, ...]:
