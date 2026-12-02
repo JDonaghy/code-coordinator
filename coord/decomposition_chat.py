@@ -1564,8 +1564,20 @@ def _repoint_queued_dependents_at_split(
     ``after=`` — propagating straight out of
     :func:`file_and_queue_split_proposal`, which calls this BEFORE closing
     the original, so a raise here always aborts before that close.
+
+    #4263: once the rewrite reads back, carries PREDICTED provenance for
+    this edge across the split (:func:`coord.drive_queue.
+    record_predicted_after_split_rewrite`) — without it, a dependent whose
+    ``after=original_key`` was #2247's own predicted edge would land on
+    the sink children looking like an un-droppable operator edge, and
+    #4037's stale-edge sweep would never recognise it again.
     """
-    from coord.drive_queue import entry_key, rewrite_after_for_split, sink_children
+    from coord.drive_queue import (
+        entry_key,
+        record_predicted_after_split_rewrite,
+        rewrite_after_for_split,
+        sink_children,
+    )
     from coord.state import (
         enqueue_drive_queue,
         get_drive_queue_entry,
@@ -1619,6 +1631,9 @@ def _repoint_queued_dependents_at_split(
                 f"{dep_repo}#{dep_issue} off superseded {original_key} did not "
                 f"read back the new after= list"
             )
+        record_predicted_after_split_rewrite(
+            dep_repo, dep_issue, original_key, sink_keys,
+        )
 
 
 def _original_milestone_title(issue_data: dict) -> str | None:

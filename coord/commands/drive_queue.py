@@ -265,7 +265,28 @@ def drive_queue_group() -> None:
     default=(),
     help=(
         "Pre-req issues that must land first. `N` or `REPO#N`, comma-separated, "
-        "repeatable. Bare numbers resolve against REPO."
+        "repeatable. Bare numbers resolve against REPO. When the real reason "
+        "is shared files rather than a functional dependency, prefer letting "
+        "#2247's predictor chain the edge automatically, or pass "
+        "--order-only — both get #4037's stale-edge sweep for free, which a "
+        "plain --after never does."
+    ),
+)
+@click.option(
+    "--order-only",
+    "--after-order",
+    "order_only",
+    is_flag=True,
+    default=False,
+    help=(
+        "Mark every --after edge on THIS add as ORDERING ONLY, not a real "
+        "dependency — the #2247 predictor's own posture for an edge whose "
+        "only reason is shared files (#4263). Same drop rules as a "
+        "predicted edge: #4037's sweep removes it the moment its target is "
+        "blocked, parked, dequeued, or stuck behind one of those, instead "
+        "of leaving this entry queued-but-blocked behind it forever. "
+        "Requires --after; never applies to #2247's own auto-chained edges, "
+        "which already carry predicted provenance on their own."
     ),
 )
 @click.option(
@@ -411,6 +432,7 @@ def drive_queue_add(
     issue: int,
     machine: str,
     after_specs: tuple[str, ...],
+    order_only: bool,
     position: int | None,
     hold_after: bool,
     hold_reason: str,
@@ -442,6 +464,15 @@ def drive_queue_add(
     correct one render identically without it. `--reject-after` drops one
     named edge without disabling the whole feature (`--no-predict-overlap`
     still does that, for everything at once).
+
+    #4263: `--order-only` marks every edge THIS add's own `--after` named
+    (never #2247's auto-chained ones, which are already provenanced) as
+    ordering-only — recorded the same way a predicted edge is, so
+    `coord.board_doctor.sweep_predicted_after_edges` drops it the moment
+    its target is blocked/parked/dequeued, instead of the entry waiting on
+    it forever. Use it (or just let the predictor find the edge itself)
+    whenever the real reason for an `--after` is shared files, not a
+    genuine dependency.
     """
     from coord.state import enqueue_drive_queue, list_drive_queue  # noqa: PLC0415
 
@@ -464,6 +495,19 @@ def drive_queue_add(
         validate_enqueue(existing_entries, repo, issue, after)
     except QueueError as exc:
         raise click.ClickException(str(exc)) from None
+    # #4263: `--order-only` names a PROPERTY of this add's own `--after`
+    # edges, not a standalone action — with nothing to mark, it is a
+    # usage error, the same posture `validate_hold_flags` takes for
+    # `--resume-when`/`--hold-reason` without `--hold-after`.
+    if order_only and not after:
+        raise click.ClickException(
+            "--order-only requires --after (nothing to mark ordering-only)"
+        )
+    # #4263: captured BEFORE #2247's own `auto_after` is appended below —
+    # order-only provenance is only ever recorded for edges THIS add's own
+    # `--after` named; the predictor's edges already carry predicted
+    # provenance on their own and must never be double-marked.
+    order_only_keys = list(after) if order_only else []
 
     # #4245 part 7: refuse outright for an issue currently riding a
     # ride-along bundle — it has no queue row of its own ON PURPOSE
@@ -702,7 +746,12 @@ def drive_queue_add(
         apply_pipeline_track_labels_best_effort(repo, issue, config=cfg)
     if auto_after:
         _record_overlap_prediction(repo, issue, prediction, auto_after)
+    if order_only_keys:
+        _record_order_only_after(repo, issue, order_only_keys)
     suffix = f" after {', '.join(after)}" if after else ""
+    order_only_note = (
+        f" · order-only: {', '.join(order_only_keys)}" if order_only_keys else ""
+    )
     pinned = f" on {machine}" if machine else ""
     fix_rounds_note = f" · max-fix-rounds={max_fix_rounds}" if max_fix_rounds else ""
     no_acceptance_note = " · --no-acceptance" if no_acceptance else ""
@@ -761,7 +810,7 @@ def drive_queue_add(
     overlap_note = ("\n" + "\n".join(overlap_notes)) if overlap_notes else ""
     click.echo(
         f"queued {entry_key(repo, issue)}{pinned}{suffix}{gate}{fix_rounds_note}"
-        f"{no_acceptance_note}{scope_downgrade_warning}{overlap_note}"
+        f"{no_acceptance_note}{order_only_note}{scope_downgrade_warning}{overlap_note}"
         f"{existing_pr_resume_note}"
     )
 
@@ -1686,6 +1735,49 @@ def _record_overlap_prediction(
         pass
 
 
+def _record_order_only_after(repo: str, issue: int, after: Sequence[str]) -> None:
+    """#4263: persist that *after* — THIS add's own operator-declared
+    `--after` edges, under `--order-only` — are ordering-only, not a real
+    dependency. Same two-sink shape `_record_overlap_prediction` uses for
+    a predicted edge: a durable `EVENT_ORDER_ONLY` audit row (what
+    `coord.overlap_predict.order_only_after_targets` reads back — the
+    provenance seam `coord.board_doctor.sweep_predicted_after_edges` uses
+    to drop a stale one, exactly as it already does for a predicted edge),
+    plus `last_reason` for an operator reading `coord drive-queue list`
+    right now.
+
+    Best-effort: a write failure here must never fail the enqueue that
+    already happened.
+    """
+    from coord.overlap_predict import EVENT_ORDER_ONLY  # noqa: PLC0415
+
+    reason = (
+        "ordering-only (#4263), not a real dependency — --after "
+        + ", ".join(after)
+    )
+    try:
+        from coord.audit import record_audit  # noqa: PLC0415
+
+        record_audit(
+            tier="business",
+            category=AUDIT_CATEGORY,
+            event_type=EVENT_ORDER_ONLY,
+            actor="drive-queue",
+            summary=reason,
+            repo=repo,
+            issue=issue,
+            details={"after": list(after)},
+        )
+    except Exception:  # noqa: BLE001 — recording must never fail the enqueue
+        pass
+    try:
+        from coord.state import update_drive_queue_entry  # noqa: PLC0415
+
+        update_drive_queue_entry(repo, issue, last_reason=reason)
+    except Exception:  # noqa: BLE001 — same
+        pass
+
+
 def validate_hold_flags(
     hold_after: bool,
     hold_reason: str,
@@ -2015,6 +2107,28 @@ def drive_queue_list(repo: str | None, output_json: bool, config_path: Path) -> 
         all_leg_counts = {}
     fix_round_config_default = _pipeline_max_fix_rounds_default(config_path)
 
+    # #4263: which of each row's own `after=` keys were declared
+    # `--order-only` — shown distinctly below so an operator reading this
+    # list can tell a real dependency apart from pure ordering at a
+    # glance, the same way #2603 already does for a predicted edge's
+    # provenance in `add`'s own output. Same best-effort posture as
+    # `all_leg_counts` above: one audit read per row that actually HAS an
+    # `after=`, never blocking the rest of the render on a failure.
+    order_only_by_entry: dict[str, frozenset[str]] = {}
+    if any(e.after for e in entries):
+        try:
+            from coord.overlap_predict import (  # noqa: PLC0415
+                order_only_after_targets as _order_only_after_targets,
+            )
+
+            order_only_by_entry = {
+                e.key: _order_only_after_targets(e.repo, e.issue)
+                for e in entries
+                if e.after
+            }
+        except Exception:  # noqa: BLE001 — advisory read, see comment above
+            order_only_by_entry = {}
+
     # #2183: a `blocked`/`failed` row's `after=` graph needs to be re-checked
     # against the FULL queue (cross-repo pre-reqs), not just whatever `--repo`
     # filtered down to — otherwise a `--repo` view would misdiagnose an
@@ -2184,7 +2298,16 @@ def drive_queue_list(repo: str | None, output_json: bool, config_path: Path) -> 
         # genuinely dependency-caused) show whatever is still unsatisfied.
         show_after = () if (diagnosed and not dependency_reason) else unsatisfied
         if show_after:
-            bits.append(f"after={','.join(show_after)}")
+            # #4263: mark each key this row declared `--order-only` so an
+            # operator can tell it apart from a real dependency without a
+            # second command — the same distinction `add`'s own echo
+            # makes at write time.
+            order_only_keys = order_only_by_entry.get(entry.key, frozenset())
+            rendered_after = ",".join(
+                f"{key}(order-only)" if key in order_only_keys else key
+                for key in show_after
+            )
+            bits.append(f"after={rendered_after}")
         if entry.attempts:
             bits.append(f"attempts={entry.attempts}")
         if entry.deferrals:

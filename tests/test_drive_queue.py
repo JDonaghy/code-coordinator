@@ -1410,6 +1410,166 @@ def test_record_predicted_after_drop_is_a_noop_with_nothing_to_record(coord_db):
     assert logged["entries"] == []
 
 
+# ── record_order_only_after_drop (#4263) ────────────────────────────────────
+
+
+def test_record_order_only_after_drop_writes_last_reason_and_audit_row(coord_db):
+    from coord.audit import query_audit_log
+    from coord.drive_queue import QueueEntry, record_order_only_after_drop
+    from coord.overlap_predict import AUDIT_CATEGORY, EVENT_ORDER_ONLY_DROPPED
+    from coord.state import enqueue_drive_queue, list_drive_queue
+
+    enqueue_drive_queue(REPO, 45, after=["acme#1"])
+    entry = QueueEntry(repo=REPO, issue=45, after=("acme#1",))
+
+    record_order_only_after_drop(entry, [("acme#1", "blocked")])
+
+    [row] = [r for r in list_drive_queue() if r["issue_number"] == 45]
+    assert row["last_reason"] == "edge dropped: acme#1 (order-only, target blocked)"
+    logged = query_audit_log(
+        event_type=EVENT_ORDER_ONLY_DROPPED, category=AUDIT_CATEGORY,
+        repo=REPO, issue=45,
+    )
+    assert len(logged["entries"]) == 1
+
+
+def test_record_order_only_after_drop_is_a_noop_with_nothing_to_record(coord_db):
+    from coord.audit import query_audit_log
+    from coord.drive_queue import QueueEntry, record_order_only_after_drop
+    from coord.overlap_predict import AUDIT_CATEGORY, EVENT_ORDER_ONLY_DROPPED
+    from coord.state import enqueue_drive_queue, list_drive_queue
+
+    enqueue_drive_queue(REPO, 46, after=["acme#1"])
+    entry = QueueEntry(repo=REPO, issue=46, after=("acme#1",))
+
+    record_order_only_after_drop(entry, [])
+
+    [row] = [r for r in list_drive_queue() if r["issue_number"] == 46]
+    assert row["last_reason"] == ""
+    logged = query_audit_log(
+        event_type=EVENT_ORDER_ONLY_DROPPED, category=AUDIT_CATEGORY,
+        repo=REPO, issue=46,
+    )
+    assert logged["entries"] == []
+
+
+# ── record_predicted_after_split_rewrite (#4263) ────────────────────────────
+
+
+def test_split_rewrite_carries_predicted_provenance_to_the_sink_key(coord_db):
+    from coord.audit import record_audit
+    from coord.drive_queue import entry_key, record_predicted_after_split_rewrite
+    from coord.overlap_predict import AUDIT_CATEGORY, EVENT_PREDICTED, predicted_after_targets
+
+    original_key = entry_key(REPO, 3089)
+    sink_key = entry_key(REPO, 3202)
+    record_audit(
+        tier="business",
+        category=AUDIT_CATEGORY,
+        event_type=EVENT_PREDICTED,
+        actor="drive-queue",
+        summary="predicted file overlap (#2247)",
+        repo=REPO,
+        issue=3090,
+        details={"applied_after": [original_key], "after": [original_key]},
+    )
+
+    record_predicted_after_split_rewrite(REPO, 3090, original_key, [sink_key])
+
+    assert sink_key in predicted_after_targets(REPO, 3090)
+
+
+def test_split_rewrite_is_a_noop_for_an_edge_with_no_predicted_record(coord_db):
+    """An operator's own `--after` (never predicted) must not pick up a
+    brand-new predicted record just because it happened to be rewritten by
+    a split."""
+    from coord.drive_queue import entry_key, record_predicted_after_split_rewrite
+    from coord.overlap_predict import predicted_after_targets
+
+    original_key = entry_key(REPO, 3089)
+    sink_key = entry_key(REPO, 3202)
+
+    record_predicted_after_split_rewrite(REPO, 3091, original_key, [sink_key])
+
+    assert predicted_after_targets(REPO, 3091) == frozenset()
+
+
+# ── `add --order-only` / `--after-order` CLI flag (#4263) ───────────────────
+
+
+class TestOrderOnlyAfterCliFlag:
+    """`coord drive-queue add --after N --order-only` must record the
+    edge with #4037's predicted-style provenance, refuse without
+    `--after`, echo the marking, and `list` must show it distinctly."""
+
+    @pytest.fixture
+    def cli(self, tmp_path: Path):
+        config_path = _launch_argv_config(tmp_path)
+
+        def run(*args: str):
+            from click.testing import CliRunner
+
+            from coord.cli import main
+
+            return CliRunner().invoke(
+                main, ["drive-queue", *args, "--config", str(config_path)]
+            )
+
+        return run
+
+    def test_requires_after(self, cli, coord_db):
+        result = cli("add", REPO, "4263", "--order-only")
+
+        assert result.exit_code != 0
+        assert "--order-only requires --after" in result.output
+
+    def test_after_order_is_accepted_as_an_alias(self, cli, coord_db):
+        result = cli(
+            "add", REPO, "4263", "--after", "3200", "--after-order",
+            "--no-predict-overlap",
+        )
+
+        assert result.exit_code == 0, result.output
+
+    def test_order_only_edge_is_recorded_with_predicted_style_provenance(
+        self, cli, coord_db,
+    ):
+        from coord.overlap_predict import order_only_after_targets
+
+        result = cli(
+            "add", REPO, "3090", "--after", "3200", "--order-only",
+            "--no-predict-overlap",
+        )
+
+        assert result.exit_code == 0, result.output
+        assert f"order-only: {REPO}#3200" in result.output
+        assert f"{REPO}#3200" in order_only_after_targets(REPO, 3090)
+
+    def test_plain_after_without_the_flag_is_not_recorded_as_order_only(
+        self, cli, coord_db,
+    ):
+        from coord.overlap_predict import order_only_after_targets
+
+        result = cli(
+            "add", REPO, "3091", "--after", "3200", "--no-predict-overlap",
+        )
+
+        assert result.exit_code == 0, result.output
+        assert order_only_after_targets(REPO, 3091) == frozenset()
+
+    def test_list_marks_the_order_only_edge_distinctly(self, cli, coord_db):
+        result = cli(
+            "add", REPO, "3090", "--after", "3200", "--order-only",
+            "--no-predict-overlap",
+        )
+        assert result.exit_code == 0, result.output
+
+        listed = cli("list")
+
+        assert listed.exit_code == 0, listed.output
+        assert f"after={REPO}#3200(order-only)" in listed.output
+
+
 # ── compute_leg_counts: per-issue assignment leg counts (#3060) ─────────────
 
 

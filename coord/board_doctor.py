@@ -5088,37 +5088,48 @@ def drop_stale_predicted_after_edges(
     entries: Sequence[Any],
     *,
     predicted_keys_for: Callable[[Any], frozenset[str]],
+    order_only_keys_for: Callable[[Any], frozenset[str]] | None = None,
     config: Any = None,
     issue_open: Callable[[str, int], bool] | None = None,
     write_after: Callable[[Any, Sequence[str]], None] | None = None,
     record_drop: Callable[[Any, Sequence[tuple[str, str]]], None] | None = None,
+    record_order_only_drop: Callable[[Any, Sequence[tuple[str, str]]], None] | None = None,
 ) -> list[str]:
-    """Drop every PREDICTED ``after=`` edge pointed at a row
-    :func:`predicted_after_target_drop_reason` says cannot land soon (#4037).
+    """Drop every PREDICTED or ORDER-ONLY ``after=`` edge pointed at a row
+    :func:`predicted_after_target_drop_reason` says cannot land soon (#4037,
+    extended by #4263 to cover an operator's own ``--order-only`` edges).
 
     *predicted_keys_for* is the provenance seam: ``entry ->`` the subset of
     *entry*'s OWN ``after=`` the predictor actually wrote (see
-    :func:`coord.overlap_predict.predicted_after_targets`). An edge not in
-    that set is operator- or epic-declared and is NEVER a candidate here,
-    whatever its target looks like — this sweep only ever touches edges
-    #2247 itself produced.
+    :func:`coord.overlap_predict.predicted_after_targets`). *order_only_keys_for*
+    is the same seam for an edge the OPERATOR explicitly declared
+    ``--order-only`` (see :func:`coord.overlap_predict.order_only_after_targets`);
+    ``None`` (the default) means this sweep never looks for any — the #4037
+    behaviour, unchanged, for a caller that doesn't pass it. An edge in
+    NEITHER set is an ordinary operator- or epic-declared dependency and is
+    NEVER a candidate here, whatever its target looks like — this sweep
+    only ever touches edges whose provenance it was explicitly given.
 
     *config* is forwarded to :func:`predicted_after_target_drop_reason` to
     resolve the GitHub slug for the dequeued-and-open check.
 
     *write_after*, when given, is called once per CHANGED entry with its
     surviving ``after=`` tuple (``coord.drive_queue.write_queue_after`` in
-    production). *record_drop*, when given, is called once per CHANGED
-    entry with its ``(dep_key, reason)`` drops, so the drop lands somewhere
-    durable on the row itself rather than only in this call's own return
-    value (``coord.drive_queue.record_predicted_after_drop`` in
-    production). Both default to ``None``, which computes the drop set
-    without writing or recording anything — the shape a dry run, or a test
-    asserting only on the returned notes, wants.
+    production) — covering both kinds of drop together, since only one
+    ``after=`` column exists to write. *record_drop* / *record_order_only_drop*,
+    each when given, are called once per CHANGED entry with that KIND's own
+    ``(dep_key, reason)`` drops, so each lands somewhere durable on the row
+    itself rather than only in this call's own return value
+    (``coord.drive_queue.record_predicted_after_drop`` /
+    ``.record_order_only_after_drop`` in production). All default to
+    ``None``, which computes the drop set without writing or recording
+    anything — the shape a dry run, or a test asserting only on the
+    returned notes, wants.
 
     Returns one note per dropped edge — ``"{entry.key}: edge dropped:
-    {dep} (predicted, target {reason})"``, the issue's own acceptance text
-    — in entry/edge order, so a caller can log or alert on them directly.
+    {dep} (predicted, target {reason})"`` or the ``(order-only, ...)``
+    twin — in entry/edge order, so a caller can log or alert on them
+    directly.
     """
     entries_by_key = {e.key: e for e in entries}
     notes: list[str] = []
@@ -5126,31 +5137,45 @@ def drop_stale_predicted_after_edges(
         if not entry.after:
             continue
         predicted = predicted_keys_for(entry)
-        if not predicted:
+        order_only = order_only_keys_for(entry) if order_only_keys_for else frozenset()
+        if not predicted and not order_only:
             continue
         keep: list[str] = []
-        drops: list[tuple[str, str]] = []
+        predicted_drops: list[tuple[str, str]] = []
+        order_only_drops: list[tuple[str, str]] = []
         for dep_key in entry.after:
-            reason = (
-                predicted_after_target_drop_reason(
-                    dep_key, entries_by_key, config=config, issue_open=issue_open,
-                )
-                if dep_key in predicted
-                else ""
-            )
-            if reason:
-                drops.append((dep_key, reason))
+            if dep_key in predicted:
+                kind = "predicted"
+            elif dep_key in order_only:
+                kind = "order-only"
             else:
                 keep.append(dep_key)
-        if not drops:
+                continue
+            reason = predicted_after_target_drop_reason(
+                dep_key, entries_by_key, config=config, issue_open=issue_open,
+            )
+            if not reason:
+                keep.append(dep_key)
+                continue
+            if kind == "predicted":
+                predicted_drops.append((dep_key, reason))
+            else:
+                order_only_drops.append((dep_key, reason))
+        if not predicted_drops and not order_only_drops:
             continue
         if write_after is not None:
             write_after(entry, keep)
-        if record_drop is not None:
-            record_drop(entry, drops)
-        for dep_key, reason in drops:
+        if record_drop is not None and predicted_drops:
+            record_drop(entry, predicted_drops)
+        if record_order_only_drop is not None and order_only_drops:
+            record_order_only_drop(entry, order_only_drops)
+        for dep_key, reason in predicted_drops:
             notes.append(
                 f"{entry.key}: edge dropped: {dep_key} (predicted, target {reason})"
+            )
+        for dep_key, reason in order_only_drops:
+            notes.append(
+                f"{entry.key}: edge dropped: {dep_key} (order-only, target {reason})"
             )
     return notes
 
@@ -5159,8 +5184,8 @@ def sweep_predicted_after_edges(
     *, dry_run: bool = False, config: Any = None,
 ) -> list[str]:
     """Production entry point for :func:`drop_stale_predicted_after_edges`
-    (#4037): read the live drive queue, drop every stale predicted
-    ``after=`` edge, and report what changed.
+    (#4037, extended by #4263): read the live drive queue, drop every
+    stale predicted OR order-only ``after=`` edge, and report what changed.
 
     *config* resolves the GitHub slug for each target's dequeued-and-open
     check (see :func:`predicted_after_target_drop_reason`) — forwarded
@@ -5176,19 +5201,25 @@ def sweep_predicted_after_edges(
     """
     from coord.drive_queue import (  # noqa: PLC0415
         entries_from_rows,
+        record_order_only_after_drop,
         record_predicted_after_drop,
         write_queue_after,
     )
-    from coord.overlap_predict import predicted_after_targets  # noqa: PLC0415
+    from coord.overlap_predict import (  # noqa: PLC0415
+        order_only_after_targets,
+        predicted_after_targets,
+    )
     from coord.state import list_drive_queue  # noqa: PLC0415
 
     entries = entries_from_rows(list_drive_queue())
     return drop_stale_predicted_after_edges(
         entries,
         predicted_keys_for=lambda e: predicted_after_targets(e.repo, e.issue),
+        order_only_keys_for=lambda e: order_only_after_targets(e.repo, e.issue),
         config=config,
         write_after=None if dry_run else write_queue_after,
         record_drop=None if dry_run else record_predicted_after_drop,
+        record_order_only_drop=None if dry_run else record_order_only_after_drop,
     )
 
 
