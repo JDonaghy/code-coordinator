@@ -109,6 +109,15 @@ way, each wired below via :func:`_register_auto_action`:
   reactive `coord merge` auto-drain tick already dispatches through the
   instant IT raises a conflict — this is the periodic net for a STANDING
   conflict that tick never revisits.
+* ``CAUSE_MERGE_GATE_DISAGREEMENT`` (minted by `coord.board_doctor.
+  _reclassify_merge_gate_disagreement`, #4269) — a `blocked` drive-queue row
+  whose `last_reason` is the #1526 review/merge-gate divergence a drive
+  exits on: its OWN cached `review_verdict == "approve"` contradicting
+  `coord merge`'s refusal. `_merge_gate_disagreement_retry` reuses the SAME
+  `merge` wrapper `CAUSE_MERGE_PENDING_STUCK`/`CAUSE_MERGE_NEVER_ATTEMPTED`
+  already use, then removes the drive-queue row once the merge actually
+  lands (never automatic for a drive-queue row the way it is for a
+  merge-queue one — see that function's own docstring).
 
 Every other mechanical cause stays off this allow-list until it has the
 same kind of reviewed, narrowly-scoped evidence behind it — a wrong
@@ -221,6 +230,7 @@ from coord.board_doctor import (
     CAUSE_CEILING_BLOCKED_MERGEABLE,
     CAUSE_CONFLICT_FIX_HEAD_UNMOVED,
     CAUSE_LATCH_STALE_MERGEABLE,
+    CAUSE_MERGE_GATE_DISAGREEMENT,
     CAUSE_MERGE_NEVER_ATTEMPTED,
     CAUSE_MERGE_PENDING_STUCK,
     CAUSE_NEXT_ACTION_UNPERFORMED,
@@ -778,6 +788,91 @@ def _merge_pending_stuck_row(row: StuckRow) -> bool:
         return True
 
     return _run_mechanical_action("merge", row, _body)
+
+
+def _merge_gate_disagreement_retry(row: StuckRow) -> bool:
+    """#4269: re-run ``coord merge --only`` once for a `blocked` drive-queue
+    row this sweep traced to the #1526 review/merge-gate divergence, then
+    remove the row once the merge actually lands so a dependent with
+    ``--after`` on it resumes immediately.
+
+    Calls the SAME ``merge`` wrapper :data:`CAUSE_MERGE_PENDING_STUCK`/
+    :data:`CAUSE_MERGE_NEVER_ATTEMPTED` already use
+    (:func:`_merge_pending_stuck_row`'s own body, via
+    `coord.board_doctor_permissions.dispatch_investigator_action`) — every
+    live gate (review approval bound to current content, CI green,
+    mergeable) is re-confirmed LIVE by `coord.merge_queue.process()` itself
+    the moment it runs, including #4269's own fix
+    (:func:`coord.merge_queue._review_covers_chain` honoring
+    ``review_scoped_work_id``) — a fresh conflict or CI failure is reported
+    ``acted=False``, never treated as this call's own failure.
+    ``allow_fix_dispatch=False`` for the same #3902 reason
+    :func:`_merge_pending_stuck_row` already documents: this mechanical-tier
+    cause must never let the merge's own post-``process()`` fan-out start an
+    ungated worker leg on this call's behalf.
+
+    Unlike those two sibling causes — both MERGE-QUEUE rows that simply stop
+    matching :func:`coord.board_doctor.merge_queue_rows` once their entry
+    flips to ``MERGED`` — *row* here is a DRIVE-QUEUE row
+    (:data:`CAUSE_MERGE_GATE_DISAGREEMENT` only ever fires on one; see
+    `coord.board_doctor._reclassify_merge_gate_disagreement`): nothing
+    reconciles its own ``blocked`` state just because the PR it names
+    merges. `coord.board_doctor_permissions.sweep_drive_queue_remove` —
+    the same authorized removal :func:`_requeue_ceiling_blocked_mergeable`/
+    :func:`_requeue_after_prereqs_landed` already reach for (there, as half
+    of a remove-then-re-add; here, outright, since the row's whole job —
+    land this merge — is now done) — is called immediately after a
+    confirmed merge, in its own ``try``/``except`` so a removal failure
+    (e.g. a still-armed #1757 deploy gate the removal guard refuses to
+    release) can never mask the merge's own already-confirmed success: a
+    row the removal leaves behind re-diagnoses fresh next sweep, almost
+    certainly to `queue_diagnose.CAUSE_PR_MERGED` (already #3760-handled)
+    rather than this cause again, since the divergence this cause exists
+    for is resolved the moment the merge lands.
+    """
+    def _body() -> bool:
+        parsed = _parse_row_key(row.key)
+        if parsed is None:
+            return False
+        repo_name, issue_number = parsed
+
+        resolved = _resolve_board_and_config_for_mechanical_action(
+            repo_name, issue_number, action="merge",
+        )
+        if resolved is None:
+            return False
+        board, config = resolved
+
+        from coord import github_ops as gh_ops  # noqa: PLC0415
+
+        result = dispatch_investigator_action(
+            "merge", repo_name, issue_number, board, config, gh_ops,
+            reason=_SWEEP_REASON, actor="sweep", allow_fix_dispatch=False,
+        )
+        if not result["acted"]:
+            return _warn_noop("merge", repo_name, issue_number, result["detail"])
+
+        try:
+            removal = dispatch_sweep_action(
+                "drive_queue_remove", repo_name, issue_number,
+            )
+        except Exception:  # noqa: BLE001 — the merge already landed; see docstring
+            _log.warning(
+                "board-doctor: merge landed for %s#%s but the drive-queue "
+                "row removal raised — a later sweep will reconcile it",
+                repo_name, issue_number, exc_info=True,
+            )
+        else:
+            if not removal.get("removed"):
+                _log.warning(
+                    "board-doctor: merge landed for %s#%s but the "
+                    "drive-queue row was not removed (%s) — a later sweep "
+                    "will reconcile it",
+                    repo_name, issue_number, removal,
+                )
+        return True
+
+    return _run_mechanical_action("merge_gate_disagreement_retry", row, _body)
 
 
 def _restage_stale_gate_row(row: StuckRow, *, stage: str) -> bool:
@@ -1524,6 +1619,17 @@ _register_auto_action(
     CAUSE_MERGE_NEVER_ATTEMPTED,
     "merge",
     _merge_pending_stuck_row,
+)
+# #4269: a `blocked` DRIVE-queue row the sweep traced to the #1526
+# review/merge-gate divergence — `_merge_gate_disagreement_retry` reuses the
+# SAME `merge` action name/dispatcher chain the two causes above do, plus an
+# explicit `drive_queue_remove` once the merge lands (see its own docstring
+# for why that extra step is needed here and not for the merge-queue-native
+# causes above).
+_register_auto_action(
+    CAUSE_MERGE_GATE_DISAGREEMENT,
+    "merge",
+    _merge_gate_disagreement_retry,
 )
 # #4045: a row whose live gates already name a dispatchable `next_action`
 # that nothing has performed — `_perform_next_action_unperformed` re-derives

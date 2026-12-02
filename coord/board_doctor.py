@@ -164,6 +164,42 @@ CAUSE_BASELINE_RED = "baseline-red"
 #: reason` for the exact marker this reclassifier keys on.
 CAUSE_CHECKS_STALE_RACE = "checks-stale-race"
 
+#: #4269: a narrow cause minted by :func:`_reclassify_merge_gate_disagreement`,
+#: never by `queue_diagnose` itself — the same "promote only an
+#: independently-confirmed subset of a broader cause" shape as
+#: :data:`CAUSE_CEILING_BLOCKED_MERGEABLE`/:data:`CAUSE_CHECKS_STALE_RACE`. A
+#: `blocked` drive-queue row whose stored ``last_reason`` is
+#: `coord.drive._escalate_merge`'s own #1526 review-gate-divergence text
+#: (`coord.drive.is_review_gate_disagreement_reason`) — the drive itself
+#: already proved, before writing that text, that its OWN cached
+#: ``review_verdict == "approve"`` contradicted `coord merge`'s live
+#: refusal. #4269's incident: every OTHER surface (`coord gates`, `coord
+#: merge --plan`, `coord review-reaffirm`) read the branch as mergeable
+#: while this row sat `blocked` for four hours holding four dependents,
+#: classified `queue_diagnose.CAUSE_NOTHING_BLOCKING`/alert — a name that
+#: asserts nothing is wrong, for a row that is plainly not progressing.
+#: Registered in `coord.board_doctor_policy.ALLOWLIST` against the SAME
+#: ``merge`` action/handler `CAUSE_MERGE_PENDING_STUCK` already uses: a
+#: plain, live-gate-reconfirming ``coord merge --only``, never a bespoke
+#: second implementation of "is this approved" (#2096).
+CAUSE_MERGE_GATE_DISAGREEMENT = "merge-gate-disagreement"
+
+#: #4269: the catch-all :func:`_reclassify_blocked_never_nothing_blocking`
+#: promotes a `blocked` row to when every narrower, independently-confirmed
+#: reclassifier above (`CAUSE_CEILING_BLOCKED_MERGEABLE`,
+#: `CAUSE_CHECKS_STALE_RACE`, `CAUSE_MERGE_GATE_DISAGREEMENT`) has already
+#: had its turn and none applied. `queue_diagnose._rule_nothing_blocking`
+#: reads live evidence alone (gate_ready, checks, mergeable) with no read of
+#: the row's own `state` — correct for its own narrow question, but naming
+#: the outcome "nothing blocking" is actively misleading paired with a row
+#: that IS `blocked`: the row's own state is first-party evidence that
+#: SOMETHING stopped it progressing. Never registered on any auto-action
+#: allowlist — there is no known-safe mechanical fix for "blocked, reads
+#: clear, not one of the three named shapes above" — so this resolves to
+#: the same alert tier `CAUSE_NOTHING_BLOCKING` itself would have, just
+#: under a name that does not contradict the row's own state.
+CAUSE_BLOCKED_GATES_CLEAR = "blocked-gates-clear"
+
 #: #3887 (#3875 ask A): a narrow cause minted by :func:`_reclassify_stale_latch`,
 #: never by `queue_diagnose` itself — the same "promote only an
 #: independently-confirmed subset of a broader cause" shape as
@@ -4584,6 +4620,126 @@ def _reclassify_checks_stale_race(rows: list[StuckRow], *, config) -> list[Stuck
     return reclassified
 
 
+def _reclassify_merge_gate_disagreement(
+    rows: list[StuckRow], entries_by_key: Mapping[str, Any],
+) -> list[StuckRow]:
+    """Relabel a #1526-escalated row the live probe still reads clear (#4269).
+
+    Runs strictly AFTER :func:`queue_diagnose.diagnose` has already picked a
+    cause from live evidence alone, the same "classify first, reclassify a
+    narrow confirmed subset second" shape every reclassifier in this module
+    uses — this never feeds the entry's own stated reason into that
+    classifier (#2235's invariant); it only reads the drive-queue row's OWN
+    stored ``last_reason`` afterward, through
+    :func:`coord.drive.is_review_gate_disagreement_reason`, to ask whether
+    THIS row's `blocked` state is specifically the #1526 merge-gate
+    divergence `coord.drive._escalate_merge` already diagnosed and recorded
+    before the drive exited.
+
+    Unlike :func:`_reclassify_ceiling_blocked`/:func:`_reclassify_checks_
+    stale_race`, this does not require the incoming cause to already be in
+    :data:`_LIVE_CLEAR_CAUSES` — `is_review_gate_disagreement_reason` is
+    itself the independently-confirmed precondition (the drive proved the
+    divergence — its own cached ``review_verdict == "approve"`` contradicting
+    the merge gate's refusal — before ever writing this exact text), so
+    nothing else needs to gate it a second time. In the #4269 incident the
+    live probe this sweep ran moments later read every gate clear and
+    classified :data:`queue_diagnose.CAUSE_NOTHING_BLOCKING`; this promotes
+    that (or whatever else a since-changed live read produced) to the
+    sharper, actionable :data:`CAUSE_MERGE_GATE_DISAGREEMENT`.
+
+    Same freshness/confidence bar as :func:`_reclassify_ceiling_blocked`
+    (:attr:`StuckRow.fresh`, confidence above
+    :data:`queue_diagnose.CONFIDENCE_LOW`): a row :func:`_episode_stuck_row`
+    rebuilt from a stale stored verdict is not fresh-enough evidence that
+    the live gate still agrees with the drive's cached verdict right now —
+    the retry this cause feeds (`coord.board_doctor_policy`'s ``"merge"``
+    action) must only ever fire against a confirmed-this-sweep reading.
+
+    Requires the row's own `entries_by_key` lookup to read `STATE_BLOCKED`
+    too — `is_review_gate_disagreement_reason` matches on text alone, and a
+    row whose last_reason happens to carry stale #1526 prose from a PRIOR
+    `blocked` episode but has since moved to `running`/`waiting` must not be
+    reclassified off of it.
+    """
+    from coord.drive import is_review_gate_disagreement_reason  # noqa: PLC0415
+    from coord.drive_queue import STATE_BLOCKED  # noqa: PLC0415
+
+    reclassified: list[StuckRow] = []
+    for row in rows:
+        if (
+            row.queue == "drive-queue"
+            and row.fresh
+            and row.confidence != queue_diagnose.CONFIDENCE_LOW
+        ):
+            entry = entries_by_key.get(row.key)
+            if (
+                entry is not None
+                and entry.state == STATE_BLOCKED
+                and is_review_gate_disagreement_reason(entry.last_reason)
+            ):
+                row = replace(
+                    row,
+                    cause=CAUSE_MERGE_GATE_DISAGREEMENT,
+                    evidence=row.evidence
+                    + (
+                        f"drive_queue: {entry.last_reason} (#4269)",
+                    ),
+                )
+        reclassified.append(row)
+    return reclassified
+
+
+def _reclassify_blocked_never_nothing_blocking(rows: list[StuckRow]) -> list[StuckRow]:
+    """A `blocked` drive-queue row is never left classified
+    `queue_diagnose.CAUSE_NOTHING_BLOCKING` (#4269).
+
+    :func:`queue_diagnose._rule_nothing_blocking` fires off live evidence
+    alone (``gate_ready``, every check green, ``mergeable``) with no read of
+    the row's own ``state`` — correct for its own narrow question ("do the
+    gates this fleet tracks read clear"), but the resulting cause name
+    actively contradicts a row that IS `blocked`: the row's own state is
+    direct, first-party evidence that something stopped it making progress.
+    #4269's incident was exactly this shape: a root blocked 4h, holding 4
+    dependents, classified `nothing-blocking`/alert for four consecutive
+    sweeps with nothing paging anyone.
+
+    Runs LAST among this module's reclassifiers — after
+    :func:`_reclassify_ceiling_blocked`, :func:`_reclassify_checks_stale_race`
+    and :func:`_reclassify_merge_gate_disagreement` have already promoted
+    every independently-confirmed narrower subset of this same incoming
+    cause to a sharper, actionable one — so this only ever catches whatever
+    is left: a `blocked` row reading completely clear live for a reason none
+    of those three explains. Deliberately NOT gated on :attr:`StuckRow.fresh`
+    or confidence the way its three siblings are: this never treats the live
+    reading as proof of anything beyond "not one of the three known-safe
+    shapes above", so a stale reconstruction gets the identical treatment as
+    a fresh one — there is no mechanical action this promotion unlocks (see
+    :data:`CAUSE_BLOCKED_GATES_CLEAR`'s own docstring), only a renamed alert.
+    """
+    from coord.drive_queue import STATE_BLOCKED  # noqa: PLC0415
+
+    reclassified: list[StuckRow] = []
+    for row in rows:
+        if (
+            row.queue == "drive-queue"
+            and row.state == STATE_BLOCKED
+            and row.cause == queue_diagnose.CAUSE_NOTHING_BLOCKING
+        ):
+            row = replace(
+                row,
+                cause=CAUSE_BLOCKED_GATES_CLEAR,
+                evidence=row.evidence
+                + (
+                    "board-doctor: row state is 'blocked' — a row that has "
+                    "stopped making progress is never truthfully 'nothing "
+                    "blocking' (#4269)",
+                ),
+            )
+        reclassified.append(row)
+    return reclassified
+
+
 def _reclassify_stale_latch(
     rows: list[StuckRow], merge_entries: Sequence[Any], *, board: Board, config
 ) -> list[StuckRow]:
@@ -6338,6 +6494,7 @@ def _collect_rows_with_board(
 
     rows = _reclassify_ceiling_blocked(rows)
     rows = _reclassify_checks_stale_race(rows, config=config)
+    rows = _reclassify_merge_gate_disagreement(rows, entries_by_key)
     rows = _reclassify_stale_latch(rows, merge_entries, board=board, config=config)
     rows = _reclassify_after_prereqs_landed(
         rows, entries_by_key, board=board, board_view=board_view,
@@ -6433,6 +6590,16 @@ def _collect_rows_with_board(
         base_failing_tests_by_repo=baseline_red_failing_tests,
         triage_bucket_by_key=test_failure_triage_bucket,
     )
+
+    # #4269: the catch-all — every reclassifier above has already had its
+    # turn to promote a `blocked`/`CAUSE_NOTHING_BLOCKING` row to a sharper,
+    # independently-confirmed cause; whatever is left in that shape is
+    # renamed here so this sweep never asserts "nothing blocking" about a
+    # row that is plainly not progressing. Must run AFTER every other
+    # reclassifier in this walk (including `_reclassify_test_failed` just
+    # above), never before — each of those is itself keyed off the exact
+    # `CAUSE_NOTHING_BLOCKING` string this renames.
+    rows = _reclassify_blocked_never_nothing_blocking(rows)
 
     blocked_streaks = {
         repo_name: streak

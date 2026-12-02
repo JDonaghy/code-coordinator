@@ -156,7 +156,10 @@ class TestPolicyTierOf:
         # on an open, unqueued `after=` pre-req gets the pre-req enqueued.
         # #4045 adds a fourteenth: a row whose live gates already name a
         # dispatchable `next_action` that nothing has performed gets that
-        # action re-derived fresh and performed directly.
+        # action re-derived fresh and performed directly. #4269 adds a
+        # fifteenth: a `blocked` row the drive itself already diagnosed as
+        # the #1526 review/merge-gate divergence reuses the SAME "merge"
+        # action `CAUSE_MERGE_PENDING_STUCK` already does.
         assert ALLOWLIST == {
             CAUSE_CEILING_BLOCKED_MERGEABLE: "drive_queue_requeue",
             queue_diagnose.CAUSE_PR_MERGED: "mark_done",
@@ -172,6 +175,7 @@ class TestPolicyTierOf:
             board_doctor_policy.CAUSE_MERGE_NEVER_ATTEMPTED: "merge",
             CAUSE_STRANDED_PREREQ: "drive_queue_add",
             board_doctor_policy.CAUSE_NEXT_ACTION_UNPERFORMED: "restage",
+            board_doctor_policy.CAUSE_MERGE_GATE_DISAGREEMENT: "merge",
         }
 
     def test_every_other_cause_is_alert_tier_today(self) -> None:

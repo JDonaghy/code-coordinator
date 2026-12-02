@@ -26,8 +26,10 @@ from coord.board_doctor import (
     ALERT_SKIPPED,
     CAUSE_BASELINE_RED,
     CAUSE_BRANCH_MERGED_GUARD,
+    CAUSE_BLOCKED_GATES_CLEAR,
     CAUSE_CEILING_BLOCKED_MERGEABLE,
     CAUSE_CHECKS_STALE_RACE,
+    CAUSE_MERGE_GATE_DISAGREEMENT,
     CAUSE_MERGE_NEVER_ATTEMPTED,
     CAUSE_MERGE_PENDING_STUCK,
     CAUSE_MERGED_PARTIAL,
@@ -53,9 +55,11 @@ from coord.board_doctor import (
     _ceiling_blocked_integration_red_candidates,
     _dispatch_base_sync_fix,
     _episode_stuck_row,
+    _reclassify_blocked_never_nothing_blocking,
     _reclassify_branch_merged_guard,
     _reclassify_ceiling_blocked,
     _reclassify_checks_stale_race,
+    _reclassify_merge_gate_disagreement,
     _reclassify_merge_never_attempted,
     _refresh_ceiling_blocked_settled_rows,
     _resolve_test_failure_evidence,
@@ -626,6 +630,170 @@ class TestReclassifyChecksStaleRace:
         assert out == row
 
 
+class TestReclassifyMergeGateDisagreement:
+    """#4269: relabel a `blocked` row the drive itself already diagnosed as
+    the #1526 review/merge-gate divergence."""
+
+    _REASON = (
+        "drive exited for acme/widgets#301 (exit_code=4): merge escalated: "
+        "review_required — coord merge's own gate reports 'review required "
+        "but not approved', but this driver's OWN view already shows "
+        "review_verdict='approve' — the two cannot converge by retrying "
+        "the identical `coord merge` command (#1526); a human must "
+        "reconcile them"
+    )
+
+    def test_nothing_blocking_row_is_reclassified(self) -> None:
+        entry = QueueEntry(
+            repo="acme/widgets", issue=301, state=STATE_BLOCKED,
+            last_reason=self._REASON,
+        )
+        row = _row("acme/widgets#301", queue_diagnose.CAUSE_NOTHING_BLOCKING, fresh=True)
+
+        [out] = _reclassify_merge_gate_disagreement([row], {entry.key: entry})
+
+        assert out.cause == CAUSE_MERGE_GATE_DISAGREEMENT
+        assert out.evidence[:-1] == row.evidence
+        assert "#4269" in out.evidence[-1]
+
+    def test_stale_row_is_left_alone(self) -> None:
+        entry = QueueEntry(
+            repo="acme/widgets", issue=302, state=STATE_BLOCKED,
+            last_reason=self._REASON,
+        )
+        row = _row("acme/widgets#302", queue_diagnose.CAUSE_NOTHING_BLOCKING, fresh=False)
+
+        [out] = _reclassify_merge_gate_disagreement([row], {entry.key: entry})
+
+        assert out == row
+
+    def test_low_confidence_row_is_left_alone(self) -> None:
+        entry = QueueEntry(
+            repo="acme/widgets", issue=303, state=STATE_BLOCKED,
+            last_reason=self._REASON,
+        )
+        row = StuckRow(
+            queue="drive-queue", key="acme/widgets#303", state="blocked",
+            cause=queue_diagnose.CAUSE_NOTHING_BLOCKING,
+            confidence=queue_diagnose.CONFIDENCE_LOW,
+            evidence=(f"cause={queue_diagnose.CAUSE_NOTHING_BLOCKING}",),
+            fresh=True,
+        )
+
+        [out] = _reclassify_merge_gate_disagreement([row], {entry.key: entry})
+
+        assert out == row
+
+    def test_row_whose_live_entry_is_not_actually_blocked_is_left_alone(self) -> None:
+        # The last_reason text is matched regardless, so a row whose entry
+        # has since moved off `blocked` (e.g. a stale reconstruction) must
+        # not be reclassified off stale prose alone.
+        entry = QueueEntry(
+            repo="acme/widgets", issue=304, state=STATE_WAITING,
+            last_reason=self._REASON,
+        )
+        row = _row("acme/widgets#304", queue_diagnose.CAUSE_NOTHING_BLOCKING, fresh=True)
+
+        [out] = _reclassify_merge_gate_disagreement([row], {entry.key: entry})
+
+        assert out == row
+
+    def test_row_with_an_unrelated_reason_is_left_alone(self) -> None:
+        entry = QueueEntry(
+            repo="acme/widgets", issue=305, state=STATE_BLOCKED,
+            last_reason="merge conflict in foo.py",
+        )
+        row = _row("acme/widgets#305", queue_diagnose.CAUSE_NOTHING_BLOCKING, fresh=True)
+
+        [out] = _reclassify_merge_gate_disagreement([row], {entry.key: entry})
+
+        assert out == row
+
+    def test_merge_queue_rows_are_never_reclassified(self) -> None:
+        entry = QueueEntry(
+            repo="acme/widgets", issue=306, state=STATE_BLOCKED,
+            last_reason=self._REASON,
+        )
+        row = _row(
+            "acme/widgets#306", queue_diagnose.CAUSE_NOTHING_BLOCKING,
+            queue="merge-queue", fresh=True,
+        )
+
+        [out] = _reclassify_merge_gate_disagreement([row], {entry.key: entry})
+
+        assert out == row
+
+    def test_no_matching_entry_is_left_alone(self) -> None:
+        row = _row("acme/widgets#307", queue_diagnose.CAUSE_NOTHING_BLOCKING, fresh=True)
+
+        [out] = _reclassify_merge_gate_disagreement([row], {})
+
+        assert out == row
+
+
+class TestReclassifyBlockedNeverNothingBlocking:
+    """#4269: a `blocked` drive-queue row must never be left classified
+    `queue_diagnose.CAUSE_NOTHING_BLOCKING` — the catch-all that runs after
+    every narrower reclassifier above has had its turn."""
+
+    def test_blocked_nothing_blocking_row_is_renamed(self) -> None:
+        row = StuckRow(
+            queue="drive-queue", key="acme/widgets#401", state=STATE_BLOCKED,
+            cause=queue_diagnose.CAUSE_NOTHING_BLOCKING, confidence="medium",
+            evidence=("gates: ready",),
+        )
+
+        [out] = _reclassify_blocked_never_nothing_blocking([row])
+
+        assert out.cause == CAUSE_BLOCKED_GATES_CLEAR
+        assert out.cause != queue_diagnose.CAUSE_NOTHING_BLOCKING
+        assert out.evidence[:-1] == row.evidence
+        assert "#4269" in out.evidence[-1]
+
+    def test_non_blocked_row_is_left_alone(self) -> None:
+        # `_row`'s default `state` is "stuck", not "blocked".
+        row = _row("acme/widgets#402", queue_diagnose.CAUSE_NOTHING_BLOCKING)
+
+        [out] = _reclassify_blocked_never_nothing_blocking([row])
+
+        assert out == row
+
+    def test_blocked_row_with_a_different_cause_is_left_alone(self) -> None:
+        row = StuckRow(
+            queue="drive-queue", key="acme/widgets#403", state=STATE_BLOCKED,
+            cause=queue_diagnose.CAUSE_MERGE_CONFLICT, confidence="high",
+        )
+
+        [out] = _reclassify_blocked_never_nothing_blocking([row])
+
+        assert out == row
+
+    def test_merge_queue_blocked_row_is_left_alone(self) -> None:
+        # This catch-all only ever applies to a DRIVE-queue row — a
+        # merge-queue row never carries `queue_diagnose` causes at all.
+        row = StuckRow(
+            queue="merge-queue", key="acme/widgets#404", state=STATE_BLOCKED,
+            cause=queue_diagnose.CAUSE_NOTHING_BLOCKING, confidence="medium",
+        )
+
+        [out] = _reclassify_blocked_never_nothing_blocking([row])
+
+        assert out == row
+
+    def test_a_row_already_promoted_to_the_sharper_cause_is_left_alone(self) -> None:
+        # By the time this catch-all runs, `_reclassify_merge_gate_
+        # disagreement` has already had its turn — a row it promoted keeps
+        # its sharper cause rather than being touched again here.
+        row = StuckRow(
+            queue="drive-queue", key="acme/widgets#405", state=STATE_BLOCKED,
+            cause=CAUSE_MERGE_GATE_DISAGREEMENT, confidence="medium",
+        )
+
+        [out] = _reclassify_blocked_never_nothing_blocking([row])
+
+        assert out == row
+
+
 def _widgets_config() -> Config:
     repo = Repo(
         name="acme/widgets", github="acme/widgets",
@@ -911,6 +1079,18 @@ class TestMergeNeverAttemptedAndReviewTestStaleAreWiredToRealActions:
 
         assert board_doctor_policy.ALLOWLIST[CAUSE_MERGE_NEVER_ATTEMPTED] == "merge"
         assert CAUSE_MERGE_NEVER_ATTEMPTED not in board_doctor_policy.INVESTIGATE_CAUSES
+
+    def test_merge_gate_disagreement_dispatches_a_merge_attempt(self) -> None:
+        """#4269: a #1526-escalated row reuses the SAME `merge` action the
+        two causes above dispatch, through `default_tier_of`'s real
+        delegation to `coord.board_doctor_policy.policy_tier_of` — never the
+        generic investigate-tier fix-it leg (there is nothing to fix; the
+        gate is already clear)."""
+        import coord.board_doctor_policy as board_doctor_policy
+
+        assert board_doctor_policy.ALLOWLIST[CAUSE_MERGE_GATE_DISAGREEMENT] == "merge"
+        assert CAUSE_MERGE_GATE_DISAGREEMENT not in board_doctor_policy.INVESTIGATE_CAUSES
+        assert default_tier_of(CAUSE_MERGE_GATE_DISAGREEMENT) == TIER_AUTO
 
 
 class TestSweepClassifiesAndDispatches:

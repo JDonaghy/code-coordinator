@@ -4517,6 +4517,69 @@ class TestReviewGate:
         entry = _q("orig", branch="worker/orig")
         assert mq.has_approved_review(entry, board) is True
 
+    # ── #4269: a scoped review bound to the root leg ────────────────────────
+
+    def test_has_approved_review_scoped_review_bound_to_root_leg_approves(
+        self,
+    ) -> None:
+        """#4269: `coord.review.dispatch_scoped_review` DISPATCHES a scoped
+        re-review with `review_of_assignment_id` still pinned to the #3310
+        claim key it supersedes (often the chain's root) — only
+        `review_scoped_work_id` names the work leg it actually reviewed.
+        `coord.auto_loop` later repoints `review_of_assignment_id` onto that
+        leg durably, but only once that tick has run.
+
+        Before `_review_covers_chain` also consulted `review_scoped_work_id`,
+        a gate entry keyed to the FIX leg (the same leg `coord gates`'s own
+        `_select_winning_work_assignment` would pick, with NO branch/id
+        bridge back to the root leg at all) read this review as refused
+        until that asynchronous repoint happened to land first — the exact
+        drive/`coord gates` disagreement #4269 traced live: the drive's own
+        synchronous merge attempt read `review_required` in that window,
+        while `coord gates`/a retry moments later read approved.
+
+        `has_approved_review` is the ONE function both `coord merge`'s gate
+        and `coord.gates.build_gate_report` (`coord gates`) call — proving
+        it returns `True` here proves the two can no longer disagree about
+        this shape (#2096).
+        """
+        root_work = self._work("root")
+        fix_work = Assignment(
+            machine_name="m1", repo_name="api", issue_number=1,
+            issue_title="[fix-1] t", assignment_id="fix1", type="work",
+            status="done", branch="worker/fix1",
+        )
+        scoped_review = Assignment(
+            machine_name="m2", repo_name="api", issue_number=1, issue_title="t",
+            assignment_id="rev-scoped", type="review", status="done",
+            review_of_assignment_id="root",  # #3310 claim key — not the fix leg
+            review_scoped_work_id="fix1",  # #4029 — the leg it actually reviewed
+            review_verdict="approve",
+        )
+        board = self._board(completed=[root_work, fix_work, scoped_review])
+        entry = _q("fix1", branch="worker/fix1")
+        assert mq.has_approved_review(entry, board) is True
+
+    def test_has_approved_review_scoped_work_id_must_still_match_the_chain(
+        self,
+    ) -> None:
+        """The #4269 fallback only ever substitutes for `review_of_
+        assignment_id` as an alternate id to match against the SAME
+        `branch_work_ids` set — it is not a blanket "any scoped review
+        counts" escape hatch. A scoped review naming a work leg that is
+        neither the entry itself nor connected to it by any chain must
+        still refuse."""
+        unrelated_review = Assignment(
+            machine_name="m2", repo_name="api", issue_number=1, issue_title="t",
+            assignment_id="rev-scoped", type="review", status="done",
+            review_of_assignment_id="root",
+            review_scoped_work_id="some-other-leg",
+            review_verdict="approve",
+        )
+        board = self._board(completed=[unrelated_review])
+        entry = _q("fix1", branch="worker/fix1")
+        assert mq.has_approved_review(entry, board) is False
+
     # ── #3707: ancillary-only rebase delta preserves approval ──────────────
 
     def test_has_approved_review_ancillary_only_delta_survives_rebase(self) -> None:

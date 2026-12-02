@@ -642,6 +642,41 @@ class ApprovalScan(NamedTuple):
     review_assignment: Assignment | None = None
 
 
+def _review_covers_chain(review: Any, branch_work_ids: set | frozenset) -> bool:
+    """True when *review* (a ``type == "review"`` :class:`~coord.models.
+    Assignment`) covers *branch_work_ids* — the work chain
+    :func:`_chain_work_ids` already resolved for the entry being gated.
+
+    Two independent ways a review can cover the chain (#4269, #2096 "one
+    question, one answer" — the two call sites below, :func:`scan_approved_
+    reviews` and :func:`_latest_review_verdict`, must never answer this
+    differently):
+
+    - ``review_of_assignment_id`` names one of *branch_work_ids* directly —
+      the ordinary case.
+    - ``review_scoped_work_id`` does instead. A scoped re-review
+      (:func:`coord.review.dispatch_scoped_review`) is DISPATCHED with
+      ``review_of_assignment_id`` still pinned to the #3310 claim key — the
+      round the scoped review supersedes, often the chain's root — while
+      ``review_scoped_work_id`` names the work leg it actually reviewed.
+      `coord.auto_loop`'s own completion processing later repoints
+      ``review_of_assignment_id`` onto that same leg durably, but only once
+      that tick has run; reading ``review_scoped_work_id`` here too means a
+      review counts the moment it is dispatched, not only after that later,
+      asynchronous repoint lands. #4269 traced a live incident to exactly
+      that gap: the drive's own synchronous merge attempt read a board
+      snapshot from the window between a scoped review's completion and the
+      repoint tick, read `review_required`, and escalated — while `coord
+      gates`/`coord review-reaffirm`, reading moments later (after the
+      repoint, or independently via this same scoped field), agreed the
+      branch was approved. Consulting ``review_scoped_work_id`` directly
+      closes that window instead of narrowing it.
+    """
+    if getattr(review, "review_of_assignment_id", None) in branch_work_ids:
+        return True
+    return getattr(review, "review_scoped_work_id", None) in branch_work_ids
+
+
 def _latest_review_verdict(pool, branch_work_ids: set | frozenset) -> str | None:
     """The verdict of the most-recently-dispatched *verdict-bearing* review
     in *pool* covering any of *branch_work_ids*, or ``None`` when the chain
@@ -662,7 +697,7 @@ def _latest_review_verdict(pool, branch_work_ids: set | frozenset) -> str | None
     for a in pool:
         if getattr(a, "type", None) != "review":
             continue
-        if getattr(a, "review_of_assignment_id", None) not in branch_work_ids:
+        if not _review_covers_chain(a, branch_work_ids):
             continue
         verdict = getattr(a, "review_verdict", None)
         if verdict is None:
@@ -786,6 +821,16 @@ def has_approved_review(
     yourself, so every call site answers the #3707 question the same way
     (#2096). Explicit *ancillary_files*/*ancillary_gh_ops* still win if a
     caller passes both.
+
+    #4269: a review matches the work chain via :func:`_review_covers_chain`
+    — ``review_of_assignment_id`` OR ``review_scoped_work_id`` — so a scoped
+    re-review covers its chain the instant it is dispatched, not only once
+    `coord.auto_loop`'s later, asynchronous repoint of
+    ``review_of_assignment_id`` has landed. This is also what lets
+    :func:`coord.gates.build_gate_report` (``coord gates``) and this
+    function's own callers (`coord merge`'s gate) agree on the same
+    approval the moment a scoped review completes, never only after that
+    repoint tick happens to have run first on whichever host reads next.
     """
     ancillary_files, ancillary_gh_ops = _resolve_ancillary_config(
         entry, gh_ops, config, ancillary_files, ancillary_gh_ops
@@ -874,7 +919,7 @@ def scan_approved_reviews(
     for a in pool:
         if getattr(a, "type", None) != "review":
             continue
-        if getattr(a, "review_of_assignment_id", None) not in branch_work_ids:
+        if not _review_covers_chain(a, branch_work_ids):
             continue
         if getattr(a, "review_verdict", None) != "approve":
             continue
