@@ -972,6 +972,8 @@ def merged_partial_dependent_holds(
     hold: Callable[[Any, str], None] | None = None,
     release: Callable[[Any], None] | None = None,
     record: Callable[[Any, str, tuple[str, ...]], None] | None = None,
+    is_ordering_only_after: Callable[[str, int, str], bool] | None = None,
+    is_remainder_upstream_parked: Callable[[str, int], bool] | None = None,
 ) -> list[str]:
     """Hold every ``waiting`` dependent of an unresolved ``merged-partial``
     prerequisite, and release every entry THIS function previously held
@@ -1007,6 +1009,23 @@ def merged_partial_dependent_holds(
     the same discipline :func:`coord.drive_queue._reconcile_blocked_after`
     applies to its own marker.
 
+    *is_ordering_only_after*/*is_remainder_upstream_parked* (#4268) are the
+    identical injectable seams :func:`coord.drive_queue._resolve_prereqs`
+    takes, defaulting to the same real implementations
+    (:func:`~coord.drive_queue.is_ordering_only_after_edge`/
+    :func:`~coord.drive_queue.is_merged_partial_remainder_upstream_parked`)
+    — #2096's "one question, one answer". A dep whose own issue is still
+    open normally keeps a dependent held; this is the one exception: an
+    edge that is purely ordering (predicted, #2247, or declared
+    ``--order-only``, #4263) needs nothing from the dep's remainder beyond
+    the code the merge already put on the default branch, so once that
+    remainder is durably parked as an upstream tracker it no longer has
+    anything left to wait for — this is what lets an ALREADY-held entry
+    release on the very next sweep, with no operator remove+add, instead
+    of staying held forever behind a remainder that will never close its
+    own issue. A plain operator/epic declared edge is unaffected and
+    keeps waiting for the dep's issue to actually close.
+
     *hold* is called once per newly-held entry with the
     :func:`coord.queue_diagnose.partial_remainder_hold_reason` text
     (``coord.state.update_drive_queue_entry(..., state=STATE_BLOCKED,
@@ -1027,14 +1046,20 @@ def merged_partial_dependent_holds(
         STATE_BLOCKED,
         STATE_MERGED_PARTIAL,
         STATE_WAITING,
+        is_merged_partial_remainder_upstream_parked,
+        is_ordering_only_after_edge,
     )
     from coord.drive_queue import parse_key as _parse_row_key  # noqa: PLC0415
 
     entries_by_key = {e.key: e for e in entries}
     opener = issue_open or _dep_issue_still_unresolved
+    ordering_checker = is_ordering_only_after or is_ordering_only_after_edge
+    parked_checker = (
+        is_remainder_upstream_parked or is_merged_partial_remainder_upstream_parked
+    )
     notes: list[str] = []
 
-    def _dep_unresolved(dep_key: str) -> bool:
+    def _dep_unresolved(dependent: Any, dep_key: str) -> bool:
         dep_entry = entries_by_key.get(dep_key)
         if dep_entry is None or dep_entry.state != STATE_MERGED_PARTIAL:
             return False
@@ -1043,7 +1068,7 @@ def merged_partial_dependent_holds(
             return False
         dep_repo, dep_issue = parsed
         try:
-            return opener(_github_slug(dep_repo, config), dep_issue)
+            still_open = opener(_github_slug(dep_repo, config), dep_issue)
         except Exception:  # noqa: BLE001 — uncertain reads as unresolved: release
             # is the permissive direction here (it resumes dispatch into the
             # gap this hold exists to prevent), so only a POSITIVE "closed"
@@ -1051,11 +1076,28 @@ def merged_partial_dependent_holds(
             # hold, the same as `_dep_issue_still_unresolved`'s own default
             # handling of an unreadable `gh` response.
             return True
+        if not still_open:
+            return False
+        # #4268: *dependent*'s own edge to *dep_key* being purely ordering
+        # (predicted or declared `--order-only`) AND *dep_key*'s remainder
+        # being durably parked on upstream together mean this edge needs
+        # nothing further from *dep_key* — see this function's own
+        # docstring. An exception from either check is the SAME "uncertain
+        # reads as unresolved" posture as *opener*'s own failure above:
+        # it must not release on a read it could not actually confirm.
+        try:
+            if ordering_checker(
+                dependent.repo, dependent.issue, dep_key
+            ) and parked_checker(dep_repo, dep_issue):
+                return False
+        except Exception:  # noqa: BLE001 — uncertain reads as unresolved: keep holding
+            pass
+        return True
 
     for entry in entries:
         if not entry.after:
             continue
-        unresolved = tuple(dep for dep in entry.after if _dep_unresolved(dep))
+        unresolved = tuple(dep for dep in entry.after if _dep_unresolved(entry, dep))
         if unresolved and entry.state == STATE_WAITING:
             reason = queue_diagnose.partial_remainder_hold_reason(unresolved)
             if hold is not None:

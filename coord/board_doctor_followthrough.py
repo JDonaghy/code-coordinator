@@ -1326,6 +1326,14 @@ def upstream_parked_keys(decisions: Sequence[Mapping[str, Any]]) -> set[str]:
     key's park is no longer current is to see that a LATER entry for the
     same key recorded something else instead (an operator reopening it
     with a fresh resolution, for instance).
+
+    Also the one disposition :func:`coord.drive_queue.
+    is_merged_partial_remainder_upstream_parked` (#4268) reads: a key
+    here is the ONE merged-partial shape that leaves its own issue open
+    FOREVER (every other disposition closes it once the remainder has
+    somewhere to live), which is exactly why a predicted/order-only
+    ``after=`` edge to it needs this specific read, not a bare
+    ``facts.open``, to ever release.
     """
     latest: dict[str, Mapping[str, Any]] = {}
     for entry in decisions:
