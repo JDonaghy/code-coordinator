@@ -315,6 +315,23 @@ SQLITE_CONNECT_ALLOWLIST: dict[str, Classification] = {
         "site: the shared helper is why this count stayed at 4 rather than "
         "growing one per column-survives-the-wire regression.",
     ),
+    "test_doctor_stall_audit.py": Classification(
+        1, (BUCKET_A,),
+        "#4270's `scripts/doctor_stall_audit.py` is deliberately NOT part of "
+        "the `coord` package — its own module docstring says it reads "
+        "`coord.db`'s SQLite file directly rather than importing `coord`, so "
+        "it can run against a production backup file with nothing but the "
+        "stdlib. The one site builds that same on-disk file, with the "
+        "script's own hand-rolled schema (`board_doctor_log`/`audit_log`/"
+        "`issues`/`assignments`/`drive_queue`), for `test_load_from_db_*`/"
+        "`test_main_*` to drive `dsa.load_from_db`/`dsa.build_report`/"
+        "`dsa.main` end-to-end against. The autouse `coord_db` fixture is out "
+        "twice over: it is a connection, not a path, and the script under "
+        "test is `sqlite3.connect`-by-path on principle, so handing it "
+        "anything else would stop testing the thing it was written to do. "
+        "scratch_database() is out for the same reason A always is here — "
+        "the script has no Postgres arm to follow the active backend into.",
+    ),
 
     # ── C: genuinely needs a second / separate connection ─────────────────
     "test_serve.py": Classification(
