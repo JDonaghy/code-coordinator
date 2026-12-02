@@ -1323,6 +1323,16 @@ def order_only_after_targets(
     Callers that care which edges are LIVE right now intersect this
     against the entry's current ``after=`` tuple themselves.
 
+    Known hazard from the union-forever shape: if a row is dequeued and
+    later re-``add``-ed with a PLAIN ``--after`` onto the same key — now
+    meant as a real dependency, not ordering — this function still
+    returns that key, because the old ``--order-only`` record is never
+    retracted. A caller that treats the result as "currently order-only"
+    will wrongly let the sweep drop what is now meant to be a real edge.
+    No superseding write exists yet to close this; a caller for whom that
+    matters needs its own guard (e.g. only trusting records at or after
+    the row's current ``enqueued_at``).
+
     *query* defaults to :func:`coord.audit.query_audit_log`; injectable so
     a pure-logic caller never needs a real DB.
     """

@@ -8241,26 +8241,14 @@ class TestDropStaleOrderOnlyAfterEdges:
             f"{entry.key}: edge dropped: {target.key} (order-only, target blocked)"
         ]
 
-    def test_order_only_edge_to_a_ceiling_blocked_row_is_dropped(self) -> None:
-        """The issue's own named shape: quadraui#3200 hit the fix-round
-        ceiling and seven rows chained on it purely for file ordering sat
-        stuck behind it — a `blocked` state ceiling-stop reads identically
-        to any other `blocked` target here, with no new drop reason
-        needed."""
-        target = QueueEntry(repo="quadraui", issue=3200, state=STATE_BLOCKED)
-        entry = QueueEntry(
-            repo="quadraui", issue=3090, state=STATE_WAITING, after=(target.key,),
-        )
-
-        notes = drop_stale_predicted_after_edges(
-            [target, entry],
-            predicted_keys_for=lambda e: frozenset(),
-            order_only_keys_for=lambda e: frozenset({target.key}),
-        )
-
-        assert notes == [
-            f"{entry.key}: edge dropped: {target.key} (order-only, target blocked)"
-        ]
+    # The issue's own named shape — quadraui#3200 hitting the fix-round
+    # ceiling and seven rows chained on it purely for file ordering sitting
+    # stuck behind it — is covered by the integration test below,
+    # `test_a_ceiling_blocked_order_only_target_is_dropped_with_audit_row_
+    # and_last_reason`, which seeds a REAL ceiling stop via
+    # `_seed_ceiling_blocked_entry`. A `blocked` state ceiling-stop reads
+    # identically to any other `blocked` target to this pure-logic sweep,
+    # so no separate unit test duplicates the one above.
 
     def test_plain_after_edge_in_the_same_position_is_kept(self) -> None:
         """A plain operator `--after` to the SAME blocked target, from a
