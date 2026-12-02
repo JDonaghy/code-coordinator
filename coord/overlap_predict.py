@@ -173,6 +173,17 @@ EVENT_SCORED = "overlap_scored"
 #: behind one of those transitively). See
 #: ``coord.drive_queue.record_predicted_after_drop``.
 EVENT_PREDICTED_DROPPED = "overlap_predicted_dropped"
+#: #4263: an operator-declared `--after` edge explicitly marked
+#: `--order-only` at `add` time — a real edge, just not a real dependency.
+#: See :func:`order_only_after_targets` and
+#: ``coord.commands.drive_queue._record_order_only_after``, this feature's
+#: write path.
+EVENT_ORDER_ONLY = "order_only_after"
+#: An ORDER-ONLY ``after=`` edge dropped by the board-doctor sweep because
+#: its target can no longer land soon — the `--order-only` twin of
+#: :data:`EVENT_PREDICTED_DROPPED`. See
+#: ``coord.drive_queue.record_order_only_after_drop``.
+EVENT_ORDER_ONLY_DROPPED = "order_only_after_dropped"
 
 # Outcome verdicts from :func:`classify_outcome`.
 OUTCOME_CONFIRMED = "confirmed"
@@ -1288,3 +1299,44 @@ def predicted_after_targets(
         else:
             predicted.update(str(k) for k in (details.get("applied_after") or ()))
     return frozenset(predicted)
+
+
+def order_only_after_targets(
+    repo: str,
+    issue: int,
+    *,
+    query: Callable[..., Mapping[str, Any]] | None = None,
+) -> frozenset[str]:
+    """Which of *repo*#*issue*'s own ``after=`` keys were declared
+    ``--order-only`` at `add` time (#4263) — the operator's own explicit
+    statement that an edge is pure ordering, not a real dependency.
+
+    Reads the durable :data:`EVENT_ORDER_ONLY` trail
+    ``coord.commands.drive_queue._record_order_only_after`` writes on every
+    ``add --order-only`` — the same "no new column, no second write path"
+    shape :func:`predicted_after_targets` already uses for a predicted
+    edge. Returns the UNION across every such record ever written for this
+    entry, same over-approximation caveat as that function: a key here may
+    since have been dropped (``coord.board_doctor.
+    drop_stale_predicted_after_edges``'s order-only pass) or superseded by
+    a later ``add`` that re-declared the SAME key without ``--order-only``.
+    Callers that care which edges are LIVE right now intersect this
+    against the entry's current ``after=`` tuple themselves.
+
+    *query* defaults to :func:`coord.audit.query_audit_log`; injectable so
+    a pure-logic caller never needs a real DB.
+    """
+    if query is None:
+        from coord.audit import query_audit_log as query  # noqa: PLC0415
+
+    result = query(
+        event_type=EVENT_ORDER_ONLY, category=AUDIT_CATEGORY, repo=repo, issue=issue,
+        limit=200,
+    )
+    order_only: set[str] = set()
+    for row in (result or {}).get("entries") or ():
+        details = row.get("details") if isinstance(row, Mapping) else None
+        if not isinstance(details, Mapping):
+            continue
+        order_only.update(str(k) for k in (details.get("after") or ()))
+    return frozenset(order_only)

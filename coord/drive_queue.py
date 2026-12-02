@@ -2473,6 +2473,73 @@ def rewrite_after_for_split(
     return kept
 
 
+def record_predicted_after_split_rewrite(
+    dep_repo: str, dep_issue: int, original_key: str, sink_keys: Sequence[str],
+) -> None:
+    """Carry PREDICTED provenance across a split re-point (#4263).
+
+    quadraui#3089's split into #3200 → #3201 → #3202 re-pointed every
+    dependent chained on #3089 straight onto #3202 via
+    :func:`rewrite_after_for_split` — a pure list edit with no opinion on
+    provenance. For a dependent whose edge onto #3089 was #2247's own
+    PREDICTED edge (a pure ordering hint, not a real dependency), the
+    rewrite silently turned it into an untouchable operator-looking edge:
+    :func:`coord.overlap_predict.predicted_after_targets` for that
+    dependent still only ever named ``#3089``, never ``#3202``, so #4037's
+    stale-edge sweep stopped recognising it — the exact "queued but
+    blocked — it will never satisfy" shape the issue's seven unrelated
+    rows sat in for hours.
+
+    Call this AFTER the rewrite (and its own write-back) for *dep_repo*#
+    *dep_issue*, passing the edge that was superseded (*original_key*) and
+    what it was replaced with (*sink_keys* — :func:`sink_children`'s own
+    frontier). Checks whether *original_key* was itself one of this
+    dependent's predicted edges; if not — an operator's own ``--after`` or
+    an epic's ``{after:}`` survived the split exactly as rewritten — this
+    is a deliberate no-op, never a new provenance record for an edge that
+    was never provenanced. When it WAS predicted, writes one new
+    ``EVENT_PREDICTED`` audit row naming *sink_keys* as ``applied_after``,
+    under the SAME *dep_repo*/*dep_issue* the original record already used
+    — a split never changes the dependent's own identity, only what it
+    waits on.
+
+    Best-effort start to finish: an unreadable audit trail, or a failed
+    write, must never abort a split that is already underway — the same
+    posture ``coord.commands.drive_queue._record_overlap_prediction``
+    itself takes for its own write.
+    """
+    try:
+        from coord.overlap_predict import predicted_after_targets  # noqa: PLC0415
+
+        predicted = predicted_after_targets(dep_repo, dep_issue)
+    except Exception:  # noqa: BLE001 — advisory read
+        return
+    if original_key not in predicted:
+        return
+    try:
+        from coord.audit import record_audit  # noqa: PLC0415
+        from coord.overlap_predict import AUDIT_CATEGORY, EVENT_PREDICTED  # noqa: PLC0415
+
+        record_audit(
+            tier="business",
+            category=AUDIT_CATEGORY,
+            event_type=EVENT_PREDICTED,
+            actor="drive-queue",
+            summary=(
+                f"predicted edge carried through split: {original_key} -> "
+                + ", ".join(sink_keys)
+            ),
+            repo=dep_repo,
+            issue=dep_issue,
+            details={
+                "applied_after": list(sink_keys),
+                "carried_from": original_key,
+            },
+        )
+    except Exception:  # noqa: BLE001 — recording must never fail the split
+        pass
+
+
 # ── the queue row ────────────────────────────────────────────────────────────
 
 
@@ -2812,6 +2879,56 @@ def record_predicted_after_drop(
             tier="business",
             category=AUDIT_CATEGORY,
             event_type=EVENT_PREDICTED_DROPPED,
+            actor="board-doctor",
+            summary=note,
+            repo=entry.repo,
+            issue=entry.issue,
+            details={
+                "dropped": [
+                    {"after": dep_key, "reason": reason} for dep_key, reason in drops
+                ],
+            },
+        )
+    except Exception:  # noqa: BLE001 — recording must never fail the sweep
+        pass
+    try:
+        from coord.state import update_drive_queue_entry  # noqa: PLC0415
+
+        update_drive_queue_entry(entry.repo, entry.issue, last_reason=note)
+    except Exception:  # noqa: BLE001 — same
+        pass
+
+
+def record_order_only_after_drop(
+    entry: QueueEntry, drops: Sequence[tuple[str, str]],
+) -> None:
+    """Record, durably, that a stale ORDER-ONLY ``after=`` edge was
+    dropped from *entry* (#4263) — the ``--order-only`` twin of
+    :func:`record_predicted_after_drop`, same two sinks, same best-effort
+    posture, differing only in the audit event type and the note's own
+    ``(order-only, ...)`` provenance tag so a later reader can tell which
+    kind of edge this was without re-deriving it from the drop reason
+    alone.
+
+    Does nothing when *drops* is empty.
+    """
+    if not drops:
+        return
+    note = "; ".join(
+        f"edge dropped: {dep_key} (order-only, target {reason})"
+        for dep_key, reason in drops
+    )
+    try:
+        from coord.audit import record_audit  # noqa: PLC0415
+        from coord.overlap_predict import (  # noqa: PLC0415
+            AUDIT_CATEGORY,
+            EVENT_ORDER_ONLY_DROPPED,
+        )
+
+        record_audit(
+            tier="business",
+            category=AUDIT_CATEGORY,
+            event_type=EVENT_ORDER_ONLY_DROPPED,
             actor="board-doctor",
             summary=note,
             repo=entry.repo,
