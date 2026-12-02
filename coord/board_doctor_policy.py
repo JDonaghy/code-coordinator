@@ -3672,6 +3672,194 @@ def _ci_red_mechanic_bypass(row: StuckRow, repo_name: str, issue_number: int) ->
         return False
 
 
+#: #4282: cap on `coord ci rerun ... --failed`-triggered reruns for ONE
+#: infra-triaged `CAUSE_CI_RED`/`CAUSE_INTEGRATION_RED` row, scoped to a
+#: single head SHA — reuses `coord.merge_queue.MAX_CI_INFRA_RERUNS`, the
+#: SAME budget `coord.merge_queue`'s own `ci_infra_rerun` remedy spends for
+#: the merge-queue's identical shape, rather than inventing a second,
+#: independently-tuned number for the same underlying action (#2096).
+#: Tracked via this module's own per-row convergence counter
+#: (:func:`coord.state.record_board_doctor_observation`), namespaced by
+#: the head SHA so a fresh commit always starts a fresh budget — no new
+#: DB column needed.
+_CI_INFRA_RERUN_NAMESPACE = "ci_infra_rerun"
+
+
+def _ci_infra_rerun_counter_key(row: "StuckRow", branch_sha: str) -> str:
+    return f"{row.key}::{_CI_INFRA_RERUN_NAMESPACE}:{branch_sha}"
+
+
+def _ci_red_infra_rerun_bypass(row: StuckRow, repo_name: str, issue_number: int) -> bool:
+    """#4282 (quadraui#3204): a `CAUSE_CI_RED`/`CAUSE_INTEGRATION_RED` row
+    whose CURRENT live CI failure is a lost/cancelled runner — never a
+    code defect — gets a plain `coord ci rerun ... --failed` instead of an
+    ordinary fix-it leg. A worker has nothing to change for an infra
+    failure; dispatching one anyway (or just converging silently once the
+    #2972 ceiling and #3769 convergence limit are both exhausted) is
+    exactly how quadraui#3200 sat `converged-noop` for 32 consecutive
+    hourly sweeps while a single rerun was all it needed.
+
+    Runs BEFORE the #2972/#3454 fix-round ceiling check in `_investigate`
+    — unlike :func:`_ci_red_mechanic_bypass`, which only matters once that
+    ceiling has already fired — because an infra-caused CI failure spends
+    no fix-round budget at all; the ceiling's own state is irrelevant to
+    whether this fires.
+
+    Declines (``False``) when *repo_name*/*issue_number* already has a
+    running/pending work-like assignment or a live `coord drive` session
+    (:func:`coord.board_doctor_permissions._in_flight_work_detail`, the
+    SAME in-flight check `sweep_dispatch_fixit_leg` itself uses, #2096) —
+    a rerun while a worker is actively changing the branch would race that
+    leg's own in-flight commit, and the row's own staleness is what proves
+    "no live leg" in the first place, same as every other auto-tier
+    handler in this module.
+
+    Resolves *repo_name*#*issue_number*'s own branch/PR/CI-store the same
+    best-effort way :func:`_ci_red_mechanic_bypass` already does: no
+    branch recorded, no open PR, no CI store configured, no failing job,
+    or any `gh`/network read failing along the way all degrade to
+    ``False`` — "no rerun fired", never a crash, and never a different
+    outcome than if this function did not exist. Classifies via
+    :func:`coord.failure_triage.ci_log_infra_verdict` over the SAME
+    check/job/step name + log excerpt shape :func:`_ci_red_mechanic_bypass`
+    builds for `triage_ci_failure` — never a second, independently-derived
+    "is this infra" guess (#2096).
+
+    Past :data:`_CI_INFRA_RERUN_NAMESPACE`'s per-head-SHA cap
+    (`coord.merge_queue.MAX_CI_INFRA_RERUNS`), escalates ONCE via
+    :func:`_alert_fallback` naming the still-failing job(s) instead of
+    silently converging forever — #4282's own complaint was exactly that
+    silence — and returns ``True`` either way (a rerun fired, or an
+    escalation did) so `_investigate` never falls through to dispatch an
+    ordinary fix-it leg against an infra-only failure.
+    """
+    if row.cause not in _CI_SHAPED_INVESTIGATE_CAUSES:
+        return False
+
+    try:
+        from coord.commands._common import resolve_and_load_config  # noqa: PLC0415
+
+        config = resolve_and_load_config(None)
+        if not _triage_tier_enabled(repo_name, config):
+            return False
+    except Exception:  # noqa: BLE001 — best-effort; see docstring
+        return False
+
+    try:
+        from coord import github_ops  # noqa: PLC0415
+        from coord.board_doctor_permissions import _in_flight_work_detail  # noqa: PLC0415
+        from coord.ci_github import build_ci_failure_detail  # noqa: PLC0415
+        from coord.ci_store import build_ci_store  # noqa: PLC0415
+        from coord.failure_triage import BUCKET_INFRA, ci_log_infra_verdict  # noqa: PLC0415
+        from coord.merge_queue import MAX_CI_INFRA_RERUNS  # noqa: PLC0415
+        from coord.state import (  # noqa: PLC0415
+            board_doctor_row_state,
+            build_board,
+            record_board_doctor_observation,
+        )
+
+        repo_cfg = config.repo(repo_name)
+        if repo_cfg is None or not getattr(repo_cfg, "github", None):
+            return False
+
+        board = build_board()
+        if _in_flight_work_detail(repo_name, issue_number, board, verb="a CI infra rerun") is not None:
+            return False
+
+        branch = _issue_branch(board, repo_name, issue_number)
+        if not branch:
+            return False
+        pr = github_ops.find_pr_for_branch(repo_cfg.github, branch)
+        pr_number = pr.get("number") if pr else None
+        if not pr_number:
+            return False
+        branch_sha = github_ops.get_pr_head_sha(repo_cfg.github, int(pr_number))
+        if not branch_sha:
+            return False
+        ci_cfg = config.ci_store
+        ci_store = build_ci_store(
+            ci_cfg.type or "github", host=ci_cfg.host, token_env=ci_cfg.token_env,
+        )
+        detail = build_ci_failure_detail(ci_store, repo_cfg.github, int(pr_number))
+        if detail is None:
+            return False
+
+        log_text = "\n".join(
+            p for p in (detail.check_name, detail.job_name, detail.step_name, detail.log_excerpt)
+            if p
+        )
+        verdict = ci_log_infra_verdict(log_text)
+        if verdict is None or verdict.bucket != BUCKET_INFRA:
+            return False
+
+        counter_key = _ci_infra_rerun_counter_key(row, branch_sha)
+        prior = board_doctor_row_state(row.queue, counter_key) or None
+        attempts_already = int(prior.get("count", 0)) if prior else 0
+
+        import click  # noqa: PLC0415
+
+        if attempts_already >= MAX_CI_INFRA_RERUNS:
+            failing = detail.check_name or detail.job_name or "the failing check"
+            detail_line = (
+                f"CI-infra rerun cap reached ({attempts_already}/"
+                f"{MAX_CI_INFRA_RERUNS}) for head SHA {branch_sha[:12]} on "
+                f"PR #{pr_number} — {failing!r} is still red after every "
+                "rerun this module is permitted to spend (#4282); needs a "
+                "human look at the runner/job itself, not another "
+                f"`coord ci rerun {repo_name} {pr_number}`."
+            )
+            escalated = _alert_fallback(row, detail=detail_line)
+            click.echo(
+                f"warning: board-doctor CI-infra rerun cap reached for "
+                f"{repo_name}#{issue_number} (head {branch_sha[:12]}) — "
+                f"{'escalated' if escalated else 'could not escalate'}",
+                err=True,
+            )
+            return True
+
+        authorize_sweep_action("ci_rerun")
+        rerun_failed_for_pr = getattr(ci_store, "rerun_failed_for_pr", None)
+        if rerun_failed_for_pr is None:
+            return False
+        rerun_ok = bool(rerun_failed_for_pr(repo_cfg.github, int(pr_number)))
+        if not rerun_ok:
+            return False
+
+        record_board_doctor_observation(row.queue, counter_key, _CI_INFRA_RERUN_NAMESPACE)
+
+        from coord.audit import record_audit  # noqa: PLC0415
+
+        record_audit(
+            tier="operational",
+            category="board_doctor",
+            event_type="ci_infra_rerun",
+            actor="daemon",
+            summary=(
+                f"board-doctor reran CI for {repo_name}#{issue_number} — its "
+                f"current live {row.cause} failure triaged BUCKET_INFRA "
+                f"({attempts_already + 1}/{MAX_CI_INFRA_RERUNS} reruns spent "
+                f"for head SHA {branch_sha[:12]})"
+            ),
+            repo=repo_name,
+            issue=issue_number,
+            details={
+                "via": verdict.via, "diagnosis": verdict.diagnosis,
+                "branch_sha": branch_sha, "pr_number": pr_number,
+            },
+        )
+        click.echo(
+            f"warning: board-doctor reran CI for {repo_name}#{issue_number} "
+            f"— its current live {row.cause} failure triaged BUCKET_INFRA "
+            "(#4282); triggered `gh run rerun --failed` via `coord ci "
+            f"rerun`'s seam ({attempts_already + 1}/{MAX_CI_INFRA_RERUNS} "
+            "reruns spent for this head SHA)",
+            err=True,
+        )
+        return True
+    except Exception:  # noqa: BLE001 — best-effort; see docstring
+        return False
+
+
 def _design_decision_options(sealed_lines: tuple[str, ...]) -> tuple[DiagnosisOption, ...]:
     """#3883 point 4's two choices — never a mechanical fix, since a sealed
     oracle only EVER changes for a human-approved reason (#944). Neither is
@@ -3898,6 +4086,15 @@ def _investigate(row: StuckRow) -> bool:
         _alert_fallback(row)
         return False
     repo_name, issue_number = parsed
+
+    # #4282: an infra-triaged CI failure (a lost/cancelled runner) spends
+    # no fix-round budget at all, so this runs BEFORE the #2972/#3454
+    # ceiling check below — unlike `_ci_red_mechanic_bypass`, which only
+    # matters once that ceiling has already fired. A plain CI rerun (or,
+    # past its own per-head-SHA cap, one escalation) is the whole
+    # remedy; nothing past this point is relevant to that question.
+    if _ci_red_infra_rerun_bypass(row, repo_name, issue_number):
+        return True
 
     import click  # noqa: PLC0415
 

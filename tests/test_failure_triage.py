@@ -32,6 +32,7 @@ from coord.failure_triage import (
     DiffStat,
     ProposedScope,
     TriageVerdict,
+    ci_log_infra_verdict,
     is_degraded_verdict,
     triage_failure,
 )
@@ -162,6 +163,88 @@ class TestTimeoutUnderLoadRule:
             )
         mock_run.assert_not_called()
         assert verdict.bucket == BUCKET_MECHANICAL
+
+
+# ── deterministic tier 1d: CI-job-log infra (#4282) ─────────────────────────
+
+
+class TestCiLogInfraRule:
+    """quadraui#3204: three required CI jobs (`tui + win — windows-
+    latest`, `wheel (ubuntu-24.04-arm)`, `wheel (macos-latest)`) each
+    stopped right after runner setup with no build or test error ever
+    produced — a lost/cancelled runner, never a code defect."""
+
+    @pytest.mark.parametrize(
+        "check_name,job_name,step_name",
+        [
+            ("tui + win — windows-latest", "tui + win", "Set up job"),
+            ("wheel (ubuntu-24.04-arm)", "wheel", "Checkout"),
+            ("wheel (macos-latest)", "wheel", "Set up Python"),
+        ],
+    )
+    def test_setup_only_no_error_job_log_is_infra(
+        self, check_name, job_name, step_name,
+    ) -> None:
+        # The job/step names are the ONLY text available — the filtered
+        # log excerpt a real `CIFailureDetail` carries for this shape is
+        # empty, since nothing in the raw log ever matched a known
+        # error/diagnostic pattern (the job never got that far).
+        log_text = f"{check_name}\n{job_name}\n{step_name}\n"
+        verdict = ci_log_infra_verdict(log_text)
+        assert verdict is not None
+        assert verdict.bucket == BUCKET_INFRA
+        assert verdict.confidence == 1.0
+        assert verdict.via == "deterministic:infra:ci_log_empty"
+
+    def test_empty_log_text_is_infra(self) -> None:
+        verdict = ci_log_infra_verdict("")
+        assert verdict is not None
+        assert verdict.bucket == BUCKET_INFRA
+
+    def test_none_log_text_is_infra(self) -> None:
+        verdict = ci_log_infra_verdict(None)
+        assert verdict is not None
+        assert verdict.bucket == BUCKET_INFRA
+
+    @pytest.mark.parametrize(
+        "phrase",
+        [
+            "Error: The operation was canceled.",
+            "The runner has received a shutdown signal.",
+            "Error: Lost communication with the server.",
+            "Error: No hosted runner was ever acquired for this job.",
+        ],
+    )
+    def test_known_infra_phrase_is_infra_via_signature(self, phrase: str) -> None:
+        verdict = ci_log_infra_verdict(f"##[group]Run step\n{phrase}\n##[endgroup]\n")
+        assert verdict is not None
+        assert verdict.bucket == BUCKET_INFRA
+        assert verdict.via == "deterministic:infra:ci_log_signature"
+
+    def test_a_real_test_failure_is_not_infra(self) -> None:
+        log_text = (
+            "tests\npytest\n"
+            "FAILED tests/test_widget.py::test_shape\n"
+            "E   AssertionError: widget shape is wrong\n"
+        )
+        assert ci_log_infra_verdict(log_text) is None
+
+    def test_a_real_compile_error_is_not_infra(self) -> None:
+        log_text = (
+            "build\ncargo build\n"
+            "error[E0063]: missing field `foo` in initializer of `Widget`\n"
+            " --> src/widget.rs:12:5\n"
+        )
+        assert ci_log_infra_verdict(log_text) is None
+
+    def test_a_generated_stale_check_is_not_infra(self) -> None:
+        # quadraui#3200's own shape: a non-Rust regen script's plain
+        # stdout line, carried only in the check NAME since the log
+        # excerpt matched none of `coord.ci_github`'s rustc/`##[error]`
+        # filters — this is `BUCKET_MECHANICAL`, not infra, and must stay
+        # that way so the existing #4262 mechanic-leg route still owns it.
+        log_text = "Wire types (generated .pyi / .d.ts) staleness + type-check\n"
+        assert ci_log_infra_verdict(log_text) is None
 
 
 # ── deterministic tier 2: mechanical ────────────────────────────────────────
