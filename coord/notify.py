@@ -7,7 +7,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 import httpx
 
@@ -1110,6 +1110,203 @@ def post_idle_fleet_root_alert(row: "StuckRow") -> bool:
         row=row,
     )
     return result is True
+
+
+def _default_stalled_root_notifier(title: str, body: str) -> bool:
+    """Push *title*/*body* straight to the configured ntfy transport
+    (#4264), bypassing `coord.notifier`'s own advisory tick entirely.
+
+    That tick's dedupe (`coord.notifier.predicate.select_deliverable`)
+    fires a given subject/condition pair **once, ever** — a halted-drive
+    event for a root that stays stuck for weeks only ever pages once,
+    which is precisely how #4264's incident hid a fresh 8h overnight stall
+    behind a covering escalation delivered long before. The guarantee this
+    backs (:func:`ensure_stalled_root_push`) needs its OWN re-notify
+    schedule, so it cannot route through that dedupe — it talks to the
+    transport directly instead.
+
+    Mirrors `coord.notifier.service._tick`'s own ``enabled`` gate: a
+    coordinator with no ``notifications:`` block (or an explicit
+    ``enabled: false``) must behave exactly as before this guarantee
+    existed — reporting "not delivered" here rather than silently paging
+    through a channel the operator never opted into. Never raises: an
+    exception anywhere in config load or transport construction is "not
+    delivered", not a crash.
+    """
+    try:
+        from coord.commands._common import resolve_and_load_config  # noqa: PLC0415
+        from coord.notifier.models import Message  # noqa: PLC0415
+        from coord.notifier.transport import build_transport, safe_send  # noqa: PLC0415
+
+        config = resolve_and_load_config(None)
+        cfg = getattr(config, "notifications", None)
+        if cfg is None or not getattr(cfg, "enabled", False):
+            return False
+        transport = build_transport(cfg)
+        result = safe_send(
+            transport,
+            Message(title=title, body=body, tags=("rotating_light",), priority=4),
+        )
+        return bool(result.ok)
+    except Exception:  # noqa: BLE001 — see docstring; "not delivered", never a crash
+        return False
+
+
+#: The ``gate_readings`` key :func:`ensure_stalled_root_push` stamps its
+#: own delivery clock under — see that function's docstring for why this
+#: reads back a value it wrote itself rather than `drive_escalations`'
+#: own ``created_at``.
+_DELIVERED_AT_KEY = "delivered_at"
+
+
+def _parse_delivered_at(escalation: dict | None) -> float | None:
+    """Pull :data:`_DELIVERED_AT_KEY` back out of a
+    ``(stalled-root:<repo>)`` escalation's ``gate_readings`` — ``None`` for
+    no record, a malformed value, or a record this function never wrote
+    (no matching key at all)."""
+    if not escalation:
+        return None
+    for part in str(escalation.get("gate_readings") or "").split(" | "):
+        key, _, value = part.partition("=")
+        if key.strip() == _DELIVERED_AT_KEY:
+            try:
+                return float(value.strip())
+            except ValueError:
+                return None
+    return None
+
+
+def ensure_stalled_root_push(
+    row: "StuckRow",
+    *,
+    blocked_dependents: int,
+    proposed_command: str = "",
+    other_delivered_at: float | None = None,
+    now: float | None = None,
+    notifier: "Callable[[str, str], bool] | None" = None,
+    redeliver_interval_hours: float | None = None,
+) -> bool:
+    """#4264: guarantee exactly one DELIVERED phone push per stalled root,
+    deduplicated by the root's own ``(repo, issue)`` — never by which
+    board-doctor stage happens to own its ordinary escalation slot right
+    now — and re-sent after *redeliver_interval_hours* (default
+    :data:`coord.board_doctor_policy.STALLED_ROOT_REDELIVER_INTERVAL_HOURS`,
+    6h) while the root stays stuck.
+
+    *other_delivered_at*, when given, is the most recent CONFIRMED delivery
+    this root got through a DIFFERENT channel — the covering escalation's
+    own real ntfy push, per `coord.board_doctor_policy.
+    _covering_escalation_delivered_at`. Deduping is by root, never by
+    stage (#4264): a root whose covering escalation already reached the
+    phone within the interval needs no SECOND push just because this
+    function has never fired for it before, so the due-check below
+    compares *now* against whichever of this function's own last send or
+    *other_delivered_at* is more recent.
+
+    This is the companion to :func:`post_idle_fleet_root_alert` (#4039),
+    not a replacement for it: that function writes a `drive_escalations`
+    row and trusts the async `coord.notifier` tick to eventually page on
+    it — fine for a FRESH escalation, but that tick's own dedupe never
+    re-fires the SAME subject/condition twice, so a root already covered
+    (even by a stale, long-delivered escalation) stays silent forever
+    under that path. This function instead tracks its OWN delivery record
+    under the synthetic ``(stalled-root:<repo>)`` key (never colliding
+    with the root's real ``(repo, issue)`` slot or `idle-fleet-root`'s own
+    synthetic key) and calls the transport directly, so its schedule is
+    never at the mercy of a different stage's escalation or that
+    pipeline's one-shot-forever rule.
+
+    *notifier*, when given, replaces the real ntfy send — ``(title, body)
+    -> delivered?`` — the seam the #4264 acceptance tests drive with a
+    fake. Defaults to :func:`_default_stalled_root_notifier`.
+
+    Returns ``True`` only once a push was both sent AND confirmed
+    delivered by *notifier*; an unparseable key, a push that is not yet
+    due, or a failed send all return ``False``. Never raises.
+    """
+    from coord import board_doctor_policy, state  # noqa: PLC0415
+    from coord.drive_queue import parse_key  # noqa: PLC0415
+
+    parsed = parse_key(row.key)
+    if parsed is None:
+        return False
+    repo_name, issue_number = parsed
+    moment = now if now is not None else time.time()
+    interval = (
+        redeliver_interval_hours
+        if redeliver_interval_hours is not None
+        else board_doctor_policy.STALLED_ROOT_REDELIVER_INTERVAL_HOURS
+    )
+
+    guard_repo = f"(stalled-root:{repo_name})"
+    try:
+        existing = state.get_drive_escalation(guard_repo, issue_number)
+    except Exception:  # noqa: BLE001 — degrade to "never delivered", never crash
+        existing = None
+    own_last_delivered_at = _parse_delivered_at(existing)
+    candidates = [t for t in (own_last_delivered_at, other_delivered_at) if t is not None]
+    last_delivered_at = max(candidates) if candidates else None
+    if not board_doctor_policy.root_push_due(
+        last_delivered_at=last_delivered_at, now=moment, redeliver_interval_hours=interval,
+    ):
+        return False
+
+    evidence_text = " | ".join(row.evidence) if row.evidence else "(no evidence recorded)"
+    remedy = proposed_command.strip()
+    title = f"{repo_name}#{issue_number} — stalled root blocking {blocked_dependents} row(s)"
+    body = (
+        f"cause={row.cause} (confidence={row.confidence}) has blocked "
+        f"{blocked_dependents} other row(s) in this repo's drive queue."
+        + (f" Fix: {remedy}" if remedy else "")
+    )
+
+    send = notifier if notifier is not None else _default_stalled_root_notifier
+    try:
+        delivered = bool(send(title, body))
+    except Exception:  # noqa: BLE001 — an unconfirmed push, not a sweep crash
+        delivered = False
+    if not delivered:
+        return False
+
+    try:
+        # Stamp *moment* (the caller's own clock, not `coord.state`'s
+        # internal `time.time()` — `_record_drive_escalation_local` always
+        # uses real wall-clock time for `created_at`, which would make
+        # `root_push_due` incoherent against a test's injected *now*)
+        # explicitly into `gate_readings` as the one thing `root_push_due`
+        # reads back next time — never `created_at`, which answers a
+        # different question (#3413: "how long has this exact reason held
+        # unbroken") and is not under this function's control.
+        state.record_drive_escalation(
+            guard_repo,
+            issue_number,
+            stage="board-doctor:stalled-root",
+            reason=(
+                f"stalled root {row.key} blocks {blocked_dependents} row(s) — "
+                f"cause={row.cause} (confidence={row.confidence}). "
+                f"Evidence: {evidence_text}"
+            ),
+            gate_readings=(
+                f"queue={row.queue} | cause={row.cause} | "
+                f"blocked_dependents={blocked_dependents} | "
+                f"{_DELIVERED_AT_KEY}={moment!r}"
+            ),
+            proposed_command=proposed_command,
+        )
+    except Exception as exc:  # noqa: BLE001 — the push already landed; see below
+        # A failed bookkeeping write must not turn a CONFIRMED delivery
+        # into a reported failure — the operator's phone already buzzed.
+        # It does mean the next sweep may re-push early (no recorded
+        # `created_at` to compare against), which is the safe direction to
+        # fail in for a "guarantee delivery" feature.
+        import click  # noqa: PLC0415
+
+        click.echo(
+            f"warning: #4264 stalled-root push for {repo_name}#{issue_number} "
+            f"delivered but could not record delivery: {exc}",
+            err=True,
+        )
+    return True
 
 
 # ── #1478: dispatch arm ──────────────────────────────────────────────────────

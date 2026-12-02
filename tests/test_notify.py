@@ -6479,3 +6479,190 @@ class TestConflictFixCompletionAlreadyUpstream:
         kwargs = mock_done.call_args.kwargs
         assert kwargs["already_upstream"] is True
         assert kwargs["stale_rebase_mismatch"] is False
+
+
+class TestEnsureStalledRootPush:
+    """#4264: :func:`coord.notify.ensure_stalled_root_push` — the
+    delivery half of the stalled-root guarantee, driven with a fake
+    notifier so no real ntfy/network is ever involved."""
+
+    def _row(self, key: str = "quadraui#2695", cause: str = "premise-refusal"):
+        from coord.board_doctor import StuckRow
+
+        return StuckRow(
+            queue="drive-queue", key=key, state="blocked", cause=cause,
+            confidence="high", evidence=("blocked for 8h",),
+        )
+
+    def test_an_undelivered_root_produces_one_push(self) -> None:
+        calls: list[tuple[str, str]] = []
+
+        result = notify_mod.ensure_stalled_root_push(
+            self._row(),
+            blocked_dependents=3,
+            proposed_command="coord drive-queue list --repo quadraui",
+            now=1_000.0,
+            notifier=lambda title, body: calls.append((title, body)) or True,
+        )
+
+        assert result is True
+        assert len(calls) == 1
+        title, body = calls[0]
+        assert "quadraui#2695" in title
+        assert "3" in title
+        assert "premise-refusal" in body
+        assert "coord drive-queue list --repo quadraui" in body
+
+        escalation = state_mod.get_drive_escalation("(stalled-root:quadraui)", 2695)
+        assert escalation is not None
+        assert escalation["stage"] == "board-doctor:stalled-root"
+        assert "blocks 3 row(s)" in escalation["reason"]
+
+    def test_does_not_collide_with_the_roots_own_escalation_slot(self) -> None:
+        state_mod.record_drive_escalation(
+            "quadraui", 2695, stage="board-doctor:drive-queue",
+            reason="board-doctor: drive-queue row stuck", gate_readings="",
+            proposed_command="coord status",
+        )
+
+        result = notify_mod.ensure_stalled_root_push(
+            self._row(), blocked_dependents=1, now=1_000.0,
+            notifier=lambda title, body: True,
+        )
+
+        assert result is True
+        own_row = state_mod.get_drive_escalation("quadraui", 2695)
+        assert own_row is not None
+        assert own_row["stage"] == "board-doctor:drive-queue"
+        root_alert = state_mod.get_drive_escalation("(stalled-root:quadraui)", 2695)
+        assert root_alert is not None
+        assert root_alert["stage"] == "board-doctor:stalled-root"
+
+    def test_a_covering_escalation_delivered_within_the_interval_suppresses_the_push(
+        self,
+    ) -> None:
+        """Dedup is by ROOT, never by stage: this function has never fired
+        for this root before (no own record at all), but the covering
+        escalation's OWN real ntfy delivery 2h ago already told the
+        operator about it within the 6h interval — no second push."""
+        calls: list[tuple[str, str]] = []
+
+        result = notify_mod.ensure_stalled_root_push(
+            self._row(), blocked_dependents=3, now=1_000.0 + 2 * 3600.0,
+            other_delivered_at=1_000.0,
+            notifier=lambda title, body: calls.append((title, body)) or True,
+            redeliver_interval_hours=6.0,
+        )
+
+        assert result is False
+        assert calls == []
+
+    def test_a_covering_escalation_delivered_past_the_interval_still_pushes(
+        self,
+    ) -> None:
+        calls: list[tuple[str, str]] = []
+
+        result = notify_mod.ensure_stalled_root_push(
+            self._row(), blocked_dependents=3, now=1_000.0 + 7 * 3600.0,
+            other_delivered_at=1_000.0,
+            notifier=lambda title, body: calls.append((title, body)) or True,
+            redeliver_interval_hours=6.0,
+        )
+
+        assert result is True
+        assert len(calls) == 1
+
+    def test_a_root_delivered_within_the_interval_produces_no_second_push(self) -> None:
+        calls: list[tuple[str, str]] = []
+        notifier = lambda title, body: calls.append((title, body)) or True
+
+        first = notify_mod.ensure_stalled_root_push(
+            self._row(), blocked_dependents=3, now=1_000.0, notifier=notifier,
+            redeliver_interval_hours=6.0,
+        )
+        second = notify_mod.ensure_stalled_root_push(
+            self._row(), blocked_dependents=3,
+            now=1_000.0 + 5 * 3600.0, notifier=notifier,
+            redeliver_interval_hours=6.0,
+        )
+
+        assert first is True
+        assert second is False
+        assert len(calls) == 1
+
+    def test_re_notifies_after_the_interval_elapses(self) -> None:
+        calls: list[tuple[str, str]] = []
+        notifier = lambda title, body: calls.append((title, body)) or True
+
+        first = notify_mod.ensure_stalled_root_push(
+            self._row(), blocked_dependents=3, now=1_000.0, notifier=notifier,
+            redeliver_interval_hours=6.0,
+        )
+        second = notify_mod.ensure_stalled_root_push(
+            self._row(), blocked_dependents=3,
+            now=1_000.0 + 7 * 3600.0, notifier=notifier,
+            redeliver_interval_hours=6.0,
+        )
+
+        assert first is True
+        assert second is True
+        assert len(calls) == 2
+
+    def test_two_dependents_behind_one_root_still_produce_one_push(self) -> None:
+        """The dedupe key is the root's own ``(repo, issue)`` — passing a
+        larger `blocked_dependents` count (as `escalation_alert_dispatcher`
+        would for a root chaining two dependents behind it) never fans out
+        into more than one call to the notifier."""
+        calls: list[tuple[str, str]] = []
+        notifier = lambda title, body: calls.append((title, body)) or True
+
+        result = notify_mod.ensure_stalled_root_push(
+            self._row(), blocked_dependents=2, now=1_000.0, notifier=notifier,
+        )
+
+        assert result is True
+        assert len(calls) == 1
+        assert "2" in calls[0][0]
+
+    def test_an_unparseable_key_returns_false_without_calling_the_notifier(self) -> None:
+        calls: list[tuple[str, str]] = []
+
+        result = notify_mod.ensure_stalled_root_push(
+            self._row(key="not-a-repo-issue-key"),
+            blocked_dependents=1, now=1_000.0,
+            notifier=lambda title, body: calls.append((title, body)) or True,
+        )
+
+        assert result is False
+        assert calls == []
+
+    def test_a_failed_send_is_reported_as_not_delivered(self) -> None:
+        result = notify_mod.ensure_stalled_root_push(
+            self._row(), blocked_dependents=1, now=1_000.0,
+            notifier=lambda title, body: False,
+        )
+
+        assert result is False
+        assert state_mod.get_drive_escalation("(stalled-root:quadraui)", 2695) is None
+
+    def test_a_raising_notifier_is_reported_as_not_delivered(self) -> None:
+        def _boom(title: str, body: str) -> bool:
+            raise RuntimeError("ntfy unreachable")
+
+        result = notify_mod.ensure_stalled_root_push(
+            self._row(), blocked_dependents=1, now=1_000.0, notifier=_boom,
+        )
+
+        assert result is False
+
+    def test_the_default_notifier_is_not_delivered_when_notifications_are_disabled(
+        self,
+    ) -> None:
+        """No ``notifications:`` block (or an explicit `enabled: false`) —
+        today's default — must behave exactly as before this guarantee
+        existed: never a push, never an exception."""
+        result = notify_mod.ensure_stalled_root_push(
+            self._row(), blocked_dependents=1, now=1_000.0,
+        )
+
+        assert result is False
