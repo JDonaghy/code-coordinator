@@ -270,15 +270,15 @@ _NO_TESTS_RAN_PHRASE_RE = re.compile(r"no tests ran", re.IGNORECASE)
 #: Known GitHub-Actions-runner/transport phrases proving the JOB's own
 #: infrastructure failed before it ever produced a verdict about the
 #: code — a lost/cancelled runner, no runner ever acquired, a network or
-#: container setup failure. Mirrors `coord.ci_fix._CI_INFRA_LOG_RE`'s own
-#: wording (#4097): that module cannot import from this one's sibling
-#: `coord.failure_triage` without going circular (it already imports FROM
-#: it), so this is kept here instead, as the one place both a CI job's raw
-#: log AND a Test-stage worker's log can check the SAME known-phrase
-#: question, rather than two independently maintained copies drifting
-#: apart the next time a new runner-failure phrasing turns up. A false
-#: positive here means a real regression gets rerun instead of fixed, so
-#: this stays a short, literal allow-list, never a catch-all.
+#: container setup failure. The ONE place this phrase list lives (#2096,
+#: #4282 review): both `coord.failure_triage.ci_log_infra_verdict` (a CI
+#: job's raw log) and `coord.ci_fix.triage_ci_failure` (which calls that
+#: same function rather than keeping its own copy) check the SAME
+#: known-phrase question through here, never two independently
+#: maintained copies drifting apart the next time a new runner-failure
+#: phrasing turns up. A false positive here means a real regression gets
+#: rerun instead of fixed, so this stays a short, literal allow-list,
+#: never a catch-all.
 _INFRA_LOG_SIGNATURE_RE = re.compile(
     r"the\s+operation\s+was\s+canceled"
     r"|runner\s+has\s+received\s+a\s+shutdown\s+signal"

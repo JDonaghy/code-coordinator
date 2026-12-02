@@ -5712,12 +5712,12 @@ class TestCiRedInfraRerunBypass:
         return store
 
     def test_infra_verdict_triggers_rerun_under_cap(self, monkeypatch) -> None:
-        # The exact quadraui#3204 shape: the job's name is the only
-        # signal — the log stopped right after runner setup, no error was
-        # ever produced.
+        # The exact quadraui#3204 shape: no error was ever produced, and
+        # the job/step METADATA (not log-text emptiness — #4282 review)
+        # says it never got past runner setup.
         detail = CIFailureDetail(
             check_name="tui + win — windows-latest", job_name="tui + win",
-            step_name="Set up job", log_excerpt="",
+            step_name="Set up job", log_excerpt="", verdictless_job=True,
         )
         store = self._patch_resolution(monkeypatch, detail=detail)
 
@@ -5737,7 +5737,7 @@ class TestCiRedInfraRerunBypass:
 
         detail = CIFailureDetail(
             check_name="tui + win — windows-latest", job_name="tui + win",
-            step_name="Set up job", log_excerpt="",
+            step_name="Set up job", log_excerpt="", verdictless_job=True,
         )
         store = self._patch_resolution(monkeypatch, detail=detail)
         row = self._row()
@@ -5770,10 +5770,32 @@ class TestCiRedInfraRerunBypass:
         assert store.calls == []
         assert state.list_drive_escalations() == []
 
+    def test_real_failure_with_filtered_empty_excerpt_does_not_rerun(
+        self, monkeypatch,
+    ) -> None:
+        # #4282 review's exact bug: `detail.log_excerpt` is already
+        # filtered down to rustc/`##[error]`/Rust-test-harness shapes
+        # (`coord.ci_github._extract_relevant_log_lines`), so a pytest
+        # failure in a non-Rust repo comes back as `""` just like a
+        # genuinely dead job's would. `verdictless_job=False` (the job's
+        # own step metadata shows it ran well past setup) must be what
+        # keeps this from being misclassified as infra, not the emptiness
+        # of the excerpt text.
+        detail = CIFailureDetail(
+            check_name="tests", job_name="tests", step_name="pytest",
+            log_excerpt="", verdictless_job=False,
+        )
+        store = self._patch_resolution(monkeypatch, detail=detail)
+
+        row = self._row()
+        assert _ci_red_infra_rerun_bypass(row, "acme/widgets", 40) is False
+        assert store.calls == []
+        assert state.list_drive_escalations() == []
+
     def test_in_flight_leg_declines_without_touching_ci(self, monkeypatch) -> None:
         detail = CIFailureDetail(
             check_name="tui + win — windows-latest", job_name="tui + win",
-            step_name="Set up job", log_excerpt="",
+            step_name="Set up job", log_excerpt="", verdictless_job=True,
         )
         store = self._patch_resolution(
             monkeypatch, detail=detail,
@@ -5800,6 +5822,7 @@ class TestCiRedInfraRerunBypass:
         )
         detail = CIFailureDetail(
             check_name="wheel (macos-latest)", job_name="wheel", log_excerpt="",
+            verdictless_job=True,
         )
         store = self._patch_resolution(monkeypatch, detail=detail)
 

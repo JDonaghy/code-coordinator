@@ -172,39 +172,42 @@ class TestCiLogInfraRule:
     """quadraui#3204: three required CI jobs (`tui + win — windows-
     latest`, `wheel (ubuntu-24.04-arm)`, `wheel (macos-latest)`) each
     stopped right after runner setup with no build or test error ever
-    produced — a lost/cancelled runner, never a code defect."""
+    produced — a lost/cancelled runner, never a code defect.
 
-    @pytest.mark.parametrize(
-        "check_name,job_name,step_name",
-        [
-            ("tui + win — windows-latest", "tui + win", "Set up job"),
-            ("wheel (ubuntu-24.04-arm)", "wheel", "Checkout"),
-            ("wheel (macos-latest)", "wheel", "Set up Python"),
-        ],
-    )
-    def test_setup_only_no_error_job_log_is_infra(
-        self, check_name, job_name, step_name,
-    ) -> None:
+    `verdictless_job` (#1892/#4282 review) is JOB/STEP METADATA
+    (`coord.ci_store.is_verdictless_job`) — never log-text emptiness. A
+    failing check's log excerpt is already filtered down to rustc/
+    `##[error]`/Rust-test-harness shapes (`coord.ci_github.
+    _extract_relevant_log_lines`) before it ever reaches this classifier,
+    so a REAL failure in any other framework (pytest, jest, mypy, ...)
+    matches none of those shapes and comes back empty too — "the excerpt
+    is empty" must never, by itself, mean "infra".
+    """
+
+    def test_job_metadata_verdictless_is_infra_no_text_needed(self) -> None:
         # The job/step names are the ONLY text available — the filtered
         # log excerpt a real `CIFailureDetail` carries for this shape is
         # empty, since nothing in the raw log ever matched a known
-        # error/diagnostic pattern (the job never got that far).
-        log_text = f"{check_name}\n{job_name}\n{step_name}\n"
-        verdict = ci_log_infra_verdict(log_text)
+        # error/diagnostic pattern (the job never got that far). The
+        # caller has already run the check/job pair through
+        # `is_verdictless_job` and passes the result in, never derived
+        # from this empty text.
+        log_text = "tui + win — windows-latest\ntui + win\nSet up job\n"
+        verdict = ci_log_infra_verdict(log_text, verdictless_job=True)
         assert verdict is not None
         assert verdict.bucket == BUCKET_INFRA
         assert verdict.confidence == 1.0
-        assert verdict.via == "deterministic:infra:ci_log_empty"
+        assert verdict.via == "deterministic:infra:ci_job_verdictless"
 
-    def test_empty_log_text_is_infra(self) -> None:
-        verdict = ci_log_infra_verdict("")
-        assert verdict is not None
-        assert verdict.bucket == BUCKET_INFRA
+    def test_empty_log_text_alone_is_not_infra(self) -> None:
+        # #4282 review: text emptiness alone (no known phrase, no
+        # verdictless-job metadata) must NOT read as infra — that was the
+        # exact heuristic that misclassified a real, non-Rust test
+        # failure once its log excerpt got filtered down to nothing.
+        assert ci_log_infra_verdict("") is None
 
-    def test_none_log_text_is_infra(self) -> None:
-        verdict = ci_log_infra_verdict(None)
-        assert verdict is not None
-        assert verdict.bucket == BUCKET_INFRA
+    def test_none_log_text_alone_is_not_infra(self) -> None:
+        assert ci_log_infra_verdict(None) is None
 
     @pytest.mark.parametrize(
         "phrase",
@@ -245,6 +248,47 @@ class TestCiLogInfraRule:
         # that way so the existing #4262 mechanic-leg route still owns it.
         log_text = "Wire types (generated .pyi / .d.ts) staleness + type-check\n"
         assert ci_log_infra_verdict(log_text) is None
+
+    def test_a_real_test_failure_whose_excerpt_is_filtered_to_empty_is_not_infra(
+        self,
+    ) -> None:
+        # #4282 review's exact scenario: run a REAL pytest failure log
+        # through `coord.ci_github`'s actual relevance filter — it keeps
+        # only `##[error]`/Rust-test-harness/rustc shapes, so a pytest
+        # `FAILED`/`AssertionError` block is dropped and the excerpt comes
+        # back empty, same as a genuinely dead job's would. The job's own
+        # metadata (it ran well past setup) must be what prevents this
+        # from misclassifying as infra, not the now-empty excerpt text.
+        from coord.ci_github import _extract_relevant_log_lines
+
+        raw_log = (
+            "##[group]Run pytest\n"
+            "============================= test session starts ==============================\n"
+            "collected 42 items\n"
+            "\n"
+            "tests/test_widget.py F                                                   [100%]\n"
+            "\n"
+            "=================================== FAILURES ===================================\n"
+            "______________________________ test_shape _______________________________\n"
+            "\n"
+            "    def test_shape():\n"
+            ">       assert widget.shape == (1, 2)\n"
+            "E       AssertionError: widget shape is wrong\n"
+            "\n"
+            "tests/test_widget.py:12: AssertionError\n"
+            "FAILED tests/test_widget.py::test_shape - AssertionError: widget shape is wrong\n"
+            "1 failed, 41 passed in 1.23s\n"
+            "##[endgroup]\n"
+        )
+        excerpt, _truncated, matched = _extract_relevant_log_lines(raw_log)
+        assert not matched
+        assert excerpt == ""
+
+        log_text = f"tests\npytest\n{excerpt}"
+        # `verdictless_job=False`: the job's step metadata shows it ran
+        # well past setup (this is `is_verdictless_job`'s job to decide,
+        # not this classifier's) — so no infra signal fires here either.
+        assert ci_log_infra_verdict(log_text, verdictless_job=False) is None
 
 
 # ── deterministic tier 2: mechanical ────────────────────────────────────────
