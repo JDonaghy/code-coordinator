@@ -3425,6 +3425,161 @@ def test_a_merged_partial_queue_row_launches_once_facts_show_the_issue_closed():
     assert plan.launch is not None and plan.launch.issue == 1965
 
 
+# ── #4268: an ordering-only edge to a merged-partial, upstream-parked
+# remainder counts as landed ─────────────────────────────────────────────
+#
+# quadrafiles#70/#71/#72/#74/#75/#107 chained a predicted (or declared
+# `--order-only`) `after=` edge onto quadrafiles#69/#66 purely because they
+# touch the same files, not because they need the remainder #3945's
+# follow-through would otherwise file. Once that follow-through parks the
+# remainder on an upstream gap (`coord.board_doctor_followthrough.
+# upstream_parked_keys`), the original issue stays open FOREVER — #4177's
+# pre-#4268 deferral would wait on that forever too, needing an operator
+# remove+add. The merged code is already on the default branch, which is
+# all a file-ordering edge ever needed.
+
+
+def test_an_order_only_edge_to_an_upstream_parked_remainder_launches(monkeypatch):
+    monkeypatch.setattr(
+        "coord.drive_queue.is_ordering_only_after_edge", lambda repo, issue, dep: True,
+    )
+    monkeypatch.setattr(
+        "coord.drive_queue.is_merged_partial_remainder_upstream_parked",
+        lambda repo, issue: True,
+    )
+    dep_key = entry_key(REPO, 69)
+    entries = [
+        entry(69, position=0, after=()),
+        entry(70, position=1, after=(dep_key,)),
+    ]
+    plan = plan_tick(
+        entries, board(merged=(69,), open_=(69,), partial=(69,)), capacity=1,
+    )
+    assert plan.launch is not None
+    assert plan.launch.issue == 70
+
+
+def test_an_order_only_edge_to_a_merged_partial_row_launches_too(monkeypatch):
+    # The #4177 live-tick half: the queue's OWN row already reconciled the
+    # dep to `merged-partial` ahead of the `facts` cache catching up — same
+    # #4268 exception, reached by the OTHER signal.
+    monkeypatch.setattr(
+        "coord.drive_queue.is_ordering_only_after_edge", lambda repo, issue, dep: True,
+    )
+    monkeypatch.setattr(
+        "coord.drive_queue.is_merged_partial_remainder_upstream_parked",
+        lambda repo, issue: True,
+    )
+    dep_key = entry_key(REPO, 1960)
+    entries = [
+        entry(1960, position=0, state=STATE_MERGED_PARTIAL),
+        entry(1965, position=1, after=(dep_key,), state=STATE_WAITING),
+    ]
+    plan = plan_tick(entries, board(open_=(1960,)), capacity=2)
+    assert plan.launch is not None and plan.launch.issue == 1965
+
+
+def test_a_plain_declared_edge_to_an_upstream_parked_remainder_still_defers(
+    monkeypatch,
+):
+    # #4268's other half: an operator/epic plain `--after` edge is
+    # unaffected by the remainder being upstream-parked — only a
+    # predicted/order-only edge may skip ahead of the issue closing.
+    monkeypatch.setattr(
+        "coord.drive_queue.is_ordering_only_after_edge", lambda repo, issue, dep: False,
+    )
+    monkeypatch.setattr(
+        "coord.drive_queue.is_merged_partial_remainder_upstream_parked",
+        lambda repo, issue: True,
+    )
+    entries = [
+        entry(69, position=0, after=()),
+        entry(70, position=1, after=(entry_key(REPO, 69),)),
+    ]
+    plan = plan_tick(
+        entries, board(merged=(69,), open_=(69,), partial=(69,)), capacity=1,
+    )
+    assert plan.launch is None
+    [deferral] = plan.deferrals
+    assert deferral.key == entry_key(REPO, 70)
+    assert "ISSUE_RESOLUTION: partial" in deferral.reason
+
+
+def test_an_order_only_edge_whose_remainder_is_not_parked_still_defers(monkeypatch):
+    # An order-only edge alone is not enough — the remainder must ALSO be
+    # confirmed parked; a still-pending (or filed-elsewhere) follow-through
+    # keeps the pre-#4268 deferral exactly as before.
+    monkeypatch.setattr(
+        "coord.drive_queue.is_ordering_only_after_edge", lambda repo, issue, dep: True,
+    )
+    monkeypatch.setattr(
+        "coord.drive_queue.is_merged_partial_remainder_upstream_parked",
+        lambda repo, issue: False,
+    )
+    entries = [
+        entry(69, position=0, after=()),
+        entry(70, position=1, after=(entry_key(REPO, 69),)),
+    ]
+    plan = plan_tick(
+        entries, board(merged=(69,), open_=(69,), partial=(69,)), capacity=1,
+    )
+    assert plan.launch is None
+    [deferral] = plan.deferrals
+    assert deferral.key == entry_key(REPO, 70)
+
+
+def test_an_ordering_only_check_that_raises_still_defers(monkeypatch):
+    # Uncertain reads as unresolved — same fail-closed posture every other
+    # live check in `_resolve_prereqs` takes.
+    def _boom(*args: object) -> bool:
+        raise RuntimeError("audit log unreachable")
+
+    monkeypatch.setattr("coord.drive_queue.is_ordering_only_after_edge", _boom)
+    entries = [
+        entry(69, position=0, after=()),
+        entry(70, position=1, after=(entry_key(REPO, 69),)),
+    ]
+    plan = plan_tick(
+        entries, board(merged=(69,), open_=(69,), partial=(69,)), capacity=1,
+    )
+    assert plan.launch is None
+    [deferral] = plan.deferrals
+    assert deferral.key == entry_key(REPO, 70)
+
+
+def test_the_real_default_checkers_read_through_to_the_real_modules(monkeypatch):
+    # The injectable seams default to the REAL implementations when the
+    # caller supplies none — confirm the production path (no monkeypatch
+    # beyond the audit/decision-log reads themselves) wires up end to end,
+    # not just that the test double shape is honoured.
+    from coord import board_doctor_followthrough, overlap_predict
+
+    dep_key = entry_key(REPO, 69)
+    monkeypatch.setattr(
+        overlap_predict, "predicted_after_targets", lambda repo, issue: frozenset(),
+    )
+    monkeypatch.setattr(
+        overlap_predict,
+        "order_only_after_targets",
+        lambda repo, issue: frozenset({dep_key}) if (repo, issue) == (REPO, 70) else frozenset(),
+    )
+    monkeypatch.setattr(
+        board_doctor_followthrough,
+        "upstream_parked_keys",
+        lambda decisions: {dep_key},
+    )
+    monkeypatch.setattr("coord.state.board_doctor_decisions", lambda **kwargs: [])
+    entries = [
+        entry(69, position=0, after=()),
+        entry(70, position=1, after=(dep_key,)),
+    ]
+    plan = plan_tick(
+        entries, board(merged=(69,), open_=(69,), partial=(69,)), capacity=1,
+    )
+    assert plan.launch is not None
+    assert plan.launch.issue == 70
+
+
 # ── plan_tick: self-healing a `done` row written before the board caught
 # up (#3863) ─────────────────────────────────────────────────────────────
 #

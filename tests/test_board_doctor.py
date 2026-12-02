@@ -8934,6 +8934,140 @@ class TestMergedPartialDependentHolds:
         ):
             assert _dep_issue_still_unresolved("quadraui", 2984) is False
 
+    def test_an_order_only_edge_to_an_upstream_parked_remainder_is_never_held(
+        self,
+    ) -> None:
+        """#4268: the prereq's issue is still open (parked as an upstream
+        tracker, not closed) — but the dependent's edge to it is purely
+        ordering, so this must never hold at all, let alone need an
+        operator remove+add."""
+        prereq = QueueEntry(
+            repo="quadrafiles", issue=66, state=STATE_MERGED_PARTIAL,
+        )
+        dependent = QueueEntry(
+            repo="quadrafiles", issue=70, state=STATE_WAITING,
+            after=(prereq.key,),
+        )
+        held: list[str] = []
+
+        notes = merged_partial_dependent_holds(
+            [prereq, dependent],
+            issue_open=lambda repo, issue: True,
+            hold=lambda e, reason: held.append(e.key),
+            is_ordering_only_after=lambda repo, issue, dep: True,
+            is_remainder_upstream_parked=lambda repo, issue: True,
+        )
+
+        assert notes == []
+        assert held == []
+
+    def test_an_already_held_order_only_dependent_releases_with_no_remove_add(
+        self,
+    ) -> None:
+        """#4268's own acceptance bar: a dependent THIS sweep already held
+        on an earlier pass resumes the moment the remainder is confirmed
+        upstream-parked — no operator remove+add required."""
+        prereq = QueueEntry(
+            repo="quadrafiles", issue=69, state=STATE_MERGED_PARTIAL,
+        )
+        held_reason = queue_diagnose.partial_remainder_hold_reason((prereq.key,))
+        dependent = QueueEntry(
+            repo="quadrafiles", issue=107, state=STATE_BLOCKED,
+            last_reason=held_reason, after=(prereq.key,),
+        )
+        released: list[str] = []
+
+        notes = merged_partial_dependent_holds(
+            [prereq, dependent],
+            issue_open=lambda repo, issue: True,
+            release=lambda e: released.append(e.key),
+            is_ordering_only_after=lambda repo, issue, dep: True,
+            is_remainder_upstream_parked=lambda repo, issue: True,
+        )
+
+        assert notes == [f"{dependent.key}: released: merged-partial remainder resolved"]
+        assert released == [dependent.key]
+
+    def test_a_plain_declared_edge_to_an_upstream_parked_remainder_still_holds(
+        self,
+    ) -> None:
+        """#4268's other half: an operator/epic plain `--after` edge is
+        unaffected by the remainder being upstream-parked — it keeps
+        waiting for the prereq's own issue to actually close."""
+        prereq = QueueEntry(
+            repo="quadrafiles", issue=66, state=STATE_MERGED_PARTIAL,
+        )
+        dependent = QueueEntry(
+            repo="quadrafiles", issue=70, state=STATE_WAITING,
+            after=(prereq.key,),
+        )
+        held: list[str] = []
+
+        notes = merged_partial_dependent_holds(
+            [prereq, dependent],
+            issue_open=lambda repo, issue: True,
+            hold=lambda e, reason: held.append(e.key),
+            is_ordering_only_after=lambda repo, issue, dep: False,
+            is_remainder_upstream_parked=lambda repo, issue: True,
+        )
+
+        assert notes == [f"{dependent.key}: held: waiting on {prereq.key}"]
+        assert held == [dependent.key]
+
+    def test_an_order_only_edge_whose_remainder_is_not_yet_tracked_still_holds(
+        self,
+    ) -> None:
+        """An order-only edge alone is not enough — the remainder must ALSO
+        be confirmed parked; a still-pending follow-through (no disposition
+        recorded yet) keeps the hold exactly as before #4268."""
+        prereq = QueueEntry(
+            repo="quadrafiles", issue=66, state=STATE_MERGED_PARTIAL,
+        )
+        dependent = QueueEntry(
+            repo="quadrafiles", issue=70, state=STATE_WAITING,
+            after=(prereq.key,),
+        )
+        held: list[str] = []
+
+        notes = merged_partial_dependent_holds(
+            [prereq, dependent],
+            issue_open=lambda repo, issue: True,
+            hold=lambda e, reason: held.append(e.key),
+            is_ordering_only_after=lambda repo, issue, dep: True,
+            is_remainder_upstream_parked=lambda repo, issue: False,
+        )
+
+        assert notes == [f"{dependent.key}: held: waiting on {prereq.key}"]
+        assert held == [dependent.key]
+
+    def test_an_ordering_checker_that_raises_holds_rather_than_releases(
+        self,
+    ) -> None:
+        """Same fail-closed posture as *issue_open*'s own exception case: an
+        unreadable ordering/parked check must never release a hold."""
+        prereq = QueueEntry(
+            repo="quadrafiles", issue=66, state=STATE_MERGED_PARTIAL,
+        )
+        dependent = QueueEntry(
+            repo="quadrafiles", issue=70, state=STATE_WAITING,
+            after=(prereq.key,),
+        )
+        held: list[str] = []
+
+        def _boom(*args: object) -> bool:
+            raise RuntimeError("audit log unreachable")
+
+        notes = merged_partial_dependent_holds(
+            [prereq, dependent],
+            issue_open=lambda repo, issue: True,
+            hold=lambda e, reason: held.append(e.key),
+            is_ordering_only_after=_boom,
+            is_remainder_upstream_parked=lambda repo, issue: True,
+        )
+
+        assert notes == [f"{dependent.key}: held: waiting on {prereq.key}"]
+        assert held == [dependent.key]
+
 
 class TestSweepMergedPartialDependentHoldsIntegration:
     """#4177: the production wiring, end-to-end through the real audit log
