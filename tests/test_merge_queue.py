@@ -12674,6 +12674,104 @@ class TestProcessCiCheckShrinkageIgnoresSyntheticUnreadableStandIn:
         assert "cargo-test-gtk" in items[0].error
 
 
+class TestProcessCiCheckShrinkageIgnoresUnexpandedMatrixPlaceholder:
+    """#4277: a matrix job's check-run carries GitHub's literal, unexpanded
+    ``${{ matrix.name }}`` placeholder while queued, before the matrix
+    expands into real per-cell names. That placeholder is a REAL check (not
+    the #1525 stand-in — its conclusion is a genuine in-progress/queued
+    value, not the synthetic "unknown"), but it is observed exactly once
+    and then permanently replaced — never reported again — so memoizing it
+    into the #3263 shrinkage guard's seen-name set deadlocks the entry
+    forever, exactly like quadraui#3208/#3209."""
+
+    class _Gh(FakeGh):
+        def get_branch_commit_timestamp(self, repo: str, branch: str) -> float | None:
+            return 1000.0
+
+    class _Ci:
+        is_available = True
+
+        def __init__(self, checks):
+            self.checks = checks
+
+        def list_checks_for_pr(self, repo, number):
+            return self.checks
+
+    @staticmethod
+    def _c(name: str, conclusion: str | None, status: str = "completed") -> CheckRun:
+        return CheckRun(
+            name=name, status=status, conclusion=conclusion,
+            url=f"https://gh/runs/{name}", run_id=name,
+            started_at=1500.0, completed_at=None,
+        )
+
+    def test_placeholder_name_is_never_recorded_as_seen(self) -> None:
+        items = [_q("w1", pr=99)]
+        items[0].branch_head_sha = "sha1"
+        gh = self._Gh()
+        ci = self._Ci([
+            self._c("cargo-test", "success"),
+            self._c("linux smoke (${{ matrix.name }})", None, status="queued"),
+        ])
+
+        process(items, gh, ci_store=ci)
+
+        seen = json.loads(items[0].ci_seen_check_names_json)
+        assert set(seen) == {"cargo-test"}
+        assert not any("${{" in str(n) for n in seen)
+
+    def test_expansion_then_completion_merges_instead_of_waiting_forever(self) -> None:
+        """The acceptance scenario end to end: the placeholder is observed
+        while queued, then the matrix expands into real, completed sibling
+        names on the next read — the shrinkage guard must report nothing
+        missing and the entry must merge, not park as `checks_pending`
+        waiting for a name GitHub will never report again."""
+        items = [_q("w1", pr=99)]
+        items[0].branch_head_sha = "sha1"
+        gh = self._Gh()
+        ci = self._Ci([
+            self._c("cargo-test", "success"),
+            self._c("linux smoke (${{ matrix.name }})", None, status="queued"),
+        ])
+        first = process(items, gh, ci_store=ci)
+        assert "merged" not in [e.kind for e in first]
+        assert items[0].state == PENDING
+
+        ci.checks = [
+            self._c("cargo-test", "success"),
+            self._c("linux smoke (ubuntu-24.04 + gtk4)", "success"),
+            self._c("linux smoke (windows + msvc)", "success"),
+        ]
+        second = process(items, gh, ci_store=ci)
+        kinds = [e.kind for e in second]
+        assert "checks_pending" not in kinds
+        assert items[0].state == MERGED
+        assert "merged" in kinds
+
+    def test_a_genuinely_vanished_real_check_still_trips_the_guard(self) -> None:
+        """Regression guard: this fix must not blunt #3263 itself — a REAL,
+        already-expanded check name that actually vanishes still parks the
+        entry as pending."""
+        items = [_q("w1", pr=99)]
+        items[0].branch_head_sha = "sha1"
+        gh = self._Gh()
+        ci = self._Ci([
+            self._c("cargo-test", "success"),
+            self._c("linux smoke (ubuntu-24.04 + gtk4)", "failure"),
+        ])
+        first = process(items, gh, ci_store=ci)
+        assert "checks_failed" in [e.kind for e in first]
+        assert items[0].state == PENDING
+
+        ci.checks = [self._c("cargo-test", "success")]
+        second = process(items, gh, ci_store=ci)
+        kinds = [e.kind for e in second]
+        assert "checks_pending" in kinds
+        assert "merged" not in kinds
+        assert items[0].error.startswith(mq.CI_PENDING_PREFIX)
+        assert "linux smoke (ubuntu-24.04 + gtk4)" in items[0].error
+
+
 class TestProcessCiInfraAutoRerun:
     """#1892: `process()`'s live merge path auto-reruns CI (instead of just
     blocking) when every failing check is verdictless, capped at

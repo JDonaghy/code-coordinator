@@ -310,6 +310,20 @@ class TestIsUnreadableCheckName:
         assert is_unreadable_check(check) is True
         assert is_unreadable_check_name(check.name) is True
 
+    def test_matches_an_unexpanded_matrix_placeholder(self) -> None:
+        """#4277: a matrix job's check carries this literal placeholder name
+        while queued, before GitHub expands its `matrix.*` context — it is
+        never reported again once expansion happens, so it must be filtered
+        the same as the #1525 stand-ins."""
+        from coord.ci_store import is_unreadable_check_name
+        name = "linux smoke (${{ matrix.name }})"
+        assert is_unreadable_check_name(name) is True
+
+    def test_does_not_match_an_expanded_matrix_check_name(self) -> None:
+        from coord.ci_store import is_unreadable_check_name
+        name = "linux smoke (ubuntu-24.04 + gtk4)"
+        assert is_unreadable_check_name(name) is False
+
 
 class _FakeClock:
     """Deterministic (clock, sleep) pair for `wait_for_ci_settle` tests

@@ -3718,9 +3718,20 @@ def _ci_record_seen_check_names(entry: "QueuedMerge", checks: list[CheckRun]) ->
     also reject as shrinkage — a closed loop with no exit. Filtering here,
     at the point of record, means it never enters
     ``ci_seen_check_names_json`` in the first place, on either branch.
+
+    #4277: filtered by name alone (:func:`coord.ci_store.
+    is_unreadable_check_name`), not the stricter conclusion-gated
+    :func:`coord.ci_store.is_unreadable_check` — an unexpanded matrix
+    placeholder (``"linux smoke (${{ matrix.name }})"``) is a REAL, live
+    GitHub check-run while queued, with a real in-progress conclusion, not
+    the #1525 stand-in's synthetic ``"unknown"``. It still must never be
+    memoized: the placeholder name is permanently replaced by the expanded
+    ``matrix.*`` name(s) once the matrix runs, so a literal-string seen-set
+    entry for it can never be "re-observed", which would wait forever for
+    exactly the reason #1525's stand-in would.
     """
     sha = entry.branch_head_sha or ""
-    current_names = {c.name for c in checks if not is_unreadable_check(c)}
+    current_names = {c.name for c in checks if not is_unreadable_check_name(c.name)}
     if entry.ci_seen_checks_sha != sha:
         entry.ci_seen_checks_sha = sha
         entry.ci_seen_check_names_json = json.dumps(sorted(current_names))
