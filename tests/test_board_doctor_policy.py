@@ -50,6 +50,8 @@ from coord.board_doctor_policy import (
     AUTO_DISPATCHERS,
     CAUSE_CI_TRIAGE_MECHANICAL,
     INVESTIGATE_CAUSES,
+    _ci_infra_rerun_counter_key,
+    _ci_red_infra_rerun_bypass,
     _ci_red_mechanic_bypass,
     _clear_stale_latch,
     _dispatch_conflict_fix,
@@ -5647,6 +5649,168 @@ class TestCiRedMechanicalCeilingBypass:
         assert _investigate(row) is False
         escalation = state.get_drive_escalation("acme/widgets", 40)
         assert escalation is not None
+
+
+class _FakeInfraCiStore:
+    """A minimal `coord.ci_store.CiStore`-shaped double exposing only
+    `rerun_failed_for_pr` — the one method
+    :func:`board_doctor_policy._ci_red_infra_rerun_bypass` calls."""
+
+    def __init__(self, *, ok: bool = True) -> None:
+        self.ok = ok
+        self.calls: list[tuple[str, int]] = []
+
+    def rerun_failed_for_pr(self, repo: str, number: int) -> bool:
+        self.calls.append((repo, number))
+        return self.ok
+
+
+class TestCiRedInfraRerunBypass:
+    """#4282 (quadraui#3204): a `CAUSE_CI_RED`/`CAUSE_INTEGRATION_RED` row
+    whose CURRENT live CI failure is a lost/cancelled runner gets a plain
+    `coord ci rerun ... --failed` instead of an ordinary fix-it leg, capped
+    per head SHA, escalating once past the cap — never silently
+    `converged-noop` forever."""
+
+    def _row(self) -> StuckRow:
+        return StuckRow(
+            queue="drive-queue", key="acme/widgets#40", state="blocked",
+            cause=queue_diagnose.CAUSE_CI_RED,
+            confidence=queue_diagnose.CONFIDENCE_HIGH,
+            evidence=("gh pr checks: failing — tui + win — windows-latest",),
+            fresh=True,
+        )
+
+    def _patch_resolution(
+        self, monkeypatch, *, detail: CIFailureDetail, ci_store=None,
+        pr_number: int = 7, branch_sha: str = "sha-infra-red",
+        in_flight_detail: str | None = None,
+    ) -> _FakeInfraCiStore:
+        repo = Repo(name="acme/widgets", github="acme/widgets", default_branch="main")
+        config = Config(repos=[repo], machines=[])
+        monkeypatch.setattr(common, "resolve_and_load_config", lambda *a, **k: config)
+        monkeypatch.setattr(board_doctor_policy, "_triage_tier_enabled", lambda *a, **k: True)
+        monkeypatch.setattr(board_doctor_policy, "_issue_branch", lambda *a, **k: "issue-40-fix")
+        monkeypatch.setattr(state, "build_board", lambda: object())
+
+        import coord.board_doctor_permissions as board_doctor_permissions
+        import coord.ci_github as ci_github
+        import coord.ci_store as ci_store_mod
+        import coord.github_ops as github_ops
+
+        monkeypatch.setattr(
+            board_doctor_permissions, "_in_flight_work_detail",
+            lambda *a, **k: in_flight_detail,
+        )
+        monkeypatch.setattr(
+            github_ops, "find_pr_for_branch", lambda *a, **k: {"number": pr_number},
+        )
+        monkeypatch.setattr(github_ops, "get_pr_head_sha", lambda *a, **k: branch_sha)
+        store = ci_store if ci_store is not None else _FakeInfraCiStore()
+        monkeypatch.setattr(ci_store_mod, "build_ci_store", lambda *a, **k: store)
+        monkeypatch.setattr(ci_github, "build_ci_failure_detail", lambda *a, **k: detail)
+        return store
+
+    def test_infra_verdict_triggers_rerun_under_cap(self, monkeypatch) -> None:
+        # The exact quadraui#3204 shape: the job's name is the only
+        # signal — the log stopped right after runner setup, no error was
+        # ever produced.
+        detail = CIFailureDetail(
+            check_name="tui + win — windows-latest", job_name="tui + win",
+            step_name="Set up job", log_excerpt="",
+        )
+        store = self._patch_resolution(monkeypatch, detail=detail)
+
+        row = self._row()
+        assert _ci_red_infra_rerun_bypass(row, "acme/widgets", 40) is True
+        assert store.calls == [("acme/widgets", 7)]
+        assert state.list_drive_escalations() == []
+        counter = state.board_doctor_row_state(
+            "drive-queue", _ci_infra_rerun_counter_key(row, "sha-infra-red"),
+        )
+        assert counter.get("count") == 1
+
+    def test_infra_verdict_past_the_cap_escalates_once_without_rerunning(
+        self, monkeypatch,
+    ) -> None:
+        from coord.merge_queue import MAX_CI_INFRA_RERUNS
+
+        detail = CIFailureDetail(
+            check_name="tui + win — windows-latest", job_name="tui + win",
+            step_name="Set up job", log_excerpt="",
+        )
+        store = self._patch_resolution(monkeypatch, detail=detail)
+        row = self._row()
+        counter_key = _ci_infra_rerun_counter_key(row, "sha-infra-red")
+        for _ in range(MAX_CI_INFRA_RERUNS):
+            state.record_board_doctor_observation(
+                "drive-queue", counter_key, "ci_infra_rerun",
+            )
+
+        assert _ci_red_infra_rerun_bypass(row, "acme/widgets", 40) is True
+        # Already at the cap — no further `gh run rerun --failed` call.
+        assert store.calls == []
+        escalation = state.get_drive_escalation("acme/widgets", 40)
+        assert escalation is not None
+
+    def test_substantive_verdict_falls_through_without_rerunning(
+        self, monkeypatch,
+    ) -> None:
+        detail = CIFailureDetail(
+            check_name="tests", job_name="tests", step_name="pytest",
+            log_excerpt=(
+                "FAILED tests/test_widget.py::test_shape\n"
+                "E   AssertionError: widget shape is wrong\n"
+            ),
+        )
+        store = self._patch_resolution(monkeypatch, detail=detail)
+
+        row = self._row()
+        assert _ci_red_infra_rerun_bypass(row, "acme/widgets", 40) is False
+        assert store.calls == []
+        assert state.list_drive_escalations() == []
+
+    def test_in_flight_leg_declines_without_touching_ci(self, monkeypatch) -> None:
+        detail = CIFailureDetail(
+            check_name="tui + win — windows-latest", job_name="tui + win",
+            step_name="Set up job", log_excerpt="",
+        )
+        store = self._patch_resolution(
+            monkeypatch, detail=detail,
+            in_flight_detail=(
+                "acme/widgets#40 already has a running or pending "
+                "assignment — a CI infra rerun is already in flight, not "
+                "acting a second time"
+            ),
+        )
+
+        row = self._row()
+        assert _ci_red_infra_rerun_bypass(row, "acme/widgets", 40) is False
+        assert store.calls == []
+
+    def test_wired_into_investigate_before_the_ceiling_check(
+        self, monkeypatch,
+    ) -> None:
+        """An infra-triaged row gets its rerun even when the #2972 ceiling
+        has ALSO fired — unlike the mechanical bypass, this one does not
+        wait for the ceiling at all."""
+        monkeypatch.setattr(
+            "coord.drive_queue.fix_round_ceiling_blocked_for_issue",
+            lambda repo_name, issue_number: True,
+        )
+        detail = CIFailureDetail(
+            check_name="wheel (macos-latest)", job_name="wheel", log_excerpt="",
+        )
+        store = self._patch_resolution(monkeypatch, detail=detail)
+
+        def dispatch_must_not_run(*a, **k):
+            raise AssertionError("no ordinary fix-it leg for an infra verdict")
+
+        monkeypatch.setattr(board_doctor_policy, "dispatch_sweep_action", dispatch_must_not_run)
+
+        row = self._row()
+        assert _investigate(row) is True
+        assert store.calls == [("acme/widgets", 7)]
 
 
 class TestNeedsDecompositionReplayEscapedThreeChildVerdict:

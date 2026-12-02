@@ -71,7 +71,12 @@ from dataclasses import dataclass
 from typing import Mapping, Sequence
 
 from coord.failure_class import classify_failure as _classify_environmental
-from coord.failure_evidence import FailureEvidence, FailureSignals
+from coord.failure_evidence import (
+    FailureEvidence,
+    FailureSignals,
+    extract_failure_evidence,
+    infra_log_signature,
+)
 
 # ── the taxonomy ─────────────────────────────────────────────────────────
 
@@ -325,6 +330,77 @@ def _timeout_verdict(
             proposed_scope=ProposedScope(),
             confidence=1.0,
             via="deterministic:infra:timeout",
+        )
+    return None
+
+
+# ── tier 1d: CI-job-log infra (#4282) ─────────────────────────────────────
+
+
+def ci_log_infra_verdict(log_text: str | None) -> TriageVerdict | None:
+    """Deterministic infra verdict for a CI JOB's raw log — distinct from
+    :func:`_infra_verdict` (which reads a Test-stage WORKER's own exit
+    metadata — *failure_reason*/*terminal_reason*/etc — never log content)
+    and from ``coord.ci_fix.triage_ci_failure`` (the merge-queue's own
+    CI-red classifier, #4097), which this module cannot import without a
+    circular dependency (that module already imports FROM here).
+
+    #4282: quadraui#3204's three red required jobs (``tui + win —
+    windows-latest``, ``wheel (ubuntu-24.04-arm)``, ``wheel (macos-
+    latest)``) each stopped right after runner setup with no build or test
+    step ever starting — a lost/cancelled runner, never a code defect, but
+    nothing classified it as such and a worker kept getting dispatched
+    against it instead of a plain CI rerun. Two deterministic signals,
+    tried in order, never a model call (there is nothing here needing
+    judgement):
+
+    1. A known GitHub-Actions-runner/transport phrase
+       (:func:`coord.failure_evidence.infra_log_signature`) — "the
+       operation was canceled", "lost communication with the
+       server/runner", etc.
+    2. *log_text* run through :func:`coord.failure_evidence.
+       extract_failure_evidence` carries NO compile/test/lint/ratchet/
+       generated-stale signal and no extracted error block at all
+       (:attr:`~coord.failure_evidence.FailureEvidence.is_empty`) — the
+       "setup-only, no error" shape quadraui#3204's three jobs all share:
+       whatever DID run never got far enough to leave evidence of a real
+       build or test failure.
+
+    Returns ``None`` — "not infra, by this classifier" — when *log_text*
+    carries real evidence of either kind; the caller routes to its
+    ordinary CI-fix/fix-it-leg path exactly as if this function did not
+    exist. Never raises.
+    """
+    text = log_text or ""
+    signature = infra_log_signature(text)
+    if signature is not None:
+        return TriageVerdict(
+            bucket=BUCKET_INFRA,
+            diagnosis=(
+                f"CI job log carries a known infra signature ({signature!r}) "
+                "— the job/runner itself failed before producing a verdict "
+                "about the code, not a defect in the work (#4282). No model "
+                "call was needed."
+            ),
+            repro_capability=None,
+            proposed_scope=ProposedScope(),
+            confidence=1.0,
+            via="deterministic:infra:ci_log_signature",
+        )
+    if extract_failure_evidence(text).is_empty:
+        return TriageVerdict(
+            bucket=BUCKET_INFRA,
+            diagnosis=(
+                "CI job log carries no compile/test/lint/ratchet evidence "
+                "and no extracted error block at all (#4282) — the job "
+                "stopped after runner setup with no build or test step "
+                "ever starting, the same shape a lost/cancelled runner "
+                "leaves behind. No model call was needed."
+            ),
+            repro_capability=None,
+            proposed_scope=ProposedScope(),
+            confidence=1.0,
+            via="deterministic:infra:ci_log_empty",
         )
     return None
 

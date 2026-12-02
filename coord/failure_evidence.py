@@ -265,6 +265,40 @@ _COLLECTED_N_ITEMS_RE = re.compile(r"collected (\d+) items?", re.IGNORECASE)
 _NO_TESTS_RAN_PHRASE_RE = re.compile(r"no tests ran", re.IGNORECASE)
 
 
+# ── CI job-log infra signatures (#4282) ──────────────────────────────────
+
+#: Known GitHub-Actions-runner/transport phrases proving the JOB's own
+#: infrastructure failed before it ever produced a verdict about the
+#: code — a lost/cancelled runner, no runner ever acquired, a network or
+#: container setup failure. Mirrors `coord.ci_fix._CI_INFRA_LOG_RE`'s own
+#: wording (#4097): that module cannot import from this one's sibling
+#: `coord.failure_triage` without going circular (it already imports FROM
+#: it), so this is kept here instead, as the one place both a CI job's raw
+#: log AND a Test-stage worker's log can check the SAME known-phrase
+#: question, rather than two independently maintained copies drifting
+#: apart the next time a new runner-failure phrasing turns up. A false
+#: positive here means a real regression gets rerun instead of fixed, so
+#: this stays a short, literal allow-list, never a catch-all.
+_INFRA_LOG_SIGNATURE_RE = re.compile(
+    r"the\s+operation\s+was\s+canceled"
+    r"|runner\s+has\s+received\s+a\s+shutdown\s+signal"
+    r"|lost\s+communication\s+with\s+the\s+(?:server|runner)"
+    r"|no\s+hosted\s+runner\s+(?:was\s+)?(?:ever\s+)?(?:acquired|available)"
+    r"|could\s+not\s+resolve\s+host"
+    r"|failed\s+to\s+start\s+the\s+container",
+    re.IGNORECASE,
+)
+
+
+def infra_log_signature(log: str | None) -> str | None:
+    """The matched :data:`_INFRA_LOG_SIGNATURE_RE` phrase in *log*, or
+    ``None`` when it carries none (#4282)."""
+    if not log:
+        return None
+    match = _INFRA_LOG_SIGNATURE_RE.search(log)
+    return match.group(0) if match else None
+
+
 @dataclass(frozen=True)
 class FailureSignals:
     """Boolean signals a caller can branch on without re-parsing text."""
