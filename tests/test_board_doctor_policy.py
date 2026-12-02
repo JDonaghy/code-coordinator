@@ -5229,6 +5229,59 @@ class TestCiRedMechanicalCeilingBypass:
         ]
         assert state.list_drive_escalations() == []
 
+    def test_mechanical_verdict_bypasses_ceiling_with_empty_log_excerpt(
+        self, monkeypatch,
+    ) -> None:
+        """Mirrors `test_ci_fix.py`'s
+        `test_wire_types_check_name_classifies_mechanical_with_empty_excerpt`
+        through THIS board-doctor path: quadraui#3200's own CI check carries
+        no matching diagnostics at all, so
+        `coord.ci_github._extract_relevant_log_lines` leaves
+        `detail.log_excerpt` empty and only the check/job/step name signals
+        the failure. The bypass must still reach `triage_ci_failure` (via
+        `_ci_triage_text`) rather than bailing out on the empty excerpt
+        before ever calling it.
+        """
+        monkeypatch.setattr(
+            "coord.drive_queue.fix_round_ceiling_blocked_for_issue",
+            lambda repo_name, issue_number: True,
+        )
+        detail = CIFailureDetail(
+            check_name="Wire types (generated .pyi / .d.ts) staleness + type-check",
+            job_name="wire-types",
+            step_name="Run python3 scripts/gen_wire_types.py --check",
+            log_excerpt="",
+            no_diagnostics_matched=True,
+        )
+        self._patch_resolution(monkeypatch, detail=detail)
+        monkeypatch.setattr(
+            "coord.state.board_doctor_fixit_rebudget_spent", lambda *a, **k: True,
+        )
+
+        dispatched: list[tuple] = []
+
+        def fake_mech_dispatch(
+            repo_name, issue_number, b, cfg, *, verdict, branch_sha, cause=None, **k,
+        ):
+            dispatched.append((repo_name, issue_number, verdict.bucket, branch_sha, cause))
+            return True
+
+        monkeypatch.setattr(
+            board_doctor_policy, "dispatch_mechanic_leg_for_triage", fake_mech_dispatch,
+        )
+
+        def dispatch_must_not_run(*a, **k):
+            raise AssertionError("ordinary dispatch_sweep_action must not run")
+
+        monkeypatch.setattr(board_doctor_policy, "dispatch_sweep_action", dispatch_must_not_run)
+
+        row = self._row()
+        assert _investigate(row) is True
+        assert dispatched == [
+            ("acme/widgets", 40, "mechanical", "sha-ci-red", CAUSE_CI_TRIAGE_MECHANICAL),
+        ]
+        assert state.list_drive_escalations() == []
+
     def test_substantive_verdict_falls_through_to_rebudget_refusal(
         self, monkeypatch,
     ) -> None:
