@@ -2476,7 +2476,8 @@ def rewrite_after_for_split(
 def record_predicted_after_split_rewrite(
     dep_repo: str, dep_issue: int, original_key: str, sink_keys: Sequence[str],
 ) -> None:
-    """Carry PREDICTED provenance across a split re-point (#4263).
+    """Carry PREDICTED or ``--order-only`` provenance across a split
+    re-point (#4263).
 
     quadraui#3089's split into #3200 → #3201 → #3202 re-pointed every
     dependent chained on #3089 straight onto #3202 via
@@ -2488,20 +2489,29 @@ def record_predicted_after_split_rewrite(
     dependent still only ever named ``#3089``, never ``#3202``, so #4037's
     stale-edge sweep stopped recognising it — the exact "queued but
     blocked — it will never satisfy" shape the issue's seven unrelated
-    rows sat in for hours.
+    rows sat in for hours. The same gap exists for an operator's own
+    ``--order-only`` edge (an explicit ordering-only statement, not a real
+    dependency): :func:`coord.overlap_predict.order_only_after_targets`
+    for that dependent still only ever names the original key too, so
+    :func:`coord.board_doctor.sweep_predicted_after_edges`'s order-only
+    pass can never recognise the rewritten edge either.
 
     Call this AFTER the rewrite (and its own write-back) for *dep_repo*#
     *dep_issue*, passing the edge that was superseded (*original_key*) and
     what it was replaced with (*sink_keys* — :func:`sink_children`'s own
     frontier). Checks whether *original_key* was itself one of this
-    dependent's predicted edges; if not — an operator's own ``--after`` or
-    an epic's ``{after:}`` survived the split exactly as rewritten — this
-    is a deliberate no-op, never a new provenance record for an edge that
-    was never provenanced. When it WAS predicted, writes one new
-    ``EVENT_PREDICTED`` audit row naming *sink_keys* as ``applied_after``,
-    under the SAME *dep_repo*/*dep_issue* the original record already used
-    — a split never changes the dependent's own identity, only what it
-    waits on.
+    dependent's predicted edges OR one of its order-only edges; if neither
+    — an operator's own plain ``--after`` or an epic's ``{after:}``
+    survived the split exactly as rewritten — this is a deliberate no-op,
+    never a new provenance record for an edge that was never provenanced.
+    When it WAS predicted, writes one new ``EVENT_PREDICTED`` audit row
+    naming *sink_keys* as ``applied_after``. When it WAS order-only (and
+    not also predicted — the two are mutually exclusive at `add` time),
+    writes one new ``EVENT_ORDER_ONLY`` audit row naming *sink_keys* as
+    ``after``. Either way the row lands under the SAME *dep_repo*/
+    *dep_issue* the original record already used, with a ``carried_from``
+    pointing at *original_key* — a split never changes the dependent's own
+    identity, only what it waits on.
 
     Best-effort start to finish: an unreadable audit trail, or a failed
     write, must never abort a split that is already underway — the same
@@ -2509,35 +2519,61 @@ def record_predicted_after_split_rewrite(
     itself takes for its own write.
     """
     try:
-        from coord.overlap_predict import predicted_after_targets  # noqa: PLC0415
+        from coord.overlap_predict import (  # noqa: PLC0415
+            order_only_after_targets,
+            predicted_after_targets,
+        )
 
         predicted = predicted_after_targets(dep_repo, dep_issue)
+        order_only = order_only_after_targets(dep_repo, dep_issue)
     except Exception:  # noqa: BLE001 — advisory read
         return
-    if original_key not in predicted:
-        return
-    try:
-        from coord.audit import record_audit  # noqa: PLC0415
-        from coord.overlap_predict import AUDIT_CATEGORY, EVENT_PREDICTED  # noqa: PLC0415
+    if original_key in predicted:
+        try:
+            from coord.audit import record_audit  # noqa: PLC0415
+            from coord.overlap_predict import AUDIT_CATEGORY, EVENT_PREDICTED  # noqa: PLC0415
 
-        record_audit(
-            tier="business",
-            category=AUDIT_CATEGORY,
-            event_type=EVENT_PREDICTED,
-            actor="drive-queue",
-            summary=(
-                f"predicted edge carried through split: {original_key} -> "
-                + ", ".join(sink_keys)
-            ),
-            repo=dep_repo,
-            issue=dep_issue,
-            details={
-                "applied_after": list(sink_keys),
-                "carried_from": original_key,
-            },
-        )
-    except Exception:  # noqa: BLE001 — recording must never fail the split
-        pass
+            record_audit(
+                tier="business",
+                category=AUDIT_CATEGORY,
+                event_type=EVENT_PREDICTED,
+                actor="drive-queue",
+                summary=(
+                    f"predicted edge carried through split: {original_key} -> "
+                    + ", ".join(sink_keys)
+                ),
+                repo=dep_repo,
+                issue=dep_issue,
+                details={
+                    "applied_after": list(sink_keys),
+                    "carried_from": original_key,
+                },
+            )
+        except Exception:  # noqa: BLE001 — recording must never fail the split
+            pass
+    elif original_key in order_only:
+        try:
+            from coord.audit import record_audit  # noqa: PLC0415
+            from coord.overlap_predict import AUDIT_CATEGORY, EVENT_ORDER_ONLY  # noqa: PLC0415
+
+            record_audit(
+                tier="business",
+                category=AUDIT_CATEGORY,
+                event_type=EVENT_ORDER_ONLY,
+                actor="drive-queue",
+                summary=(
+                    f"order-only edge carried through split: {original_key} -> "
+                    + ", ".join(sink_keys)
+                ),
+                repo=dep_repo,
+                issue=dep_issue,
+                details={
+                    "after": list(sink_keys),
+                    "carried_from": original_key,
+                },
+            )
+        except Exception:  # noqa: BLE001 — recording must never fail the split
+            pass
 
 
 # ── the queue row ────────────────────────────────────────────────────────────

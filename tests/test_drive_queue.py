@@ -1479,6 +1479,36 @@ def test_split_rewrite_carries_predicted_provenance_to_the_sink_key(coord_db):
     assert sink_key in predicted_after_targets(REPO, 3090)
 
 
+def test_split_rewrite_carries_order_only_provenance_to_the_sink_key(coord_db):
+    """A dependent chained on the split issue with `--order-only` must land
+    on the sink key still recognised as order-only (#4263 review) —
+    otherwise the sweep can never drop it when the sink is stuck."""
+    from coord.audit import record_audit
+    from coord.drive_queue import entry_key, record_predicted_after_split_rewrite
+    from coord.overlap_predict import (
+        AUDIT_CATEGORY,
+        EVENT_ORDER_ONLY,
+        order_only_after_targets,
+    )
+
+    original_key = entry_key(REPO, 3089)
+    sink_key = entry_key(REPO, 3202)
+    record_audit(
+        tier="business",
+        category=AUDIT_CATEGORY,
+        event_type=EVENT_ORDER_ONLY,
+        actor="drive-queue",
+        summary="ordering-only (#4263), not a real dependency",
+        repo=REPO,
+        issue=3092,
+        details={"after": [original_key]},
+    )
+
+    record_predicted_after_split_rewrite(REPO, 3092, original_key, [sink_key])
+
+    assert sink_key in order_only_after_targets(REPO, 3092)
+
+
 def test_split_rewrite_is_a_noop_for_an_edge_with_no_predicted_record(coord_db):
     """An operator's own `--after` (never predicted) must not pick up a
     brand-new predicted record just because it happened to be rewritten by

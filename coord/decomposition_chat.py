@@ -1565,12 +1565,13 @@ def _repoint_queued_dependents_at_split(
     :func:`file_and_queue_split_proposal`, which calls this BEFORE closing
     the original, so a raise here always aborts before that close.
 
-    #4263: once the rewrite reads back, carries PREDICTED provenance for
-    this edge across the split (:func:`coord.drive_queue.
-    record_predicted_after_split_rewrite`) — without it, a dependent whose
-    ``after=original_key`` was #2247's own predicted edge would land on
-    the sink children looking like an un-droppable operator edge, and
-    #4037's stale-edge sweep would never recognise it again.
+    #4263: once the rewrite reads back, carries PREDICTED or
+    ``--order-only`` provenance for this edge across the split
+    (:func:`coord.drive_queue.record_predicted_after_split_rewrite`) —
+    without it, a dependent whose ``after=original_key`` was #2247's own
+    predicted edge, or an operator's own ``--order-only`` edge, would land
+    on the sink children looking like an un-droppable plain operator edge,
+    and the stale-edge sweep would never recognise it again.
     """
     from coord.drive_queue import (
         entry_key,
