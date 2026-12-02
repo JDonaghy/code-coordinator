@@ -230,6 +230,54 @@ def test_replay_quadraui_3200_ceiling_resolved_by_drive_queue_remove_add():
     assert manual == [{"remedy": "drive-queue remove/add", "count": 1}]
 
 
+def test_doctors_own_drive_queue_removal_is_not_credited_as_operator_remedy():
+    """`coord.state._dequeue_drive_queue_local` writes `actor="system"` for
+    every board-doctor-initiated removal — the exact bit that tells
+    `coord.board_doctor`'s own stranded-prereq guard this wasn't a human
+    decision (#4270 review). This script must not read it as one either.
+    """
+    key = "quadraui#9001"
+    t0 = 5 * DAY
+    decisions = [
+        _decision(
+            key=key,
+            cause="fix-round-ceiling",
+            tier="auto",
+            action="no-dispatcher",
+            state="blocked",
+            last_reason="fix-round ceiling reached, rebudget spent",
+            ts=t0 + i * 3 * HOUR,
+        )
+        for i in range(4)
+    ]
+    last_ts = decisions[-1].recorded_at_ts
+    doctor_remove_event = _audit(
+        ts=last_ts + HOUR,
+        category="drive_queue",
+        event_type="drive_queue_removed",
+        actor="system",
+        repo="quadraui",
+        issue=9001,
+    )
+
+    rows = dsa.replay_rows(
+        decisions,
+        audit_events=[doctor_remove_event],
+        issue_states={},
+        premise_rechecks={},
+        dependents_of={},
+        since_ts=t0 - DAY,
+    )
+
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.resolution.remedy != "drive-queue remove/add"
+
+    report = dsa.Report(rows=rows, window_days=7.0)
+    # Not counted as a manual-only resolution.
+    assert report.manual_resolutions() == []
+
+
 # ── Scenario: claude-coordinator#4261 — nothing-blocking while blocked ──
 
 
@@ -270,7 +318,11 @@ def test_replay_claude_coordinator_4261_misclassified_resolved_by_merge_only():
     assert len(rows) == 1
     row = rows[0]
     assert len(row.misclassified_decisions) == 3
-    assert row.resolution.resolved_by == "operator"
+    # A merge event is recorded with the IDENTICAL `actor="coordinator"`
+    # whether a human typed `coord merge`/`coord merge --only` or the merge
+    # queue's own routine auto-drain landed it — #4270 review. Not credited
+    # to "operator".
+    assert row.resolution.resolved_by == "merged"
     assert row.resolution.remedy == "merge"
 
     report = dsa.Report(rows=rows, window_days=7.0)
@@ -279,8 +331,11 @@ def test_replay_claude_coordinator_4261_misclassified_resolved_by_merge_only():
     assert misclass[0]["key"] == key
     assert misclass[0]["count"] == 3
     assert misclass[0]["causes"] == ["nothing-blocking"]
-    assert misclass[0]["resolved_by"] == "operator"
+    assert misclass[0]["resolved_by"] == "merged"
     assert misclass[0]["remedy"] == "merge"
+    # An auto-merge (or a human `coord merge`) is never counted as a
+    # manual-only resolution — there is no signal to tell the two apart.
+    assert report.manual_resolutions() == []
 
 
 # ── Resolution precedence / inclusion filter edge cases ─────────────────
