@@ -322,12 +322,21 @@ def halted_drives(*, notifier_state: NotifierState, now: float) -> list[HaltedDr
     diagnosis, when it ran) and must not be shadowed by this generic
     fallback finding the identical row a second time under a different
     reason string.
+
+    #4264: `coord.notify.ensure_stalled_root_push`'s own
+    ``(stalled-root:<repo>)`` bookkeeping row is excluded the same way the
+    benign queue-alert sentinel above is. That row is not a fresh
+    escalation waiting for a push — it already IS one, delivered straight
+    to the transport the moment it was written — so reading it back here
+    would page the operator a second time for the same root on the very
+    next tick.
     """
     from coord.drive_queue import (  # noqa: PLC0415
         QUEUE_ALERT_ISSUE,
         QUEUE_ALERT_REPO,
         is_benign_queue_alert_command,
     )
+    from coord.notify import is_stalled_root_guard_repo  # noqa: PLC0415
 
     try:
         from coord.state import list_drive_escalations  # noqa: PLC0415
@@ -345,6 +354,8 @@ def halted_drives(*, notifier_state: NotifierState, now: float) -> list[HaltedDr
         try:
             issue = int(record.get("issue_number"))
         except (TypeError, ValueError):
+            continue
+        if is_stalled_root_guard_repo(repo):
             continue
         command = str(record.get("proposed_command") or "").strip()
         if (

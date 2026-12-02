@@ -1494,6 +1494,45 @@ class TestDismissResolvedEscalation:
     def test_missing_escalation_does_not_raise(self) -> None:
         dismiss_resolved_escalation("drive-queue", "acme/widgets#404")
 
+    def test_clears_the_stalled_root_guarantees_own_guard_row(self) -> None:
+        """#4264: once the real row resolves (drops out of the sweep), the
+        guarantee's own ``(stalled-root:<repo>)`` bookkeeping row for the
+        SAME issue number must be cleared too — otherwise it stays open
+        forever in `escalate list`/`drive-queue status`/the PWA, long after
+        the root it described stopped being stuck."""
+        from coord import notify as notify_mod
+
+        row = _row("acme/widgets#10", "ci_red")
+        delivered = notify_mod.ensure_stalled_root_push(
+            row, blocked_dependents=2, now=1_000.0, notifier=lambda title, body: True,
+        )
+        assert delivered is True
+        assert state.get_drive_escalation("(stalled-root:acme/widgets)", 10) is not None
+
+        dismiss_resolved_escalation("drive-queue", "acme/widgets#10")
+
+        assert state.get_drive_escalation("(stalled-root:acme/widgets)", 10) is None
+
+    def test_leaves_a_differently_staged_guard_looking_row_untouched(self) -> None:
+        """A ``(stalled-root:<repo>)`` row some OTHER stage wrote (never
+        actually produced by this guarantee) is not this function's to
+        clear — only its own ``board-doctor:stalled-root`` stage qualifies,
+        same rule as the real escalation above."""
+        state.record_drive_escalation(
+            "(stalled-root:acme/widgets)",
+            11,
+            stage="plan.blocked",
+            reason="unrelated",
+            gate_readings="",
+            proposed_command="",
+        )
+
+        dismiss_resolved_escalation("drive-queue", "acme/widgets#11")
+
+        escalation = state.get_drive_escalation("(stalled-root:acme/widgets)", 11)
+        assert escalation is not None
+        assert escalation["stage"] == "plan.blocked"
+
 
 class TestInvestigate:
     """#3769's C1 wiring: `_investigate` is the one handler behind every
