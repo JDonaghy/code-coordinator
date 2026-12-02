@@ -1162,6 +1162,287 @@ class TestIsSealedConfinedFailure:
         assert queue_diagnose.is_sealed_confined_failure(("tests/acceptance/test_x.py",), ()) is False
 
 
+class TestRootPushDue:
+    """:func:`coord.board_doctor_policy.root_push_due` — the pure #4264
+    guarantee-delivery clock, no DB and no real clock involved."""
+
+    def test_never_delivered_is_always_due(self) -> None:
+        assert board_doctor_policy.root_push_due(
+            last_delivered_at=None, now=1_000.0, redeliver_interval_hours=6.0,
+        ) is True
+
+    def test_delivered_within_the_interval_is_not_due(self) -> None:
+        assert board_doctor_policy.root_push_due(
+            last_delivered_at=1_000.0, now=1_000.0 + 5 * 3600.0,
+            redeliver_interval_hours=6.0,
+        ) is False
+
+    def test_delivered_past_the_interval_is_due_again(self) -> None:
+        assert board_doctor_policy.root_push_due(
+            last_delivered_at=1_000.0, now=1_000.0 + 7 * 3600.0,
+            redeliver_interval_hours=6.0,
+        ) is True
+
+    def test_exactly_at_the_boundary_is_due(self) -> None:
+        assert board_doctor_policy.root_push_due(
+            last_delivered_at=1_000.0, now=1_000.0 + 6 * 3600.0,
+            redeliver_interval_hours=6.0,
+        ) is True
+
+
+class TestAlertSkippedLogsCoveringEscalation:
+    """#4264: ``action=alert-skipped`` must name which escalation covered
+    the row and when (if ever) it was actually delivered — not just that
+    something covered it."""
+
+    def test_logs_the_covering_stage_and_never_delivered(self, capsys) -> None:
+        state.record_drive_escalation(
+            "acme/widgets", 77, stage="plan.blocked",
+            reason="blocked on a human decision", gate_readings="",
+            proposed_command="coord approve 77",
+        )
+
+        result = write_drive_escalation(
+            "acme/widgets", 77, stage="board-doctor:drive-queue",
+            reason="board-doctor: drive-queue row stuck",
+            gate_readings="queue=drive-queue | cause=ci_red",
+            proposed_command="coord status",
+            row=_row("acme/widgets#77", "ci_red"),
+        )
+
+        assert result == ALERT_SKIPPED
+        err = capsys.readouterr().err
+        assert "action=alert-skipped" in err
+        assert "acme/widgets" in err and "77" in err
+        assert "plan.blocked" in err
+        assert "never delivered to the phone" in err
+
+    def test_logs_a_real_delivered_at_when_the_notifier_actually_pushed(
+        self, capsys, monkeypatch,
+    ) -> None:
+        from coord.notifier.models import CONDITION_DRIVE_HALTED
+        from coord.notifier.store import NotifierState
+
+        state.record_drive_escalation(
+            "acme/widgets", 78, stage="plan.blocked",
+            reason="blocked on a human decision", gate_readings="",
+            proposed_command="coord approve 78",
+        )
+        fired_at = 1_700_000_000.0
+        fake_state = NotifierState(
+            ledger={
+                f"drive:acme/widgets#78:{CONDITION_DRIVE_HALTED}": {
+                    "subject": "drive:acme/widgets#78",
+                    "condition": CONDITION_DRIVE_HALTED,
+                    "fired_at": fired_at,
+                },
+            },
+        )
+        monkeypatch.setattr(
+            "coord.notifier.store.load_state", lambda: fake_state,
+        )
+
+        result = write_drive_escalation(
+            "acme/widgets", 78, stage="board-doctor:drive-queue",
+            reason="board-doctor: drive-queue row stuck",
+            gate_readings="queue=drive-queue | cause=ci_red",
+            proposed_command="coord status",
+            row=_row("acme/widgets#78", "ci_red"),
+        )
+
+        assert result == ALERT_SKIPPED
+        err = capsys.readouterr().err
+        assert "action=alert-skipped" in err
+        assert "plan.blocked" in err
+        assert "2023-" in err  # 1_700_000_000 is in November 2023, UTC
+
+
+class TestStalledRootGuaranteeWiring:
+    """#4264: `escalation_alert_dispatcher` guarantees a genuine root its
+    own push via `coord.notify.ensure_stalled_root_push` whenever
+    `write_drive_escalation` defers to a covering escalation — but never
+    for a cascaded dependent, which is what keeps this at one push per
+    root no matter how many dependents also hit `alert-skipped`."""
+
+    def _cover(self, repo: str, issue: int) -> None:
+        state.record_drive_escalation(
+            repo, issue, stage="plan.blocked",
+            reason="blocked on a human decision", gate_readings="",
+            proposed_command="coord approve " + str(issue),
+        )
+
+    def _backdate_reason_at(self, repo: str, issue: int, seconds_ago: float) -> None:
+        """Simulate a root that has sat `blocked`/`parked` on its current
+        ``last_reason`` for *seconds_ago* seconds — #4264's own "for more
+        than 60 minutes" bar reads this back via `QueueEntry.reason_at`.
+        `coord.state.update_drive_queue_entry` stamps it to the real wall
+        clock itself (#2133), so a test wanting an OLD stall has to reach
+        past that API, exactly like `tests/test_cli_drive_queue.py` already
+        does for the same column.
+        """
+        import time as _time
+
+        conn = state.get_connection()
+        conn.execute(
+            "UPDATE drive_queue SET reason_at = ? "
+            "WHERE repo_name = ? AND issue_number = ?",
+            (_time.time() - seconds_ago, repo, issue),
+        )
+        conn.commit()
+
+    def test_a_covered_root_with_dependents_triggers_the_guarantee(
+        self, monkeypatch,
+    ) -> None:
+        state.enqueue_drive_queue("acme/widgets", 100)
+        state.update_drive_queue_entry(
+            "acme/widgets", 100, state="blocked",
+            last_reason="guard refused the relaunch (#1844)",
+        )
+        self._backdate_reason_at("acme/widgets", 100, 2 * 3600.0)
+        state.enqueue_drive_queue("acme/widgets", 101, after=["acme/widgets#100"])
+        state.update_drive_queue_entry(
+            "acme/widgets", 101, state="blocked",
+            last_reason="pre-req acme/widgets#100 is queued but blocked — "
+            "it will never satisfy",
+        )
+        self._cover("acme/widgets", 100)
+
+        calls: list[dict] = []
+        monkeypatch.setattr(
+            "coord.notify.ensure_stalled_root_push",
+            lambda row, **kw: calls.append({"row": row, **kw}) or True,
+        )
+
+        result = escalation_alert_dispatcher(_row("acme/widgets#100", "ci_red"))
+
+        assert result == ALERT_SKIPPED
+        assert len(calls) == 1
+        assert calls[0]["row"].key == "acme/widgets#100"
+        assert calls[0]["blocked_dependents"] == 1
+        assert calls[0]["other_delivered_at"] is None
+
+    def test_the_covering_escalations_real_delivered_at_is_passed_through(
+        self, monkeypatch,
+    ) -> None:
+        """#4264: dedup is by ROOT, not by stage — `ensure_stalled_root_push`
+        needs to know whether the COVERING escalation already reached the
+        phone, which `_covering_escalation_delivered_at` answers from the
+        notifier's own ledger, never from `drive_escalations` alone."""
+        from coord.notifier.models import CONDITION_DRIVE_HALTED
+        from coord.notifier.store import NotifierState
+
+        state.enqueue_drive_queue("acme/widgets", 110)
+        state.update_drive_queue_entry(
+            "acme/widgets", 110, state="blocked",
+            last_reason="guard refused the relaunch (#1844)",
+        )
+        self._backdate_reason_at("acme/widgets", 110, 2 * 3600.0)
+        self._cover("acme/widgets", 110)
+        fired_at = 1_700_000_000.0
+        fake_state = NotifierState(
+            ledger={
+                f"drive:acme/widgets#110:{CONDITION_DRIVE_HALTED}": {
+                    "subject": "drive:acme/widgets#110",
+                    "condition": CONDITION_DRIVE_HALTED,
+                    "fired_at": fired_at,
+                },
+            },
+        )
+        monkeypatch.setattr("coord.notifier.store.load_state", lambda: fake_state)
+
+        calls: list[dict] = []
+        monkeypatch.setattr(
+            "coord.notify.ensure_stalled_root_push",
+            lambda row, **kw: calls.append({"row": row, **kw}) or True,
+        )
+
+        escalation_alert_dispatcher(_row("acme/widgets#110", "ci_red"))
+
+        assert len(calls) == 1
+        assert calls[0]["other_delivered_at"] == fired_at
+
+    def test_a_freshly_stuck_root_does_not_yet_trigger_the_guarantee(
+        self, monkeypatch,
+    ) -> None:
+        """#4264's own bar: a root only needs this guarantee once it has
+        been stuck for more than 60 minutes — `update_drive_queue_entry`
+        just stamped `reason_at` to right now, so this must stay quiet."""
+        state.enqueue_drive_queue("acme/widgets", 150)
+        state.update_drive_queue_entry(
+            "acme/widgets", 150, state="blocked",
+            last_reason="guard refused the relaunch (#1844)",
+        )
+        state.enqueue_drive_queue("acme/widgets", 151, after=["acme/widgets#150"])
+        state.update_drive_queue_entry(
+            "acme/widgets", 151, state="blocked",
+            last_reason="pre-req acme/widgets#150 is queued but blocked — "
+            "it will never satisfy",
+        )
+        self._cover("acme/widgets", 150)
+
+        calls: list[dict] = []
+        monkeypatch.setattr(
+            "coord.notify.ensure_stalled_root_push",
+            lambda row, **kw: calls.append({"row": row, **kw}) or True,
+        )
+
+        result = escalation_alert_dispatcher(_row("acme/widgets#150", "ci_red"))
+
+        assert result == ALERT_SKIPPED
+        assert calls == []
+
+    def test_a_cascaded_dependent_never_triggers_the_guarantee(
+        self, monkeypatch,
+    ) -> None:
+        state.enqueue_drive_queue("acme/widgets", 200)
+        state.update_drive_queue_entry(
+            "acme/widgets", 200, state="blocked",
+            last_reason="guard refused the relaunch (#1844)",
+        )
+        state.enqueue_drive_queue("acme/widgets", 201, after=["acme/widgets#200"])
+        state.update_drive_queue_entry(
+            "acme/widgets", 201, state="blocked",
+            last_reason="pre-req acme/widgets#200 is queued but blocked — "
+            "it will never satisfy",
+        )
+        self._cover("acme/widgets", 201)
+
+        calls: list[dict] = []
+        monkeypatch.setattr(
+            "coord.notify.ensure_stalled_root_push",
+            lambda row, **kw: calls.append({"row": row, **kw}) or True,
+        )
+
+        result = escalation_alert_dispatcher(_row("acme/widgets#201", "ci_red"))
+
+        assert result == ALERT_SKIPPED
+        assert calls == []
+
+    def test_an_uncovered_row_never_triggers_the_guarantee(
+        self, monkeypatch,
+    ) -> None:
+        # No covering escalation at all here — `write_drive_escalation`
+        # files board-doctor's own alert directly, so the #4264 guarantee
+        # (which exists only to patch over a SKIPPED alert) has nothing to
+        # add.
+        state.enqueue_drive_queue("acme/widgets", 300)
+        state.update_drive_queue_entry(
+            "acme/widgets", 300, state="blocked",
+            last_reason="guard refused the relaunch (#1844)",
+        )
+
+        calls: list[dict] = []
+        monkeypatch.setattr(
+            "coord.notify.ensure_stalled_root_push",
+            lambda row, **kw: calls.append({"row": row, **kw}) or True,
+        )
+
+        result = escalation_alert_dispatcher(_row("acme/widgets#300", "ci_red"))
+
+        assert result is True
+        assert calls == []
+
+
 class TestDismissResolvedEscalation:
     def test_dismisses_an_escalation_this_module_filed(self) -> None:
         row = _row("acme/widgets#8", "ci_red")

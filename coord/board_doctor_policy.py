@@ -5591,6 +5591,76 @@ def _covering_escalation_remedy_refused_now(
     return fix_round_ceiling_blocked_for_issue(repo_name, issue_number)
 
 
+#: #4264: the stalled-root guarantee's own re-notify cadence. Flat, never
+#: exponential — unlike `coord.state.BOARD_DOCTOR_BACKOFF_INITIAL_HOURS`'s
+#: 1h->2h->4h...24h-cap schedule (which belongs to the ORDINARY per-row
+#: alert path and keeps growing the longer a row stays escalated), this
+#: guarantee exists precisely so an operator who missed (or dismissed) an
+#: early-morning push hears again a bounded number of hours later, not
+#: whenever an unrelated exponential clock happens to reach them.
+STALLED_ROOT_REDELIVER_INTERVAL_HOURS = 6.0
+
+
+def root_push_due(
+    *, last_delivered_at: float | None, now: float, redeliver_interval_hours: float,
+) -> bool:
+    """#4264: pure guarantee-delivery clock — has enough time passed since
+    *last_delivered_at* (a push CONFIRMED delivered, never merely recorded
+    in ``drive_escalations``) to push again?
+
+    ``None`` means never delivered — always due. No clock, no I/O: callers
+    supply *now*/*last_delivered_at* themselves, which is what lets this be
+    asserted directly rather than through a fake clock.
+    """
+    if last_delivered_at is None:
+        return True
+    return (now - last_delivered_at) >= max(0.0, redeliver_interval_hours) * 3600.0
+
+
+def _covering_escalation_delivered_at(repo_name: str, issue_number: int) -> float | None:
+    """Best-effort: when did `coord.notifier`'s own pipeline last actually
+    PUSH the ``drive:{repo}#{issue}`` halted-drive event to the operator's
+    phone — as opposed to merely recording it in ``drive_escalations``?
+
+    Reads `coord.notifier.store`'s ledger directly: that is the one place
+    a CONFIRMED delivery (`coord.notifier.service.deliver`'s
+    ``record_delivered``) is actually stamped. ``drive_escalations``' own
+    ``created_at`` answers a different question — "how long has this exact
+    reason held unbroken" (#3413) — and says nothing about whether a phone
+    ever buzzed, which is exactly the ambiguity #4264's incident turned on
+    ("the covering escalation never pushed... or pushed once, long
+    before"). Returns ``None`` on ANY failure (notifier state unavailable,
+    never delivered, no matching ledger entry) — "unknown" is the honest
+    answer for a log line, never a crash.
+    """
+    try:
+        from coord.notifier.models import CONDITION_DRIVE_HALTED  # noqa: PLC0415
+        from coord.notifier.store import load_state  # noqa: PLC0415
+
+        ledger_key = f"drive:{repo_name}#{issue_number}:{CONDITION_DRIVE_HALTED}"
+        record = load_state().ledger.get(ledger_key)
+        if not record:
+            return None
+        fired_at = float(record.get("fired_at") or 0.0)
+        return fired_at or None
+    except Exception:  # noqa: BLE001 — best-effort annotation only, see docstring
+        return None
+
+
+def _format_delivered_at(delivered_at: float | None) -> str:
+    """Human-readable form of :func:`_covering_escalation_delivered_at`'s
+    return value for a log line — never raises on a malformed timestamp."""
+    if delivered_at is None:
+        return "never delivered to the phone (drive_escalations record only)"
+    import datetime as _dt  # noqa: PLC0415
+
+    try:
+        stamp = _dt.datetime.fromtimestamp(delivered_at, tz=_dt.timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return "never delivered to the phone (drive_escalations record only)"
+    return stamp.strftime("%Y-%m-%dT%H:%MZ")
+
+
 def _covering_escalation_names_concrete_action(existing: Mapping[str, Any]) -> bool:
     """Does *existing* — a different-stage escalation `write_drive_escalation`
     is weighing deferring to — actually tell an operator what to do next?
@@ -5666,6 +5736,18 @@ def write_drive_escalation(
                     err=True,
                 )
             elif row is None or not _covering_escalation_remedy_refused_now(existing, row):
+                # #4264: the overnight incident this logs for was 16 rows
+                # reading `action=alert-skipped` every hour with no trace
+                # of WHICH escalation covered them or whether it had ever
+                # actually reached the phone — so the only honest fix was
+                # to print both right here, every time this path defers.
+                click.echo(
+                    f"action=alert-skipped repo={repo_name} "
+                    f"issue={issue_number} covering_stage="
+                    f"{existing.get('stage')!r} covering_delivered_at="
+                    f"{_format_delivered_at(_covering_escalation_delivered_at(repo_name, issue_number))}",
+                    err=True,
+                )
                 return ALERT_SKIPPED
             else:
                 click.echo(
@@ -5799,7 +5881,7 @@ def escalation_alert_dispatcher(row: StuckRow) -> bool | str:
         click.echo(f"warning: could not record board-doctor escalation: {exc}", err=True)
         return False
 
-    return write_drive_escalation(
+    result = write_drive_escalation(
         repo_name,
         issue_number,
         stage=stage,
@@ -5808,6 +5890,146 @@ def escalation_alert_dispatcher(row: StuckRow) -> bool | str:
         proposed_command=proposed_command,
         row=row,
     )
+    if result == ALERT_SKIPPED and row.queue == "drive-queue":
+        # #4264: a skip here means a DIFFERENT stage's escalation currently
+        # "owns" this row's slot — but that escalation's own delivery
+        # schedule (if it has one at all) is now the only thing standing
+        # between this stall and a human, which is exactly the overnight
+        # incident this guarantee exists to close. Strictly additive: it
+        # never changes what this function returns, only whether a push
+        # also goes out on the side for a genuine root.
+        _ensure_stalled_root_guarantee(row, repo_name, issue_number, proposed_command)
+    return result
+
+
+@dataclass(frozen=True)
+class _RootBlockingProfile:
+    """What a live drive-queue read says about one (repo, issue) row,
+    for the #4264 stalled-root guarantee only."""
+
+    #: Stuck for its OWN reason, not cascading off a pre-req that is —
+    #: `coord.drive_queue.is_unsatisfiable_prereq_reason` already answers
+    #: this; a cascaded dependent never qualifies for its own push (#2096:
+    #: the same root/dependent distinction `coord.board_doctor.
+    #: idle_fleet_root_rows` already draws, not a second one).
+    is_root: bool
+    #: Transitive ``after=`` dependents (`coord.board_doctor.
+    #: _transitive_dependent_count`) — 0 for a root nothing else is
+    #: chained behind.
+    blocked_dependents: int
+    #: True when NOTHING in this row's repo is ``running`` right now —
+    #: the `coord.board_doctor.idle_fleet_root_rows` condition, reused
+    #: rather than re-derived.
+    repo_idle: bool
+    #: True once *at least* :data:`STALLED_ROOT_MIN_STUCK_SECONDS` have
+    #: passed since ``last_reason`` was last (re)written — the issue's own
+    #: "for more than 60 minutes" bar. ``reason_at`` unset (a row predating
+    #: #2133, or one whose ``last_reason`` has never been written) reads as
+    #: ``True`` here: an unknown age must never permanently block the one
+    #: guarantee this module exists to make, the same "unknown degrades
+    #: toward alerting, not away from it" posture every other best-effort
+    #: read in this module already takes.
+    stuck_long_enough: bool
+
+
+#: #4264's own "for more than 60 minutes" bar — read by
+#: :func:`_root_blocking_profile`, never re-derived at each call site.
+STALLED_ROOT_MIN_STUCK_SECONDS = 3600.0
+
+
+def _root_blocking_profile(repo_name: str, issue_number: int) -> "_RootBlockingProfile | None":
+    """Live drive-queue read backing the #4264 guarantee: is (*repo_name*,
+    *issue_number*) a genuine root, and if so how many other rows does it
+    block?
+
+    Mirrors `coord.board_doctor.idle_fleet_root_rows`'s own root
+    definition exactly (#2096: one question, one answer) instead of a
+    second, narrower one. Returns ``None`` when the entry cannot be found
+    at all (removed from the queue since this sweep classified *row*) or
+    is no longer ``blocked``/``parked`` — the guarantee has nothing left
+    to act on, which is not an error.
+    """
+    import time  # noqa: PLC0415
+
+    from coord.board_doctor import _transitive_dependent_count  # noqa: PLC0415
+    from coord.drive_queue import (  # noqa: PLC0415
+        STATE_BLOCKED,
+        STATE_PARKED,
+        STATE_RUNNING,
+        entries_from_rows,
+        is_unsatisfiable_prereq_reason,
+    )
+    from coord.state import list_drive_queue  # noqa: PLC0415
+
+    try:
+        entries = [e for e in entries_from_rows(list_drive_queue()) if e.repo == repo_name]
+    except Exception:  # noqa: BLE001 — best-effort; see docstring
+        return None
+    target = next((e for e in entries if e.issue == issue_number), None)
+    if target is None or target.state not in (STATE_BLOCKED, STATE_PARKED):
+        return None
+    dependents_of: dict[str, list[str]] = {}
+    for entry in entries:
+        for dep in entry.after:
+            dependents_of.setdefault(dep, []).append(entry.key)
+    stuck_long_enough = (
+        target.reason_at is None
+        or (time.time() - target.reason_at) >= STALLED_ROOT_MIN_STUCK_SECONDS
+    )
+    return _RootBlockingProfile(
+        is_root=not is_unsatisfiable_prereq_reason(target.last_reason),
+        blocked_dependents=_transitive_dependent_count(target.key, dependents_of),
+        repo_idle=not any(e.state == STATE_RUNNING for e in entries),
+        stuck_long_enough=stuck_long_enough,
+    )
+
+
+def _ensure_stalled_root_guarantee(
+    row: StuckRow, repo_name: str, issue_number: int, proposed_command: str,
+) -> None:
+    """#4264: when `write_drive_escalation` just deferred to a covering,
+    different-stage escalation, guarantee this root still gets its OWN
+    delivered push — independent of whether that covering escalation ever
+    reaches the phone, or already did so long ago.
+
+    Fires only for a genuine root (:attr:`_RootBlockingProfile.is_root`)
+    stuck for more than :data:`STALLED_ROOT_MIN_STUCK_SECONDS`
+    (:attr:`_RootBlockingProfile.stuck_long_enough`) that either blocks at
+    least one other row or sits in a repo with nothing running (the
+    issue's own two trigger conditions) — never for a cascaded dependent,
+    which is what keeps this at exactly one push per root no matter how
+    many dependents are ALSO hitting ``action=alert-skipped`` this same
+    sweep: each of THEIR `_root_blocking_profile` calls reports
+    ``is_root=False`` and returns here without ever reaching
+    :func:`coord.notify.ensure_stalled_root_push`.
+
+    Never raises and never surfaces a return value — a best-effort
+    guarantee layered on top of the ordinary (possibly skipped) alert,
+    exactly like every other annotation `escalation_alert_dispatcher`
+    computes along the way (sealed-path detection, diagnosis options).
+    """
+    import click  # noqa: PLC0415
+
+    try:
+        profile = _root_blocking_profile(repo_name, issue_number)
+        if profile is None or not profile.is_root or not profile.stuck_long_enough:
+            return
+        if profile.blocked_dependents < 1 and not profile.repo_idle:
+            return
+        from coord import notify  # noqa: PLC0415
+
+        notify.ensure_stalled_root_push(
+            row,
+            blocked_dependents=profile.blocked_dependents,
+            proposed_command=proposed_command,
+            other_delivered_at=_covering_escalation_delivered_at(repo_name, issue_number),
+        )
+    except Exception as exc:  # noqa: BLE001 — best-effort guarantee only
+        click.echo(
+            f"warning: could not evaluate the #4264 stalled-root guarantee "
+            f"for {repo_name}#{issue_number}: {exc}",
+            err=True,
+        )
 
 
 def dismiss_resolved_escalation(queue: str, key: str) -> None:
