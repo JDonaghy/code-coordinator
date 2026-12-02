@@ -777,8 +777,21 @@ def is_unreadable_check_name(name: str) -> bool:
     One question, one answer: :func:`is_unreadable_check` delegates here for
     its own name check rather than re-deriving the same prefix/substring
     test, so the two can never drift apart.
+
+    Also true for a name still carrying an unexpanded GitHub Actions
+    expression (``${{ ... }}``) — the placeholder a matrix job's check
+    carries while queued, before GitHub expands its ``matrix.*`` context into
+    the real name (#4277). That placeholder is observed once, during the
+    queued window, and then permanently replaced by the expanded name(s); a
+    literal string match on it can never "reappear", so #3263's shrinkage
+    guard (`_ci_seen_check_names`/`_ci_record_seen_check_names` in
+    :mod:`coord.merge_queue`) would otherwise wait forever for a name GitHub
+    will never report again. Filtering it here — rather than in the guard
+    itself — keeps it out of ``ci_seen_check_names_json`` in the first place
+    and repairs any row already poisoned before this fix, the same as the
+    #1525 stand-in above.
     """
-    return name.startswith("coord: ") and "read CI status" in name
+    return (name.startswith("coord: ") and "read CI status" in name) or "${{" in name
 
 
 def is_unreadable_check(check) -> bool:
