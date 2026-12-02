@@ -6119,6 +6119,37 @@ def _escalate_merge(
     )
 
 
+def is_review_gate_disagreement_reason(reason: str | None) -> bool:
+    """True for :func:`_escalate_merge`'s ``gate_kind="review"`` #1526 text
+    (#4269) — board-doctor's own ``merge-gate-disagreement`` cause
+    (:data:`coord.board_doctor.CAUSE_MERGE_GATE_DISAGREEMENT`) keys off this
+    so it only ever re-drives the ONE shape this driver itself already
+    proved safe to retry: its own cached ``review_verdict == "approve"``
+    (:func:`_merge_gate_divergence`) contradicting `coord merge`'s live
+    refusal — never a genuine, still-standing review refusal that merely
+    happens to mention the word.
+
+    Matches as a SUBSTRING, never anchored to the start of *reason* — the
+    same convention :func:`coord.drive_queue.is_merge_gate_block_reason`
+    already documents for this exact text, because the stored drive-queue
+    ``last_reason`` wraps it (``f"drive exited for {ident}
+    (exit_code=...): {message}"`` — :meth:`Driver._drive_exit_summary`), so
+    the literal text this checks for sits mid-string, never at position 0.
+
+    Deliberately narrower than ``is_merge_gate_block_reason``: that function
+    groups this text's ``"review_required —"`` shape together with
+    ``"smoke_required —"``/``"merge_status="``/other merge-gate-block shapes
+    for a different purpose (steering an operator away from a destructive
+    requeue, #3016) — this checks for the review-specific #1526 divergence
+    ALONE, because only that shape has a known-safe, reviewed-in-advance
+    mechanical retry (#4269); a smoke divergence or an opaque terminal
+    status has no such retry registered and must keep reaching a human.
+    """
+    if not reason:
+        return False
+    return "review_required —" in reason and "(#1526)" in reason
+
+
 def _park_uat_fixup_dispatch_failure(
     state: IssueState, *, attempts: int, last_error: str
 ) -> Action:
