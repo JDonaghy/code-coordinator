@@ -8942,3 +8942,48 @@ def test_post_session_precheck_pushes_what_the_remediation_committed(
     ).stdout
     assert "precheck fix" in pushed
     assert "pushed the remediation commits" in Path(a.log_path).read_text()
+
+
+# ── #4280: TimeoutExpired's partial stdout/stderr can be `bytes` even under
+# `text=True` — `run_plain_runner_command` must decode them, not crash ──────
+
+
+def test_run_plain_runner_command_timeout_with_bytes_output_does_not_crash() -> None:
+    """CPython attaches the *raw* undecoded `bytes` it had buffered to
+    `subprocess.TimeoutExpired.stdout`/`.stderr`, even when the `run()` call
+    that raised it passed `text=True` — `text=True` only decodes a
+    *completed* process's streams. Concatenating that straight against a
+    `str` used to raise `TypeError: can't concat str to bytes`, which hid
+    the timeout verdict behind an opaque crash instead of reporting it."""
+
+    def fake_run(*args, **kwargs):
+        raise subprocess.TimeoutExpired(
+            cmd="pytest", timeout=30, output=b"partial out", stderr=b"partial err",
+        )
+
+    verdict = agent.run_plain_runner_command("pytest", "/tmp/repo", timeout=30, run=fake_run)
+
+    assert verdict.passed is False
+    assert verdict.exit_code == -1
+    assert verdict.timed_out is True
+    assert "timed out after 30s" in verdict.log_tail
+    assert "partial out" in verdict.log_tail
+    assert "partial err" in verdict.log_tail
+
+
+def test_run_plain_runner_command_timeout_with_mixed_str_and_bytes_output() -> None:
+    """One stream decoded (`str`), the other still raw `bytes` — the mix
+    must not crash either; both ends of `TimeoutExpired.stdout`/`.stderr`
+    are independently either shape."""
+
+    def fake_run(*args, **kwargs):
+        raise subprocess.TimeoutExpired(
+            cmd="pytest", timeout=30, output="partial out", stderr=b"partial err",
+        )
+
+    verdict = agent.run_plain_runner_command("pytest", "/tmp/repo", timeout=30, run=fake_run)
+
+    assert verdict.passed is False
+    assert verdict.timed_out is True
+    assert "partial out" in verdict.log_tail
+    assert "partial err" in verdict.log_tail

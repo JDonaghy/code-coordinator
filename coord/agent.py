@@ -7292,6 +7292,25 @@ class PlainRunnerVerdict:
     timeout_load: dict | None = None
 
 
+def _decode_subprocess_stream(stream: str | bytes | None) -> str:
+    """Normalize one `subprocess.run` stdout/stderr value to `str`.
+
+    `run(..., text=True)` decodes a *completed* process's streams, but on
+    `TimeoutExpired` the partial `stdout`/`stderr` CPython attaches to the
+    exception are the raw, undecoded `bytes` it had buffered at the moment
+    of the kill — `text=True` never applied to them. Concatenating that
+    against the `str` side of `"timed out after Ns\\n" + combined` raises
+    `TypeError: can't concat str to bytes`, which this normalizes away by
+    decoding defensively (`errors="replace"` rather than raising on a
+    truncated multi-byte sequence at the cut point).
+    """
+    if stream is None:
+        return ""
+    if isinstance(stream, bytes):
+        return stream.decode("utf-8", errors="replace")
+    return stream
+
+
 def run_plain_runner_command(
     command: str,
     cwd: str,
@@ -7340,7 +7359,7 @@ def run_plain_runner_command(
             env=env,
         )
     except subprocess.TimeoutExpired as exc:
-        combined = (exc.stdout or "") + (exc.stderr or "")
+        combined = _decode_subprocess_stream(exc.stdout) + _decode_subprocess_stream(exc.stderr)
         text = (
             f"timed out after {timeout:.0f}s\n{combined}" if combined else f"timed out after {timeout:.0f}s"
         )
