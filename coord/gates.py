@@ -369,11 +369,13 @@ def _find_verdict_unparseable_review(
     conclusion already sitting in the log, and is a coin flip whether the
     next attempt drops the header too).
 
-    Reuses :func:`coord.merge_queue._chain_work_ids` (the same branch/
-    ``review_of_assignment_id`` chain :func:`~coord.merge_queue.has_approved_review`
-    walks) so this never drifts from what that function actually considers
-    "linked to this entry".  When more than one such row exists, the most
-    recently dispatched one is returned.
+    Reuses :func:`coord.merge_queue._chain_work_ids` and
+    :func:`coord.merge_queue._review_covers_chain` (#4269) — the same
+    chain-membership test :func:`~coord.merge_queue.has_approved_review`
+    walks, including a scoped review not yet repointed onto this chain
+    (``review_scoped_work_id``) — so this never drifts from what that
+    function actually considers "linked to this entry".  When more than one
+    such row exists, the most recently dispatched one is returned.
     """
     from coord import merge_queue as mq  # noqa: PLC0415
 
@@ -384,7 +386,7 @@ def _find_verdict_unparseable_review(
     candidates = [
         a for a in pool
         if getattr(a, "type", None) == "review"
-        and getattr(a, "review_of_assignment_id", None) in branch_work_ids
+        and mq._review_covers_chain(a, branch_work_ids)  # noqa: SLF001
         and getattr(a, "status", None) == "done"
         and getattr(a, "review_verdict", None) is None
     ]
