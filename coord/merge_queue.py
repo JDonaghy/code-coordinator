@@ -8524,6 +8524,15 @@ def _review_chain_for_entry(entry: QueuedMerge, board) -> list[Assignment]:
     :func:`_issue_resolution_for_entry` (#3966) to fold EVERY round's own
     `ISSUE_RESOLUTION:` judgment forward, not just the one that ended up
     approving.
+
+    Matches via :func:`_review_covers_chain` (#4269), not a bare
+    ``review_of_assignment_id`` comparison — otherwise a scoped review
+    dispatched against this chain but not yet repointed onto it (the same
+    window :func:`scan_approved_reviews` closed) would be invisible here
+    while that scan already counts it as the approval, splitting this
+    chain's `ISSUE_RESOLUTION:` fold and :func:`_out_of_delta_review_gate`
+    (both built on this function) from the gate that decided the entry was
+    approved in the first place.
     """
     if board is None:
         return []
@@ -8534,7 +8543,7 @@ def _review_chain_for_entry(entry: QueuedMerge, board) -> list[Assignment]:
     reviews = [
         a for a in pool
         if getattr(a, "type", None) == "review"
-        and getattr(a, "review_of_assignment_id", None) in branch_work_ids
+        and _review_covers_chain(a, branch_work_ids)
     ]
     reviews.sort(key=lambda a: getattr(a, "dispatched_at", None) or 0.0)
     return reviews
@@ -9499,8 +9508,9 @@ def _latest_review_assignment_for_entry(
 ) -> Assignment | None:
     """The most-recently-dispatched verdict-bearing review :class:`Assignment`
     covering *entry*'s work chain — the same walk :func:`_latest_review_verdict`
-    does, returning the Assignment itself (not just its verdict string) so a
-    caller can also read its ``machine_name``.
+    does (via :func:`_review_covers_chain`, #4269), returning the Assignment
+    itself (not just its verdict string) so a caller can also read its
+    ``machine_name``.
     """
     if board is None:
         return None
@@ -9511,7 +9521,7 @@ def _latest_review_assignment_for_entry(
     reviews = [
         a for a in pool
         if getattr(a, "type", None) == "review"
-        and getattr(a, "review_of_assignment_id", None) in branch_work_ids
+        and _review_covers_chain(a, branch_work_ids)
         and getattr(a, "review_verdict", None) is not None
     ]
     if not reviews:

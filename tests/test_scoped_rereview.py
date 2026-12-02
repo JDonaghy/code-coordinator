@@ -453,6 +453,51 @@ class TestOutOfDeltaFullReviewPending:
         ):
             assert out_of_delta_full_review_pending(entry, board) is False
 
+    def test_scoped_review_not_yet_repointed_still_gates(self) -> None:
+        """#4269 review: `coord.review.dispatch_scoped_review` dispatches a
+        scoped re-review with `review_of_assignment_id` still pinned to the
+        #3310 claim key it supersedes (here, the root leg) -- only
+        `review_scoped_work_id` names the fix leg it actually reviewed.
+        `coord.auto_loop`'s later tick repoints the former onto the latter
+        durably, but only once that tick has run.
+
+        An entry keyed to the fix leg, with no branch/id bridge back to the
+        root at all, must still see this scoped round in its review chain
+        (`_review_chain_for_entry`, which this gate is built on) in that
+        window -- otherwise the gate finds no scoped round, reads
+        `pending=False`, while `scan_approved_reviews`/`has_approved_review`
+        already approve the SAME entry through this SAME scoped review
+        (`_review_covers_chain`), letting an out-of-delta blocking finding
+        slip past merge with no full review ever having looked at it.
+        """
+        fix_work = Assignment(
+            machine_name="m1", repo_name="api", issue_number=1, issue_title="t",
+            assignment_id="fix1", type="work", status="done", branch="worker/fix1",
+        )
+        scoped = Assignment(
+            machine_name="m2", repo_name="api", issue_number=1, issue_title="t",
+            assignment_id="rev-scoped", type="review", status="done",
+            review_of_assignment_id="root",  # #3310 claim key -- not the fix leg
+            review_scoped_work_id="fix1",  # the leg it actually reviewed
+            review_verdict="approve", review_scoped=True, dispatched_at=100.0,
+        )
+        board = Board(active=[], completed=[fix_work, scoped])
+        findings_by_id = {
+            "rev-scoped": _findings(
+                "## Blocking findings\nNone.\n\n"
+                "## New non-blocking findings (out of delta)\n"
+                "- an unrelated secret leak\n"
+            ),
+        }
+        entry = _q("fix1", branch="worker/fix1")
+        with patch(
+            "coord.review.fetch_review_findings_from_github_many",
+            side_effect=lambda repo, issue, ids: {
+                i: findings_by_id[i] for i in ids if i in findings_by_id
+            },
+        ):
+            assert out_of_delta_full_review_pending(entry, board) is True
+
 
 # ── process(): the two real call sites of the out-of-delta gate ────────────
 
