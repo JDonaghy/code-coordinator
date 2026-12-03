@@ -642,14 +642,18 @@ class Prediction:
 
 
 def fragment_directory_notes(prediction: Prediction) -> list[str]:
-    """#4304: one line per footprint whose directory-rule match against
-    this candidate was dropped as a fragment-directory / added-file false
+    """One line per footprint whose directory-rule match against this
+    candidate was dropped as a fragment-directory / added-file false
     positive — see :data:`Prediction.fragment_drops`.
 
     Same advisory posture as :func:`fanout_warnings`: the match is already
     gone from `prediction.overlaps` (or never applied a `--after` edge),
     this only says so, so the drop stays explainable instead of reading
-    like the two sides never overlapped at all.
+    like the two sides never overlapped at all. The wording stays agnostic
+    between the two reasons a path can land in `fragment_drops` — a brand
+    new file on the other branch, or a declared fragment directory — since
+    either way the point is the same: a directory-rule hit that was never
+    actually shared work.
     """
     out: list[str] = []
     for key, dropped in prediction.fragment_drops:
@@ -657,9 +661,9 @@ def fragment_directory_notes(prediction: Prediction) -> list[str]:
         if len(dropped) > 3:
             shown += f" (+{len(dropped) - 3} more)"
         out.append(
-            f"note: dropped a predicted overlap with {key} (#4304) — "
-            f"{shown} matched a directory rule but is a per-issue fragment "
-            "file, not shared work"
+            f"note: dropped a predicted overlap with {key} — "
+            f"{shown} matched a directory rule but is new, per-issue work, "
+            "not shared with this candidate"
         )
     return out
 
