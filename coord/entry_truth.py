@@ -94,7 +94,7 @@ _NEEDS_DECOMPOSITION = "needs_decomposition"
 _TERMINAL_STATUSES = frozenset(
     {
         "done", "merged", "failed", "cancelled", "advisory",
-        _REFUSED_POLICY, _REFUSED_PREMISE, _NEEDS_DECOMPOSITION,
+        _REFUSED_POLICY, _REFUSED_PREMISE, _NEEDS_DECOMPOSITION, "lost",
     }
 )
 

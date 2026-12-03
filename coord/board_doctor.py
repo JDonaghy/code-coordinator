@@ -3631,6 +3631,11 @@ def host_unreachable_rows(
     Deduped by issue, same convention as :func:`smoke_no_verdict_rows`: two
     live legs on the same dead machine for the same issue (a work row and
     its Test-stage child, say) produce exactly one `StuckRow`.
+
+    Called from :func:`collect_rows` ahead of the ordinary `test-stale`/
+    `review-stale` classification, so a key this function covers is never
+    ALSO reported (and restaged) under either of those causes — see
+    :data:`CAUSE_HOST_UNREACHABLE`'s own docstring.
     """
     from coord.reconcile import HOST_UNREACHABLE_LOST_MINUTES
 
@@ -6778,12 +6783,31 @@ def _collect_rows_with_board(
     live_settled_episodes = [
         ep for ep in settled_episodes if str(ep.get("key") or "") in entries_by_key
     ]
-    rows = drive_queue_rows(diagnoses)
+    # #4303: computed BEFORE `drive_queue_rows(diagnoses)` and the episode
+    # rebuild below so a key with a live leg stuck on an unreachable host
+    # reports its real cause (`CAUSE_HOST_UNREACHABLE`) instead of the
+    # ordinary `test-stale`/`review-stale` cause `queue_diagnose.run_pass`
+    # (or a `block_log` episode it previously wrote) would otherwise
+    # assign it — the restage those two causes drive is exactly the
+    # behaviour that made the #4303 incident worse (same dead host, every
+    # time).
+    host_unreachable = host_unreachable_rows(board)
+    host_unreachable_keys = frozenset(row.key for row in host_unreachable)
+
+    def _not_stale_restage_on_unreachable_host(row: StuckRow) -> bool:
+        return not (
+            row.key in host_unreachable_keys
+            and row.cause in (queue_diagnose.CAUSE_TEST_STALE, queue_diagnose.CAUSE_REVIEW_STALE)
+        )
+
+    rows = [row for row in drive_queue_rows(diagnoses) if _not_stale_restage_on_unreachable_host(row)]
+    rows.extend(host_unreachable)
     rows.extend(refreshed_rows)
     rows.extend(
         row
         for ep in live_settled_episodes
         if (row := _episode_stuck_row(ep, entries_by_key=entries_by_key)) is not None
+        and _not_stale_restage_on_unreachable_host(row)
     )
     merge_entries = load_merge_queue()
     rows.extend(

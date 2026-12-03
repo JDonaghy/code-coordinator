@@ -289,6 +289,24 @@ HOST_UNREACHABLE_LOST_MINUTES = float(
     os.environ.get("COORD_HOST_UNREACHABLE_LOST_MINUTES", "20")
 )
 
+#: #4303: the only writer of a machine's unreachable streak
+#: (:func:`record_machine_unreachable`) fires from
+#: :func:`reconcile_completed_assignments`'s own poll of a `running` row —
+#: once that row is reaped, nothing polls the machine again until something
+#: new dispatches there, so the streak's ``since`` can sit frozen at the
+#: original outage time long after the host has genuinely recovered. A
+#: dispatch-time poll (a transient `/assign` failure unrelated to this
+#: machine's own health — a one-off network blip) must not be read against
+#: that frozen, hours-old ``since``. :func:`machine_unreachable_minutes`
+#: treats the streak as broken (returns ``None``) once this many seconds
+#: have passed with NO recorded failure — "a tick or two" past the ~30s
+#: tick cadence — rather than only ever clearing on an explicit successful
+#: contact (late-report poll, successful `/assign`), which a single
+#: transient blip with no other traffic to that host would never reach.
+HOST_UNREACHABLE_STREAK_IDLE_SECONDS = float(
+    os.environ.get("COORD_HOST_UNREACHABLE_STREAK_IDLE_SECONDS", "300")
+)
+
 #: Substring embedded in every reason this module writes for a #4303 reap —
 #: the one thing distinguishing this module's own host-unreachable diagnosis
 #: from an ordinary worker-authored failure. Parsed back out by
@@ -353,18 +371,26 @@ def record_machine_unreachable(machine_name: str, *, now: float | None = None) -
     """Record *machine_name* as unreachable right now.
 
     Idempotent for an already-in-progress streak: returns the time the
-    CURRENT continuous streak started, never resetting it on a repeat call —
-    otherwise every poll would restart the clock and the streak could never
-    cross the threshold.
+    CURRENT continuous streak started, never resetting ``since`` on a
+    repeat call — otherwise every poll would restart the clock and the
+    streak could never cross the threshold.
+
+    ``last_failed_at`` IS updated on every call, repeat or not (#4303) —
+    it is what :func:`machine_unreachable_minutes` uses to tell an
+    ongoing outage (failures keep arriving, every tick) from a stale
+    record nothing has refreshed since the host recovered.
     """
+    moment = now if now is not None else time.time()
     data = _load_machine_unreachable_raw()
     existing = data.get(machine_name)
     if isinstance(existing, dict) and isinstance(existing.get("since"), (int, float)):
-        return float(existing["since"])
-    since = now if now is not None else time.time()
-    data[machine_name] = {"since": since}
+        since = float(existing["since"])
+        data[machine_name] = {"since": since, "last_failed_at": moment}
+        _save_machine_unreachable_raw(data)
+        return since
+    data[machine_name] = {"since": moment, "last_failed_at": moment}
     _save_machine_unreachable_raw(data)
-    return since
+    return moment
 
 
 def clear_machine_unreachable(machine_name: str) -> None:
@@ -383,7 +409,19 @@ def machine_unreachable_minutes(
     """Minutes *machine_name* has been CONTINUOUSLY unreachable right now,
     or ``None`` when it has no unreachable streak recorded (the
     overwhelmingly common case: the machine answered the last time anything
-    polled it, or nothing ever has).
+    polled it, or nothing ever has) — OR when a streak IS recorded but has
+    gone idle longer than :data:`HOST_UNREACHABLE_STREAK_IDLE_SECONDS`
+    (#4303).
+
+    That idle check matters because :func:`record_machine_unreachable` is
+    only ever called from a poll of a `running` row — once
+    :func:`_reconcile_host_unreachable` reaps that row to ``lost``, nothing
+    polls this machine again until something new dispatches there, so a
+    stale streak's ``since`` can otherwise sit frozen at the ORIGINAL
+    outage's start time long after the host has genuinely recovered. A
+    single transient `/assign` failure at dispatch time (unrelated to this
+    machine's own health) must not be read against that frozen, hours-old
+    ``since`` as if the outage were still ongoing.
     """
     entry = _load_machine_unreachable_raw().get(machine_name)
     if not isinstance(entry, dict):
@@ -392,6 +430,15 @@ def machine_unreachable_minutes(
     if not isinstance(since, (int, float)):
         return None
     moment = now if now is not None else time.time()
+    # `last_failed_at` defaults to `since` for a record predating this
+    # field — the pre-#4303-fix on-disk shape some operators' hosts still
+    # carry, which must read exactly as it always has rather than as an
+    # already-idle streak the instant this code ships.
+    last_failed_at = entry.get("last_failed_at", since)
+    if not isinstance(last_failed_at, (int, float)):
+        last_failed_at = since
+    if (moment - last_failed_at) > HOST_UNREACHABLE_STREAK_IDLE_SECONDS:
+        return None
     return (moment - since) / 60.0
 
 
@@ -1271,6 +1318,13 @@ def reconcile_late_agent_reports(
     hosts = {m.name: m.host for m in config.machines}
     status_by_host: dict[str, dict | None] = {}  # poll each agent at most once
     corrected: list[dict] = []
+    # #4303: the only standing caller that actively polls a machine that
+    # could be mid-outage (every other `/status` poll in this module only
+    # ever touches a `running` row, which a reaped machine has none of) —
+    # so a successful poll here is the one regular opportunity to notice a
+    # host has recovered and clear its unreachable streak. Deduped per
+    # machine, same cache discipline as `status_by_host` keyed by host.
+    cleared_machines: set[str] = set()
 
     for a in board.completed:
         aid = a.assignment_id
@@ -1296,6 +1350,10 @@ def reconcile_late_agent_reports(
         status = status_by_host[host]
         if not status:
             continue  # agent unreachable → leave the guess, retry next tick
+
+        if a.machine_name not in cleared_machines:
+            clear_machine_unreachable(a.machine_name)
+            cleared_machines.add(a.machine_name)
 
         entry = next(
             (e for e in status.get("completed", []) if e.get("id") == aid),
