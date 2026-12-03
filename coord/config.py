@@ -3116,6 +3116,81 @@ def native_execution_capability(capability: str) -> str:
     return f"{capability}-native"
 
 
+#: #4285: bare capability names (`SmokeRule.requires`) that denote a
+#: genuinely native UI surface rather than a generic build target --
+#: the `capability_rules` counterpart of `TIER2_LANE_KINDS`'s driver-kind
+#: vocabulary (`win-native`/`mac-native`/`gtk-native`), but at the
+#: capability layer `capability_rules` itself already uses (see e.g.
+#: `tests/test_dispatch.py`'s `SmokeRule(files=["src/macos/"],
+#: requires=["macos"])` and its `gtk`/`windows` siblings). Deliberately
+#: NOT `SmokeTestsConfig.native_execution_capabilities` — that field
+#: answers a different question (did a machine prove it EXECUTES this
+#: capability's tests natively, vs. merely cross-compiling for it,
+#: #3455); this one answers "is this capability a native UI at all,
+#: regardless of where it runs".
+NATIVE_UI_CAPABILITIES: frozenset[str] = frozenset({"macos", "gtk", "windows"})
+
+#: #4285: whole-word match for the issue-text signal `is_native_visible`
+#: looks for — "native" or "gui" (covers a literal `--gui` flag mention
+#: too, since `-` is a non-word character and `\b` sits right before the
+#: `g`). Word-boundary matching keeps an unrelated word like "linguist"
+#: from false-positiving on the "gui" substring.
+_NATIVE_KEYWORD_RE = re.compile(r"\b(native|gui)\b", re.IGNORECASE)
+
+
+def _mentions_native(issue_body: str, labels: Iterable[str]) -> bool:
+    """Does *issue_body* or any of *labels* call out native/GUI work?"""
+    if _NATIVE_KEYWORD_RE.search(issue_body or ""):
+        return True
+    return any(_NATIVE_KEYWORD_RE.search(label) for label in labels)
+
+
+def is_native_visible(
+    *,
+    native_run_cmd: str | None,
+    issue_body: str = "",
+    labels: Iterable[str] = (),
+    diff_paths: Iterable[str] = (),
+    capability_rules: Sequence[SmokeRule] = (),
+) -> bool:
+    """Is this issue/diff native-visible (#4285)?
+
+    Pure predicate, no dispatch and no posting — just the detection, so it
+    can be unit-tested in isolation. True when EITHER:
+
+    (a) *native_run_cmd* is set (`Repo.native_run_cmd` — this repo has a
+        native UI mode at all, e.g. quadrapost's `node src/main.ts --gui`)
+        AND the issue body or one of its labels mentions native/GUI work
+        (`_mentions_native`) — the issue-TEXT signal, independent of any
+        diff; or
+    (b) *diff_paths* touches a path an existing `capability_rules` entry
+        already routes to a native-UI capability (`NATIVE_UI_CAPABILITIES`)
+        — e.g. a rule `files=["src/macos/"], requires=["macos"]` plus a
+        touched `src/macos/backend.rs` — the diff-SHAPE signal,
+        independent of what the issue says.
+
+    (b) reuses `coord.smoke.match_rules` rather than re-walking
+    `capability_rules` with separate prefix-matching logic, so the two
+    call sites can't silently disagree about which files a rule matches
+    (#2096, "one question, one answer"). The import is deferred to call
+    time: `coord.smoke` imports from this module at ITS top level, so
+    importing it back from here at module-load time would be circular;
+    by the time this function is actually called, both modules have
+    already finished loading.
+    """
+    if native_run_cmd and _mentions_native(issue_body, labels):
+        return True
+    diff_paths = list(diff_paths)
+    capability_rules = list(capability_rules)
+    if not diff_paths or not capability_rules:
+        return False
+
+    from coord.smoke import match_rules  # noqa: PLC0415
+
+    matched = match_rules(diff_paths, capability_rules)
+    return any(cap in NATIVE_UI_CAPABILITIES for cap in matched)
+
+
 def parse_model_route(route: str, *, default_provider: str = "claude") -> tuple[str, str]:
     """Split a ``models.*`` route string into ``(provider_name, model_alias)``.
 
@@ -4188,6 +4263,7 @@ _KNOWN_REPO_KEYS = frozenset(
         "test_command",
         "ci_command",
         "run_cmd",
+        "native_run_cmd",
         "worker_permissions",
         "housekeeping",
         "coordinator_only_files",
@@ -4421,6 +4497,12 @@ def _parse_repos(raw: Any) -> tuple[list[Repo], list[str]]:
         if run_cmd is not None and not isinstance(run_cmd, str):
             raise ConfigError(f"repos[{i}].run_cmd must be a string")
 
+        # #4285: native_run_cmd — the command that launches this repo's app
+        # in its native (non-headless) UI mode. See `Repo.native_run_cmd`.
+        native_run_cmd = entry.get("native_run_cmd")
+        if native_run_cmd is not None and not isinstance(native_run_cmd, str):
+            raise ConfigError(f"repos[{i}].native_run_cmd must be a string")
+
         # #4166: precheck — the repo's declared fast compliance set, run by
         # a work/fix leg before its final push.
         precheck = entry.get("precheck")
@@ -4585,6 +4667,7 @@ def _parse_repos(raw: Any) -> tuple[list[Repo], list[str]]:
                 test_command=test_command,
                 ci_command=ci_command,
                 run_cmd=run_cmd,
+                native_run_cmd=native_run_cmd,
                 precheck=precheck,
                 worker_permissions=worker_permissions,
                 housekeeping=housekeeping,
