@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from itertools import zip_longest
 from typing import Iterable
 
 EVENT_BRIEFING = "briefing"
@@ -1219,7 +1220,7 @@ def format_native_evidence(
     machine_name: str | None,
     tests: Iterable[dict] = (),
     capture_paths: Iterable[str] = (),
-    capture_urls: Iterable[str] = (),
+    capture_urls: Iterable[str | None] = (),
     unavailable_reason: str | None = None,
     routing_note: str | None = None,
 ) -> str:
@@ -1234,10 +1235,12 @@ def format_native_evidence(
     own ``captures`` field — a path/description, never an inline upload;
     #3487 deliberately doesn't specify an artifact store, and this reuses
     that same convention rather than inventing a second one). *capture_urls*
-    are linkable (``raw.githubusercontent.com``) URLs for the same captures
-    — when given, these are rendered as inline Markdown images instead of
-    the bare *capture_paths* so the PNG itself is visible on the PR/issue,
-    not just a path on the capture host's own disk. Pass *machine_name* and
+    are linkable (``raw.githubusercontent.com``) URLs for the same captures,
+    paired with *capture_paths* by position: an entry with a URL renders as
+    an inline Markdown image so the PNG itself is visible on the PR/issue,
+    and an entry whose URL is ``None`` (or missing, when *capture_urls* is
+    shorter) falls back to its own bare path — one failed upload never
+    hides that capture, nor any other. Pass *machine_name* and
     leave *tests*/*capture_paths*/*capture_urls* empty with
     *unavailable_reason* set when :func:`coord.dispatch.
     route_native_evidence_host` found no capable host at all (#4284's
@@ -1298,15 +1301,14 @@ def format_native_evidence(
                 line += f": {message}"
             lines.append(line)
 
-    if capture_urls:
+    captures = list(zip_longest(capture_paths, capture_urls))
+    if captures:
         lines.append("")
         lines.append("### Window capture(s)")
-        for url in capture_urls:
-            lines.append(f"![native capture]({url})")
-    elif capture_paths:
-        lines.append("")
-        lines.append("### Window capture(s)")
-        for p in capture_paths:
-            lines.append(f"- `{p}`")
+        for path, url in captures:
+            if url:
+                lines.append(f"![native capture]({url})")
+            elif path:
+                lines.append(f"- `{path}` (not uploaded — on the capture host's disk only)")
 
     return "\n".join(lines)
