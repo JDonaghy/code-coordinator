@@ -1292,6 +1292,7 @@ def finalize_smoke_fanout(work_parent_id: str) -> None:
         load_assignment_test_reason,
         load_assignment_test_state,
         record_test_verdict,
+        release_smoke_dispatch_claim,
     )
 
     try:
@@ -1334,6 +1335,91 @@ def finalize_smoke_fanout(work_parent_id: str) -> None:
         )
 
         if worst == "failed":
+            # #4301: a FAN-OUT-SPECIFIC shape — every failing leg timed out
+            # at a low host load, while at least one sibling leg passed —
+            # is infra, not a code failure, and gets its own bounded
+            # one-retry-then-skip handling BEFORE the ordinary "failed"
+            # fold below ever runs. Anything that does not match (a
+            # genuine test failure, a high-load timeout, no passing
+            # sibling) falls straight through unchanged.
+            failing_legs = [
+                (leg_id, caps, reason)
+                for leg_id, caps, state, reason, _command in leg_states
+                if state == "failed"
+            ]
+            siblings_passed = any(
+                state == "passed" for _, _, state, _, _ in leg_states
+            )
+            if (
+                failing_legs
+                and siblings_passed
+                and all(
+                    low_load_timeout_leg(reason) is not None
+                    for _, _, reason in failing_legs
+                )
+            ):
+                failing_tags = {"+".join(sorted(caps)) for _, caps, _ in failing_legs}
+                retried_tags = smoke_timeout_retried_capability_sets(
+                    load_assignment_test_reason(work_parent_id)
+                )
+                if not (failing_tags & retried_tags):
+                    # First low-load timeout for every failing leg this
+                    # round: clear each one's own row for a fresh dispatch
+                    # — never written as "failed", since there is no code
+                    # failure here to grade — and release its claim so the
+                    # fan-out dispatcher picks it straight back up, this
+                    # time at `SMOKE_TIMEOUT_RETRY_MULTIPLIER`x the
+                    # timeout (`_dispatch_smoke_fanout` reads the SAME
+                    # marker this write stamps on the parent, just below).
+                    for leg_id, caps, _reason in failing_legs:
+                        try:
+                            record_test_verdict(
+                                assignment_id=leg_id, test_state=None, test_reason=None,
+                            )
+                            release_smoke_dispatch_claim(
+                                work_parent_id, "+".join(sorted(caps)),
+                            )
+                        except Exception:  # noqa: BLE001 — never block the fold
+                            logger.exception(
+                                "finalize_smoke_fanout: failed to clear low-"
+                                "load-timeout leg %s (#4301) for parent %s",
+                                leg_id, work_parent_id,
+                            )
+                    record_test_verdict(
+                        assignment_id=work_parent_id,
+                        test_state=None,
+                        test_reason=(
+                            f"{manifest_line}\n"
+                            f"{smoke_timeout_retry_marker(retried_tags | failing_tags)}: "
+                            "low-load smoke timeout (#4301) on capability "
+                            f"set(s) {', '.join(sorted(failing_tags))} while "
+                            "sibling leg(s) passed — re-dispatching once at "
+                            f"{SMOKE_TIMEOUT_RETRY_MULTIPLIER}x the timeout, "
+                            "not recorded as a test failure."
+                        ),
+                    )
+                    return
+                # Every failing tag already spent its one retry: a SECOND
+                # low-load timeout at this same head is a structural
+                # mismatch (the stage does not fit the timeout even warm),
+                # not a transient blip — park as `skipped`, never spend a
+                # fix round, and name the leg(s) for an operator to look
+                # at by hand.
+                record_test_verdict(
+                    assignment_id=work_parent_id,
+                    test_state="skipped",
+                    test_reason=(
+                        f"{manifest_line}\n"
+                        f"{SMOKE_TIMEOUT_SKIPPED_MARKER}: capability set(s) "
+                        f"{', '.join(sorted(failing_tags))} timed out at a "
+                        "low host load twice in a row at this head, after "
+                        f"already spending its one {SMOKE_TIMEOUT_RETRY_MULTIPLIER}x-"
+                        "timeout retry, while sibling leg(s) passed — not a "
+                        "test failure. Operator note: inspect capability "
+                        f"set(s) {', '.join(sorted(failing_tags))} by hand."
+                    ),
+                )
+                return
             named = "; ".join(
                 f"capability set [{'+'.join(caps)}] failed"
                 + (f" (ran `{_bounded_command_label(command)}`)" if command else "")
@@ -3602,6 +3688,142 @@ def abandoned_background_smoke_tally(count: int) -> str:
     return f"{ABANDONED_BACKGROUND_SMOKE_MARKER} x{count}"
 
 
+# ── Low-load fan-out smoke timeouts: no fix leg, one bigger retry (#4301) ───
+#
+# #4130 already classifies ANY Test-stage timeout-under-load
+# (`coord.agent.format_timeout_load_note`'s "(host load at kill: ...)"
+# suffix, folded into `test_reason` by `coord.notify`'s "headless smoke:
+# {reason}" headline) as infra for `coord.drive._decide_test`'s
+# triage-first routing — deliberately WITHOUT consulting the load figure at
+# all, because a kill for hitting the wall-clock budget is infra regardless
+# of how busy the host happened to be. That is still right for an ordinary
+# single-leg Test stage.
+#
+# A #3182 capability-partition FAN-OUT is a different shape: quadraui#3193
+# (PR#3219) and quadraui#3227 (PR#3230) each had their macOS leg alone time
+# out — at a LOW 1-minute load, well under one per core — while every
+# sibling leg (gtk+windows) passed and PR CI was green. The macOS stage
+# legitimately takes ~18 minutes before clippy/check/doc even start, so
+# #4130's own same-timeout retry (`coord diagnose --stage test --reset`,
+# bounded by `max_work_retries`) just timed out again every time, exhausted
+# that budget, and fell through to an ordinary `coord fix` round on a
+# branch with nothing to fix — twice in one night, each time blocking every
+# downstream quadraui row behind the fix-round ceiling.
+#
+# Scoped deliberately to the shape the incidents actually showed: EVERY
+# failing leg in the fold is a low-load timeout (:func:`low_load_timeout_
+# leg` below) AND at least one sibling leg passed. A high-load timeout (the
+# host genuinely busy — load at or above roughly one per core, or anything
+# this module cannot confirm is low) is NOT this shape and falls straight
+# through to the ordinary "failed" fold below, unchanged — #4130's existing
+# behaviour the acceptance criteria ask to keep.
+
+
+def low_load_timeout_leg(reason: str | None) -> tuple[float, int] | None:
+    """``(load1, cores)`` when *reason* is a Test-stage leg's own ``"timed
+    out ... (host load at kill: 1m=X, cores=Y)"`` marker AND that load was
+    measured BELOW roughly one per core (#4301) — ``None`` for anything
+    else: no match, an unmeasurable load (``"unknown"``), or a load at or
+    above one per core, which leaves #4130's own unscoped handling in
+    place.
+
+    Reuses `coord.failure_triage`'s own ``_TIMEOUT_KILL_RE`` rather than a
+    second, independently-tuned copy of the same pattern (#2096) — that
+    module already owns "does this text describe a wall-clock-timeout
+    kill"; this only adds the extra load-magnitude question #4130
+    deliberately does not ask.
+    """
+    if not reason:
+        return None
+    from coord.failure_triage import _TIMEOUT_KILL_RE  # noqa: PLC0415
+
+    match = _TIMEOUT_KILL_RE.search(reason)
+    if match is None or match.group(1) is None or match.group(2) is None:
+        return None
+    try:
+        load1 = float(match.group(1))
+        cores = int(match.group(2))
+    except ValueError:  # pragma: no cover — regex only matches digits
+        return None
+    if cores <= 0 or load1 >= cores:
+        return None
+    return load1, cores
+
+
+#: Marker embedded in the #3182 fan-out PARENT's own ``test_reason``, naming
+#: every capability-set tag (``"+".join(sorted(caps))``, e.g. ``"macos"``)
+#: that has already spent its ONE #4301 low-load-timeout retry at the
+#: current head. Read back by :func:`smoke_timeout_retried_capability_sets`
+#: — consulted by ``_dispatch_smoke_fanout`` to double that partition's own
+#: timeout on the retry it grants, and by :func:`finalize_smoke_fanout` to
+#: tell a first low-load timeout (worth one retry) from a second one at the
+#: same head (worth recording as ``skipped``, never a fix round).
+SMOKE_TIMEOUT_RETRY_MARKER = "low-load-timeout-retry (#4301)"
+
+#: Exactly one retry per capability set per head — a structural mismatch
+#: (the stage genuinely does not fit the timeout even on a warm target)
+#: must stop retrying and park, not retry forever on the operator's behalf
+#: (the same "a cause the system cannot diagnose must still be a cause the
+#: system stops paying for" discipline #3315/#3737 already apply).
+SMOKE_TIMEOUT_RETRY_BUDGET = 1
+
+#: How much larger the retried partition's own Test-stage timeout gets —
+#: "for example 2x" per the acceptance criteria.
+SMOKE_TIMEOUT_RETRY_MULTIPLIER = 2
+
+#: Matches :data:`SMOKE_TIMEOUT_RETRY_MARKER` plus its bracketed, comma-
+#: separated list of already-retried capability-set tags.
+_SMOKE_TIMEOUT_RETRY_RE = re.compile(
+    re.escape(SMOKE_TIMEOUT_RETRY_MARKER) + r"\[([^\]]*)\]", re.IGNORECASE,
+)
+
+
+def smoke_timeout_retried_capability_sets(test_reason: str | None) -> frozenset[str]:
+    """Which capability-set tags already spent their #4301 one-shot
+    low-load-timeout retry, per *test_reason* (the fan-out PARENT's own
+    field) — empty when none have, including a bare/absent *test_reason*.
+    """
+    if not test_reason:
+        return frozenset()
+    match = _SMOKE_TIMEOUT_RETRY_RE.search(test_reason)
+    if match is None:
+        return frozenset()
+    return frozenset(tag for tag in match.group(1).split(",") if tag)
+
+
+def smoke_timeout_retry_marker(tags: Iterable[str]) -> str:
+    """The marker naming the already-retried capability-set *tags*."""
+    return f"{SMOKE_TIMEOUT_RETRY_MARKER}[{','.join(sorted(set(tags)))}]"
+
+
+#: Marker embedded in the #3182 fan-out PARENT's own ``test_reason`` when
+#: :func:`finalize_smoke_fanout` parks the aggregate at ``skipped`` after a
+#: SECOND low-load timeout on the same capability set(s) at the same head
+#: (#4301) — read back by :func:`smoke_timeout_green_cause` so
+#: ``coord.board_doctor`` can tell this terminal shape apart from any other
+#: ``skipped`` verdict without re-deriving the #4301 wording itself (one
+#: question, one answer, #2096).
+SMOKE_TIMEOUT_SKIPPED_MARKER = "smoke-timeout-skipped (#4301)"
+
+
+def smoke_timeout_green_cause(
+    test_state: str | None, test_reason: str | None,
+) -> bool:
+    """Is *test_state*/*test_reason* this row's own #4301 terminal shape —
+    a fan-out whose only red was a low-load timeout, parked at ``skipped``
+    after spending its one retry, with every sibling leg green?
+
+    The ONE question `coord.board_doctor`'s own ``smoke-timeout-green``
+    reclassifier asks before recommending a position-0 requeue instead of
+    the ordinary alert — answered here, from the SAME marker
+    :func:`finalize_smoke_fanout` stamps, rather than a second,
+    independently-tuned string match on worker-facing prose.
+    """
+    if test_state != "skipped" or not test_reason:
+        return False
+    return SMOKE_TIMEOUT_SKIPPED_MARKER in test_reason
+
+
 # ── Board-doctor smoke-requeue retries (#3810) ──────────────────────────────
 #
 # `coord.board_doctor`'s unattended sweep re-dispatches a work row parked at
@@ -5248,8 +5470,26 @@ def _dispatch_smoke_fanout(
     blocking: list[tuple[list[str], list[SmokeAttempt]]] = []
     unconfigured: list[list[str]] = []
 
+    # #4301: a capability set named in the parent's own `test_reason` by
+    # `finalize_smoke_fanout`'s `SMOKE_TIMEOUT_RETRY_MARKER` already spent
+    # its one low-load-timeout retry at this head — that partition's own
+    # leg got cleared back to no-verdict for exactly this redispatch, at
+    # `SMOKE_TIMEOUT_RETRY_MULTIPLIER`x the ordinary timeout (never the
+    # ordinary one again, which is what just timed out on it).
+    from coord.state import load_assignment_test_reason as _load_parent_test_reason  # noqa: PLC0415
+
+    retried_tags = smoke_timeout_retried_capability_sets(
+        _load_parent_test_reason(completed.assignment_id or "")
+    )
+
     for partition in partitions:
         caps = list(partition.capabilities)
+        partition_timeout_s = smoke_cfg.timeout_seconds
+        if (
+            partition_timeout_s
+            and "+".join(sorted(partition.capabilities)) in retried_tags
+        ):
+            partition_timeout_s = partition_timeout_s * SMOKE_TIMEOUT_RETRY_MULTIPLIER
 
         # #3696: `command_stages` decomposes the repo's whole command into
         # capability-tagged steps, so a partition's own command is built by
@@ -5348,7 +5588,7 @@ def _dispatch_smoke_fanout(
                 issue_title=completed.issue_title,
                 smoke_command=smoke_command,
                 required_caps=_caps,
-                timeout_seconds=smoke_cfg.timeout_seconds,
+                timeout_seconds=partition_timeout_s,
                 is_worker=is_worker,
                 command_source=resolved,
                 # #3182: NEVER the parent — a fan-out leg self-recording onto
@@ -5389,7 +5629,7 @@ def _dispatch_smoke_fanout(
                 smoke_needs_judgement=smoke_needs_judgement(
                     caps, smoke_cfg.native_execution_capabilities,
                 ),
-                smoke_timeout_s=smoke_cfg.timeout_seconds,
+                smoke_timeout_s=partition_timeout_s,
                 max_load_per_core=smoke_cfg.max_load_per_core,
             )
 

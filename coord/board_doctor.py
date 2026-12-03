@@ -602,6 +602,22 @@ CAUSE_TEST_FAILED = "test-failed"
 #: needs no bypass at all.
 CAUSE_TEST_FAILED_AT_CEILING = "test-failed-at-ceiling"
 
+#: A fix-round-ceiling row (same `fix_round_ceiling_blocked_for_issue` gate
+#: as :data:`CAUSE_CEILING_BLOCKED_MERGEABLE`) whose only red is a #3182
+#: fan-out leg that timed out at a low host load — `coord.smoke.
+#: finalize_smoke_fanout` already parked that shape at `test_state=
+#: "skipped"` rather than `"failed"` (#4301), so it never actually spent a
+#: fix round on a branch with nothing to fix; this cause exists for the
+#: row that reached the ceiling BEFORE #4301 existed, or whose PR checks
+#: this sweep can newly confirm are green. Minted only by
+#: :func:`_reclassify_smoke_timeout_green`, mirroring
+#: :data:`CAUSE_CEILING_BLOCKED_MERGEABLE`'s own "a narrow reclassifier,
+#: never the first pass" shape (see that constant's own docstring just
+#: above): seen twice in one night (quadraui#3193/PR#3219,
+#: quadraui#3227/PR#3230), each blocking every downstream quadraui row
+#: behind an `alert-skipped` the board doctor otherwise never acted on.
+CAUSE_SMOKE_TIMEOUT_GREEN = "smoke-timeout-green"
+
 #: How long a row may sit with a live, dispatchable `next_action` and no leg
 #: in flight before this sweep acts on it (#4045) — a much tighter floor
 #: than :attr:`coord.config.BoardDoctorConfig.no_progress_minutes`'s
@@ -4614,6 +4630,159 @@ def _resolve_test_failure_evidence(
     return test_failure_evidence, base_failing_tests_by_repo, test_failure_triage_bucket
 
 
+#: Evidence-string marker recording the #4301 remediation this
+#: reclassifier recommends — the only channel available on a plain
+#: :class:`StuckRow` (mirrors :data:`TRIAGE_BUCKET_EVIDENCE_PREFIX` above).
+#: A row carrying this is the sweep's own signal that the SAFE action here
+#: is "remove and re-add at position 0" — exactly the by-hand recovery the
+#: quadraui#3227/PR#3230 incident needed — never the ordinary investigate-
+#: tier fix-it leg a plain `CAUSE_TEST_FAILED_AT_CEILING` row would get.
+SMOKE_TIMEOUT_GREEN_ACTION_EVIDENCE = "action=requeue-position-0"
+
+
+def _reclassify_smoke_timeout_green(
+    rows: list[StuckRow],
+    *,
+    work_test_state_by_key: Mapping[str, str | None] | None = None,
+    work_test_reason_by_key: Mapping[str, str | None] | None = None,
+    pr_ci_green_by_key: Mapping[str, bool] | None = None,
+) -> list[StuckRow]:
+    """Relabel a #2972 fix-round-ceiling row whose only red is a #4301
+    low-load #3182 fan-out smoke timeout (quadraui#3193/PR#3219,
+    quadraui#3227/PR#3230).
+
+    Runs strictly AFTER :func:`queue_diagnose.diagnose` has already picked
+    a cause from live evidence alone, the same "classify first, reclassify
+    a narrow confirmed subset second" shape every other reclassifier in
+    this module uses — never fed the entry's own stated reason into that
+    first pass (#2235's invariant).
+
+    Only a ``drive-queue`` row is eligible, and only one that is ALREADY
+    blocked on the #2972 fix-round ceiling
+    (:func:`coord.drive_queue.fix_round_ceiling_blocked_for_issue`) —
+    a row with budget left needs no rescue, it will simply dispatch its
+    next fix round as usual (which, now that `coord.smoke.
+    finalize_smoke_fanout` parks this exact shape at ``skipped`` rather
+    than ``failed``, it never will for THIS cause again; this
+    reclassifier exists for a row that reached the ceiling before that
+    fix landed, or whose stored cause this sweep has not yet refreshed).
+
+    *work_test_state_by_key*/*work_test_reason_by_key* (keyed by
+    ``"{repo}#{issue}"``) are the row's own WORK assignment's terminal
+    Test-stage fields — fed to :func:`coord.smoke.smoke_timeout_green_cause`,
+    the ONE existing answer to "is this row's only red the #4301 shape",
+    never re-derived here (#2096). *pr_ci_green_by_key* is whether that
+    SAME assignment's own PR read every check green, not stale, per
+    :func:`coord.smoke._ci_green_for_sha` — the acceptance criteria's own
+    "with PR CI green" condition, required in ADDITION to the board's own
+    ``skipped`` verdict (never a substitute for it): a board verdict can
+    lag a PR that has since gone red for an unrelated reason, and this
+    cause must never recommend a position-0 requeue onto a branch that
+    is not actually safe to re-test right now.
+
+    A row absent from any of the three mappings, or not matching the
+    #4301 shape, or not PR-CI-green, or not ceiling-blocked, is returned
+    completely unchanged — the same "no evidence, no reclassification"
+    posture every other reclassifier in this module takes.
+    """
+    from coord.drive_queue import (  # noqa: PLC0415
+        fix_round_ceiling_blocked_for_issue,
+        parse_key as _parse_row_key,
+    )
+    from coord.smoke import smoke_timeout_green_cause  # noqa: PLC0415
+
+    state_by_key = work_test_state_by_key or {}
+    reason_by_key = work_test_reason_by_key or {}
+    ci_green_by_key = pr_ci_green_by_key or {}
+
+    reclassified: list[StuckRow] = []
+    for row in rows:
+        if (
+            row.queue != "drive-queue"
+            or not ci_green_by_key.get(row.key, False)
+            or not smoke_timeout_green_cause(
+                state_by_key.get(row.key), reason_by_key.get(row.key),
+            )
+        ):
+            reclassified.append(row)
+            continue
+        parsed = _parse_row_key(row.key)
+        if parsed is None or not fix_round_ceiling_blocked_for_issue(*parsed):
+            reclassified.append(row)
+            continue
+        reclassified.append(
+            replace(
+                row,
+                cause=CAUSE_SMOKE_TIMEOUT_GREEN,
+                # Appended, not replaced — keeps whatever live
+                # `queue_diagnose` evidence a human or dispatched leg
+                # still needs, same discipline every sibling
+                # reclassifier in this module follows.
+                evidence=row.evidence + (
+                    "work: Test stage's only red leg timed out at a low "
+                    "host load after already spending its one retry, "
+                    "while every sibling leg passed and PR CI read green "
+                    "(#4301)",
+                    SMOKE_TIMEOUT_GREEN_ACTION_EVIDENCE,
+                ),
+                suppressed=False,
+                fresh=True,
+            )
+        )
+    return reclassified
+
+
+def _resolve_smoke_timeout_green_evidence(
+    board: Board, config: Any,
+) -> tuple[dict[str, str | None], dict[str, str | None], dict[str, bool]]:
+    """Real production source for :func:`_reclassify_smoke_timeout_green`'s
+    three mappings — mirrors :func:`_resolve_test_failure_evidence`'s own
+    "walk board.active+board.completed once, build the caller's lookups"
+    shape, sharing the SAME board :func:`_collect_rows_with_board` already
+    built rather than a second :func:`coord.state.build_board` read.
+
+    *work_test_state*/*work_test_reason* (keyed by ``"{repo}#{issue}"``):
+    the FIRST :data:`coord.models.WORK_LIKE_TYPES` assignment this walk
+    finds per issue key — unlike :func:`_resolve_test_failure_evidence`
+    there is no separate state filter to apply here, since :func:`coord.
+    smoke.smoke_timeout_green_cause` is itself the one question "is this
+    the #4301 shape", so every row's own fields are forwarded as-is and
+    let that function decide.
+
+    *pr_ci_green*: :func:`coord.smoke._ci_green_for_sha` — the SAME
+    CI-green-and-not-stale read the #3673 Test-stage staleness check
+    already trusts (#2096), pinned to that assignment's own
+    ``test_head_sha`` so a PR that has since moved on from the exact SHA
+    this smoke verdict covers reads correctly as NOT (yet) confirmed
+    green for THIS verdict — never a bare "is the PR green right now"
+    with no anchor to what was actually tested.
+    """
+    from coord.models import WORK_LIKE_TYPES  # noqa: PLC0415
+    from coord.smoke import _ci_green_for_sha  # noqa: PLC0415
+
+    work_test_state: dict[str, str | None] = {}
+    work_test_reason: dict[str, str | None] = {}
+    pr_ci_green: dict[str, bool] = {}
+    for assignment in (*board.active, *board.completed):
+        if assignment.type not in WORK_LIKE_TYPES:
+            continue
+        key = f"{assignment.repo_name}#{assignment.issue_number}"
+        if key in work_test_state:
+            continue  # first match per issue wins, same dedup as #4210's walk
+        work_test_state[key] = assignment.test_state
+        work_test_reason[key] = assignment.test_reason
+        repo_cfg = config.repo(assignment.repo_name) if config is not None else None
+        repo_github = getattr(repo_cfg, "github", None)
+        head_sha = assignment.test_head_sha
+        pr_ci_green[key] = bool(
+            repo_github
+            and assignment.branch
+            and head_sha
+            and _ci_green_for_sha(repo_github, assignment.branch, head_sha, config)
+        )
+    return work_test_state, work_test_reason, pr_ci_green
+
+
 def _reclassify_checks_stale_race(rows: list[StuckRow], *, config) -> list[StuckRow]:
     """Relabel checks-stale-race-but-live-clear rows (#3859).
 
@@ -6300,6 +6469,10 @@ def collect_rows(
     baseline_red_failing_tests: Mapping[str, tuple[str, ...]] | None = None,
     test_failure_triage_bucket: Mapping[str, str] | None = None,
     resolve_test_failure_evidence: bool = False,
+    work_test_state_for_smoke_timeout: Mapping[str, str | None] | None = None,
+    work_test_reason_for_smoke_timeout: Mapping[str, str | None] | None = None,
+    pr_ci_green_for_smoke_timeout: Mapping[str, bool] | None = None,
+    resolve_smoke_timeout_green_evidence: bool = False,
 ) -> list[StuckRow]:
     """The impure production walk over both queues (#3758). Thin wrapper
     over :func:`_collect_rows_with_board` for every caller that only wants
@@ -6317,6 +6490,11 @@ def collect_rows(
     resolve them itself from the board this walk already builds — see
     :func:`_resolve_test_failure_evidence`. :func:`run_sweep` is the one
     caller that passes it.
+
+    *work_test_state_for_smoke_timeout*/*work_test_reason_for_smoke_timeout*/
+    *pr_ci_green_for_smoke_timeout*/*resolve_smoke_timeout_green_evidence*
+    (#4301) are the identical shape for :func:`_reclassify_smoke_timeout_
+    green` — see :func:`_resolve_smoke_timeout_green_evidence`.
     """
     rows, _board = _collect_rows_with_board(
         config=config,
@@ -6326,6 +6504,10 @@ def collect_rows(
         baseline_red_failing_tests=baseline_red_failing_tests,
         test_failure_triage_bucket=test_failure_triage_bucket,
         resolve_test_failure_evidence=resolve_test_failure_evidence,
+        work_test_state_for_smoke_timeout=work_test_state_for_smoke_timeout,
+        work_test_reason_for_smoke_timeout=work_test_reason_for_smoke_timeout,
+        pr_ci_green_for_smoke_timeout=pr_ci_green_for_smoke_timeout,
+        resolve_smoke_timeout_green_evidence=resolve_smoke_timeout_green_evidence,
     )
     return rows
 
@@ -6339,6 +6521,10 @@ def _collect_rows_with_board(
     baseline_red_failing_tests: Mapping[str, tuple[str, ...]] | None = None,
     test_failure_triage_bucket: Mapping[str, str] | None = None,
     resolve_test_failure_evidence: bool = False,
+    work_test_state_for_smoke_timeout: Mapping[str, str | None] | None = None,
+    work_test_reason_for_smoke_timeout: Mapping[str, str | None] | None = None,
+    pr_ci_green_for_smoke_timeout: Mapping[str, bool] | None = None,
+    resolve_smoke_timeout_green_evidence: bool = False,
 ) -> tuple[list[StuckRow], Board]:
     """The impure production walk over both queues (#3758).
 
@@ -6651,6 +6837,31 @@ def _collect_rows_with_board(
         failing_tests_by_key=test_failure_evidence,
         base_failing_tests_by_repo=baseline_red_failing_tests,
         triage_bucket_by_key=test_failure_triage_bucket,
+    )
+
+    # #4301: same "caller's explicit mapping always wins, else resolve
+    # live from the board this walk already built" shape as #4210's own
+    # `_reclassify_test_failed` wiring just above — run right after it so
+    # a row `_reclassify_test_failed` already confirmed branch-specific
+    # (`CAUSE_TEST_FAILED`/`CAUSE_TEST_FAILED_AT_CEILING`) is the exact
+    # input :func:`_reclassify_smoke_timeout_green` checks against the
+    # #4301 shape.
+    if (
+        resolve_smoke_timeout_green_evidence
+        and work_test_state_for_smoke_timeout is None
+        and work_test_reason_for_smoke_timeout is None
+        and pr_ci_green_for_smoke_timeout is None
+    ):
+        (
+            work_test_state_for_smoke_timeout,
+            work_test_reason_for_smoke_timeout,
+            pr_ci_green_for_smoke_timeout,
+        ) = _resolve_smoke_timeout_green_evidence(board, config)
+    rows = _reclassify_smoke_timeout_green(
+        rows,
+        work_test_state_by_key=work_test_state_for_smoke_timeout,
+        work_test_reason_by_key=work_test_reason_for_smoke_timeout,
+        pr_ci_green_by_key=pr_ci_green_for_smoke_timeout,
     )
 
     # #4269: the catch-all — every reclassifier above has already had its
@@ -8284,6 +8495,9 @@ def run_sweep(
         # pays for the extra board walk (or, on a ceiling-blocked candidate,
         # a triage classification) on top of its narrower per-minute budget.
         resolve_test_failure_evidence=mechanical_causes is None,
+        # #4301: same gate, same reused board walk — see
+        # `_resolve_smoke_timeout_green_evidence`.
+        resolve_smoke_timeout_green_evidence=mechanical_causes is None,
     )
     followthrough_rows = [r for r in rows if r.cause == CAUSE_MERGED_PARTIAL]
     # A `branch-merged-guard` row is pulled out of *other_rows* ONLY when
