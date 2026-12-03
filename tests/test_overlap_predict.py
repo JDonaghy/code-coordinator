@@ -20,6 +20,7 @@ from coord.overlap_predict import (
     Footprint,
     Overlap,
     Prediction,
+    _default_fragment_dir_listing_fetcher,
     _intersect,
     _surface_covers,
     classify_outcome,
@@ -337,17 +338,63 @@ def test_is_fragment_directory_listing_false_for_an_ordinary_module_file():
     assert not is_fragment_directory_listing(["conftest.py", "test_a.py"])
 
 
+def test_is_fragment_directory_listing_false_when_a_subdir_is_present():
+    # A subdirectory may hold tracked files of its own that a plain file
+    # listing never sees — it disqualifies the directory outright, even
+    # when the files visible at this level look fragment-shaped or the
+    # level is otherwise empty (e.g. `crates/`, `packages/`, `src/`).
+    assert not is_fragment_directory_listing(["README.md"], has_subdirs=True)
+    assert not is_fragment_directory_listing([], has_subdirs=True)
+    assert not is_fragment_directory_listing(["3193.fixed.md"], has_subdirs=True)
+
+
 def test_fragment_directories_classifies_via_the_injected_listing_fetcher():
     result = fragment_directories(
         ["changelog.d/", "tests/"],
         GITHUB,
         "main",
         listing_fetcher=lambda repo, base, directory: {
-            "changelog.d/": ["README.md"],
-            "tests/": ["test_a.py", "test_b.py", "conftest.py"],
+            "changelog.d/": (["README.md"], False),
+            "tests/": (["test_a.py", "test_b.py", "conftest.py"], False),
         }[directory],
     )
     assert result == frozenset({"changelog.d/"})
+
+
+def test_fragment_directories_excludes_a_directory_whose_top_level_is_only_subdirs():
+    # `list_repo_dir` returns only files and silently drops subdirectories,
+    # so a dir-only tree (`crates/`, `packages/`, `src/`, a `tests/` split
+    # into `tests/unit/` + `tests/acceptance/`) comes back with an empty (or
+    # README-only) file listing. The fetcher must report the subdirectory so
+    # this is NOT classified a fragment directory — it may hold real tracked
+    # files further down.
+    assert fragment_directories(
+        ["crates/"], GITHUB, "main",
+        listing_fetcher=lambda r, b, d: ([], True),
+    ) == frozenset()
+    assert fragment_directories(
+        ["crates/"], GITHUB, "main",
+        listing_fetcher=lambda r, b, d: (["README.md"], True),
+    ) == frozenset()
+
+
+def test_default_fragment_dir_listing_fetcher_reports_a_subdir_from_the_real_api_shape(
+    monkeypatch,
+):
+    # Wires the production fetcher against `github_ops.list_repo_dir` /
+    # `list_repo_subdirs` directly (rather than the injected test double
+    # above) — the actual seam that was dropping subdirectories.
+    from coord import github_ops
+
+    monkeypatch.setattr(
+        github_ops, "list_repo_dir", lambda repo, path, branch: ["README.md"],
+    )
+    monkeypatch.setattr(
+        github_ops, "list_repo_subdirs", lambda repo, path, branch: ["unit", "acceptance"],
+    )
+    assert _default_fragment_dir_listing_fetcher(GITHUB, "main", "tests/") == (
+        ["README.md"], True,
+    )
 
 
 def test_fragment_directories_fails_open_per_directory_on_a_raising_fetcher():
@@ -368,7 +415,7 @@ def test_fragment_directories_fails_open_when_the_fetcher_returns_none():
 def test_fragment_directories_skips_non_directory_tokens():
     assert fragment_directories(
         ["changelog.d/3193.fixed.md"], GITHUB, "main",
-        listing_fetcher=lambda r, b, d: ["README.md"],
+        listing_fetcher=lambda r, b, d: (["README.md"], False),
     ) == frozenset()
 
 
