@@ -4134,6 +4134,41 @@ def _ci_red_infra_rerun_bypass(row: StuckRow, repo_name: str, issue_number: int)
         return False
 
 
+#: #4291: wires :func:`_ci_red_infra_rerun_bypass` into `coord.board_doctor.
+#: sweep`'s ``convergence_bypass`` hook, keyed by cause the same way
+#: :data:`AUTO_DISPATCHERS` is. Without this, a `CAUSE_CI_RED`/
+#: `CAUSE_INTEGRATION_RED` row only ever reaches the bypass through
+#: `_investigate` — which the sweep's own tier dispatch stops calling the
+#: moment the row's generic convergence counter reaches
+#: `coord.board_doctor.CONVERGENCE_LIMIT` (the `elif count < convergence_
+#: limit: dispatcher(row)` branch), so the bypass's OWN per-head-SHA
+#: rerun-cap escalation never got a chance to fire once a row sat there
+#: long enough — the exact shape the generic `_alert_action` pre-empted.
+#: Populated the same best-effort way the bypass function itself already
+#: is: parsing ``row.key`` and declining (``False``) on anything that does
+#: not parse, so a malformed key here falls through to the SAME generic
+#: alert path it would have reached with no entry registered at all.
+CONVERGENCE_BYPASS_DISPATCHERS: dict[str, Callable[[StuckRow], bool]] = {}
+
+
+def _ci_red_convergence_bypass(row: StuckRow) -> bool:
+    """Row-only wrapper around :func:`_ci_red_infra_rerun_bypass` for
+    :data:`CONVERGENCE_BYPASS_DISPATCHERS` — derives ``(repo, issue)`` from
+    ``row.key`` the same way every other handler in this module does, and
+    declines (``False``) rather than raising on a key that does not parse.
+    """
+    parsed = _parse_row_key(row.key)
+    if parsed is None:
+        return False
+    repo_name, issue_number = parsed
+    return _ci_red_infra_rerun_bypass(row, repo_name, issue_number)
+
+
+for _convergence_bypass_cause in _CI_SHAPED_INVESTIGATE_CAUSES:
+    CONVERGENCE_BYPASS_DISPATCHERS[_convergence_bypass_cause] = _ci_red_convergence_bypass
+del _convergence_bypass_cause
+
+
 def _design_decision_options(sealed_lines: tuple[str, ...]) -> tuple[DiagnosisOption, ...]:
     """#3883 point 4's two choices — never a mechanical fix, since a sealed
     oracle only EVER changes for a human-approved reason (#944). Neither is
