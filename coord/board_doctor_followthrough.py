@@ -43,7 +43,7 @@ import json
 import os
 import re
 import time as _time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
@@ -752,6 +752,27 @@ _LEFTOVER_LEAD_RE = re.compile(r"^(?:and|also)\s+", re.IGNORECASE)
 #: an ordinary sentence never has a bare `WORD_WORD:` of its own.
 _LEFTOVER_STOP_RE = re.compile(r"\n\s*\n|\n[A-Z][A-Z_ ]*:\s")
 
+#: A clause that CLAIMS the remainder is already resolved — "everything else
+#: in the blocking findings is fixed and tested", "the rest is done" — rather
+#: than naming something still missing (#4293). `extract_resolution_
+#: leftovers` must not hand this back as a leftover for `validate_plan` to
+#: require a plan item address: the clause itself says there is nothing
+#: left, so there is nothing for a plan item to silently drop. Requires the
+#: completion word sit directly after "is"/"are"/.../"already"/"fully"/
+#: "now" — "is NOT fixed" has "not" in between and so does not match,
+#: leaving a genuine, still-missing leftover unaffected.
+_LEFTOVER_RESOLVED_RE = re.compile(
+    r"\b(?:is|are|was|were|has been|have been)\s+"
+    r"(?:already\s+|fully\s+|now\s+)*"
+    r"(?:fixed|done|resolved|complete|completed|tested|addressed|covered|"
+    r"handled|finished)\b",
+    re.IGNORECASE,
+)
+
+
+def _leftover_looks_resolved(clause: str) -> bool:
+    return bool(_LEFTOVER_RESOLVED_RE.search(clause))
+
 
 def extract_resolution_leftovers(text: str) -> list[str]:
     """The distinct leftover items named in a partial's resolution text
@@ -768,6 +789,12 @@ def extract_resolution_leftovers(text: str) -> list[str]:
     A description with neither shape returns as a single item — coarser
     than it might be, but never silently dropped: :func:`validate_plan`
     only needs "named but unaddressed", not a perfect split.
+
+    Any bullet/clause matching :data:`_LEFTOVER_RESOLVED_RE` (#4293) is
+    dropped rather than returned — it names nothing missing, so there is
+    nothing for a plan item to address. When that leaves nothing at all
+    (a single-clause description that is itself one of these claims), the
+    result is `[]`, not the "no shape matched" `[body]` fallback.
     """
     if not text:
         return []
@@ -782,14 +809,16 @@ def extract_resolution_leftovers(text: str) -> list[str]:
     lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
     bullets = [ln.lstrip("-*").strip() for ln in lines if ln.lstrip().startswith(("-", "*"))]
     if len(bullets) >= 2:
-        return [b for b in bullets if b]
+        return [b for b in bullets if b and not _leftover_looks_resolved(b)]
     clauses = [c.strip() for c in re.split(r";\s*", " ".join(lines))]
     cleaned = [
         _LEFTOVER_LEAD_RE.sub("", c).strip().rstrip(".").strip()
         for c in clauses if c.strip()
     ]
-    cleaned = [c for c in cleaned if c]
-    return cleaned if cleaned else [body]
+    cleaned = [c for c in cleaned if c and not _leftover_looks_resolved(c)]
+    if cleaned:
+        return cleaned
+    return [] if _leftover_looks_resolved(body) else [body]
 
 
 def _significant_words(text: str) -> set[str]:
@@ -840,6 +869,57 @@ def looks_like_bare_symbol_evidence(evidence: str) -> bool:
     if not cleaned:
         return False
     return bool(_BARE_SYMBOL_RE.match(cleaned))
+
+
+def drop_closed_after_edges(
+    plan: FollowThroughPlan,
+    *,
+    issue_closed: Callable[[int], bool] = lambda _n: False,
+) -> tuple[FollowThroughPlan, list[str]]:
+    """Strip every follow-up ``after`` edge that names an issue already
+    CLOSED, returning the adjusted plan plus a log line per edge dropped
+    (#4293).
+
+    :func:`validate_plan` otherwise rejects the WHOLE plan over an ``after``
+    target that is not declared in the epic's ``## Work order`` — right,
+    for an edge to an OPEN issue (ordering still matters), but wrong for one
+    to a CLOSED issue: a closed dependency is already satisfied, so there is
+    nothing left to order against and nothing to splice into the epic's own
+    checklist. Dropping it here, before :func:`validate_plan` ever sees it,
+    means a plan naming a stale/closed prerequisite files instead of being
+    rejected outright over an edge that was never going to matter.
+
+    Only ``"#N"``-shaped targets are checked — a bare key (an earlier
+    follow-up in the SAME plan) never names an already-existing issue, so
+    *issue_closed* is never asked about one.
+
+    *issue_closed* defaults to always-``False`` (never drop) — the safe
+    direction when a caller doesn't wire a live read: an edge this cannot
+    confirm closed is treated exactly as before, left for
+    :func:`validate_plan` to require declared.
+    """
+    dropped: list[str] = []
+    new_follow_ups: list[FollowUp] = []
+    changed = False
+    for fu in plan.follow_ups:
+        kept: list[str] = []
+        for target in fu.after:
+            ref = _ISSUE_REF_RE.match(target) if target.startswith("#") else None
+            if ref and issue_closed(int(ref.group(1))):
+                dropped.append(
+                    f"follow-up {fu.key!r}: dropped `after` target {target} — "
+                    "it is already closed, so the edge is satisfied without "
+                    "being declared in the epic's ## Work order"
+                )
+                continue
+            kept.append(target)
+        if len(kept) != len(fu.after):
+            changed = True
+            fu = replace(fu, after=tuple(kept))
+        new_follow_ups.append(fu)
+    if not changed:
+        return plan, dropped
+    return replace(plan, follow_ups=tuple(new_follow_ups)), dropped
 
 
 def validate_plan(
@@ -1374,6 +1454,7 @@ def run_followthrough(
     covering_issue_open: Callable[[int], bool] = lambda _n: True,
     coordinator_owned_docs: Sequence[str] = (),
     process_upstream_gaps: Callable[..., Sequence[Any]] = _default_process_upstream_gaps,
+    issue_closed: Callable[[int], bool] = lambda _n: False,
     already_upstream_parked: bool = False,
     already_rejected_unchanged: bool = False,
     dry_run: bool = False,
@@ -1405,6 +1486,13 @@ def run_followthrough(
     issue before the dedupe is honoured. *coordinator_owned_docs* is
     forwarded the same way, to reject a follow-up naming one of them in
     its own `files`.
+
+    *issue_closed* is applied via :func:`drop_closed_after_edges` BEFORE
+    :func:`validate_plan` ever runs (#4293): an ``after`` edge naming an
+    issue that is already closed is dropped from the plan rather than
+    rejecting the whole plan over it being undeclared in the epic's
+    ``## Work order`` — a closed dependency is already satisfied. Every
+    dropped edge is logged on the disposition's own `reasons`, win or lose.
 
     *process_upstream_gaps* (#4079c) is checked right after the depth
     limit, before any plan leg runs: when `partial.resolution_text` itself
@@ -1558,6 +1646,8 @@ def run_followthrough(
                 alert(f"{key}: follow-through plan unreadable", str(exc))
             return _finish(ACTION_PLAN_FAILED)
 
+    plan, dropped_after_edges = drop_closed_after_edges(plan, issue_closed=issue_closed)
+    disposition.reasons.extend(dropped_after_edges)
     disposition.plan = plan
     disposition.rendered_plan = render_plan(plan)
     reasons = validate_plan(

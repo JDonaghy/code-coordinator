@@ -7158,6 +7158,37 @@ class TestRunFollowthroughSweep:
         # `coordinator.yml` name (`quadraui`).
         assert seen_repos and all(r == "acme/quadraui" for r in seen_repos)
 
+    def test_after_edge_to_closed_issue_dropped_through_the_wired_path(
+        self, monkeypatch,
+    ) -> None:
+        """#4293: `issue_closed` is forwarded to `run_followthrough` as its
+        own `issue_closed` — a follow-up's `after` edge naming an issue
+        this confirms CLOSED is dropped rather than rejecting the whole
+        plan over it not being declared in the epic's `## Work order`."""
+        self._stub_build_partial_merge(monkeypatch)
+        monkeypatch.setattr("coord.state.build_board", lambda: Board())
+        writer = _FakeFollowThroughWriter()
+        plan = {
+            "items": [{"item": "B", "verified_still_missing": True}],
+            "follow_ups": [
+                {"key": "a", "title": "t1", "body": "", "after": ["#4270"]},
+            ],
+        }
+
+        dispositions = run_followthrough_sweep(
+            [self._row()], config=self._config(),
+            plan_leg_dispatcher=self._fake_plan_leg(plan),
+            writer=writer, issue_open=lambda repo, number: True,
+            issue_closed=lambda repo, number: number == 4270,
+        )
+
+        assert len(dispositions) == 1
+        assert dispositions[0].action == ft.ACTION_FILED
+        assert any(
+            "4270" in r and "dropped" in r for r in dispositions[0].reasons
+        ), dispositions[0].reasons
+        assert writer.closed == [2180]
+
     def test_milestone_missing_rejects_through_the_wired_path(self, monkeypatch) -> None:
         self._stub_build_partial_merge(monkeypatch)
         monkeypatch.setattr("coord.state.build_board", lambda: Board())

@@ -2670,6 +2670,7 @@ def run_followthrough_sweep(
     ),
     writer: board_doctor_followthrough.FollowThroughWriter | None = None,
     issue_open: Callable[[str, int], bool] | None = None,
+    issue_closed: Callable[[str, int], bool] | None = None,
     max_rows: int = DEFAULT_FOLLOWTHROUGH_ROWS_PER_SWEEP,
     covering_pr_check: Callable[[str, int], int | None] | None = None,
     pending_loader: Callable[
@@ -2687,6 +2688,14 @@ def run_followthrough_sweep(
     the issue is STILL open (*issue_open*, defaulting to :func:`_issue_open`
     — the one place this is checked, see :func:`merged_partial_rows`'s
     docstring for why it isn't checked there).
+
+    *issue_closed* (default :func:`_issue_closed_default`) is forwarded to
+    :func:`~coord.board_doctor_followthrough.run_followthrough` as its own
+    ``issue_closed`` (#4293): a proposed follow-up's ``after`` edge naming
+    an issue this confirms CLOSED is dropped rather than rejecting the
+    whole plan over it not being declared in the epic's ``## Work order``.
+    Injectable the same way *issue_open* is, so a test can fake the read
+    without a live ``gh`` call.
 
     *board*, when ``None`` (the default), is read once here via
     :func:`coord.state.build_board` — a caller that already has one from
@@ -2763,6 +2772,7 @@ def run_followthrough_sweep(
         board = build_board()
 
     is_open = issue_open or _issue_open
+    is_closed = issue_closed or _issue_closed_default
     check_covering_pr = covering_pr_check or _default_covering_pr_check()
     load_pending = pending_loader or _load_pending_followthrough
     load_rejected_signature = (
@@ -2869,6 +2879,7 @@ def run_followthrough_sweep(
                 epic_exists=lambda epic_number, _r=github_repo: _issue_exists(_r, epic_number),
                 milestone_exists=lambda title, _r=github_repo: _milestone_exists(_r, title),
                 covering_issue_open=lambda number, _r=github_repo: _issue_open(_r, number),
+                issue_closed=lambda number, _r=github_repo: is_closed(_r, number),
                 coordinator_owned_docs=coordinator_owned_docs(config.repo(repo_name)),
                 process_upstream_gaps=(
                     lambda final_message, *, repo_name=repo_name, issue_number=issue_number: (
