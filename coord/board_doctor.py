@@ -605,12 +605,16 @@ CAUSE_TEST_FAILED_AT_CEILING = "test-failed-at-ceiling"
 #: A fix-round-ceiling row (same `fix_round_ceiling_blocked_for_issue` gate
 #: as :data:`CAUSE_CEILING_BLOCKED_MERGEABLE`) whose only red is a #3182
 #: fan-out leg that timed out at a low host load — `coord.smoke.
-#: finalize_smoke_fanout` already parked that shape at `test_state=
-#: "skipped"` rather than `"failed"` (#4301), so it never actually spent a
-#: fix round on a branch with nothing to fix; this cause exists for the
-#: row that reached the ceiling BEFORE #4301 existed, or whose PR checks
-#: this sweep can newly confirm are green. Minted only by
-#: :func:`_reclassify_smoke_timeout_green`, mirroring
+#: finalize_smoke_fanout` already parks that shape at `test_state=
+#: "skipped"` (#4301) once it has spent its one low-load-timeout retry,
+#: never `"failed"`, so it never actually spends a fix round on a branch
+#: with nothing to fix; this cause exists for the row whose ceiling-block
+#: predates that `skipped` write reaching it (a sweep that ran between the
+#: retry and the second timeout), or whose stored cause this sweep has not
+#: yet refreshed from it. It can never match a row from BEFORE #4301
+#: shipped — those recorded `test_state="failed"` with no #4301 marker at
+#: all, a shape :func:`coord.smoke.smoke_timeout_green_cause` does not
+#: recognize. Minted only by :func:`_reclassify_smoke_timeout_green`, mirroring
 #: :data:`CAUSE_CEILING_BLOCKED_MERGEABLE`'s own "a narrow reclassifier,
 #: never the first pass" shape (see that constant's own docstring just
 #: above): seen twice in one night (quadraui#3193/PR#3219,
@@ -4742,12 +4746,20 @@ def _resolve_smoke_timeout_green_evidence(
     built rather than a second :func:`coord.state.build_board` read.
 
     *work_test_state*/*work_test_reason* (keyed by ``"{repo}#{issue}"``):
-    the FIRST :data:`coord.models.WORK_LIKE_TYPES` assignment this walk
-    finds per issue key — unlike :func:`_resolve_test_failure_evidence`
-    there is no separate state filter to apply here, since :func:`coord.
-    smoke.smoke_timeout_green_cause` is itself the one question "is this
-    the #4301 shape", so every row's own fields are forwarded as-is and
-    let that function decide.
+    the MOST RECENT :data:`coord.models.WORK_LIKE_TYPES` assignment this
+    walk finds per issue key that already matches :func:`coord.smoke.
+    smoke_timeout_green_cause` — that filter runs BEFORE anything else,
+    mirroring the #4210 walk this docstring says it mirrors (state filter
+    before any work): almost no row on the board is ever this exact
+    shape, and the *pr_ci_green* read below costs up to three GitHub
+    calls per match, so filtering first is what keeps a full
+    :func:`run_sweep` from making one such call per work-like row ever
+    dispatched (#4301 review). "First match per issue wins" over
+    unordered rows picks the issue's OLDEST assignment in practice, which
+    a row that went through a bounce or retry has several of — this
+    instead keeps whichever matching assignment has the latest
+    ``finished_at``/``dispatched_at``, so a stale `test_state` from an
+    earlier round can never shadow the real, current ``skipped`` row.
 
     *pr_ci_green*: :func:`coord.smoke._ci_green_for_sha` — the SAME
     CI-green-and-not-stale read the #3673 Test-stage staleness check
@@ -4758,17 +4770,33 @@ def _resolve_smoke_timeout_green_evidence(
     with no anchor to what was actually tested.
     """
     from coord.models import WORK_LIKE_TYPES  # noqa: PLC0415
-    from coord.smoke import _ci_green_for_sha  # noqa: PLC0415
+    from coord.smoke import _ci_green_for_sha, smoke_timeout_green_cause  # noqa: PLC0415
 
-    work_test_state: dict[str, str | None] = {}
-    work_test_reason: dict[str, str | None] = {}
-    pr_ci_green: dict[str, bool] = {}
+    # Pass 1: pick the best (most recent #4301-shaped) match per key —
+    # no GitHub call anywhere in this pass. Almost every assignment on a
+    # real board is filtered out by `smoke_timeout_green_cause` right here,
+    # which is the point: the expensive pass 2 below then runs AT MOST once
+    # per distinct issue key, never once per assignment.
+    best_recency: dict[str, float] = {}
+    best: dict[str, Assignment] = {}
     for assignment in (*board.active, *board.completed):
         if assignment.type not in WORK_LIKE_TYPES:
             continue
+        if not smoke_timeout_green_cause(assignment.test_state, assignment.test_reason):
+            continue
         key = f"{assignment.repo_name}#{assignment.issue_number}"
-        if key in work_test_state:
-            continue  # first match per issue wins, same dedup as #4210's walk
+        recency = assignment.finished_at or assignment.dispatched_at or 0.0
+        if key in best_recency and recency <= best_recency[key]:
+            continue  # an already-kept match is at least as recent
+        best_recency[key] = recency
+        best[key] = assignment
+
+    # Pass 2: exactly one `_ci_green_for_sha` read per key, for whichever
+    # assignment pass 1 settled on.
+    work_test_state: dict[str, str | None] = {}
+    work_test_reason: dict[str, str | None] = {}
+    pr_ci_green: dict[str, bool] = {}
+    for key, assignment in best.items():
         work_test_state[key] = assignment.test_state
         work_test_reason[key] = assignment.test_reason
         repo_cfg = config.repo(assignment.repo_name) if config is not None else None

@@ -1008,11 +1008,14 @@ def _build_fanout_running_reason(
     *,
     total_partitions: int,
     prior_env_legs: int,
+    retried_tags: frozenset[str] = frozenset(),
 ) -> str:
     """The parent's ``running`` ``test_reason`` text for a #3182 fan-out
     round: the ``[[smoke-fanout:...]]`` manifest (:func:`_encode_fanout_manifest`)
     followed by a human-readable summary of every leg *leg_manifest* names,
-    plus the #3315 environmental-retry tally when one is already accruing.
+    plus the #3315 environmental-retry tally when one is already accruing
+    and the #4301 :data:`SMOKE_TIMEOUT_RETRY_MARKER` when any capability set
+    has already spent its one low-load-timeout retry at this head.
 
     Factored out of what used to be `_dispatch_smoke_fanout`'s own inline
     stamp so :func:`coord.state.merge_smoke_fanout_manifest`'s DB-side
@@ -1020,6 +1023,14 @@ def _build_fanout_running_reason(
     manifest IT just merged — which, under two concurrent ticks each
     claiming a different capability partition of the same parent, is not
     necessarily the same as either call's own partial `leg_manifest`.
+
+    *retried_tags* MUST be carried forward from whatever the row's prior
+    `test_reason` already named (:func:`smoke_timeout_retried_capability_sets`)
+    — this call's own write is the ONLY place that reason field gets
+    rewritten between `finalize_smoke_fanout` stamping the marker and the
+    retried leg's own eventual verdict, so dropping it here erases the
+    one-retry budget and `finalize_smoke_fanout` can never tell a second
+    low-load timeout from a first one again (#4301 review).
     """
     summary = "; ".join(
         f"[{'+'.join(sorted(caps))}]" for _, caps, _ in leg_manifest
@@ -1034,6 +1045,10 @@ def _build_fanout_running_reason(
             f"{running_reason}\n{environmental_smoke_tally(prior_env_legs)} "
             f"({prior_env_legs} of {ENVIRONMENTAL_SMOKE_RETRY_BUDGET} "
             "consecutive environmental fan-out-leg death(s) so far, #3315)"
+        )
+    if retried_tags:
+        running_reason = (
+            f"{running_reason}\n{smoke_timeout_retry_marker(retried_tags)}"
         )
     return running_reason
 

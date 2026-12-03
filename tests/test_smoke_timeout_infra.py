@@ -24,6 +24,7 @@ from coord.board_doctor import (
     SMOKE_TIMEOUT_GREEN_ACTION_EVIDENCE,
     StuckRow,
     _reclassify_smoke_timeout_green,
+    _resolve_smoke_timeout_green_evidence,
 )
 from coord.config import Config, SmokeRule, SmokeTestsConfig
 from coord.models import Assignment, Board, Machine, Repo
@@ -360,6 +361,96 @@ def test_dispatch_smoke_fanout_retries_timed_out_partition_at_double_timeout(
     assert f"- Timeout: {doubled}s" in legs_b[0].briefing
 
 
+def test_second_low_load_timeout_survives_a_real_redispatch_and_records_skipped(
+    repo: Repo, coord_db,
+) -> None:
+    """#4301 review: the retry marker `finalize_smoke_fanout` stamps on the
+    parent must survive the REAL redispatch path — `_dispatch_smoke_fanout`
+    calling `coord.state.merge_smoke_fanout_manifest` — not just a
+    hand-seeded `test_reason` (what the unit-level `finalize_smoke_fanout`
+    tests above exercise). Dispatch, low-load timeout, finalize, redispatch,
+    low-load timeout again, finalize: must end at `skipped`, never looping
+    back to "first timeout" forever.
+    """
+    cfg = Config(
+        repos=[repo],
+        machines=[
+            _machine("dell64", "dell64.tail", caps=["gtk"], path="/d/api"),
+            _machine("macmini", "macmini.tail", caps=["macos"], path="/m/api"),
+        ],
+        smoke_tests=SmokeTestsConfig(
+            auto_queue=True,
+            timeout_seconds=600,
+            capability_rules=[
+                SmokeRule(files=["quadraui/src/gtk/"], requires=["gtk"]),
+                SmokeRule(files=["quadraui/src/macos/"], requires=["macos"]),
+            ],
+        ),
+    )
+    diff = ["quadraui/src/gtk/a.rs", "quadraui/src/macos/c.rs"]
+
+    def _capable_for(caps: list[str]) -> bool:
+        return bool(_capability_matched_machines(caps, "api", cfg))
+
+    partitions, unroutable = partition_capability_requirements(
+        diff, cfg.smoke_tests.capability_rules, _capable_for,
+    )
+    assert not unroutable
+
+    completed = _completed()
+    state._record_dispatched_assignment_local(assignment=completed, repo_github="acme/api")
+
+    # Round 1: both partitions dispatch; the macOS leg times out at a low
+    # host load while gtk passes.
+    legs_a = _dispatch_smoke_fanout(
+        completed, Board(), cfg, touched=diff, partitions=partitions,
+        http_client=_MultiHostClient(assign={
+            "dell64.tail": {"id": "leg-gtk-a"},
+            "macmini.tail": {"id": "leg-macos-a"},
+        }),
+    )
+    assert {a.assignment_id for a in legs_a} == {"leg-gtk-a", "leg-macos-a"}
+    state.record_test_verdict(
+        assignment_id="leg-gtk-a", test_state="passed", test_reason="ok",
+    )
+    state.record_test_verdict(
+        assignment_id="leg-macos-a", test_state="failed", test_reason=LOW_LOAD_REASON,
+    )
+    finalize_smoke_fanout("w-fanout")
+    assert state.load_assignment_test_state("w-fanout") is None
+    retried = smoke_timeout_retried_capability_sets(
+        state.load_assignment_test_reason("w-fanout"),
+    )
+    assert retried == frozenset({"macos"})
+
+    # Round 2: the real redispatch path — `_dispatch_smoke_fanout` doubles
+    # the timeout for the retried partition and then calls
+    # `coord.state.merge_smoke_fanout_manifest` to re-stamp the parent
+    # "running". That merge write must NOT drop the retry marker it just
+    # read.
+    legs_b = _dispatch_smoke_fanout(
+        completed, Board(), cfg, touched=diff, partitions=partitions,
+        http_client=_MultiHostClient(assign={"macmini.tail": {"id": "leg-macos-b"}}),
+    )
+    assert {a.assignment_id for a in legs_b} == {"leg-macos-b"}
+    retried_after_merge = smoke_timeout_retried_capability_sets(
+        state.load_assignment_test_reason("w-fanout"),
+    )
+    assert retried_after_merge == frozenset({"macos"})
+
+    # The retried leg times out again, at the same (now doubled) timeout,
+    # still at a low host load.
+    state.record_test_verdict(
+        assignment_id="leg-macos-b", test_state="failed", test_reason=LOW_LOAD_REASON,
+    )
+    finalize_smoke_fanout("w-fanout")
+
+    assert state.load_assignment_test_state("w-fanout") == "skipped"
+    reason = state.load_assignment_test_reason("w-fanout")
+    assert smoke_timeout_green_cause("skipped", reason) is True
+    assert "macos" in (reason or "")
+
+
 # ── coord.board_doctor: the smoke-timeout-green reclassifier ───────────────
 
 
@@ -444,3 +535,95 @@ def test_smoke_timeout_green_requires_the_4301_skipped_shape(coord_db) -> None:
     )
 
     assert out == row
+
+
+# ── coord.board_doctor: _resolve_smoke_timeout_green_evidence ──────────────
+
+
+def test_resolve_smoke_timeout_green_evidence_filters_before_any_ci_call(
+    monkeypatch,
+) -> None:
+    """#4301 review: `_ci_green_for_sha` — up to 3 GitHub calls — must never
+    run for a row that isn't even the #4301 shape, which is almost every
+    row ever on a real board."""
+    cfg = Config(repos=[
+        Repo(name="api", github="acme/api", depends_on=[], default_branch="main"),
+    ], machines=[])
+    board = Board()
+    board.completed.append(
+        Assignment(
+            assignment_id="w-1", machine_name="dell64", repo_name="api",
+            issue_number=1, issue_title="unrelated", type="work",
+            status="done", branch="b1", test_state="failed",
+            test_reason="2 Win32 unit tests regressed", test_head_sha="sha-1",
+        )
+    )
+
+    calls: list[str] = []
+
+    def _fake_ci_green(repo_github, branch, head_sha, config) -> bool:
+        calls.append(head_sha)
+        return True
+
+    monkeypatch.setattr("coord.smoke._ci_green_for_sha", _fake_ci_green)
+
+    work_state, work_reason, ci_green = _resolve_smoke_timeout_green_evidence(board, cfg)
+
+    assert calls == []
+    assert work_state == {}
+    assert work_reason == {}
+    assert ci_green == {}
+
+
+def test_resolve_smoke_timeout_green_evidence_prefers_the_most_recent_match(
+    monkeypatch,
+) -> None:
+    """#4301 review: a row that went through a bounce/retry has several
+    work assignments for the same issue — this must keep the MOST RECENT
+    one matching the #4301 shape, never "first found" (in practice the
+    issue's oldest)."""
+    cfg = Config(repos=[
+        Repo(name="api", github="acme/api", depends_on=[], default_branch="main"),
+    ], machines=[])
+    board = Board()
+    stale_reason = (
+        "[[smoke-fanout:leg-a=gtk,leg-b=macos]]\n"
+        "smoke-timeout-skipped (#4301): capability set(s) macos — stale round."
+    )
+    fresh_reason = (
+        "[[smoke-fanout:leg-c=gtk,leg-d=macos]]\n"
+        "smoke-timeout-skipped (#4301): capability set(s) macos — fresh round."
+    )
+    board.completed.append(
+        Assignment(
+            assignment_id="w-old", machine_name="dell64", repo_name="api",
+            issue_number=9, issue_title="cross-platform fix", type="work",
+            status="done", branch="b9", test_state="skipped",
+            test_reason=stale_reason, test_head_sha="sha-old",
+            dispatched_at=0.0, finished_at=1.0,
+        )
+    )
+    board.completed.append(
+        Assignment(
+            assignment_id="w-new", machine_name="dell64", repo_name="api",
+            issue_number=9, issue_title="cross-platform fix", type="work",
+            status="done", branch="b9", test_state="skipped",
+            test_reason=fresh_reason, test_head_sha="sha-new",
+            dispatched_at=2.0, finished_at=3.0,
+        )
+    )
+
+    seen_shas: list[str] = []
+
+    def _fake_ci_green(repo_github, branch, head_sha, config) -> bool:
+        seen_shas.append(head_sha)
+        return head_sha == "sha-new"
+
+    monkeypatch.setattr("coord.smoke._ci_green_for_sha", _fake_ci_green)
+
+    work_state, work_reason, ci_green = _resolve_smoke_timeout_green_evidence(board, cfg)
+
+    assert seen_shas == ["sha-new"]
+    assert work_state["api#9"] == "skipped"
+    assert work_reason["api#9"] == fresh_reason
+    assert ci_green["api#9"] is True

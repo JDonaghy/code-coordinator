@@ -6105,6 +6105,7 @@ def _merge_smoke_fanout_manifest_locked(
         _build_fanout_running_reason,
         _parse_fanout_manifest,
         environmental_smoke_legs,
+        smoke_timeout_retried_capability_sets,
     )
 
     with _SMOKE_FANOUT_MANIFEST_LOCK:
@@ -6160,6 +6161,14 @@ def _merge_smoke_fanout_manifest_locked(
             leg_manifest,
             total_partitions=total_partitions,
             prior_env_legs=environmental_smoke_legs(current_reason),
+            # #4301 review: this write is the only rewrite of the parent's
+            # `test_reason` between `finalize_smoke_fanout` stamping
+            # `SMOKE_TIMEOUT_RETRY_MARKER` and the retried leg's own
+            # eventual verdict — carry the already-retried capability-set
+            # tags forward the same way `prior_env_legs` is, or the marker
+            # is erased and a second low-load timeout is indistinguishable
+            # from a first one.
+            retried_tags=smoke_timeout_retried_capability_sets(current_reason),
         )
         _record_test_verdict_local(
             assignment_id=assignment_id,
