@@ -4539,6 +4539,44 @@ def test_dispatch_smoke_transient_dead_end_is_logged_once_per_row(
     assert "re-dispatchable" in summaries[0].getMessage()
 
 
+def test_dispatch_smoke_parks_when_every_candidate_is_host_unreachable_past_threshold(
+    three_gtk_config: Config,
+) -> None:
+    """#4303: a connectivity blip stays re-dispatchable (the test above), but
+    once EVERY capability-matched candidate has itself been continuously
+    unreachable for `HOST_UNREACHABLE_LOST_MINUTES`, retrying forever is
+    pointless — this parks the row with a `host-unreachable:` reason naming
+    the machine(s) instead of leaving it to spin against the wall."""
+    import time
+
+    import httpx
+
+    from coord.reconcile import (
+        HOST_UNREACHABLE_LOST_MINUTES,
+        HOST_UNREACHABLE_REASON_MARKER,
+        record_machine_unreachable,
+    )
+
+    since = time.time() - (HOST_UNREACHABLE_LOST_MINUTES + 1) * 60.0
+    for name in ("desktop-a", "desktop-b", "desktop-c"):
+        record_machine_unreachable(name, now=since)
+
+    completed = _completed(machine="server")
+    client = _MultiHostClient(
+        health={f"desktop-{s}.tail": _gtk_probe(found=True) for s in "abc"},
+        assign={
+            f"desktop-{s}.tail": httpx.ConnectError("unreachable") for s in "abc"
+        },
+    )
+    result = dispatch_smoke(
+        completed, Board(), three_gtk_config,
+        http_client=client, diff_lookup=lambda r, b: _GTK_DIFF,
+    )
+    assert result is None
+    assert completed.test_state == "blocked"
+    assert HOST_UNREACHABLE_REASON_MARKER in (completed.test_reason or "")
+
+
 def test_dispatch_smoke_falls_back_from_an_unreachable_machine_to_a_live_one(
     three_gtk_config: Config,
 ) -> None:

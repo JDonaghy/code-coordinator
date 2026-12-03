@@ -3924,6 +3924,36 @@ def _describe_cordoned_capable(names: list[str]) -> str:
     return ", ".join(parts)
 
 
+def _transient_attempts_all_host_unreachable(
+    attempts: list[SmokeAttempt],
+) -> list[str] | None:
+    """Machine names for every TRANSIENT attempt in *attempts* whose own
+    #4303 unreachable streak (:func:`coord.reconcile.machine_unreachable_
+    minutes`) has crossed :data:`coord.reconcile.HOST_UNREACHABLE_LOST_
+    MINUTES` — or ``None`` when there were no transient attempts at all, or
+    at least one hasn't (a genuine connectivity blip, still worth waiting
+    out rather than parking).
+
+    Reuses the exact same streak `coord.reconcile.reconcile_completed_
+    assignments` tracks for its own ``lost`` reap (#2096: "one question,
+    one answer") — this is the Test-stage side of the identical question
+    "has this machine been unreachable long enough to stop waiting on it".
+    """
+    from coord.reconcile import (  # noqa: PLC0415
+        HOST_UNREACHABLE_LOST_MINUTES,
+        machine_unreachable_minutes,
+    )
+
+    transient_names = [a.machine_name for a in attempts if a.transient]
+    if not transient_names:
+        return None
+    for name in transient_names:
+        minutes = machine_unreachable_minutes(name)
+        if minutes is None or minutes < HOST_UNREACHABLE_LOST_MINUTES:
+            return None
+    return transient_names
+
+
 def _report_unroutable_smoke(
     completed: Assignment,
     required_caps: list[str],
@@ -4117,12 +4147,34 @@ def _report_unroutable_smoke(
         return
 
     if transient:
-        _log_once(
-            logging.WARNING,
-            f"{message} Leaving the row re-dispatchable; a later tick "
-            "retries. (#1672)",
+        unreachable_names = _transient_attempts_all_host_unreachable(attempts)
+        if unreachable_names is None:
+            _log_once(
+                logging.WARNING,
+                f"{message} Leaving the row re-dispatchable; a later tick "
+                "retries. (#1672)",
+            )
+            return
+        # #4303: every transient attempt is itself a sustained
+        # host-unreachable machine — "a later tick retries" above is
+        # pointless when the dead host answers exactly the same way every
+        # time, so this falls through to the ordinary durable-park logic
+        # below instead of returning early. The message carries the
+        # `host-unreachable:` marker `coord.board_doctor`'s cause
+        # classifier and `coord.reconcile.reconcile_late_agent_reports`'s
+        # correction pass both key off (#2096: "one question, one answer").
+        from coord.reconcile import (  # noqa: PLC0415
+            HOST_UNREACHABLE_LOST_MINUTES,
+            HOST_UNREACHABLE_REASON_MARKER,
         )
-        return
+
+        message = (
+            f"{message} {HOST_UNREACHABLE_REASON_MARKER}"
+            f"{', '.join(sorted(set(unreachable_names)))} — every "
+            "candidate that could still answer has failed `/status` "
+            f"continuously for at least {HOST_UNREACHABLE_LOST_MINUTES:.0f} "
+            "minutes (#4303)."
+        )
 
     reason = (
         f"{message} Fix the machine (or add a capable one) and clear this "

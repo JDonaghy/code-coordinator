@@ -1050,6 +1050,31 @@ def _no_real_machine_fault_store(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _no_real_machine_unreachable_store(monkeypatch, tmp_path):
+    """#4303: never let a test write the OPERATOR'S real
+    ``~/.coord/machine_unreachable.json``.
+
+    Same hazard as ``_no_real_machine_fault_store`` immediately above, one
+    file over: this one is ``coord.reconcile``'s per-machine continuous-
+    unreachable-streak tracker, which both ``reconcile_completed_
+    assignments`` (reaping a `running` row to `lost`) and
+    ``coord.smoke._report_unroutable_smoke`` (parking a Test-stage row
+    instead of leaving it re-dispatchable) read on every pass. A leaked
+    test write could plant a stale streak that makes a real fleet machine
+    read as durably unreachable the next time any test — or a developer's
+    own local run — happens to exercise either path.
+
+    ``coord.reconcile._machine_unreachable_state_path`` reads
+    ``$COORD_MACHINE_UNREACHABLE_STATE`` first for exactly this redirect,
+    the same env-var seam ``_no_real_machine_fault_store`` uses.
+    """
+    monkeypatch.setenv(
+        "COORD_MACHINE_UNREACHABLE_STATE",
+        str(tmp_path / "machine-unreachable-state.json"),
+    )
+
+
+@pytest.fixture(autouse=True)
 def _no_real_issues_sync_status_store(monkeypatch, tmp_path):
     """#2858: never let a test write the OPERATOR'S real
     ``~/.coord/issues_sync_status.json``.
