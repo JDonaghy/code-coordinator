@@ -1214,6 +1214,28 @@ def is_permanent_block_reason(text: str | None) -> bool:
     return any(marker in text for marker in _PERMANENT_BLOCK_MARKERS)
 
 
+def _blocked_resume_ceiling_remedy_command(entry: QueueEntry) -> str:
+    """The exact `remove`+`add` command for *entry*, once a `blocked` row's
+    OWN dispatch failure has hit :data:`MAX_BLOCKED_RESUMES` and the
+    oscillation ceiling stops offering it a further auto-resume (#4310).
+
+    Every `oscillating` reconcile in this module ("staying blocked rather
+    than oscillating") is this exact shape: the cause is NOT the row's
+    `after=` graph (:func:`_reconcile_blocked_after` — which, since #4310,
+    never spends a resume for a purely pre-req-driven cycle and so never
+    reaches this ceiling at all) — it is a real dispatch failure of this
+    row's own that keeps recurring. Naming the literal command here, the
+    same shape :func:`unreachable_wait_remedy_command` already uses for
+    its own ceiling, means an operator reading `last_reason` never has to
+    go translate "look at what keeps reblocking it" into the actual
+    command themselves.
+    """
+    return (
+        f"coord drive-queue remove {entry.repo} {entry.issue} && "
+        f"coord drive-queue add {entry.repo} {entry.issue}"
+    )
+
+
 def is_test_stage_routing_dead_end_reason(reason: str | None) -> bool:
     """#3695: does *reason* name the ONE `(#2019)` dead-end shape this
     module's blocked-sweep is allowed to re-check — a Test-stage dispatch
@@ -6329,6 +6351,28 @@ def _reconcile_blocked_after(
     unlike a merge-gate reading, "landed" cannot un-land, so this path does
     not gate on :data:`MAX_BLOCKED_RESUMES`: there is no oscillation risk to
     cap.
+
+    #4310: the `diagnosis.dependency_reason` branch below — a *different*
+    named pre-req merely still queued/running, never itself `blocked`/
+    `failed` — does NOT spend a resume at all, unlike the `facts.landed`
+    branch above it. `resumes`/:data:`MAX_BLOCKED_RESUMES` exists to bound
+    an entry that keeps RE-BLOCKING, i.e. a real oscillation risk; a row
+    whose current pre-req graph is simply healthy and in flight was never
+    at risk of oscillating — it will resume again next tick on the same
+    live reading, and the tick after that, for as long as it takes the
+    graph to actually clear, however many times that takes. Spending a
+    resume here only pollutes the SAME counter `_reconcile_blocked`/
+    `_reconcile_blocked_test_routing`/`_reconcile_blocked_credential_
+    routing` check against their OWN, unrelated dispatch-failure causes —
+    the claude-coordinator#4310 incident: a chain of several DIFFERENT
+    pre-reqs each hitting their own fix-round ceiling in turn burned this
+    row's resume budget past :data:`MAX_BLOCKED_RESUMES` purely from
+    healthy pre-req churn, none of it this row's own failure, with nothing
+    left once an unrelated cause of its own needed the budget. The
+    `facts.landed` branch still spends one: a fully-satisfied `after=`
+    graph hands the row straight back into real dispatch eligibility, the
+    same "give it another real shot" event #2230's own gate-clear resume
+    already counts.
     """
     if not entry.after:
         return None
@@ -6342,17 +6386,21 @@ def _reconcile_blocked_after(
     )
     if diagnosis.unsatisfiable:
         return None
+    updates: dict[str, Any] = {"state": STATE_WAITING, "attempts": 0}
     if diagnosis.dependency_reason:
-        # #2756: the verdict is no longer unsatisfiable, but not every
-        # named pre-req has landed either — the specific dep that made
-        # this row unsatisfiable has cleared while others are merely still
-        # in flight. Resume to `waiting` with a live reason describing what
-        # it is actually waiting on now, rather than the frozen "will never
-        # satisfy" claim this row was blocked with.
+        # #2756/#4310: the verdict is no longer unsatisfiable, but not
+        # every named pre-req has landed either — the specific dep that
+        # made this row unsatisfiable has cleared while others are merely
+        # still in flight. Resume to `waiting` with a live reason
+        # describing what it is actually waiting on now, rather than the
+        # frozen "will never satisfy" claim this row was blocked with —
+        # and without spending a resume (see this function's #4310
+        # docstring note above).
         reason = (
             f"{entry.key}'s unsatisfiable pre-req condition cleared — "
             f"resuming from blocked to waiting on: {diagnosis.dependency_reason} "
-            "(#2756)"
+            "(#2756, #4310: no resume spent — every named pre-req is "
+            "healthy, never this row's own failure)"
         )
     else:
         reason = (
@@ -6360,17 +6408,14 @@ def _reconcile_blocked_after(
             "facts.landed — resuming from blocked without an operator "
             "remove+add, attempt budget reset (#2362)"
         )
+        updates["resumes"] = entry.resumes + 1
+    updates["last_reason"] = reason
     return Reconcile(
         entry.key,
         "resumed",
         reason,
         occupies=False,
-        updates={
-            "state": STATE_WAITING,
-            "attempts": 0,
-            "resumes": entry.resumes + 1,
-            "last_reason": reason,
-        },
+        updates=updates,
     )
 
 
@@ -8462,7 +8507,8 @@ def _reconcile_running(
                 "the merge-only fast path without landing — staying blocked "
                 "rather than relaunching unbounded; look at what keeps this "
                 f"from actually merging (base drift, a conflict), not just "
-                f"the gate reading{dispatch_note}"
+                f"the gate reading{dispatch_note} — once fixed: "
+                f"`{_blocked_resume_ceiling_remedy_command(entry)}` (#4310)"
             )
             return (
                 Reconcile(entry.key, "oscillating", reason, occupies=False),
@@ -8883,7 +8929,8 @@ def _reconcile_blocked_test_routing(
             f"{entry.resumes} time(s) and dead-ended on the routing block "
             "every time — staying blocked rather than oscillating (#2230, "
             "#3695); look at what keeps re-blocking it, not just this tick's "
-            "fleet reading"
+            "fleet reading — once fixed: "
+            f"`{_blocked_resume_ceiling_remedy_command(entry)}` (#4310)"
         )
         reason = _with_test_routing_probe_note(entry.last_reason, probe_note)
         if reason == entry.last_reason:
@@ -9000,7 +9047,8 @@ def _reconcile_blocked_credential_routing(
             f"{entry.resumes} time(s) and dead-ended on this same refusal "
             "every time — staying blocked rather than oscillating (#2230, "
             "#4004); look at what keeps re-refusing it, not just this "
-            "tick's fleet reading"
+            "tick's fleet reading — once fixed: "
+            f"`{_blocked_resume_ceiling_remedy_command(entry)}` (#4310)"
         )
         reason = _with_credential_routing_probe_note(entry.last_reason, probe_note)
         if reason == entry.last_reason:
@@ -9320,7 +9368,8 @@ def _reconcile_blocked(
             f"but this entry has already been auto-resumed {entry.resumes} "
             "time(s) and reblocked every time — staying blocked rather than "
             "oscillating (#2230); look at what keeps reblocking it, not just "
-            "the gate reading"
+            "the gate reading — once fixed: "
+            f"`{_blocked_resume_ceiling_remedy_command(entry)}` (#4310)"
         )
         return Reconcile(
             entry.key,

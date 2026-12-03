@@ -5434,6 +5434,133 @@ def _reclassify_blocked_on_prereq(
     return reclassified
 
 
+#: #4310: a `blocked` row whose `resumes` counter has already reached
+#: `coord.drive_queue.MAX_BLOCKED_RESUMES` — but from the row's OWN capped
+#: oscillation note (`_reconcile_blocked`/`_reconcile_blocked_test_routing`/
+#: `_reconcile_blocked_credential_routing` all write one once they hit that
+#: ceiling), not from its `after=` graph — while every named pre-req reads
+#: healthy right now: still queued (`waiting`/`running`), or landed; never
+#: itself `blocked`/`failed`. The own-failure cap note overwrote
+#: `entry.last_reason`, so `coord.drive_queue.is_unsatisfiable_prereq_
+#: reason` no longer matches it — the one marker `_reconcile_blocked_after`
+#: needs to recognise this row as `after=`-caused at all — so the ordinary
+#: tick's self-heal can never see it again, however healthy its `after=`
+#: graph now reads. The claude-coordinator#4310 incident: a chain of
+#: several DIFFERENT pre-reqs each hitting their own fix-round ceiling in
+#: turn burned a dependent's `resumes` counter past the cap purely from
+#: healthy pre-req churn (#4310's drive_queue.py fix stops that going
+#: forward), leaving rows already in this state with nothing left to
+#: re-diagnose them — `blocked-on-prereq` above does not match either,
+#: since it requires the OPPOSITE: a named pre-req that is itself still
+#: dead. Deliberately unregistered on every `coord.board_doctor_policy`
+#: tier list except the one `_register_auto_action` call this cause gets
+#: (`drive_queue_requeue`): the row is not actually broken, it is just
+#: carrying a stale cap note.
+CAUSE_RESUME_CAP_STALE = "resume-cap-stale"
+
+
+def resume_cap_stale_for_entry(
+    entry: Any, entries_by_key: Mapping[str, Any],
+) -> bool:
+    """Does *entry* match :data:`CAUSE_RESUME_CAP_STALE`'s shape (#4310) —
+    the ONE predicate both :func:`_reclassify_resume_cap_stale`
+    (classification) and `coord.board_doctor_policy`'s own pre-dispatch
+    live re-check call, rather than two independently-maintained copies of
+    the same question (#2096).
+
+    True only when ALL of:
+
+    * *entry*'s state is `blocked` (`coord.drive_queue.STATE_BLOCKED`) —
+      an operator who already resumed it (or the ordinary tick's own
+      self-heal, once it still can) no longer matches, which is exactly
+      what makes this callable safely as the live re-check too;
+    * `entry.resumes` has reached `coord.drive_queue.MAX_BLOCKED_RESUMES`
+      — never a row still short of the ceiling, however healthy its
+      `after=` graph reads: that row is still live-resuming on the
+      ordinary tick's own schedule, nothing stuck to rescue;
+    * *entry* declares a non-empty `after=` and is NOT a permanent block
+      (`coord.drive_queue.is_permanent_block_reason`) — a genuine #1844/
+      #2019 guard refusal or dead end needs its own real fix, never a
+      requeue;
+    * `entry.last_reason` is NOT (any longer) `_resolve_prereqs`'s own
+      unsatisfiable-`after=` verdict text (`coord.drive_queue.
+      is_unsatisfiable_prereq_reason`) — a row that STILL carries that
+      marker is still being re-diagnosed by `_reconcile_blocked_after` on
+      every ordinary tick (#4310: that path no longer gates on the
+      resume ceiling at all), so there is nothing here for board-doctor
+      to rescue; this cause exists for exactly the row that marker has
+      already been overwritten for;
+    * every named pre-req is NOT itself sitting `blocked`/`failed` in the
+      queue right now (`coord.drive_queue.STATE_BLOCKED`/`STATE_FAILED`)
+      — a dep absent from the queue (landed, or never queued at all) or
+      present as `waiting`/`running`/`done` all count as healthy; this is
+      the deliberate complement of :func:`blocked_on_prereq_dep_for_entry`,
+      which looks for the opposite (a dep still genuinely dead).
+    """
+    from coord.drive_queue import (  # noqa: PLC0415
+        MAX_BLOCKED_RESUMES,
+        STATE_BLOCKED,
+        STATE_FAILED,
+        is_permanent_block_reason,
+        is_unsatisfiable_prereq_reason,
+    )
+
+    if entry.state != STATE_BLOCKED:
+        return False
+    if entry.resumes < MAX_BLOCKED_RESUMES:
+        return False
+    if not entry.after or is_permanent_block_reason(entry.last_reason):
+        return False
+    if is_unsatisfiable_prereq_reason(entry.last_reason):
+        return False
+    for dep in entry.after:
+        dep_entry = entries_by_key.get(dep)
+        if dep_entry is not None and dep_entry.state in (STATE_BLOCKED, STATE_FAILED):
+            return False
+    return True
+
+
+def _reclassify_resume_cap_stale(
+    rows: list[StuckRow], entries_by_key: Mapping[str, Any],
+) -> list[StuckRow]:
+    """Relabel a `blocked` drive-queue row stuck behind its OWN stale
+    resume-ceiling note while its `after=` graph now reads entirely
+    healthy (#4310).
+
+    Applies to any `fresh` drive-queue row regardless of incoming cause —
+    unlike :func:`_reclassify_after_prereqs_landed`/:func:`_reclassify_
+    blocked_on_prereq`, which both require an incoming cause still naming
+    the `after=` graph, this cause exists SPECIFICALLY for a row whose
+    `last_reason` no longer does (the own-failure cap note overwrote it),
+    so `queue_diagnose.diagnose` could have landed on nearly anything for
+    it (same breadth :func:`_reclassify_branch_merged_guard` already uses,
+    for the identical reason: a deterministic, text-based marker that
+    outranks whatever the live-evidence walk concluded).
+    """
+    from coord.drive_queue import MAX_BLOCKED_RESUMES  # noqa: PLC0415
+
+    reclassified: list[StuckRow] = []
+    for row in rows:
+        if row.queue == "drive-queue" and row.fresh and row.cause != CAUSE_RESUME_CAP_STALE:
+            entry = entries_by_key.get(row.key)
+            if entry is not None and resume_cap_stale_for_entry(entry, entries_by_key):
+                row = replace(
+                    row,
+                    cause=CAUSE_RESUME_CAP_STALE,
+                    evidence=row.evidence
+                    + (
+                        f"drive_queue: resumes={entry.resumes}/"
+                        f"{MAX_BLOCKED_RESUMES} already at the oscillation "
+                        "ceiling from this row's own cap note, but every "
+                        f"--after prereq ({', '.join(entry.after)}) reads "
+                        "healthy right now — requeuing in place rather "
+                        "than leaving it for the alert tier (#4310)",
+                    ),
+                )
+        reclassified.append(row)
+    return reclassified
+
+
 def _reclassify_branch_merged_guard(
     rows: list[StuckRow], entries_by_key: Mapping[str, Any],
 ) -> list[StuckRow]:
@@ -6891,6 +7018,7 @@ def _collect_rows_with_board(
         rows, entries_by_key, board=board, board_view=board_view,
     )
     rows = _reclassify_blocked_on_prereq(rows, entries_by_key)
+    rows = _reclassify_resume_cap_stale(rows, entries_by_key)
     rows = _reclassify_branch_merged_guard(rows, entries_by_key)
     rows = _confirm_merge_pending_stuck(rows, merge_entries, board=board, config=config)
     rows = _reclassify_merge_never_attempted(

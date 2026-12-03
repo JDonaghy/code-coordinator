@@ -234,6 +234,7 @@ from coord.board_doctor import (
     CAUSE_MERGE_NEVER_ATTEMPTED,
     CAUSE_MERGE_PENDING_STUCK,
     CAUSE_NEXT_ACTION_UNPERFORMED,
+    CAUSE_RESUME_CAP_STALE,
     CAUSE_SMOKE_NO_VERDICT,
     CAUSE_SMOKE_TIMEOUT_GREEN,
     CAUSE_STRANDED_PREREQ,
@@ -1902,6 +1903,59 @@ def _requeue_after_prereqs_landed(row: StuckRow) -> bool:
     return _run_mechanical_action("drive_queue_requeue", row, _body)
 
 
+def _requeue_resume_cap_stale(row: StuckRow) -> bool:
+    """#4310: requeue a `blocked` row stuck behind its own stale
+    resume-ceiling note while its `after=` graph now reads entirely
+    healthy.
+
+    Safe for the same reason :func:`_requeue_never_dispatched`/
+    :func:`_requeue_ceiling_blocked_mergeable` already give their own
+    `drive_queue_requeue` calls: `coord.board_doctor.
+    resume_cap_stale_for_entry` requires `entry.state == STATE_BLOCKED` —
+    a frozen row with no live session — and a `blocked` row this cause
+    matches never reached the merge queue on its own cap note (the cap
+    fires on its OWN dispatch-failure causes, none of which leave a PR
+    behind that a remove+re-add could orphan), so putting it back as
+    `waiting` with a fresh attempt budget re-runs nothing that already
+    landed.
+
+    Re-derives the FULL eligibility via :func:`coord.board_doctor.
+    resume_cap_stale_for_entry` — the SAME predicate :func:`coord.
+    board_doctor._reclassify_resume_cap_stale` used to mint this cause in
+    the first place (#2096) — immediately before dispatching: a stored
+    diagnosis can be arbitrarily old, and an operator may have already
+    run `coord drive-queue remove`+`add` by hand in between.
+    """
+    parsed = _parse_row_key(row.key)
+    if parsed is None:
+        return False
+    repo_name, issue_number = parsed
+
+    def _body() -> bool:
+        from coord.board_doctor import resume_cap_stale_for_entry  # noqa: PLC0415
+        from coord.drive_queue import entries_from_rows  # noqa: PLC0415
+        from coord.state import list_drive_queue  # noqa: PLC0415
+
+        entries_by_key = {e.key: e for e in entries_from_rows(list_drive_queue())}
+        entry = entries_by_key.get(row.key)
+        if entry is None or not resume_cap_stale_for_entry(entry, entries_by_key):
+            return _warn_noop(
+                "drive_queue_requeue", repo_name, issue_number,
+                "no longer matches the resume-cap-stale shape this cause "
+                "was diagnosed from (an operator may have already "
+                "resumed it, or a prereq's reading changed)",
+            )
+        result = dispatch_sweep_action("drive_queue_requeue", repo_name, issue_number)
+        if not result.get("requeued"):
+            return _warn_noop(
+                "drive_queue_requeue", repo_name, issue_number,
+                str(result.get("detail")),
+            )
+        return True
+
+    return _run_mechanical_action("drive_queue_requeue", row, _body)
+
+
 _register_auto_action(
     CAUSE_CEILING_BLOCKED_MERGEABLE,
     "drive_queue_requeue",
@@ -1911,6 +1965,11 @@ _register_auto_action(
     CAUSE_AFTER_PREREQS_LANDED,
     "drive_queue_requeue",
     _requeue_after_prereqs_landed,
+)
+_register_auto_action(
+    CAUSE_RESUME_CAP_STALE,
+    "drive_queue_requeue",
+    _requeue_resume_cap_stale,
 )
 _register_auto_action(
     queue_diagnose.CAUSE_PR_MERGED,

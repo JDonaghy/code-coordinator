@@ -8200,7 +8200,12 @@ def test_a_blocked_entry_resumes_to_waiting_when_its_unsatisfiable_prereq_clears
     the second pre-req is still outstanding — so the entry must resume to
     `waiting` (an accurate, live "waiting on ..." reason takes over on the
     next real tick) rather than stay `blocked` asserting an impossibility
-    about a pre-req that already merged."""
+    about a pre-req that already merged.
+
+    #4310: this resume spends no `resumes` budget at all — the surviving
+    pre-req is merely queued/waiting, never itself `blocked`/`failed`, so
+    this is not the row's own failure and must not count against the SAME
+    cap an unrelated dispatch failure of its own would later need."""
     dep_done = entry_key(REPO, 1650)
     dep_waiting = entry_key(REPO, 1651)
     entries = [
@@ -8221,7 +8226,7 @@ def test_a_blocked_entry_resumes_to_waiting_when_its_unsatisfiable_prereq_clears
     assert reconcile.outcome == "resumed"
     assert reconcile.updates["state"] == STATE_WAITING
     assert reconcile.updates["attempts"] == 0
-    assert reconcile.updates["resumes"] == 1
+    assert "resumes" not in reconcile.updates
     # It does NOT launch this same tick — `dep_waiting` has not landed — but
     # critically it is no longer pinned `blocked`; it falls into step 4's
     # ordinary deferral, exactly like any other `waiting` entry with an
