@@ -88,8 +88,10 @@ independence; for smoke we want a *capable* machine for hardware, and
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
+import os
 import re
 import time
 import uuid
@@ -112,7 +114,7 @@ from coord.config import (
     native_execution_capability,
 )
 from coord.confirm_test import TEST_CONFIRMATION_CI_AND_WORKER
-from coord.dispatch import AGENT_PORT, ASSIGN_POST_TIMEOUT_SECS
+from coord.dispatch import AGENT_PORT, ASSIGN_POST_TIMEOUT_SECS, route_native_evidence_host
 from coord.failure_evidence import FailureEvidence
 # #3315 review: the shared environmental-retry-budget knob — see
 # `ENVIRONMENTAL_SMOKE_RETRY_BUDGET` below for why this lives in
@@ -1615,6 +1617,138 @@ def rank_smoke_machines(
             ),
         ))
     return ranked
+
+
+#: #4286: filename-safe transform for a native-driver step's own `id`
+#: (free text — a spec author's `id:` field, or the synthetic
+#: `"NNN <kind>"` `NativeStep.step_id` default) into the on-disk capture
+#: filename `run_native_evidence_capture` below writes.
+_EVIDENCE_FILENAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def run_native_evidence_capture(
+    *,
+    launch_command: str,
+    cwd: str,
+    evidence_dir: str,
+    spec_text: str | None = None,
+    calls: Any = None,
+    timeout: float | None = None,
+) -> tuple[list[dict], list[str]]:
+    """Run a #4286 native-evidence capture in-process — this is the
+    function the leg `route_native_evidence_host` below routed TO actually
+    calls, once it is executing on the chosen host — and persist every
+    PNG the run produced to real files under *evidence_dir*.
+
+    Delegates the actual launch/settle/capture (or the issue/repo's own
+    `mac-native` spec steps, via *spec_text*) to
+    :func:`coord.mac_native_driver.run_evidence_capture` — no second
+    launch path. *calls* is the same :class:`coord.mac_native_driver.
+    MacCalls` injectable seam that function already takes (a real
+    ``MacOSCalls()`` by default; a scripted fake in tests).
+
+    Returns ``(tests, paths)``: *tests* is the driver's own normalized
+    ``{"id", "status", ...}`` list, unchanged; *paths* is the on-disk PNG
+    path written for each entry that carried a ``capture_b64`` (same
+    order — an entry with no capture contributes no path). Writing evidence
+    to a real file rather than inlining it reuses the SAME "a path/
+    description, not an inline upload" convention
+    :class:`coord.bugbash.BugFinding`'s own ``captures`` field already
+    established (#3487 deliberately doesn't specify an artifact store) —
+    the only sound choice anyway, since a real window screenshot's base64
+    form routinely exceeds a GitHub issue comment's body-size limit.
+    """
+    from coord.mac_native_driver import run_evidence_capture  # noqa: PLC0415
+
+    tests = run_evidence_capture(
+        launch_command=launch_command, cwd=cwd, spec_text=spec_text,
+        calls=calls, timeout=timeout,
+    )
+    paths: list[str] = []
+    for t in tests:
+        b64 = t.get("capture_b64")
+        if not b64:
+            continue
+        os.makedirs(evidence_dir, exist_ok=True)
+        step_id = _EVIDENCE_FILENAME_RE.sub("_", str(t.get("id") or "capture"))
+        path = os.path.join(evidence_dir, f"{step_id}.png")
+        with open(path, "wb") as f:
+            f.write(base64.b64decode(b64))
+        paths.append(path)
+    return tests, paths
+
+
+def dispatch_native_evidence(
+    *,
+    capability: str,
+    repo_name: str,
+    repo_github: str,
+    issue_number: int,
+    pr_number: int | None,
+    worker_machine_name: str,
+    board: Board,
+    config: Config,
+    assignment_id: str,
+    launch_command: str,
+    cwd: str,
+    evidence_dir: str,
+    spec_text: str | None = None,
+    calls: Any = None,
+    timeout: float | None = None,
+    now: "datetime | None" = None,
+) -> str | None:
+    """#4286 end-to-end: route a native-evidence leg to a capability-
+    matched host (:func:`coord.dispatch.route_native_evidence_host` —
+    reusing this module's own :func:`rank_smoke_machines`, the same
+    ranking an ordinary Test-stage fan-out leg uses), run the matching
+    native driver there (:func:`run_native_evidence_capture`), and post
+    the result as a ``coord:event=native_evidence`` comment
+    (:func:`coord.comments.format_native_evidence`) on both *issue_number*
+    and *pr_number* — on success as well as failure (#4284).
+
+    Designed to be called FROM the routed leg's own execution context —
+    exactly the same split `dispatch_smoke`'s own callers already observe
+    between "decide where to run this" and "the dispatched leg actually
+    runs it" — so the one exception is the no-capable-host case: that
+    routing decision can be (and is) made and reported without ever
+    launching anything.
+
+    Returns the machine name the leg ran (or will run) on, or ``None``
+    when :func:`coord.dispatch.route_native_evidence_host` found no
+    capable host at all — posted as a "needs native evidence, parked"
+    comment rather than a silent skip, and never a merge (#4284).
+    """
+    from coord.comments import format_native_evidence  # noqa: PLC0415
+
+    machine_name = route_native_evidence_host(
+        capability=capability, repo_name=repo_name,
+        worker_machine_name=worker_machine_name, board=board, config=config,
+        now=now,
+    )
+    if machine_name is None:
+        body = format_native_evidence(
+            assignment_id=assignment_id, capability=capability,
+            machine_name=None,
+            unavailable_reason=(
+                f"No configured machine declares capability {capability!r} "
+                f"for `{repo_name}` right now (or every one that does is "
+                "paused, cordoned, or in its quiet-hours window)."
+            ),
+        )
+    else:
+        tests, capture_paths = run_native_evidence_capture(
+            launch_command=launch_command, cwd=cwd, evidence_dir=evidence_dir,
+            spec_text=spec_text, calls=calls, timeout=timeout,
+        )
+        body = format_native_evidence(
+            assignment_id=assignment_id, capability=capability,
+            machine_name=machine_name, tests=tests, capture_paths=capture_paths,
+        )
+
+    github_ops.post_issue_comment(repo_github, issue_number, body)
+    if pr_number is not None and pr_number != issue_number:
+        github_ops.post_issue_comment(repo_github, pr_number, body)
+    return machine_name
 
 
 # #3695: the exact bracketed capability list `_report_unroutable_smoke`

@@ -1451,3 +1451,44 @@ def run_native_spec(
     deadline = time.monotonic() + timeout if timeout is not None else None
     runner = NativeRunner(resolved_calls, launch_command, cwd, deadline=deadline)
     return runner.run(spec)
+
+
+#: #4286: the native-evidence leg's own default spec, used whenever the
+#: driven issue/repo supplies no per-issue ``mac-native`` spec of its own.
+#: The point of the leg is a human/reviewer-visible picture of the window,
+#: not a pass/fail assertion — so this just proves the app launches, lets
+#: it settle onto screen, and captures it. Plain ``launch``/``wait``/
+#: ``capture`` steps, the same vocabulary a real spec file uses (see the
+#: module docstring), so this reads as an ordinary (if minimal) spec to
+#: :func:`run_native_spec` rather than a second, parallel launch path.
+DEFAULT_EVIDENCE_SPEC = """\
+steps:
+  - type: launch
+  - type: wait
+    ms: 1500
+  - type: capture
+"""
+
+
+def run_evidence_capture(
+    *, launch_command: str, cwd: str, spec_text: str | None = None,
+    calls: MacCalls | None = None, timeout: float | None = None,
+) -> list[dict]:
+    """Run a #4286 native-evidence capture: *spec_text* when the driven
+    issue/repo supplies its own ``mac-native`` spec steps, otherwise
+    :data:`DEFAULT_EVIDENCE_SPEC` (launch + settle + capture).
+
+    Thin wrapper around :func:`run_native_spec` — no new execution path,
+    so the real ``session_available``/``ax_trust_available`` prechecks and
+    the "``capture_b64`` attached to its own step's result, pass or fail"
+    behaviour that function already gives apply completely unchanged. A
+    locked screen or missing GUI session still reports a single
+    ``status="unavailable"`` entry; a launch/window failure still folds
+    into an ordinary failing step rather than raising — callers post
+    whatever this returns as evidence either way (#4284: "captures on
+    success too, not only on failure").
+    """
+    return run_native_spec(
+        spec_text or DEFAULT_EVIDENCE_SPEC, launch_command=launch_command,
+        cwd=cwd, calls=calls, timeout=timeout,
+    )
