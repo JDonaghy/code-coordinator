@@ -23,6 +23,7 @@ from coord.board_doctor import (
     CAUSE_CONFLICT_FIX_HEAD_UNMOVED,
     CAUSE_LATCH_STALE_MERGEABLE,
     CAUSE_MERGE_PENDING_STUCK,
+    CAUSE_RESUME_CAP_STALE,
     CAUSE_SMOKE_NO_VERDICT,
     CAUSE_SMOKE_TIMEOUT_GREEN,
     CAUSE_STRANDED_PREREQ,
@@ -167,6 +168,9 @@ class TestPolicyTierOf:
         # action `CAUSE_MERGE_PENDING_STUCK` already does. #4301 adds a
         # sixteenth: a fix-round-ceiling row whose only red is a low-load
         # smoke timeout on a PR-CI-green branch is requeued at position 0.
+        # #4310 adds a seventeenth: a `blocked` row stuck behind its own
+        # stale resume-ceiling note while its `after=` graph now reads
+        # entirely healthy gets the SAME requeue.
         assert ALLOWLIST == {
             CAUSE_CEILING_BLOCKED_MERGEABLE: "drive_queue_requeue",
             queue_diagnose.CAUSE_PR_MERGED: "mark_done",
@@ -184,6 +188,7 @@ class TestPolicyTierOf:
             CAUSE_STRANDED_PREREQ: "drive_queue_add",
             board_doctor_policy.CAUSE_NEXT_ACTION_UNPERFORMED: "restage",
             board_doctor_policy.CAUSE_MERGE_GATE_DISAGREEMENT: "merge",
+            CAUSE_RESUME_CAP_STALE: "drive_queue_requeue",
         }
 
     def test_every_other_cause_is_alert_tier_today(self) -> None:
@@ -234,6 +239,7 @@ class TestPolicyTierOf:
         assert policy_tier_of(queue_diagnose.CAUSE_PR_MERGED) == TIER_AUTO
         assert policy_tier_of(queue_diagnose.CAUSE_NEVER_DISPATCHED) == TIER_AUTO
         assert policy_tier_of(CAUSE_AFTER_PREREQS_LANDED) == TIER_AUTO
+        assert policy_tier_of(CAUSE_RESUME_CAP_STALE) == TIER_AUTO
 
     def test_investigate_eligible_causes_are_auto_tier_via_fixit_leg(self) -> None:
         # #3769: a cause with no safe mechanical fix still reaches
