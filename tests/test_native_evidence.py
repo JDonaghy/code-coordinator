@@ -249,6 +249,19 @@ class TestFormatNativeEvidence:
         # link-able from a PR comment.
         assert "/tmp/evidence/001_capture.png" not in body
 
+    def test_a_capture_without_a_url_falls_back_to_its_own_path(self) -> None:
+        """A failed upload of one capture must not hide it — nor any other
+        capture — when a sibling capture did upload."""
+        body = format_native_evidence(
+            assignment_id="abc123", capability="macos", machine_name="macmini",
+            tests=[{"id": "001 capture", "status": "pass", "message": ""}],
+            capture_paths=["/tmp/evidence/001.png", "/tmp/evidence/002.png"],
+            capture_urls=["https://example.test/001.png", None],
+        )
+        assert "![native capture](https://example.test/001.png)" in body
+        assert "/tmp/evidence/001.png" not in body
+        assert "`/tmp/evidence/002.png`" in body
+
     def test_routing_note_surfaced_when_given(self) -> None:
         body = format_native_evidence(
             assignment_id="abc123", capability="macos", machine_name="precision",
@@ -360,6 +373,59 @@ class TestDispatchNativeEvidence:
         assert data == b"window-png-bytes"
         body = mock_comment.call_args_list[0].args[2]
         assert "![native capture](https://raw.githubusercontent.com/acme/quadrapost/issue-100-fix/" in body
+
+    def test_partial_upload_failure_keeps_every_capture_in_the_comment(
+        self, config_with_macmini: Config, tmp_path,
+    ) -> None:
+        """With several captures, an upload that fails for one of them
+        renders that capture's bare path next to the others' images rather
+        than dropping it from the comment."""
+        evidence = tmp_path / "evidence"
+        evidence.mkdir()
+        paths = []
+        for name in ("001_capture.png", "002_capture.png", "003_capture.png"):
+            p = evidence / name
+            p.write_bytes(b"png-" + name.encode())
+            paths.append(str(p))
+        tests = [{"id": n, "status": "pass", "message": ""} for n in ("001", "002", "003")]
+
+        def _flaky_upload(repo_github: str, branch: str, path: str, data: bytes) -> str:
+            if path.endswith("002_capture.png"):
+                raise RuntimeError("HTTP 403: rate limited")
+            return f"https://raw.githubusercontent.com/{repo_github}/{branch}/{path}"
+
+        with patch("coord.smoke.run_native_evidence_capture", return_value=(tests, paths)), \
+                patch("coord.github_ops.post_issue_comment") as mock_comment:
+            dispatch_native_evidence(
+                capability="macos", repo_name="quadrapost", repo_github="acme/quadrapost",
+                issue_number=100, pr_number=None, worker_machine_name="precision",
+                board=Board(), config=config_with_macmini, assignment_id="abc123",
+                launch_command="node src/main.ts --gui", cwd="/work/quadrapost",
+                evidence_dir=str(evidence),
+                local_machine_name_fn=lambda _config: "macmini",
+                branch="issue-100-fix", upload_image_fn=_flaky_upload,
+            )
+        body = mock_comment.call_args_list[0].args[2]
+        assert body.count("![native capture](") == 2
+        assert "abc123/001_capture.png)" in body
+        assert "abc123/003_capture.png)" in body
+        assert f"`{paths[1]}`" in body
+
+    def test_unrecognized_host_keeps_the_marker_field_one_token(
+        self, config_with_macmini: Config, tmp_path,
+    ) -> None:
+        calls = FakeMacCalls(capture_script=[b"window-png"])
+        with patch("coord.github_ops.post_issue_comment") as mock_comment:
+            machine_name = dispatch_native_evidence(
+                capability="macos", repo_name="quadrapost", repo_github="acme/quadrapost",
+                issue_number=100, pr_number=None, worker_machine_name="precision",
+                board=Board(), config=config_with_macmini, assignment_id="abc123",
+                launch_command="node src/main.ts --gui", cwd="/work/quadrapost",
+                evidence_dir=str(tmp_path / "evidence"), calls=calls,
+                local_machine_name_fn=lambda _config: None,
+            )
+        assert machine_name == "unrecognized-host"
+        assert "machine=unrecognized-host " in mock_comment.call_args_list[0].args[2]
 
     def test_no_capable_host_parks_and_never_runs_the_driver(self, repo: Repo, tmp_path) -> None:
         """#4284: when no native host is available, this must park with a

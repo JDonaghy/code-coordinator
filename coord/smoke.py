@@ -1635,10 +1635,10 @@ def run_native_evidence_capture(
     calls: Any = None,
     timeout: float | None = None,
 ) -> tuple[list[dict], list[str]]:
-    """Run a #4286 native-evidence capture in-process — this is the
-    function `dispatch_native_evidence` below calls once it is executing
-    on the chosen host (see :func:`coord.dispatch.
-    route_native_evidence_host` for how that host is picked) — and
+    """Run a #4286 native-evidence capture in-process, on whichever host
+    calls it — `dispatch_native_evidence` below calls it on its own host,
+    which is not necessarily the one :func:`coord.dispatch.
+    route_native_evidence_host` picked — and
     persist every PNG the run produced to real files under
     *evidence_dir*.
 
@@ -1816,22 +1816,22 @@ def dispatch_native_evidence(
         return None
 
     resolve_local = local_machine_name_fn or _default_local_evidence_machine_name
-    actual_host_name = resolve_local(config) or "(unrecognized host)"
+    actual_host_name = resolve_local(config) or "unrecognized-host"
 
     tests, capture_paths = run_native_evidence_capture(
         launch_command=launch_command, cwd=cwd, evidence_dir=evidence_dir,
         spec_text=spec_text, calls=calls, timeout=timeout,
     )
 
-    capture_urls: list[str] = []
+    capture_urls: list[str | None] = [None] * len(capture_paths)
     if branch:
         upload = upload_image_fn or _default_upload_native_evidence_image
-        for path in capture_paths:
-            with open(path, "rb") as f:
-                data = f.read()
+        for i, path in enumerate(capture_paths):
             dest = f".coord-evidence/native/{assignment_id}/{os.path.basename(path)}"
             try:
-                capture_urls.append(upload(repo_github, branch, dest, data))
+                with open(path, "rb") as f:
+                    data = f.read()
+                capture_urls[i] = upload(repo_github, branch, dest, data)
             except Exception:  # noqa: BLE001 — an upload failure must never swallow the evidence comment itself
                 logger.exception(
                     "dispatch_native_evidence: failed to upload %s to "
