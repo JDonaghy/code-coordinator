@@ -455,6 +455,31 @@ def build_ci_failure_detail(
         return None
 
 
+def failing_required_check_names(ci_store: object, repo: str, pr_number: int) -> list[str]:
+    """Names of every check `list_checks_for_pr` currently reports as
+    failing — narrowed to GitHub's REQUIRED contexts when that's
+    determinable, the same scoping `list_checks_for_pr` itself applies
+    (#4292).
+
+    :func:`build_ci_failure_detail` deliberately describes only ONE
+    failing check even when several are simultaneously red (see its own
+    docstring) — this is the full-roster counterpart an escalation message
+    needs so it names every still-failing job, not just whichever one that
+    function happened to pick.
+
+    *ci_store* is duck-typed like `build_ci_failure_detail`'s own
+    parameter — only `list_checks_for_pr` is required. Best-effort: a
+    missing method, an empty/failing fetch, or any other read failure all
+    degrade to ``[]`` rather than raising; callers fall back to a generic
+    "the failing check" wording when this comes back empty.
+    """
+    try:
+        checks = ci_store.list_checks_for_pr(repo, pr_number)
+    except Exception:  # noqa: BLE001 — best-effort; see docstring
+        return []
+    return [c.name for c in failed_checks(checks) if c.name]
+
+
 def _run_id_from_link(link: str) -> str:
     """Extract the numeric Actions *run* id from a `gh pr checks` `link` URL.
 

@@ -1152,18 +1152,30 @@ def _ci_fix_remedy_for_next_action(
         from coord.merge_queue import MAX_CI_INFRA_RERUNS  # noqa: PLC0415
         from coord.state import (  # noqa: PLC0415
             board_doctor_row_state,
+            prune_stale_head_sha_counters,
             record_board_doctor_observation,
+        )
+
+        # #4292: a new push supersedes the budget tracked under the OLD
+        # head SHA — drop it now rather than letting it pile up forever
+        # once this row's branch gets more than one infra-triaged push
+        # (see `prune_stale_head_sha_counters`'s own docstring).
+        prune_stale_head_sha_counters(
+            row.queue, row.key, _CI_INFRA_RERUN_NAMESPACE, keep_sha=branch_sha,
         )
 
         counter_key = _ci_infra_rerun_counter_key(row, branch_sha)
         prior = board_doctor_row_state(row.queue, counter_key) or None
         attempts_already = int(prior.get("count", 0)) if prior else 0
         if attempts_already >= MAX_CI_INFRA_RERUNS:
+            jobs_label = _failing_jobs_label(ci_store, repo_cfg.github, int(pr_number), detail)
             detail_line = (
                 f"CI-infra rerun cap reached ({attempts_already}/"
                 f"{MAX_CI_INFRA_RERUNS}) for head SHA "
-                f"{branch_sha[:12]} on PR #{pr_number} — needs a human look "
-                "at the runner/job itself, not another rerun"
+                f"{branch_sha[:12]} on PR #{pr_number} — {jobs_label} still "
+                "red after every rerun this module is permitted to spend; "
+                "needs a human look at the runner/job itself, not another "
+                "rerun"
             )
             # Escalate ONCE at the cap, the same `_alert_fallback` call
             # `_ci_red_infra_rerun_bypass` makes for the identical shape —
@@ -1178,6 +1190,7 @@ def _ci_fix_remedy_for_next_action(
         rerun_failed_for_pr = getattr(ci_store, "rerun_failed_for_pr", None)
         if rerun_failed_for_pr is None:
             return _noop("the configured CI store has no rerun capability")
+        jobs_label = _failing_jobs_label(ci_store, repo_cfg.github, int(pr_number), detail)
         rerun_ok = bool(rerun_failed_for_pr(repo_cfg.github, int(pr_number)))
         if not rerun_ok:
             return _noop(
@@ -1195,8 +1208,9 @@ def _ci_fix_remedy_for_next_action(
             event_type="ci_infra_rerun",
             actor="daemon",
             summary=(
-                f"board-doctor reran CI for {repo_name}#{issue_number} — its "
-                "idle next_action=dispatch_ci_fix triaged BUCKET_INFRA "
+                f"board-doctor requested rerun of {jobs_label} for "
+                f"{repo_name}#{issue_number} — its idle "
+                "next_action=dispatch_ci_fix triaged BUCKET_INFRA "
                 f"({attempts_already + 1}/{MAX_CI_INFRA_RERUNS} reruns spent "
                 f"for head SHA {branch_sha[:12] or 'unknown'})"
             ),
@@ -1207,7 +1221,8 @@ def _ci_fix_remedy_for_next_action(
         return {
             "acted": True,
             "detail": (
-                f"CI rerun triggered for {repo_name}#{issue_number} PR #{pr_number}"
+                f"requested rerun of {jobs_label} for {repo_name}#{issue_number} "
+                f"PR #{pr_number}"
             ),
         }
 
@@ -3953,6 +3968,31 @@ def _ci_red_mechanic_bypass(row: StuckRow, repo_name: str, issue_number: int) ->
 _CI_INFRA_RERUN_NAMESPACE = "ci_infra_rerun"
 
 
+def _failing_jobs_label(
+    ci_store: object, repo_github: str, pr_number: int, detail: Any,
+) -> str:
+    """Comma-joined names of every currently-failing required check/job,
+    for a human-facing rerun/escalation message (#4292).
+
+    Resolves the FULL roster via :func:`coord.ci_github.
+    failing_required_check_names` rather than *detail*'s own single
+    check/job name — `build_ci_failure_detail` (which produced *detail*)
+    deliberately describes only ONE of several simultaneously-failing
+    checks (see its own docstring), so naming just that one in a cap-
+    exceeded alert would silently hide every OTHER still-red required job
+    from the human it pages. Falls back to *detail*'s single name (or a
+    generic phrase) only when the full roster can't be resolved — a
+    duck-typed CI-store test double with no `list_checks_for_pr`, or any
+    other read failure.
+    """
+    from coord.ci_github import failing_required_check_names  # noqa: PLC0415
+
+    names = failing_required_check_names(ci_store, repo_github, pr_number)
+    if names:
+        return ", ".join(names)
+    return detail.check_name or detail.job_name or "the failing check"
+
+
 def _ci_infra_rerun_counter_key(row: "StuckRow", branch_sha: str) -> str:
     return f"{row.key}::{_CI_INFRA_RERUN_NAMESPACE}:{branch_sha}"
 
@@ -4050,6 +4090,7 @@ def _ci_red_infra_rerun_bypass(
         from coord.state import (  # noqa: PLC0415
             board_doctor_row_state,
             build_board,
+            prune_stale_head_sha_counters,
             record_board_doctor_observation,
         )
 
@@ -4087,6 +4128,14 @@ def _ci_red_infra_rerun_bypass(
         if verdict is None or verdict.bucket != BUCKET_INFRA:
             return False
 
+        # #4292: drop the OLD head SHA's budget now that this row has a
+        # newer one live — see `prune_stale_head_sha_counters`'s own
+        # docstring for why `board_doctor_tracked_rows`'s row-presence
+        # cleanup never reaches these on its own.
+        prune_stale_head_sha_counters(
+            row.queue, row.key, _CI_INFRA_RERUN_NAMESPACE, keep_sha=branch_sha,
+        )
+
         counter_key = _ci_infra_rerun_counter_key(row, branch_sha)
         prior = board_doctor_row_state(row.queue, counter_key) or None
         attempts_already = int(prior.get("count", 0)) if prior else 0
@@ -4094,11 +4143,11 @@ def _ci_red_infra_rerun_bypass(
         import click  # noqa: PLC0415
 
         if attempts_already >= MAX_CI_INFRA_RERUNS:
-            failing = detail.check_name or detail.job_name or "the failing check"
+            jobs_label = _failing_jobs_label(ci_store, repo_cfg.github, int(pr_number), detail)
             detail_line = (
                 f"CI-infra rerun cap reached ({attempts_already}/"
                 f"{MAX_CI_INFRA_RERUNS}) for head SHA {branch_sha[:12]} on "
-                f"PR #{pr_number} — {failing!r} is still red after every "
+                f"PR #{pr_number} — {jobs_label} still red after every "
                 "rerun this module is permitted to spend (#4282); needs a "
                 "human look at the runner/job itself, not another "
                 f"`coord ci rerun {repo_name} {pr_number}`."
@@ -4116,6 +4165,7 @@ def _ci_red_infra_rerun_bypass(
         rerun_failed_for_pr = getattr(ci_store, "rerun_failed_for_pr", None)
         if rerun_failed_for_pr is None:
             return False
+        jobs_label = _failing_jobs_label(ci_store, repo_cfg.github, int(pr_number), detail)
         rerun_ok = bool(rerun_failed_for_pr(repo_cfg.github, int(pr_number)))
         if not rerun_ok:
             return False
@@ -4130,10 +4180,11 @@ def _ci_red_infra_rerun_bypass(
             event_type="ci_infra_rerun",
             actor="daemon",
             summary=(
-                f"board-doctor reran CI for {repo_name}#{issue_number} — its "
-                f"current live {row.cause} failure triaged BUCKET_INFRA "
-                f"({attempts_already + 1}/{MAX_CI_INFRA_RERUNS} reruns spent "
-                f"for head SHA {branch_sha[:12]})"
+                f"board-doctor requested rerun of {jobs_label} for "
+                f"{repo_name}#{issue_number} — its current live {row.cause} "
+                f"failure triaged BUCKET_INFRA ({attempts_already + 1}/"
+                f"{MAX_CI_INFRA_RERUNS} reruns spent for head SHA "
+                f"{branch_sha[:12]})"
             ),
             repo=repo_name,
             issue=issue_number,
@@ -4143,11 +4194,11 @@ def _ci_red_infra_rerun_bypass(
             },
         )
         click.echo(
-            f"warning: board-doctor reran CI for {repo_name}#{issue_number} "
-            f"— its current live {row.cause} failure triaged BUCKET_INFRA "
-            "(#4282); triggered `gh run rerun --failed` via `coord ci "
-            f"rerun`'s seam ({attempts_already + 1}/{MAX_CI_INFRA_RERUNS} "
-            "reruns spent for this head SHA)",
+            f"warning: board-doctor requested rerun of {jobs_label} for "
+            f"{repo_name}#{issue_number} — its current live {row.cause} "
+            "failure triaged BUCKET_INFRA (#4282); issued `gh run rerun "
+            f"--failed` via `coord ci rerun`'s seam ({attempts_already + 1}/"
+            f"{MAX_CI_INFRA_RERUNS} reruns spent for this head SHA)",
             err=True,
         )
         return True
