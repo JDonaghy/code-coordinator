@@ -49,8 +49,10 @@ from coord.board_doctor_policy import (
     ALLOWLIST,
     AUTO_DISPATCHERS,
     CAUSE_CI_TRIAGE_MECHANICAL,
+    CONVERGENCE_BYPASS_DISPATCHERS,
     INVESTIGATE_CAUSES,
     _ci_infra_rerun_counter_key,
+    _ci_red_convergence_bypass,
     _ci_red_infra_rerun_bypass,
     _ci_red_mechanic_bypass,
     _clear_stale_latch,
@@ -5834,6 +5836,111 @@ class TestCiRedInfraRerunBypass:
         row = self._row()
         assert _investigate(row) is True
         assert store.calls == [("acme/widgets", 7)]
+
+
+class TestCiRedConvergenceBypass(TestCiRedInfraRerunBypass):
+    """#4291: the SAME infra-rerun-cap bypass, reached through
+    :data:`CONVERGENCE_BYPASS_DISPATCHERS` / :func:`_ci_red_convergence_bypass`
+    — the row-only wrapper `coord.board_doctor.sweep`'s own
+    ``convergence_bypass`` hook calls once the row's generic convergence
+    counter has ALREADY run out, so this cap's own escalation still fires
+    instead of being pre-empted by the generic converged-noop alert."""
+
+    def test_registered_for_both_ci_shaped_causes(self) -> None:
+        assert CONVERGENCE_BYPASS_DISPATCHERS[queue_diagnose.CAUSE_CI_RED] is (
+            _ci_red_convergence_bypass
+        )
+        assert CONVERGENCE_BYPASS_DISPATCHERS[queue_diagnose.CAUSE_INTEGRATION_RED] is (
+            _ci_red_convergence_bypass
+        )
+
+    def test_wrapper_reruns_under_cap_from_just_the_row(self, monkeypatch) -> None:
+        detail = CIFailureDetail(
+            check_name="tui + win — windows-latest", job_name="tui + win",
+            step_name="Set up job", log_excerpt="", verdictless_job=True,
+        )
+        store = self._patch_resolution(monkeypatch, detail=detail)
+
+        row = self._row()
+        assert _ci_red_convergence_bypass(row) is True
+        assert store.calls == [("acme/widgets", 7)]
+        assert state.list_drive_escalations() == []
+
+    def test_wrapper_escalates_past_the_cap_from_just_the_row(self, monkeypatch) -> None:
+        from coord.merge_queue import MAX_CI_INFRA_RERUNS
+
+        detail = CIFailureDetail(
+            check_name="tui + win — windows-latest", job_name="tui + win",
+            step_name="Set up job", log_excerpt="", verdictless_job=True,
+        )
+        store = self._patch_resolution(monkeypatch, detail=detail)
+        row = self._row()
+        counter_key = _ci_infra_rerun_counter_key(row, "sha-infra-red")
+        for _ in range(MAX_CI_INFRA_RERUNS):
+            state.record_board_doctor_observation(
+                "drive-queue", counter_key, "ci_infra_rerun",
+            )
+
+        # This is exactly #4291's complaint: past CONVERGENCE_LIMIT, the
+        # sweep's tier dispatch stops calling `_investigate` (and so stops
+        # reaching `_ci_red_infra_rerun_bypass`) at all — the wrapper this
+        # issue adds is what lets the cap's own escalation still fire from
+        # `sweep`'s `convergence_bypass` hook instead.
+        assert _ci_red_convergence_bypass(row) is True
+        assert store.calls == []
+        escalation = state.get_drive_escalation("acme/widgets", 40)
+        assert escalation is not None
+
+    def test_wrapper_declines_on_an_unparseable_key(self) -> None:
+        row = StuckRow(
+            queue="drive-queue", key="not-a-repo-issue-key", state="blocked",
+            cause=queue_diagnose.CAUSE_CI_RED,
+            confidence=queue_diagnose.CONFIDENCE_HIGH,
+            evidence=(), fresh=True,
+        )
+        assert _ci_red_convergence_bypass(row) is False
+
+    def test_sweep_reaches_the_rerun_cap_escalation_past_convergence_limit(
+        self, monkeypatch,
+    ) -> None:
+        """End-to-end through `coord.board_doctor.sweep` itself (#4291's
+        acceptance bar): a `CAUSE_CI_RED` row past `CONVERGENCE_LIMIT`
+        reaches the rerun-cap escalation, not the generic converged-noop
+        alert."""
+        from coord.board_doctor import sweep
+        from coord.merge_queue import MAX_CI_INFRA_RERUNS
+
+        detail = CIFailureDetail(
+            check_name="tui + win — windows-latest", job_name="tui + win",
+            step_name="Set up job", log_excerpt="", verdictless_job=True,
+        )
+        self._patch_resolution(monkeypatch, detail=detail)
+
+        row = self._row()
+        counter_key = _ci_infra_rerun_counter_key(row, "sha-infra-red")
+        for _ in range(MAX_CI_INFRA_RERUNS):
+            state.record_board_doctor_observation(
+                "drive-queue", counter_key, "ci_infra_rerun",
+            )
+
+        def alert_must_not_run(*a, **k):
+            raise AssertionError(
+                "the generic alert path must not pre-empt the rerun-cap's "
+                "own escalation"
+            )
+
+        for _ in range(3):
+            report = sweep(
+                [row],
+                auto_dispatchers=AUTO_DISPATCHERS,
+                alert_dispatcher=alert_must_not_run,
+                convergence_bypass=CONVERGENCE_BYPASS_DISPATCHERS,
+                convergence_limit=3,
+            )
+
+        assert report.decisions[0].action == "convergence-bypass"
+        escalation = state.get_drive_escalation("acme/widgets", 40)
+        assert escalation is not None
 
 
 class TestNeedsDecompositionReplayEscapedThreeChildVerdict:

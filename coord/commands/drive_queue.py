@@ -4178,6 +4178,7 @@ def drive_queue_sweep(
             alert_dispatcher=board_doctor_policy.escalation_alert_dispatcher,
             dry_run=dry_run,
             escalation_resolver=board_doctor_policy.dismiss_resolved_escalation,
+            convergence_bypass=board_doctor_policy.CONVERGENCE_BYPASS_DISPATCHERS,
             followthrough=not no_followthrough,
             mechanical_causes=(
                 board_doctor_policy.mechanical_causes() if mechanical_only else None

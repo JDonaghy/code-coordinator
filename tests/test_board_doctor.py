@@ -1629,6 +1629,118 @@ class TestConvergence:
         assert still_pending[0]["outcome"] is None
 
 
+class TestConvergenceBypass:
+    """#4291: a cause with its own narrower cap (``convergence_bypass``)
+    gets a chance to act — or deliver its own escalation — BEFORE the
+    generic alert path fires once the row's shared ``convergence_limit``
+    counter runs out, instead of the generic alert pre-empting it.
+    """
+
+    def test_bypass_returning_true_past_the_limit_skips_the_generic_alert(
+        self,
+    ) -> None:
+        dispatch = _Recorder()
+        alert = _Recorder()
+        bypass = _Recorder()
+        key = "repo#4291a"
+        cause = "ci_red"
+
+        report = None
+        for _ in range(3):
+            report = sweep(
+                [_row(key, cause)],
+                tier_of=_always(TIER_AUTO),
+                auto_dispatchers={cause: dispatch},
+                alert_dispatcher=alert,
+                convergence_bypass={cause: bypass},
+                convergence_limit=3,
+            )
+
+        # Sweeps 1-2 take the ordinary auto-dispatch branch (count < 3);
+        # sweep 3 is the first AT the limit, where the bypass fires instead
+        # of the generic alert.
+        assert dispatch.count == 2
+        assert bypass.count == 1
+        assert alert.count == 0
+        assert report.decisions[0].action == "convergence-bypass"
+
+    def test_bypass_returning_false_past_the_limit_falls_back_to_the_alert(
+        self,
+    ) -> None:
+        dispatch = _Recorder()
+        alert = _Recorder()
+        key = "repo#4291b"
+        cause = "ci_red"
+
+        def _declining_bypass(row: StuckRow) -> bool:
+            return False
+
+        report = None
+        for _ in range(3):
+            report = sweep(
+                [_row(key, cause)],
+                tier_of=_always(TIER_AUTO),
+                auto_dispatchers={cause: dispatch},
+                alert_dispatcher=alert,
+                convergence_bypass={cause: _declining_bypass},
+                convergence_limit=3,
+            )
+
+        assert alert.count == 1
+        assert report.decisions[0].action == "alert"
+
+    def test_bypass_is_never_called_in_dry_run(self) -> None:
+        bypass = _Recorder()
+        alert = _Recorder()
+        key = "repo#4291c"
+        cause = "ci_red"
+
+        # Two real sweeps get this row to count=2, still under the limit —
+        # the third (dry-run) call is the first that would be AT the limit.
+        for _ in range(2):
+            sweep(
+                [_row(key, cause)],
+                tier_of=_always(TIER_AUTO),
+                auto_dispatchers={cause: _Recorder()},
+                alert_dispatcher=alert,
+                convergence_bypass={cause: bypass},
+                convergence_limit=3,
+            )
+        report = sweep(
+            [_row(key, cause)],
+            tier_of=_always(TIER_AUTO),
+            auto_dispatchers={cause: _Recorder()},
+            alert_dispatcher=alert,
+            convergence_bypass={cause: bypass},
+            convergence_limit=2,
+            dry_run=True,
+        )
+
+        assert bypass.count == 0
+        assert report.decisions[0].action == "would-convergence-bypass"
+
+    def test_no_bypass_registered_keeps_the_old_past_limit_behavior(
+        self,
+    ) -> None:
+        dispatch = _Recorder()
+        alert = _Recorder()
+        key = "repo#4291d"
+        cause = "ci_red"
+
+        report = None
+        for _ in range(3):
+            report = sweep(
+                [_row(key, cause)],
+                tier_of=_always(TIER_AUTO),
+                auto_dispatchers={cause: dispatch},
+                alert_dispatcher=alert,
+                convergence_limit=3,
+            )
+
+        assert alert.count == 1
+        assert report.decisions[0].action == "alert"
+
+
 class TestSweepCounterNamespace:
     """#4027 review: a ``counter_namespace``-scoped call's convergence
     counter must be independent of a plain (unnamespaced) call's for the

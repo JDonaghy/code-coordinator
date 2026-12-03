@@ -3026,7 +3026,8 @@ class Decision:
     tier: str
     #: "auto-dispatch" | "auto-dispatch-noop" | "alert" | "would-alert" |
     #: "alert-failed" | "alert-skipped" | "no-dispatcher" | "converged-noop" |
-    #: "suppressed-baseline-red" | "investigate-deferred"
+    #: "suppressed-baseline-red" | "investigate-deferred" |
+    #: "convergence-bypass" | "would-convergence-bypass"
     action: str
     count: int
     escalated: bool
@@ -6986,6 +6987,7 @@ def sweep(
     clear_absent_rows: bool = True,
     escalation_resolver: Callable[[str, str], None] | None = None,
     capacity_check: Callable[[StuckRow], bool] | None = None,
+    convergence_bypass: Mapping[str, Callable[[StuckRow], bool]] | None = None,
     log_retention_days: float | None = None,
     backoff_initial_hours: float | None = None,
     backoff_cap_hours: float | None = None,
@@ -7032,6 +7034,23 @@ def sweep(
          rather than ``"auto-dispatch"``, so the decision log never
          claims an action happened when the queue was, in fact, left
          untouched.
+
+    *convergence_bypass*, if given, is consulted at/past *convergence_limit*
+    — BEFORE the generic alert path step 4 above falls back to — keyed by
+    ``row.cause`` the same way *auto_dispatchers* is (#4291). This is for a
+    dispatcher that enforces its OWN narrower cap on the SAME cause (e.g.
+    a per-head-SHA CI-infra-rerun budget) and wants to deliver its own
+    escalation message once that cap is spent, rather than be pre-empted
+    by this module's generic ``converged-noop``/alert once the shared
+    *convergence_limit* counter runs out first. A registered callable
+    returning ``True`` (action becomes ``"convergence-bypass"``) is taken
+    to mean the row was fully handled — rerun, or its own escalation
+    already delivered — and the generic alert path is skipped entirely;
+    ``False`` falls through to the ordinary alert path exactly as if no
+    bypass were registered. Never called when *dry_run* (action becomes
+    ``"would-convergence-bypass"`` instead, same "classify, don't dispatch"
+    posture as every other tier above) or when no callable is registered
+    for *row.cause*.
 
     *dry_run* classifies and logs but dispatches nothing and writes no
     convergence counter — a second sweep immediately after a dry run sees
@@ -7395,7 +7414,22 @@ def sweep(
             else:
                 action = "no-dispatcher"
         else:
-            if alert_due:
+            # #4291: a cause with its OWN narrower cap (e.g. the per-head-SHA
+            # CI-infra-rerun budget) gets a chance to act — or deliver its
+            # own escalation — BEFORE the generic alert path below, so its
+            # cap's escalation is never pre-empted by this module's shared
+            # `convergence_limit` counter running out first. `bypass_dispatcher`
+            # being `None` (no entry registered for this cause) or `dry_run`
+            # (classify, never dispatch, same as every tier above) both fall
+            # straight through to the unchanged generic alert path.
+            bypass_dispatcher = (
+                convergence_bypass.get(row.cause) if convergence_bypass else None
+            )
+            if bypass_dispatcher is not None and dry_run:
+                action = "would-convergence-bypass"
+            elif bypass_dispatcher is not None and bypass_dispatcher(row):
+                action = "convergence-bypass"
+            elif alert_due:
                 escalated, action = _alert_action(row)
 
         current_by_row[(row.queue, row.key)] = {"cause": row.cause, "escalated": escalated}
@@ -8023,6 +8057,7 @@ def run_sweep(
     capacity_check: Callable[[StuckRow], bool] | _CapacityCheckUnset | None = (
         _CAPACITY_CHECK_UNSET
     ),
+    convergence_bypass: Mapping[str, Callable[[StuckRow], bool]] | None = None,
     followthrough: bool = True,
     followthrough_sweep: Callable[..., list[board_doctor_followthrough.Disposition]] = (
         run_followthrough_sweep
@@ -8478,6 +8513,7 @@ def run_sweep(
         convergence_limit=convergence_limit,
         escalation_resolver=escalation_resolver,
         capacity_check=resolved_capacity_check,
+        convergence_bypass=convergence_bypass,
         clear_absent_rows=mechanical_causes is None,
         log_retention_days=getattr(board_doctor_cfg, "log_retention_days", None),
         backoff_initial_hours=getattr(board_doctor_cfg, "backoff_initial_hours", None),
