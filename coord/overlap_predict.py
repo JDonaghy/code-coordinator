@@ -690,17 +690,28 @@ _FRAGMENT_FILE_RE = re.compile(r"^\d+\.[A-Za-z][A-Za-z0-9_.\-]*$")
 _README_LIKE_RE = re.compile(r"^readme(\.[A-Za-z0-9]+)?$", re.IGNORECASE)
 
 
-def is_fragment_directory_listing(names: Iterable[str]) -> bool:
-    """#4304: whether *names* — tracked filenames directly under one
-    directory, the same shape :func:`coord.github_ops.list_repo_dir`
-    returns — are consistent with a changelog-fragment-style directory:
-    every file apart from a README matches the per-issue ``\\d+.suffix``
-    shape, or there are no tracked files besides a README (or none at all).
+def is_fragment_directory_listing(names: Iterable[str], *, has_subdirs: bool = False) -> bool:
+    """#4304: whether a directory is consistent with a changelog-fragment-
+    style directory: every tracked FILE apart from a README matches the
+    per-issue ``\\d+.suffix`` shape, or there are no tracked files besides a
+    README (or none at all) — AND the directory holds no subdirectory.
 
-    A pure predicate over a plain name list on purpose — the base-branch
-    listing itself is fetched by :func:`fragment_directories`; this is the
-    half a test can drive without faking `gh`.
+    *names* are tracked filenames directly under the directory, the same
+    shape :func:`coord.github_ops.list_repo_dir` returns (files only). That
+    call silently drops subdirectories, so a dir-only tree such as
+    ``crates/`` or ``src/`` would otherwise come back as ``[]`` and get
+    misclassified as a fragment directory even though it holds real tracked
+    files further down. *has_subdirs* carries that missing half of the
+    listing — :func:`coord.github_ops.list_repo_subdirs` — in; any
+    subdirectory disqualifies the directory outright, regardless of what
+    the files at this level are named.
+
+    A pure predicate over plain data on purpose — the base-branch listing
+    itself is fetched by :func:`fragment_directories`; this is the half a
+    test can drive without faking `gh`.
     """
+    if has_subdirs:
+        return False
     non_readme = [
         str(n or "").strip() for n in (names or ()) if not _README_LIKE_RE.match(str(n or "").strip())
     ]
@@ -710,21 +721,24 @@ def is_fragment_directory_listing(names: Iterable[str]) -> bool:
     return all(_FRAGMENT_FILE_RE.match(n) for n in non_readme)
 
 
-# ``(repo_github, base_branch, directory) -> tracked filenames directly
-# under *directory* on *base_branch*, or None on failure`` — same shape as
-# :func:`coord.github_ops.list_repo_dir`, injectable for tests.
-FragmentDirListingFetcher = Callable[[str, str, str], "list[str] | None"]
+# ``(repo_github, base_branch, directory) -> (tracked filenames directly
+# under *directory*, whether it also holds any subdirectory) on
+# *base_branch*, or None on failure`` — injectable for tests.
+FragmentDirListingFetcher = Callable[[str, str, str], "tuple[list[str], bool] | None"]
 
 
 def _default_fragment_dir_listing_fetcher(
     repo_github: str, base_branch: str, directory: str,
-) -> list[str] | None:
+) -> tuple[list[str], bool] | None:
     from coord import github_ops  # noqa: PLC0415
 
+    directory = directory.rstrip("/")
     try:
-        return github_ops.list_repo_dir(repo_github, directory.rstrip("/"), base_branch)
+        files = github_ops.list_repo_dir(repo_github, directory, base_branch)
+        subdirs = github_ops.list_repo_subdirs(repo_github, directory, base_branch)
     except RuntimeError:
         return None
+    return files, bool(subdirs)
 
 
 def fragment_directories(
@@ -749,10 +763,13 @@ def fragment_directories(
         if not d.endswith("/"):
             continue
         try:
-            names = fetch(repo_github, base_branch, d)
+            result = fetch(repo_github, base_branch, d)
         except Exception:  # noqa: BLE001 — a bad listing excludes this token only
-            names = None
-        if names is not None and is_fragment_directory_listing(names):
+            result = None
+        if result is None:
+            continue
+        names, has_subdirs = result
+        if is_fragment_directory_listing(names, has_subdirs=has_subdirs):
             out.add(d)
     return frozenset(out)
 
