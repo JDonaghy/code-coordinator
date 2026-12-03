@@ -1636,9 +1636,11 @@ def run_native_evidence_capture(
     timeout: float | None = None,
 ) -> tuple[list[dict], list[str]]:
     """Run a #4286 native-evidence capture in-process — this is the
-    function the leg `route_native_evidence_host` below routed TO actually
-    calls, once it is executing on the chosen host — and persist every
-    PNG the run produced to real files under *evidence_dir*.
+    function `dispatch_native_evidence` below calls once it is executing
+    on the chosen host (see :func:`coord.dispatch.
+    route_native_evidence_host` for how that host is picked) — and
+    persist every PNG the run produced to real files under
+    *evidence_dir*.
 
     Delegates the actual launch/settle/capture (or the issue/repo's own
     `mac-native` spec steps, via *spec_text*) to
@@ -1678,6 +1680,59 @@ def run_native_evidence_capture(
     return tests, paths
 
 
+def _default_local_evidence_machine_name(config: Config) -> str | None:
+    """The configured machine *this process* is actually running on, or
+    ``None`` when this host isn't a recognized machine in
+    ``coordinator.yml`` at all.
+
+    Thin wrapper over :func:`coord.config.resolve_local_machine` — the one
+    "is this local or remote" primitive every call site in the fleet must
+    share (#2085/#3440) — isolated under its own name purely so
+    `dispatch_native_evidence`'s *local_machine_name_fn* parameter has a
+    real default to fall back to, mirroring `coord.nightly_runner`'s own
+    `local_machine_name_fn` / `_default_local_machine_name` seam for the
+    identical "did this actually run where it claims to have run" question
+    (#966).
+    """
+    from coord.config import resolve_local_machine  # noqa: PLC0415
+
+    machine = resolve_local_machine(config)
+    return machine.name if machine is not None else None
+
+
+def _default_upload_native_evidence_image(
+    repo_github: str, branch: str, path: str, data: bytes,
+) -> str:
+    """Commit *data* (PNG bytes) to *path* on *branch* via the GitHub
+    Contents API and return a ``raw.githubusercontent.com`` URL a Markdown
+    image can embed directly.
+
+    This is the "repo branch blob" option #4286's review named for getting
+    a window capture actually IN FRONT of a human or the #4287 review
+    gate, rather than a bare path on the capture host's own disk that
+    nobody reading the PR or issue can open. Always creates a NEW file
+    (the caller namespaces *path* by assignment id — see
+    `dispatch_native_evidence`) rather than updating one in place, so this
+    never needs the Contents API's optimistic-concurrency ``sha``
+    (`coord.github_ops.update_repo_file`'s own requirement) at all.
+
+    Calls :func:`coord.github_ops._gh` directly — the same cross-module
+    private seam `coord.claim`/`coord.drive_queue`/`coord.refine_chat`
+    already use — rather than adding a new public `github_ops` function
+    for a single call site.
+    """
+    from coord import github_ops  # noqa: PLC0415
+
+    github_ops._gh(  # noqa: SLF001
+        "api", "-X", "PUT", f"repos/{repo_github}/contents/{path}",
+        "-f", f"message=native evidence: {path}",
+        "-f", f"content={base64.b64encode(data).decode()}",
+        "-f", f"branch={branch}",
+        caller="smoke._default_upload_native_evidence_image",
+    )
+    return f"https://raw.githubusercontent.com/{repo_github}/{branch}/{path}"
+
+
 def dispatch_native_evidence(
     *,
     capability: str,
@@ -1696,6 +1751,9 @@ def dispatch_native_evidence(
     calls: Any = None,
     timeout: float | None = None,
     now: "datetime | None" = None,
+    branch: str | None = None,
+    local_machine_name_fn: "Callable[[Config], str | None] | None" = None,
+    upload_image_fn: "Callable[[str, str, str, bytes], str] | None" = None,
 ) -> str | None:
     """#4286 end-to-end: route a native-evidence leg to a capability-
     matched host (:func:`coord.dispatch.route_native_evidence_host` —
@@ -1709,23 +1767,40 @@ def dispatch_native_evidence(
     Designed to be called FROM the routed leg's own execution context —
     exactly the same split `dispatch_smoke`'s own callers already observe
     between "decide where to run this" and "the dispatched leg actually
-    runs it" — so the one exception is the no-capable-host case: that
-    routing decision can be (and is) made and reported without ever
-    launching anything.
+    runs it". Nothing in this slice yet ships the leg to the routed host —
+    this call still runs the capture in-process, on whichever machine
+    calls it. #4286 review: that means `route_native_evidence_host`'s
+    return value is a ROUTING DECISION, never a report of where the
+    capture below actually ran — reporting it as "Ran on" regardless would
+    attribute a capture to a host that may never have run it (#2096,
+    unconfirmed success). So the comment's "Ran on" is always this
+    process's OWN resolved identity (*local_machine_name_fn*, default
+    :func:`_default_local_evidence_machine_name`) — never the routing
+    pick — with a *routing_note* surfaced whenever the two disagree, so a
+    reader can see this leg hasn't actually been dispatched to the chosen
+    host yet rather than silently trusting a label that doesn't match
+    reality.
 
-    Returns the machine name the leg ran (or will run) on, or ``None``
-    when :func:`coord.dispatch.route_native_evidence_host` found no
-    capable host at all — posted as a "needs native evidence, parked"
-    comment rather than a silent skip, and never a merge (#4284).
+    When *branch* is given, every capture PNG is also committed there
+    (:func:`_default_upload_native_evidence_image` / *upload_image_fn*)
+    and linked into the comment as an inline image — otherwise the comment
+    falls back to listing the bare on-disk path, which is not durably
+    link-able from a PR or issue. A caller with a PR open should pass that
+    PR's own head branch.
+
+    Returns the machine name the leg actually ran on, or ``None`` when
+    :func:`coord.dispatch.route_native_evidence_host` found no capable
+    host at all — posted as a "needs native evidence, parked" comment
+    rather than a silent skip, and never a merge (#4284).
     """
     from coord.comments import format_native_evidence  # noqa: PLC0415
 
-    machine_name = route_native_evidence_host(
+    routed_machine_name = route_native_evidence_host(
         capability=capability, repo_name=repo_name,
         worker_machine_name=worker_machine_name, board=board, config=config,
         now=now,
     )
-    if machine_name is None:
+    if routed_machine_name is None:
         body = format_native_evidence(
             assignment_id=assignment_id, capability=capability,
             machine_name=None,
@@ -1735,20 +1810,53 @@ def dispatch_native_evidence(
                 "paused, cordoned, or in its quiet-hours window)."
             ),
         )
-    else:
-        tests, capture_paths = run_native_evidence_capture(
-            launch_command=launch_command, cwd=cwd, evidence_dir=evidence_dir,
-            spec_text=spec_text, calls=calls, timeout=timeout,
+        github_ops.post_issue_comment(repo_github, issue_number, body)
+        if pr_number is not None and pr_number != issue_number:
+            github_ops.post_issue_comment(repo_github, pr_number, body)
+        return None
+
+    resolve_local = local_machine_name_fn or _default_local_evidence_machine_name
+    actual_host_name = resolve_local(config) or "(unrecognized host)"
+
+    tests, capture_paths = run_native_evidence_capture(
+        launch_command=launch_command, cwd=cwd, evidence_dir=evidence_dir,
+        spec_text=spec_text, calls=calls, timeout=timeout,
+    )
+
+    capture_urls: list[str] = []
+    if branch:
+        upload = upload_image_fn or _default_upload_native_evidence_image
+        for path in capture_paths:
+            with open(path, "rb") as f:
+                data = f.read()
+            dest = f".coord-evidence/native/{assignment_id}/{os.path.basename(path)}"
+            try:
+                capture_urls.append(upload(repo_github, branch, dest, data))
+            except Exception:  # noqa: BLE001 — an upload failure must never swallow the evidence comment itself
+                logger.exception(
+                    "dispatch_native_evidence: failed to upload %s to "
+                    "%s@%s — falling back to the bare on-disk path",
+                    path, repo_github, branch,
+                )
+
+    routing_note = None
+    if actual_host_name != routed_machine_name:
+        routing_note = (
+            f"Routed to `{routed_machine_name}`, but no leg has been "
+            f"dispatched there yet — this capture ran in-process on "
+            f"`{actual_host_name}` instead."
         )
-        body = format_native_evidence(
-            assignment_id=assignment_id, capability=capability,
-            machine_name=machine_name, tests=tests, capture_paths=capture_paths,
-        )
+
+    body = format_native_evidence(
+        assignment_id=assignment_id, capability=capability,
+        machine_name=actual_host_name, tests=tests, capture_paths=capture_paths,
+        capture_urls=capture_urls, routing_note=routing_note,
+    )
 
     github_ops.post_issue_comment(repo_github, issue_number, body)
     if pr_number is not None and pr_number != issue_number:
         github_ops.post_issue_comment(repo_github, pr_number, body)
-    return machine_name
+    return actual_host_name
 
 
 # #3695: the exact bracketed capability list `_report_unroutable_smoke`

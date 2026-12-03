@@ -1219,7 +1219,9 @@ def format_native_evidence(
     machine_name: str | None,
     tests: Iterable[dict] = (),
     capture_paths: Iterable[str] = (),
+    capture_urls: Iterable[str] = (),
     unavailable_reason: str | None = None,
+    routing_note: str | None = None,
 ) -> str:
     """Build the #4286 native-evidence comment.
 
@@ -1231,13 +1233,20 @@ def format_native_evidence(
     ``capture_b64`` entries (mirrors :class:`coord.bugbash.BugFinding`'s
     own ``captures`` field — a path/description, never an inline upload;
     #3487 deliberately doesn't specify an artifact store, and this reuses
-    that same convention rather than inventing a second one). Pass
-    *machine_name* and leave *tests*/*capture_paths* empty with
+    that same convention rather than inventing a second one). *capture_urls*
+    are linkable (``raw.githubusercontent.com``) URLs for the same captures
+    — when given, these are rendered as inline Markdown images instead of
+    the bare *capture_paths* so the PNG itself is visible on the PR/issue,
+    not just a path on the capture host's own disk. Pass *machine_name* and
+    leave *tests*/*capture_paths*/*capture_urls* empty with
     *unavailable_reason* set when :func:`coord.dispatch.
     route_native_evidence_host` found no capable host at all (#4284's
     "park, don't merge, when the only thing missing is the native check"
     case) — the comment then names why, instead of silently omitting
-    evidence a reviewer would otherwise expect to find here.
+    evidence a reviewer would otherwise expect to find here. *routing_note*
+    is an optional one-line caveat — e.g. the host this leg was routed to
+    versus the host that actually ran it — surfaced right under "Ran on"
+    rather than silently reconciled.
 
     Posted on success as well as failure (#4284) — there is no verdict
     computed here at all, deliberately: this is evidence for a human (and
@@ -1246,6 +1255,7 @@ def format_native_evidence(
     """
     tests = list(tests)
     capture_paths = list(capture_paths)
+    capture_urls = list(capture_urls)
     marker = _marker(
         EVENT_NATIVE_EVIDENCE,
         assignment=assignment_id,
@@ -1262,12 +1272,13 @@ def format_native_evidence(
             "",
             unavailable_reason,
             "",
-            "Parked — needs native evidence; this does not merge until a "
-            "capable host runs the check above.",
+            "Parked — needs native evidence.",
         ]
         return "\n".join(lines)
 
     lines.append(f"**Ran on:** `{machine_name}`")
+    if routing_note:
+        lines.append(f"_{routing_note}_")
     lines.append("")
     if not tests:
         lines += [
@@ -1287,7 +1298,12 @@ def format_native_evidence(
                 line += f": {message}"
             lines.append(line)
 
-    if capture_paths:
+    if capture_urls:
+        lines.append("")
+        lines.append("### Window capture(s)")
+        for url in capture_urls:
+            lines.append(f"![native capture]({url})")
+    elif capture_paths:
         lines.append("")
         lines.append("### Window capture(s)")
         for p in capture_paths:
