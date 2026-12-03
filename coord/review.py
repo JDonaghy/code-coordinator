@@ -2495,6 +2495,40 @@ def _lane_entrypoint_violation_lines(
 
 _NATIVE_EVIDENCE_CAPTURE_HEADING = "### Window capture(s)"
 
+#: #4288: the exact `kind_label` text `_record_mechanical_review_verdict`
+#: stamps onto `verdict_source_reason` (as `f"{label}: {touched_str}"`) for
+#: the `"native_evidence_missing"` kind below — the ONE literal
+#: `coord/drive.py`'s "don't merge the unverified native check" routing
+#: needs to recognise. Hoisted to a shared constant (rather than a private
+#: dict value `_record_mechanical_review_verdict` alone knows) so the two
+#: can never drift apart (#2096, "one question, one answer").
+NATIVE_EVIDENCE_MISSING_VERDICT_LABEL = "native evidence missing for native-visible diff"
+
+
+def is_native_evidence_missing_mechanical_verdict(
+    verdict_source: str | None, verdict_source_reason: str | None,
+) -> bool:
+    """Is this ``(verdict_source, verdict_source_reason)`` pair the #4287
+    mechanical "native evidence missing" short-circuit (#4288)?
+
+    That check fires BEFORE a review leg is ever dispatched
+    (`_mechanical_mandatory_verdict`'s native-visible arm) — unlike an
+    ordinary reviewer's request-changes verdict, which may cite the
+    missing capture as ONE of several findings, a mechanically-recorded
+    one never has any other finding on the same row (the short-circuit
+    returns the instant it fires, before a reviewer prompt is ever built).
+    So this is both necessary and sufficient for ``coord/drive.py`` to
+    treat the verdict as "the only open finding is the native check" —
+    the exact #37/#39 shape #4284 reports: a worker sandbox has no
+    display, so spending a fix round on it can only reproduce the
+    identical verdict.
+    """
+    return (
+        verdict_source == "mechanical"
+        and bool(verdict_source_reason)
+        and verdict_source_reason.startswith(NATIVE_EVIDENCE_MISSING_VERDICT_LABEL)
+    )
+
 
 def diff_is_native_visible(
     *,
@@ -4669,7 +4703,7 @@ def _record_mechanical_review_verdict(
         "coordinator_doc": "coordinator-owned doc(s) edited",
         "sealed_path": "sealed path(s) violated",
         "lane_entrypoint_weakened": "Tier-2 lane smoke-spec entry point weakened",
-        "native_evidence_missing": "native evidence missing for native-visible diff",
+        "native_evidence_missing": NATIVE_EVIDENCE_MISSING_VERDICT_LABEL,
     }.get(kind, kind)
     touched_str = ", ".join(touched_paths)
     reason = f"{kind_label}: {touched_str}"
