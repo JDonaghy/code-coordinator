@@ -4730,9 +4730,12 @@ def _any_native_evidence_host_available(
     sandbox (no display) can never satisfy.
 
     Fails OPEN (returns ``True``) on a transient board/config read
-    failure — a flaky daemon hiccup must never durably park a row a retry
-    would have resolved; it only ever gets ANOTHER chance to resolve
-    cleanly on the next poll, never a merge either way.
+    failure — a flaky daemon hiccup should report "a host exists, go
+    dispatch it" rather than the stronger "no host anywhere" claim it
+    cannot actually back. Both outcomes below still end in `_die()` with
+    `NATIVE_EVIDENCE_PARK_MARKER` (#4284/#4288: never a merge, never a
+    silent WAIT that loops until the drive deadline) — this only changes
+    which human-facing remediation text the park carries.
     """
     from coord.board_doctor_followthrough import (  # noqa: PLC0415
         KNOWN_BACKEND_CAPABILITIES,
@@ -4962,13 +4965,13 @@ def _decide_review(
         # the IDENTICAL mechanical verdict on the next poll, burning
         # `fix_rounds`/`work_review_iter` budget until one of the caps
         # below eventually `_die()`s anyway — the #37/#39 shape #4284
-        # reports, several fix rounds spent for nothing. Route to a
-        # native-capable host when one exists (bounded WAIT — nothing here
-        # dispatches the capture leg itself yet; an operator or a future
-        # automated dispatcher runs it and posts the
-        # `coord:event=native_evidence` comment that flips the mechanical
-        # check), or park durably when none does — either way this never
-        # falls through to the fix dispatch below, and never merges.
+        # reports, several fix rounds spent for nothing. Neither arm below
+        # falls through to the fix dispatch below, and neither ever merges:
+        # nothing in coord/ yet dispatches the #4286 evidence leg itself or
+        # re-checks its result on the next poll (#4288 review), so a WAIT
+        # here would just loop silently until the drive deadline — this
+        # dies with the park marker in BOTH arms instead, so the row is
+        # visibly parked and holds no slot either way.
         from coord.review import (  # noqa: PLC0415
             is_native_evidence_missing_mechanical_verdict,
         )
@@ -4979,14 +4982,24 @@ def _decide_review(
             if _any_native_evidence_host_available(
                 repo_name=state.repo, worker_machine_name=machine, opts=opts,
             ):
-                return _wait(
-                    label=(
-                        f"REVIEW: {state.review_aid} needs native evidence "
-                        "(#4287) and a capability-matched machine is "
-                        "available — not spending a fix round on a worker "
-                        "sandbox that cannot run it (#4284); dispatch the "
-                        "native-evidence leg, or post the capture by hand"
-                    )
+                return _die(
+                    "review requested changes because native evidence is "
+                    f"missing ({state.review_aid}, #4287), and a capability-"
+                    "matched machine IS available for this repo — but "
+                    "nothing in coord/ yet dispatches the #4286 "
+                    "native-evidence leg automatically — refusing to merge "
+                    "the unverified native check (#4284).\n"
+                    "   Dispatch the native-evidence leg to that machine "
+                    "(or run the capture by hand) and post the "
+                    "coord:event=native_evidence comment yourself. Re-adding "
+                    f"this row with `coord drive-queue remove {state.repo} "
+                    f"{state.issue}` + `add` alone is NOT enough — it reads "
+                    "the same stored mechanical request-changes verdict and "
+                    "parks again. Get a genuinely NEW review dispatched for "
+                    f"{state.work_aid} first (e.g. `coord assign <machine> "
+                    f"{state.repo} {state.issue} --interactive --review-of "
+                    f"{state.work_aid}`), then re-add.\n"
+                    f"   {NATIVE_EVIDENCE_PARK_MARKER}"
                 )
             return _die(
                 "review requested changes because native evidence is "
@@ -4997,8 +5010,14 @@ def _decide_review(
                 "check (#4284).\n"
                 "   Add or un-pause a capable machine, or dispatch the "
                 "capture by hand and post the coord:event=native_evidence "
-                f"comment yourself, then `coord drive-queue remove "
-                f"{state.repo} {state.issue}` + `add` once done.\n"
+                "comment yourself. Re-adding this row with `coord "
+                f"drive-queue remove {state.repo} {state.issue}` + `add` "
+                "alone is NOT enough — it reads the same stored mechanical "
+                "request-changes verdict and parks again. Get a genuinely "
+                f"NEW review dispatched for {state.work_aid} first (e.g. "
+                f"`coord assign <machine> {state.repo} {state.issue} "
+                f"--interactive --review-of {state.work_aid}`), then "
+                "re-add.\n"
                 f"   {NATIVE_EVIDENCE_PARK_MARKER}"
             )
 
