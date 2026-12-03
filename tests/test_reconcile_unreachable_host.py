@@ -33,22 +33,13 @@ from coord.models import Assignment, Board, Machine, Repo
 from coord.reconcile import (
     HOST_UNREACHABLE_LOST_MINUTES,
     HOST_UNREACHABLE_REASON_MARKER,
+    HOST_UNREACHABLE_STREAK_IDLE_SECONDS,
     clear_machine_unreachable,
     machine_unreachable_minutes,
     reconcile_completed_assignments,
     reconcile_late_agent_reports,
     record_machine_unreachable,
 )
-
-
-@pytest.fixture(autouse=True)
-def _isolated_unreachable_state(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Redirect the #4303 sidecar file away from the operator's real
-    ``~/.coord`` — the same seam ``coord.machine_fault``'s own tests use for
-    its sibling file."""
-    monkeypatch.setenv(
-        "COORD_MACHINE_UNREACHABLE_STATE", str(tmp_path / "machine_unreachable.json")
-    )
 
 
 def _config() -> Config:
@@ -127,6 +118,33 @@ def test_clear_resets_the_streak() -> None:
 
 def test_minutes_is_none_with_no_recorded_streak() -> None:
     assert machine_unreachable_minutes("never-seen") is None
+
+
+def test_an_ongoing_outage_keeps_reporting_minutes_every_tick() -> None:
+    """A streak whose failures keep arriving (a `running` row's poll keeps
+    failing every tick) must never go idle-broken mid-outage — only the
+    gap SINCE the last failure matters, not the outage's total length."""
+    record_machine_unreachable("precision", now=1_000.0)
+    record_machine_unreachable("precision", now=1_030.0)  # another tick's failure
+    minutes = machine_unreachable_minutes("precision", now=1_060.0)
+    assert minutes is not None
+    assert minutes == pytest.approx((1_060.0 - 1_000.0) / 60.0)
+
+
+def test_recovered_then_a_single_blip_does_not_read_as_still_unreachable() -> None:
+    """#4303 review: once a host has been quiet (no recorded failure) for
+    longer than `HOST_UNREACHABLE_STREAK_IDLE_SECONDS`, its frozen `since`
+    from the ORIGINAL outage must stop being read as "still unreachable" —
+    otherwise a single later transient blip at dispatch time reads against
+    an hours-old streak and parks/reaps a healthy host."""
+    outage_start = 1_000.0
+    last_failure = outage_start + 60.0  # the poll just before the reap
+    record_machine_unreachable("precision", now=outage_start)
+    record_machine_unreachable("precision", now=last_failure)
+
+    # Long after the reap, well past the idle window, with no failure since.
+    moment = last_failure + HOST_UNREACHABLE_STREAK_IDLE_SECONDS + 1.0
+    assert machine_unreachable_minutes("precision", now=moment) is None
 
 
 # ── reconcile_completed_assignments: the reap ───────────────────────────────
@@ -411,3 +429,113 @@ def test_board_doctor_does_not_flag_a_reachable_machine() -> None:
     )
     rows = host_unreachable_rows(board, unreachable_minutes_fn=lambda name: None)
     assert rows == []
+
+
+def test_collect_rows_wires_host_unreachable_ahead_of_test_stale_restage(
+    monkeypatch,
+) -> None:
+    """The real sweep entry point (:func:`coord.board_doctor.collect_rows`),
+    not a direct call to :func:`host_unreachable_rows` — #4303's review
+    finding was that production never called it at all.
+
+    `queue_diagnose.run_pass` is made to diagnose ``cc#48`` as
+    `CAUSE_TEST_STALE` (the restage-onto-the-same-dead-host cause the
+    incident hit), while the board's own live leg for that key sits
+    `running` on a host the reconcile streak says has been unreachable
+    past the threshold. The sweep must report `CAUSE_HOST_UNREACHABLE`
+    for that key, never the test-stale restage.
+    """
+    import coord.board_doctor as board_doctor_mod
+    from coord.drive_queue import QueueEntry
+    from coord.queue_diagnose import CAUSE_TEST_STALE, CONFIDENCE_HIGH, Diagnosis
+
+    entry = QueueEntry(repo="cc", issue=48, state="blocked")
+    board = Board(
+        repos=[Repo(name="cc", github="acme/cc")], machines=[],
+        active=[_running()],
+    )
+    diagnosis = Diagnosis(
+        key="cc#48", state="blocked", stated_reason="x",
+        cause=CAUSE_TEST_STALE, confidence=CONFIDENCE_HIGH,
+    )
+
+    monkeypatch.setattr(
+        "coord.reconcile.machine_unreachable_minutes",
+        lambda name: HOST_UNREACHABLE_LOST_MINUTES + 5.0,
+    )
+    monkeypatch.setattr(board_doctor_mod, "merge_queue_rows", lambda *a, **k: [])
+    monkeypatch.setattr(board_doctor_mod, "merged_partial_rows", lambda *a, **k: [])
+    monkeypatch.setattr(board_doctor_mod, "no_progress_rows", lambda *a, **k: [])
+    monkeypatch.setattr(board_doctor_mod, "smoke_no_verdict_rows", lambda *a, **k: [])
+    monkeypatch.setattr(board_doctor_mod, "stranded_prereq_rows", lambda *a, **k: [])
+    monkeypatch.setattr(board_doctor_mod, "branch_merged_guard_rows", lambda *a, **k: [])
+    monkeypatch.setattr(board_doctor_mod, "config_drift_rows", lambda *a, **k: [])
+    monkeypatch.setattr(
+        board_doctor_mod.queue_diagnose, "run_pass", lambda *a, **k: [diagnosis]
+    )
+    monkeypatch.setattr(
+        board_doctor_mod, "_refresh_ceiling_blocked_settled_rows",
+        lambda *a, **k: ([], []),
+    )
+    monkeypatch.setattr("coord.block_log.episodes", lambda *a, **k: [])
+    monkeypatch.setattr("coord.block_log.read_events", lambda *a, **k: [])
+    monkeypatch.setattr(
+        "coord.commands.drive_queue._fetch_board_view_with_retry",
+        lambda: (_ for _ in ()).throw(RuntimeError("no board view in this test")),
+    )
+    monkeypatch.setattr("coord.commands.drive_queue._local_host_id", lambda: "host")
+    monkeypatch.setattr("coord.drive.list_drive_sessions", lambda: [])
+    monkeypatch.setattr(
+        "coord.health.aggregate.local_fleet_health_block", lambda *a, **k: {},
+    )
+    monkeypatch.setattr("coord.merge_queue.load_queue", lambda: [])
+    monkeypatch.setattr("coord.state.baseline_red_merge_blocked", lambda *a, **k: False)
+    monkeypatch.setattr("coord.state.baseline_red_streaks", lambda: {})
+    monkeypatch.setattr("coord.state.build_board", lambda: board)
+    monkeypatch.setattr("coord.state.list_drive_queue", lambda: [entry.__dict__])
+    monkeypatch.setattr("coord.drive_queue.entries_from_rows", lambda rows: [entry])
+    monkeypatch.setattr("coord.drive_queue.read_systemd_max_parallel_flags", lambda: {})
+
+    config = Config(repos=[Repo(name="cc", github="acme/cc")], machines=[])
+    rows = board_doctor_mod.collect_rows(config=config)
+
+    matching = [r for r in rows if r.key == "cc#48"]
+    assert matching, "expected exactly one row for cc#48"
+    assert all(r.cause == CAUSE_HOST_UNREACHABLE for r in matching)
+    assert not any(r.cause == CAUSE_TEST_STALE for r in matching)
+
+
+# ── "lost" is terminal everywhere a leg's in-flight-ness is read ────────────
+
+
+def test_lost_is_terminal_in_all_three_mirrored_sets() -> None:
+    """#2096: `coord.dao.TERMINAL_STATUSES`, `coord.entry_truth.
+    _TERMINAL_STATUSES` and `coord.drive_state.TERMINAL_STATUSES` must
+    agree on every terminal status, or a reaped `lost` leg reads as still
+    in flight through whichever of the three a given caller happens to
+    import — forever, since nothing else ever changes a `lost` row's
+    status again."""
+    from coord.dao import TERMINAL_STATUSES as dao_terminal
+    from coord.drive_state import TERMINAL_STATUSES as drive_state_terminal
+    from coord.entry_truth import _TERMINAL_STATUSES as entry_truth_terminal
+
+    assert "lost" in dao_terminal
+    assert "lost" in drive_state_terminal
+    assert "lost" in entry_truth_terminal
+
+
+def test_entry_truth_next_action_does_not_wait_on_a_lost_worker_leg() -> None:
+    """A `lost` latest-worker-leg status must fall through to the normal
+    gate evaluation instead of `NEXT_ACTION_WAIT` — otherwise the row the
+    #4303 incident was about can never progress once reaped."""
+    from coord.entry_truth import NEXT_ACTION_WAIT, EntryTruth, _derive_next_action
+
+    truth = EntryTruth(
+        repo_name="cc", issue_number=48,
+        head_sha="deadbeef", head_probe_attempted=True,
+        latest_worker_status="lost", latest_worker_assignment_id="smoke-1",
+        pr_state="none",
+    )
+
+    action, _reason, _escalate = _derive_next_action(truth, test_precedes_review=True)
+    assert action != NEXT_ACTION_WAIT

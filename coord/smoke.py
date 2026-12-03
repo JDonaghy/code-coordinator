@@ -4551,6 +4551,14 @@ def _walk_candidates_and_dispatch(
             ))
             continue
 
+        # #4303: a successful `/assign` is live proof the machine answers
+        # right now — clear any unreachable streak so a later transient
+        # blip doesn't reap/park against a since-recovered host's
+        # hours-old `since` timestamp.
+        from coord.reconcile import clear_machine_unreachable  # noqa: PLC0415
+
+        clear_machine_unreachable(choice.machine.name)
+
         return (choice, briefing, agent_response), attempts
 
     return None, attempts

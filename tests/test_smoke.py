@@ -4560,6 +4560,14 @@ def test_dispatch_smoke_parks_when_every_candidate_is_host_unreachable_past_thre
     since = time.time() - (HOST_UNREACHABLE_LOST_MINUTES + 1) * 60.0
     for name in ("desktop-a", "desktop-b", "desktop-c"):
         record_machine_unreachable(name, now=since)
+        # Simulate the streak staying continuously fresh across every tick
+        # of the outage (`reconcile_completed_assignments` re-records a
+        # failure every ~30s a `running` row's own poll keeps failing) —
+        # a single backdated call alone would also read as idle-broken
+        # (#4303: see `HOST_UNREACHABLE_STREAK_IDLE_SECONDS`), which is
+        # correct for a host that HAS since recovered but wrong here,
+        # where the outage is still ongoing as of this dispatch attempt.
+        record_machine_unreachable(name, now=time.time())
 
     completed = _completed(machine="server")
     client = _MultiHostClient(
@@ -4575,6 +4583,48 @@ def test_dispatch_smoke_parks_when_every_candidate_is_host_unreachable_past_thre
     assert result is None
     assert completed.test_state == "blocked"
     assert HOST_UNREACHABLE_REASON_MARKER in (completed.test_reason or "")
+
+
+def test_dispatch_smoke_recovered_host_a_single_blip_does_not_park(
+    three_gtk_config: Config,
+) -> None:
+    """#4303 review: a streak from an outage that ended long ago (no
+    failure recorded since) must not make a later, unrelated transient
+    `/assign` blip read as "every candidate is durably unreachable" — the
+    row stays re-dispatchable instead of parking on a host that has
+    actually recovered."""
+    import time
+
+    import httpx
+
+    from coord.reconcile import (
+        HOST_UNREACHABLE_LOST_MINUTES,
+        HOST_UNREACHABLE_STREAK_IDLE_SECONDS,
+        record_machine_unreachable,
+    )
+
+    # The outage ended well outside the idle window — nothing has recorded
+    # a NEW failure since, exactly the shape a reaped row with no running
+    # leg to keep polling it leaves behind.
+    last_failure = time.time() - (HOST_UNREACHABLE_LOST_MINUTES + 1) * 60.0 - (
+        HOST_UNREACHABLE_STREAK_IDLE_SECONDS + 60.0
+    )
+    for name in ("desktop-a", "desktop-b", "desktop-c"):
+        record_machine_unreachable(name, now=last_failure)
+
+    completed = _completed(machine="server")
+    client = _MultiHostClient(
+        health={f"desktop-{s}.tail": _gtk_probe(found=True) for s in "abc"},
+        assign={
+            f"desktop-{s}.tail": httpx.ConnectError("unreachable") for s in "abc"
+        },
+    )
+    result = dispatch_smoke(
+        completed, Board(), three_gtk_config,
+        http_client=client, diff_lookup=lambda r, b: _GTK_DIFF,
+    )
+    assert result is None
+    assert completed.test_state is None  # left re-dispatchable, never parked
 
 
 def test_dispatch_smoke_falls_back_from_an_unreachable_machine_to_a_live_one(
