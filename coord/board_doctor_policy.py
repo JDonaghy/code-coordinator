@@ -1036,23 +1036,46 @@ def _ci_fix_remedy_for_next_action(
     own cause — one counter per ``(row, head SHA)``, regardless of which
     cause reached it, so a row that alternates between the two diagnoses
     across sweeps cannot spend twice the budget for the identical remedy.
-    Past that cap, declines rather than escalating itself — a human
-    already gets exactly one escalation for this head SHA, via whichever
-    of the two causes hits the cap first; a second escalation from the
-    other cause would just be noise.
+    Past that cap, escalates ONCE via :func:`_alert_fallback` (mirroring
+    :func:`_ci_red_infra_rerun_bypass`'s own cap handling) rather than
+    silently converging forever — this cause never reaches `CAUSE_CI_RED`
+    (``covered_keys`` already excludes it), so no later investigate-tier
+    pass is coming to escalate it instead. An unresolvable head SHA
+    refuses outright rather than spending (or capping) a budget keyed on
+    nothing.
+
+    The classifier itself only runs when :func:`_triage_tier_enabled` says
+    this repo/fleet has opted into triage-first classification at all —
+    the same question `_ci_red_infra_rerun_bypass` asks before its own
+    identical classify step — a repo that has not fails straight through
+    to the fix-it-leg branch below with no verdict, the same shape as a
+    classifier that came back empty.
 
     A substantive verdict (or no CI store/failure detail to classify at
     all — the same fail-open posture `coord.ci_fix.dispatch_ci_fix`'s own
     docstring documents for "every other verdict falls through to the
     worker dispatch") falls through to an ordinary fix-it leg
     (:func:`coord.board_doctor_permissions.sweep_dispatch_fixit_leg`, the
-    SAME primitive every other investigate-tier cause dispatches through),
-    gated by the SAME #2972/#3454 fix-round ceiling (`coord.drive_queue.
-    fix_round_ceiling_blocked_for_issue`) every other fix-it-leg dispatch
-    respects. A ceiling-blocked row is a confirmed no-op here — an
-    operator, or a later `CAUSE_CI_RED` investigate-tier pass (which does
-    carry its own rebudget-eligibility bypass), still owns escalating it;
-    this narrower cause has no reviewed-in-advance reason to grant one.
+    SAME primitive every other investigate-tier cause dispatches through).
+    Unlike the CI-infra rerun above, THIS branch dispatches an unattended
+    worker leg — `CAUSE_NEXT_ACTION_UNPERFORMED` is registered via
+    `_register_auto_action` (the mechanical tier), not
+    `_register_investigate_action`, so nothing upstream already gates it
+    the way `InvestigateCapacityGate`/`INVESTIGATE_CAUSES` gates every
+    other fix-it-leg dispatch — this function re-asks both questions
+    itself before dispatching: :func:`_investigate_tier_enabled` (the
+    per-repo opt-in a fix-it-leg dispatch always requires) and
+    :func:`_at_fixit_leg_capacity` against the SAME per-repo
+    ``fixit_leg_budget`` (`coord.audit`'s ``fixit_leg_dispatched`` event
+    log, shared across causes because it is keyed by repo, not cause).
+    Either gate failing is a confirmed no-op, never a dispatch. Only once
+    both pass does it check the SAME fix-round ceiling
+    (`coord.drive_queue.fix_round_ceiling_blocked_for_issue`) every other
+    fix-it-leg dispatch respects. A ceiling-blocked row is a confirmed
+    no-op here — an operator, or a later `CAUSE_CI_RED` investigate-tier
+    pass (which does carry its own rebudget-eligibility bypass), still owns
+    escalating it; this narrower cause has no reviewed-in-advance reason to
+    grant one.
     """
     def _noop(detail: str) -> dict[str, Any]:
         return {"acted": False, "detail": detail}
@@ -1067,20 +1090,28 @@ def _ci_fix_remedy_for_next_action(
             "the CI failure against"
         )
 
-    from coord.ci_github import build_ci_failure_detail  # noqa: PLC0415
-    from coord.ci_store import build_ci_store  # noqa: PLC0415
-    from coord.failure_triage import BUCKET_INFRA, ci_log_infra_verdict  # noqa: PLC0415
-
-    ci_cfg = config.ci_store
     ci_store = None
     detail = None
-    try:
-        ci_store = build_ci_store(
-            ci_cfg.type or "github", host=ci_cfg.host, token_env=ci_cfg.token_env,
-        )
-        detail = build_ci_failure_detail(ci_store, repo_cfg.github, int(pr_number))
-    except Exception:  # noqa: BLE001 — best-effort classification; fall through
-        detail = None
+    # The SAME upstream gate every other triage-first edge
+    # (`_ci_red_infra_rerun_bypass`, the Test-stage retry/route table, the
+    # CI-red merge-gate route) checks before calling into
+    # `coord.failure_triage` at all — a repo/fleet that has not opted into
+    # triage-first classification gets no verdict here either, so it
+    # falls straight through to the fix-it-leg path below exactly as if
+    # the classifier had come back empty.
+    if _triage_tier_enabled(repo_name, config):
+        from coord.ci_github import build_ci_failure_detail  # noqa: PLC0415
+        from coord.ci_store import build_ci_store  # noqa: PLC0415
+        from coord.failure_triage import BUCKET_INFRA, ci_log_infra_verdict  # noqa: PLC0415
+
+        ci_cfg = config.ci_store
+        try:
+            ci_store = build_ci_store(
+                ci_cfg.type or "github", host=ci_cfg.host, token_env=ci_cfg.token_env,
+            )
+            detail = build_ci_failure_detail(ci_store, repo_cfg.github, int(pr_number))
+        except Exception:  # noqa: BLE001 — best-effort classification; fall through
+            detail = None
 
     infra = False
     if detail is not None:
@@ -1105,23 +1136,43 @@ def _ci_fix_remedy_for_next_action(
         if in_flight is not None:
             return _noop(in_flight)
 
+        branch_sha = truth.head_sha or ""
+        if not branch_sha:
+            # An empty head SHA would share ONE counter bucket across
+            # every SHA that ever reads empty, so the cap would no longer
+            # track a single SHA — refuse rather than spend (or cap) a
+            # budget keyed on nothing, mirroring `_ci_red_infra_rerun_
+            # bypass`'s own refusal when it cannot resolve a head SHA at
+            # all.
+            return _noop(
+                f"{repo_name}#{issue_number} PR #{pr_number} has no live "
+                "head SHA to scope the CI-infra rerun budget against"
+            )
+
         from coord.merge_queue import MAX_CI_INFRA_RERUNS  # noqa: PLC0415
         from coord.state import (  # noqa: PLC0415
             board_doctor_row_state,
             record_board_doctor_observation,
         )
 
-        branch_sha = truth.head_sha or ""
         counter_key = _ci_infra_rerun_counter_key(row, branch_sha)
         prior = board_doctor_row_state(row.queue, counter_key) or None
         attempts_already = int(prior.get("count", 0)) if prior else 0
         if attempts_already >= MAX_CI_INFRA_RERUNS:
-            return _noop(
+            detail_line = (
                 f"CI-infra rerun cap reached ({attempts_already}/"
                 f"{MAX_CI_INFRA_RERUNS}) for head SHA "
-                f"{branch_sha[:12] or 'unknown'} on PR #{pr_number} — needs a "
-                "human look at the runner/job itself, not another rerun"
+                f"{branch_sha[:12]} on PR #{pr_number} — needs a human look "
+                "at the runner/job itself, not another rerun"
             )
+            # Escalate ONCE at the cap, the same `_alert_fallback` call
+            # `_ci_red_infra_rerun_bypass` makes for the identical shape —
+            # this cause never reaches `CAUSE_CI_RED` (`covered_keys`
+            # already excludes it, see docstring), so a row stuck here has
+            # no other pass coming to escalate it; without this it would
+            # warn-noop every sweep forever rather than paging a human once.
+            _alert_fallback(row, detail=detail_line)
+            return _noop(detail_line)
 
         authorize_sweep_action("ci_rerun")
         rerun_failed_for_pr = getattr(ci_store, "rerun_failed_for_pr", None)
@@ -1159,6 +1210,39 @@ def _ci_fix_remedy_for_next_action(
                 f"CI rerun triggered for {repo_name}#{issue_number} PR #{pr_number}"
             ),
         }
+
+    # A non-infra verdict (or no verdict at all) falls through to an
+    # ORDINARY FIX-IT LEG — the same unattended-worker-dispatch shape every
+    # `INVESTIGATE_CAUSES` row goes through, even though
+    # `CAUSE_NEXT_ACTION_UNPERFORMED` is registered via
+    # `_register_auto_action` (the mechanical/allowlist tier, not
+    # `_register_investigate_action`). Gate it the SAME way every other
+    # fix-it-leg dispatch is gated rather than letting this cause bypass
+    # both checks just because of where it is registered:
+    if not _investigate_tier_enabled(repo_name, config):
+        return _noop(
+            f"{repo_name} has not opted into the investigate tier "
+            "(`board_doctor.investigate`) — not dispatching an unattended "
+            "fix-it leg for an idle dispatch_ci_fix row"
+        )
+
+    # The live `coordinator.yml` knob when set and readable,
+    # `FIXIT_LEG_BUDGET_DEFAULT` on any read failure — never widen the
+    # budget silently, mirroring `InvestigateCapacityGate.__init__`'s own
+    # posture for the same field. *board* is the caller's own
+    # fresh-per-row snapshot (`_resolve_board_and_config_for_mechanical_
+    # action`), the same one every other check in this function already
+    # reads from.
+    try:
+        fixit_leg_budget = int(config.board_doctor.fixit_leg_budget)
+    except Exception:  # noqa: BLE001 — fail closed to the known-safe default
+        fixit_leg_budget = FIXIT_LEG_BUDGET_DEFAULT
+    if _at_fixit_leg_capacity(repo_name, board, budget=fixit_leg_budget):
+        return _noop(
+            f"{repo_name} is already at its fix-it-leg budget "
+            f"({fixit_leg_budget}) — not dispatching another leg for "
+            f"{repo_name}#{issue_number}'s idle dispatch_ci_fix row"
+        )
 
     from coord.drive_queue import fix_round_ceiling_blocked_for_issue  # noqa: PLC0415
 
