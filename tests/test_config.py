@@ -15,12 +15,14 @@ from coord.config import (
     PipelineConfig,
     ProviderDef,
     ProvidersConfig,
+    SmokeRule,
     StoreConfig,
     _parse_board_doctor,
     _parse_board_doctor_repo_config,
     _parse_concurrency,
     _parse_merge,
     _parse_store,
+    is_native_visible,
     load,
     native_execution_capability,
     resolve_local_machine,
@@ -2274,6 +2276,65 @@ def test_repo_run_cmd_non_string_rejected(tmp_path: Path) -> None:
         load(p)
 
 
+# ── native_run_cmd per repo (#4285) ─────────────────────────────────────────
+
+
+def test_repo_native_run_cmd_absent(tmp_path: Path) -> None:
+    """native_run_cmd defaults to None when omitted."""
+    p = tmp_path / "coordinator.yml"
+    p.write_text(
+        "repos:\n"
+        "  - name: api\n    github: acme/api\n"
+        "machines:\n"
+        "  - name: m\n    host: h\n    repos: [api]\n"
+    )
+    cfg = load(p)
+    assert cfg.repo("api").native_run_cmd is None
+
+
+def test_repo_native_run_cmd_present(tmp_path: Path) -> None:
+    """native_run_cmd is parsed and stored on the Repo when provided."""
+    p = tmp_path / "coordinator.yml"
+    p.write_text(
+        "repos:\n"
+        "  - name: quadrapost\n"
+        "    github: acme/quadrapost\n"
+        "    native_run_cmd: 'node src/main.ts --gui'\n"
+        "machines:\n"
+        "  - name: m\n    host: h\n    repos: [quadrapost]\n"
+    )
+    cfg = load(p)
+    assert cfg.repo("quadrapost").native_run_cmd == "node src/main.ts --gui"
+
+
+def test_repo_native_run_cmd_non_string_rejected(tmp_path: Path) -> None:
+    """native_run_cmd must be a string; non-string values raise ConfigError."""
+    p = tmp_path / "coordinator.yml"
+    p.write_text(
+        "repos:\n"
+        "  - name: api\n    github: acme/api\n    native_run_cmd: 42\n"
+        "machines:\n"
+        "  - name: m\n    host: h\n    repos: [api]\n"
+    )
+    with pytest.raises(ConfigError, match="native_run_cmd must be a string"):
+        load(p)
+
+
+def test_repo_native_run_cmd_unknown_key_not_warned(tmp_path: Path) -> None:
+    """native_run_cmd is a known repo key — no unrecognised-key warning."""
+    p = tmp_path / "coordinator.yml"
+    p.write_text(
+        "repos:\n"
+        "  - name: quadrapost\n"
+        "    github: acme/quadrapost\n"
+        "    native_run_cmd: 'node src/main.ts --gui'\n"
+        "machines:\n"
+        "  - name: m\n    host: h\n    repos: [quadrapost]\n"
+    )
+    cfg = load(p)
+    assert not any("native_run_cmd" in w for w in cfg.warnings)
+
+
 # ── Repo.resolve_new_issue_guidance (#316) ───────────────────────────────────
 
 
@@ -3576,6 +3637,106 @@ def test_native_execution_capability_naming_helper() -> None:
     `provider_capability`'s `provider:<type>` (#1711)."""
     assert native_execution_capability("windows") == "windows-native"
     assert native_execution_capability("macos") == "macos-native"
+
+
+# ── is_native_visible (#4285) ───────────────────────────────────────────────
+
+
+def test_is_native_visible_false_with_no_signal() -> None:
+    """No native_run_cmd, no matching diff — not native-visible."""
+    assert not is_native_visible(native_run_cmd=None)
+
+
+def test_is_native_visible_true_on_issue_text_signal() -> None:
+    """(a): repo has a native run command AND the issue body says native."""
+    assert is_native_visible(
+        native_run_cmd="node src/main.ts --gui",
+        issue_body="The Send button is off-screen on macOS native.",
+    )
+
+
+def test_is_native_visible_true_on_label_signal() -> None:
+    """(a): the native/GUI mention can come from a label instead of the body."""
+    assert is_native_visible(
+        native_run_cmd="node src/main.ts --gui",
+        issue_body="Send button overflows.",
+        labels=["bug", "gui"],
+    )
+
+
+def test_is_native_visible_false_without_native_run_cmd() -> None:
+    """(a) requires BOTH signals — issue text alone is not enough when the
+    repo has no declared native run command."""
+    assert not is_native_visible(
+        native_run_cmd=None,
+        issue_body="Broken on macOS native with --gui.",
+    )
+
+
+def test_is_native_visible_false_without_native_keyword() -> None:
+    """(a) requires BOTH signals — a native_run_cmd alone, with issue text
+    that never says native/GUI, is not enough."""
+    assert not is_native_visible(
+        native_run_cmd="node src/main.ts --gui",
+        issue_body="Fix the off-by-one in the pagination helper.",
+    )
+
+
+def test_is_native_visible_keyword_match_is_word_bounded() -> None:
+    """"linguist" contains the substring "gui" but must not match — only
+    the whole word "gui" (or a literal `--gui` flag) counts."""
+    assert not is_native_visible(
+        native_run_cmd="node src/main.ts --gui",
+        issue_body="Rewrite the linguistics helper module.",
+    )
+
+
+def test_is_native_visible_true_on_diff_shape_signal() -> None:
+    """(b): the diff touches a path a capability_rules entry already
+    routes to a native-UI capability — no issue text needed at all."""
+    assert is_native_visible(
+        native_run_cmd=None,
+        diff_paths=["src/macos/backend.rs"],
+        capability_rules=[SmokeRule(files=["src/macos/"], requires=["macos"])],
+    )
+
+
+def test_is_native_visible_true_on_diff_shape_signal_gtk() -> None:
+    """Same (b) signal, via a gtk-tagged rule instead of macos."""
+    assert is_native_visible(
+        native_run_cmd=None,
+        diff_paths=["src/gtk/render.c"],
+        capability_rules=[SmokeRule(files=["src/gtk/"], requires=["gtk"])],
+    )
+
+
+def test_is_native_visible_true_on_diff_shape_signal_windows() -> None:
+    """Same (b) signal, via a windows-tagged rule instead of macos."""
+    assert is_native_visible(
+        native_run_cmd=None,
+        diff_paths=["src/win/backend.rs"],
+        capability_rules=[SmokeRule(files=["src/win/"], requires=["windows"])],
+    )
+
+
+def test_is_native_visible_false_when_diff_misses_the_rule() -> None:
+    """(b): a touched path outside any rule's `files` prefix is not
+    native-visible even though a native rule exists in the config."""
+    assert not is_native_visible(
+        native_run_cmd=None,
+        diff_paths=["src/cli.py"],
+        capability_rules=[SmokeRule(files=["src/macos/"], requires=["macos"])],
+    )
+
+
+def test_is_native_visible_false_when_matched_rule_is_not_native() -> None:
+    """(b): a matched rule whose capability is NOT in NATIVE_UI_CAPABILITIES
+    (e.g. a generic "linux" build requirement) is not native-visible."""
+    assert not is_native_visible(
+        native_run_cmd=None,
+        diff_paths=["src/linux/backend.rs"],
+        capability_rules=[SmokeRule(files=["src/linux/"], requires=["linux"])],
+    )
 
 
 # ── #3440: resolve_local_machine — the single shared "is this host local?"
