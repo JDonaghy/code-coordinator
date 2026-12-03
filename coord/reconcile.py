@@ -428,6 +428,14 @@ def _reconcile_host_unreachable(
     _report_unroutable_smoke` additionally parks the row (rather than
     retrying forever) once EVERY remaining candidate is itself
     host-unreachable for the same threshold.
+
+    A ``type="review"`` row's PARENT work row would otherwise sit at
+    ``review_state="dispatched"`` forever (:func:`coord.review.
+    dispatch_pending_reviews` only ever picks up ``None``/``"pending"``), so
+    this calls :func:`coord.state.mark_work_leg_review_pending` — the same
+    narrow, verdict-guarded primitive ``coord diagnose --stage review
+    --reset`` already uses — which clears it for a fresh re-dispatch
+    (excluding the dead machine the same way the Test-stage case does).
     """
     reason = (
         f"{HOST_UNREACHABLE_REASON_MARKER}{host} — machine {machine_name!r} "
@@ -470,6 +478,19 @@ def _reconcile_host_unreachable(
                 failure_reason=reason,
                 environmental=True,
             )
+    elif a.type == "review" and a.review_of_assignment_id:
+        # #4303: the Review-stage sibling of the smoke clear above — a dead
+        # review leg must not leave the parent work row's `review_state`
+        # stuck at `"dispatched"` forever (`dispatch_pending_reviews` only
+        # ever picks up a row whose `review_state` is `None`/`"pending"`).
+        # `mark_work_leg_review_pending` is the existing, narrowly-scoped
+        # primitive `coord diagnose --stage review --reset` already uses for
+        # exactly this (guarded on `review_verdict IS NULL`, so a work leg
+        # that already carries a real verdict is never reopened) — reused
+        # here rather than a second hand-rolled write (#2096).
+        from coord.state import mark_work_leg_review_pending  # noqa: PLC0415
+
+        mark_work_leg_review_pending(a.review_of_assignment_id)
 
     reconciled.append(
         {

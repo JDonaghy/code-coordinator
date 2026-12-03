@@ -206,6 +206,49 @@ def test_continuous_unreachable_past_threshold_reaps_to_lost_and_redispatches(
     assert HOST_UNREACHABLE_REASON_MARKER in verdicts[0]["test_reason"]
 
 
+def test_continuous_unreachable_review_leg_reopens_parent_for_review(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A dead `type="review"` leg must not leave the parent work row's
+    `review_state="dispatched"` forever — `dispatch_pending_reviews` only
+    ever picks up `None`/`"pending"`."""
+    pending_calls: list[str] = []
+    monkeypatch.setattr(
+        "coord.state.mark_work_leg_review_pending",
+        lambda aid: pending_calls.append(aid),
+    )
+    record_machine_unreachable(
+        "precision", now=time.time() - (HOST_UNREACHABLE_LOST_MINUTES + 1) * 60.0
+    )
+
+    work = Assignment(
+        machine_name="dellserver", repo_name="cc",
+        issue_number=48, issue_title="t",
+        status="done", assignment_id="work-1", type="work",
+        branch="issue-48-x", review_state="dispatched",
+    )
+    review = _running(
+        "review-1", atype="review", machine_name="precision", review_of="work-1",
+    )
+    rec = _Recorder()
+
+    out = reconcile_completed_assignments(
+        _config(),
+        board=Board(
+            repos=[Repo(name="cc", github="acme/cc")], machines=[],
+            active=[review], completed=[work],
+        ),
+        agent_status_fn=_unreachable_agent,
+        update_state_fn=rec,
+        capture_plan=False,
+    )
+
+    assert [c["assignment_id"] for c in rec.calls] == ["review-1"]
+    assert rec.calls[0]["terminal_status"] == "lost"
+    assert out[0]["to_status"] == "lost"
+    assert pending_calls == ["work-1"]
+
+
 def test_host_answers_again_within_window_reaps_nothing() -> None:
     """A host that answers `/status` again before the threshold must clear
     the streak and leave the row untouched — no reap at all."""
