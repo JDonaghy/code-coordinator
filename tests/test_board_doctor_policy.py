@@ -5891,6 +5891,80 @@ class TestCiRedConvergenceBypass(TestCiRedInfraRerunBypass):
         escalation = state.get_drive_escalation("acme/widgets", 40)
         assert escalation is not None
 
+    def test_wrapper_returns_false_when_cap_escalation_not_confirmed(
+        self, monkeypatch,
+    ) -> None:
+        """#4291 review: `escalation_alert_dispatcher` failing (or
+        returning :data:`ALERT_SKIPPED`) past the rerun cap must NOT look
+        like "fully handled" to `sweep`'s ``convergence_bypass`` hook —
+        the wrapper's own contract (``require_confirmed_escalation=True``)
+        is exactly what tells `_ci_red_infra_rerun_bypass` to surface that
+        instead of papering over it with an unconditional ``True``."""
+        from coord.merge_queue import MAX_CI_INFRA_RERUNS
+
+        detail = CIFailureDetail(
+            check_name="tui + win — windows-latest", job_name="tui + win",
+            step_name="Set up job", log_excerpt="", verdictless_job=True,
+        )
+        self._patch_resolution(monkeypatch, detail=detail)
+        monkeypatch.setattr(
+            board_doctor_policy, "escalation_alert_dispatcher", lambda row: False,
+        )
+        row = self._row()
+        counter_key = _ci_infra_rerun_counter_key(row, "sha-infra-red")
+        for _ in range(MAX_CI_INFRA_RERUNS):
+            state.record_board_doctor_observation(
+                "drive-queue", counter_key, "ci_infra_rerun",
+            )
+
+        assert _ci_red_convergence_bypass(row) is False
+        assert state.get_drive_escalation("acme/widgets", 40) is None
+
+    def test_sweep_still_alerts_when_cap_escalation_fails_past_convergence_limit(
+        self, monkeypatch,
+    ) -> None:
+        """Companion to ``test_sweep_reaches_the_rerun_cap_escalation_...``
+        above: when the cap's own escalation attempt does NOT confirm
+        delivery, the generic alert path must still run — never a silent
+        ``action="convergence-bypass"`` recorded for an alert that never
+        fired (#4291 review's exact regression)."""
+        from coord.board_doctor import sweep
+        from coord.merge_queue import MAX_CI_INFRA_RERUNS
+
+        detail = CIFailureDetail(
+            check_name="tui + win — windows-latest", job_name="tui + win",
+            step_name="Set up job", log_excerpt="", verdictless_job=True,
+        )
+        self._patch_resolution(monkeypatch, detail=detail)
+        monkeypatch.setattr(
+            board_doctor_policy, "escalation_alert_dispatcher", lambda row: False,
+        )
+
+        row = self._row()
+        counter_key = _ci_infra_rerun_counter_key(row, "sha-infra-red")
+        for _ in range(MAX_CI_INFRA_RERUNS):
+            state.record_board_doctor_observation(
+                "drive-queue", counter_key, "ci_infra_rerun",
+            )
+
+        generic_alert_calls = []
+
+        def generic_alert(row: StuckRow) -> bool:
+            generic_alert_calls.append(row)
+            return True
+
+        for _ in range(3):
+            report = sweep(
+                [row],
+                auto_dispatchers=AUTO_DISPATCHERS,
+                alert_dispatcher=generic_alert,
+                convergence_bypass=CONVERGENCE_BYPASS_DISPATCHERS,
+                convergence_limit=3,
+            )
+
+        assert report.decisions[0].action != "convergence-bypass"
+        assert generic_alert_calls
+
     def test_wrapper_declines_on_an_unparseable_key(self) -> None:
         row = StuckRow(
             queue="drive-queue", key="not-a-repo-issue-key", state="blocked",

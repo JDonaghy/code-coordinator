@@ -1706,13 +1706,18 @@ class TestConvergenceBypass:
                 convergence_bypass={cause: bypass},
                 convergence_limit=3,
             )
+        # Dry-run's own counter simulates the NEXT observation (count=3)
+        # from the persisted count=2 above without writing it — so this
+        # stays at the SAME `convergence_limit=3` as the real sweeps
+        # above, genuinely testing "AT the limit", rather than switching
+        # to a smaller limit just to reach it.
         report = sweep(
             [_row(key, cause)],
             tier_of=_always(TIER_AUTO),
             auto_dispatchers={cause: _Recorder()},
             alert_dispatcher=alert,
             convergence_bypass={cause: bypass},
-            convergence_limit=2,
+            convergence_limit=3,
             dry_run=True,
         )
 

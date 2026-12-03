@@ -3957,7 +3957,10 @@ def _ci_infra_rerun_counter_key(row: "StuckRow", branch_sha: str) -> str:
     return f"{row.key}::{_CI_INFRA_RERUN_NAMESPACE}:{branch_sha}"
 
 
-def _ci_red_infra_rerun_bypass(row: StuckRow, repo_name: str, issue_number: int) -> bool:
+def _ci_red_infra_rerun_bypass(
+    row: StuckRow, repo_name: str, issue_number: int,
+    *, require_confirmed_escalation: bool = False,
+) -> bool:
     """#4282 (quadraui#3204): a `CAUSE_CI_RED`/`CAUSE_INTEGRATION_RED` row
     whose CURRENT live CI failure is a lost/cancelled runner — never a
     code defect — gets a plain `coord ci rerun ... --failed` instead of an
@@ -4003,9 +4006,27 @@ def _ci_red_infra_rerun_bypass(row: StuckRow, repo_name: str, issue_number: int)
     (`coord.merge_queue.MAX_CI_INFRA_RERUNS`), escalates ONCE via
     :func:`_alert_fallback` naming the still-failing job(s) instead of
     silently converging forever — #4282's own complaint was exactly that
-    silence — and returns ``True`` either way (a rerun fired, or an
-    escalation did) so `_investigate` never falls through to dispatch an
-    ordinary fix-it leg against an infra-only failure.
+    silence.
+
+    *require_confirmed_escalation* controls what the AT-CAP branch
+    returns when that escalation is NOT confirmed delivered (``False``/
+    :data:`ALERT_SKIPPED` from `escalation_alert_dispatcher`, including an
+    exception or unparseable key under it):
+
+    - Default (``False``), the contract `_investigate` relies on: returns
+      ``True`` either way (a rerun fired, or an escalation attempt was
+      made) so a caller only asking "does an ordinary fix-it leg still
+      need dispatching?" gets ``False`` — never, since an infra-only
+      failure has nothing for a worker to fix regardless of whether the
+      fallback alert itself landed.
+    - ``True`` (used by :func:`_ci_red_convergence_bypass`, #4291 review):
+      returns the escalation's own confirmed/not-confirmed outcome at the
+      cap, so a caller treating ``True`` as "fully handled, do not run
+      the generic alert path too" (`coord.board_doctor.sweep`'s
+      ``convergence_bypass`` hook) does not mistake an unconfirmed
+      escalation for one that actually reached a human — the SAME
+      "unconfirmed success is a defect" rule :func:`_alert_fallback`
+      itself applies.
     """
     if row.cause not in _CI_SHAPED_INVESTIGATE_CAUSES:
         return False
@@ -4089,7 +4110,7 @@ def _ci_red_infra_rerun_bypass(row: StuckRow, repo_name: str, issue_number: int)
                 f"{'escalated' if escalated else 'could not escalate'}",
                 err=True,
             )
-            return True
+            return escalated if require_confirmed_escalation else True
 
         authorize_sweep_action("ci_rerun")
         rerun_failed_for_pr = getattr(ci_store, "rerun_failed_for_pr", None)
@@ -4156,12 +4177,23 @@ def _ci_red_convergence_bypass(row: StuckRow) -> bool:
     :data:`CONVERGENCE_BYPASS_DISPATCHERS` — derives ``(repo, issue)`` from
     ``row.key`` the same way every other handler in this module does, and
     declines (``False``) rather than raising on a key that does not parse.
+
+    Passes ``require_confirmed_escalation=True`` (#4291 review): unlike
+    `_investigate`'s own call, `coord.board_doctor.sweep`'s
+    ``convergence_bypass`` hook treats a truthy return as "fully handled,
+    skip the generic alert path for this row too" — so a row at the
+    rerun cap whose own escalation did NOT actually land must return
+    ``False`` here, letting the generic alert path still try, rather than
+    reporting `action="convergence-bypass"` for an alert that never
+    fired.
     """
     parsed = _parse_row_key(row.key)
     if parsed is None:
         return False
     repo_name, issue_number = parsed
-    return _ci_red_infra_rerun_bypass(row, repo_name, issue_number)
+    return _ci_red_infra_rerun_bypass(
+        row, repo_name, issue_number, require_confirmed_escalation=True,
+    )
 
 
 for _convergence_bypass_cause in _CI_SHAPED_INVESTIGATE_CAUSES:
