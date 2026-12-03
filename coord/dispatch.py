@@ -2444,13 +2444,6 @@ class CapabilityRouting:
         )
 
 
-#: #4056: the only bracket tags a `type="work"` issue title leads with that
-#: name a BACKEND, as opposed to a bookkeeping tag (`[retry]`, `[fix-1]`,
-#: `[conflict-fix]`, ...) this function must ignore. Mirrors the capability
-#: names `smoke_tests.capability_rules`/`machines[].capabilities` already
-#: use for the same three quadraui backends.
-_KNOWN_BACKEND_CAPABILITIES = frozenset({"windows", "macos", "gtk"})
-
 #: Only the LEADING run of bracket tags counts as backend routing — a title
 #: that happens to mention `[gtk]` later, in free text, must not be read as
 #: a backend pin.
@@ -2468,17 +2461,22 @@ def backend_capability_from_title(issue_title: str) -> str | None:
     `coord.board_doctor_followthrough.normalize_capability`'s own
     `"win"->"windows"` alias table rather than a second copy of it (#2096,
     "one question, one answer"). Returns the first leading tag that
-    normalizes onto a KNOWN backend capability; a bookkeeping tag
+    normalizes onto `coord.board_doctor_followthrough.KNOWN_BACKEND_CAPABILITIES`
+    — the one shared "is this capability a native backend" set, also
+    reused by `coord.config.is_native_visible` (#4285); a bookkeeping tag
     (`[retry]`, `[fix-1]`) normalizes to itself and is simply skipped.
     """
-    from coord.board_doctor_followthrough import normalize_capability  # noqa: PLC0415
+    from coord.board_doctor_followthrough import (  # noqa: PLC0415
+        KNOWN_BACKEND_CAPABILITIES,
+        normalize_capability,
+    )
 
     match = _LEADING_TAGS_RE.match((issue_title or "").lstrip())
     if not match:
         return None
     for raw in re.findall(r"\[([^\]]+)\]", match.group(0)):
         capability = normalize_capability(raw)
-        if capability in _KNOWN_BACKEND_CAPABILITIES:
+        if capability in KNOWN_BACKEND_CAPABILITIES:
             return capability
     return None
 
