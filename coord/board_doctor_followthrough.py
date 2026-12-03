@@ -1105,6 +1105,19 @@ def normalize_capability(raw: str) -> str:
     return _CAPABILITY_ALIASES.get(name, name)
 
 
+#: The three quadraui backends that denote a genuinely native UI surface,
+#: post-:func:`normalize_capability`. Single shared set (#4285) for every
+#: caller that needs to answer "is this capability a native backend" —
+#: `coord.dispatch.backend_capability_from_title` (a title's leading
+#: `[win]`/`[macos]`/`[gtk]` tag) and `coord.config.is_native_visible`
+#: (a `capability_rules` match) both import it rather than keeping their
+#: own copy, so the two can't silently drift apart (#2096, "one question,
+#: one answer"). Lives alongside `normalize_capability` because every
+#: caller normalizes a raw capability string before comparing it against
+#: this set.
+KNOWN_BACKEND_CAPABILITIES: frozenset[str] = frozenset({"windows", "macos", "gtk"})
+
+
 def capable_machines(
     capability: str, repo_name: str, machines: Sequence[Any],
 ) -> list[str]:

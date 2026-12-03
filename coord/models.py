@@ -368,17 +368,13 @@ class Repo:
     # no precheck is declared for this repo — a leg sees no such
     # instruction, byte-for-byte the pre-#4166 behaviour.
     precheck: str | None = None
-    # #4285: the shell command that launches this repo's app in its NATIVE
+    # The shell command that launches this repo's app in its NATIVE
     # (non-headless) UI mode -- e.g. quadrapost's `node src/main.ts --gui`.
-    # Distinct from `run_cmd` (#296, any manual-smoke launch command, which
-    # may already be headless/TUI): this field exists so `coord.config.
-    # is_native_visible` can tell "this repo HAS a native mode at all" apart
-    # from "a human might want to run it" -- a repo with no native UI (most
-    # of the fleet) leaves this `None` and is never treated as
-    # native-visible by signal (a) of that predicate, regardless of what an
-    # issue's body says. `None` is the default; nothing reads this field
-    # outside `coord.config.is_native_visible` yet -- the leg that actually
-    # routes and runs it is a separate, later slice (#4286).
+    # Distinct from `run_cmd` (manual-smoke launch, which may already be
+    # headless/TUI): lets `coord.config.is_native_visible` tell "this repo
+    # HAS a native mode" apart from "a human might want to run it". `None`
+    # (the default) means no native UI, so signal (a) of that predicate
+    # never fires regardless of what an issue's body says.
     native_run_cmd: str | None = None
     # #296: optional shell command to interactively run the app for manual
     # smoke testing.  Surfaced in the TUI Test stage detail panel so the

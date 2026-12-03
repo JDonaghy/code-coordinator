@@ -3719,6 +3719,27 @@ def test_is_native_visible_true_on_diff_shape_signal_windows() -> None:
     )
 
 
+def test_is_native_visible_true_on_diff_shape_signal_win_alias() -> None:
+    """(b): a rule spelled with the short `win` alias (the exact shape
+    docs/WSL_WINDOWS_WORKER.md tells operators to add — `src/win/` ->
+    `requires: [win]`) is normalized onto `windows` before the
+    native-capability check, so it is still detected."""
+    assert is_native_visible(
+        native_run_cmd=None,
+        diff_paths=["src/win/backend.rs"],
+        capability_rules=[SmokeRule(files=["src/win/"], requires=["win"])],
+    )
+
+
+def test_is_native_visible_true_on_diff_shape_signal_mac_alias() -> None:
+    """(b): same alias normalization, via the short `mac` spelling."""
+    assert is_native_visible(
+        native_run_cmd=None,
+        diff_paths=["src/macos/backend.rs"],
+        capability_rules=[SmokeRule(files=["src/macos/"], requires=["mac"])],
+    )
+
+
 def test_is_native_visible_false_when_diff_misses_the_rule() -> None:
     """(b): a touched path outside any rule's `files` prefix is not
     native-visible even though a native rule exists in the config."""
@@ -3730,8 +3751,9 @@ def test_is_native_visible_false_when_diff_misses_the_rule() -> None:
 
 
 def test_is_native_visible_false_when_matched_rule_is_not_native() -> None:
-    """(b): a matched rule whose capability is NOT in NATIVE_UI_CAPABILITIES
-    (e.g. a generic "linux" build requirement) is not native-visible."""
+    """(b): a matched rule whose capability is NOT in
+    KNOWN_BACKEND_CAPABILITIES (e.g. a generic "linux" build requirement)
+    is not native-visible."""
     assert not is_native_visible(
         native_run_cmd=None,
         diff_paths=["src/linux/backend.rs"],

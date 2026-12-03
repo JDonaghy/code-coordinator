@@ -3116,20 +3116,6 @@ def native_execution_capability(capability: str) -> str:
     return f"{capability}-native"
 
 
-#: #4285: bare capability names (`SmokeRule.requires`) that denote a
-#: genuinely native UI surface rather than a generic build target --
-#: the `capability_rules` counterpart of `TIER2_LANE_KINDS`'s driver-kind
-#: vocabulary (`win-native`/`mac-native`/`gtk-native`), but at the
-#: capability layer `capability_rules` itself already uses (see e.g.
-#: `tests/test_dispatch.py`'s `SmokeRule(files=["src/macos/"],
-#: requires=["macos"])` and its `gtk`/`windows` siblings). Deliberately
-#: NOT `SmokeTestsConfig.native_execution_capabilities` — that field
-#: answers a different question (did a machine prove it EXECUTES this
-#: capability's tests natively, vs. merely cross-compiling for it,
-#: #3455); this one answers "is this capability a native UI at all,
-#: regardless of where it runs".
-NATIVE_UI_CAPABILITIES: frozenset[str] = frozenset({"macos", "gtk", "windows"})
-
 #: #4285: whole-word match for the issue-text signal `is_native_visible`
 #: looks for — "native" or "gui" (covers a literal `--gui` flag mention
 #: too, since `-` is a non-word character and `\b` sits right before the
@@ -3164,10 +3150,16 @@ def is_native_visible(
         (`_mentions_native`) — the issue-TEXT signal, independent of any
         diff; or
     (b) *diff_paths* touches a path an existing `capability_rules` entry
-        already routes to a native-UI capability (`NATIVE_UI_CAPABILITIES`)
-        — e.g. a rule `files=["src/macos/"], requires=["macos"]` plus a
+        already routes to a native-UI capability
+        (`coord.board_doctor_followthrough.KNOWN_BACKEND_CAPABILITIES`) —
+        e.g. a rule `files=["src/macos/"], requires=["macos"]` plus a
         touched `src/macos/backend.rs` — the diff-SHAPE signal,
-        independent of what the issue says.
+        independent of what the issue says. A rule may spell its
+        capability with the short alias a plan leg uses (`requires=
+        ["win"]`/`["mac"]`), so each matched capability is normalized
+        with `normalize_capability` before the membership check — the
+        same alias table `backend_capability_from_title` already reuses
+        for the same reason, rather than a second copy of it.
 
     (b) reuses `coord.smoke.match_rules` rather than re-walking
     `capability_rules` with separate prefix-matching logic, so the two
@@ -3185,10 +3177,16 @@ def is_native_visible(
     if not diff_paths or not capability_rules:
         return False
 
+    from coord.board_doctor_followthrough import (  # noqa: PLC0415
+        KNOWN_BACKEND_CAPABILITIES,
+        normalize_capability,
+    )
     from coord.smoke import match_rules  # noqa: PLC0415
 
     matched = match_rules(diff_paths, capability_rules)
-    return any(cap in NATIVE_UI_CAPABILITIES for cap in matched)
+    return any(
+        normalize_capability(cap) in KNOWN_BACKEND_CAPABILITIES for cap in matched
+    )
 
 
 def parse_model_route(route: str, *, default_provider: str = "claude") -> tuple[str, str]:
