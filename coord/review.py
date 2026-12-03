@@ -2534,7 +2534,7 @@ def diff_is_native_visible(
     *,
     repo,
     issue_body: str,
-    labels: Iterable[str],
+    labels: Iterable[str] | None,
     diff_text: str | None,
     capability_rules,
 ) -> bool:
@@ -2555,7 +2555,7 @@ def diff_is_native_visible(
     return is_native_visible(
         native_run_cmd=getattr(repo, "native_run_cmd", None),
         issue_body=issue_body or "",
-        labels=labels,
+        labels=labels or (),
         diff_paths=diff_paths,
         capability_rules=capability_rules,
     )
@@ -2612,6 +2612,40 @@ def _native_evidence_missing_lines(repo_name: str) -> list[str]:
             "else in this diff — name the missing native evidence as the "
             "blocking finding. A native-visible change cannot be approved "
             "on the strength of a diff read alone; it must be seen running."
+        ),
+    ]
+
+
+def native_evidence_producer_available(repo) -> bool:
+    """Can a native-evidence capture be produced for *repo* at all?
+
+    The capture leg (:func:`coord.smoke.dispatch_native_evidence`) launches
+    the repo's own app via ``Repo.native_run_cmd``; a repo without one (a
+    library such as quadraui, or any repo not yet configured) has no
+    producer, so a missing capture there is not something any fix or
+    re-run could ever supply. The gate only makes a missing capture
+    mandatory when this is True — otherwise the reviewer is told evidence
+    is unavailable and judges the native change from the diff and the
+    repo's own native tests.
+    """
+    return bool(getattr(repo, "native_run_cmd", None))
+
+
+def _native_evidence_unavailable_lines(repo_name: str) -> list[str]:
+    """Briefing note for a native-visible diff in a repo with no native-
+    evidence producer (:func:`native_evidence_producer_available`)."""
+    return [
+        "## Native evidence unavailable",
+        "",
+        (
+            f"This diff changes what a native (non-headless) window shows "
+            f"for `{repo_name}`, but this repo has no native-evidence "
+            "producer (no `native_run_cmd`), so no window capture can exist. "
+            "The missing capture is NOT a finding. Judge the native-visible "
+            "behavior from the diff and from the repo's own native tests "
+            "(e.g. macOS/GTK/Windows driver tests the diff adds or touches); "
+            "a `coord:event=native_evidence` comment, if one was posted by "
+            "hand, is included above as context."
         ),
     ]
 
@@ -3199,6 +3233,7 @@ def build_review_briefing(
     tranche_convention_note: str | None = None,
     native_visible: bool = False,
     native_evidence_comment_bodies: list[str] | None = None,
+    native_evidence_producer: bool = True,
 ) -> str:
     """Assemble the reviewer's prompt. Pure function — easy to test.
 
@@ -3383,7 +3418,11 @@ def build_review_briefing(
     short-circuit, extended for #4287), so in practice this branch is a
     defensive second line, not the primary enforcement; it still has to
     read correctly on its own for this function to stay independently
-    testable.
+    testable. *native_evidence_producer* is the caller's
+    :func:`native_evidence_producer_available` result: when it is False the
+    banner is replaced by an "evidence unavailable" note, matching the
+    caller skipping the mechanical short-circuit for a repo that has no way
+    to produce a capture.
     """
 
     lines: list[str] = []
@@ -3632,8 +3671,10 @@ def build_review_briefing(
                 lines.append("```")
                 lines.append(_body.strip())
                 lines.append("```")
-        else:
+        elif native_evidence_producer:
             lines.extend(_native_evidence_missing_lines(repo_name))
+        else:
+            lines.extend(_native_evidence_unavailable_lines(repo_name))
 
     if sealed_paths:
         lines.append("")
@@ -6618,6 +6659,7 @@ def dispatch_review(
             diff_text=full_diff_text,
             capability_rules=config.smoke_tests.capability_rules,
         )
+        native_evidence_producer = native_evidence_producer_available(repo)
         native_evidence_bodies: list[str] = []
         native_evidence_has_capture = True
         if native_visible:
@@ -6659,7 +6701,7 @@ def dispatch_review(
             sealed_entrypoints=sealed_entrypoints,
             coordinator_doc_paths=coordinator_doc_paths,
             additive_only_entrypoints=additive_only_entrypoints,
-            native_visible=native_visible,
+            native_visible=native_visible and native_evidence_producer,
             native_evidence_has_capture=native_evidence_has_capture,
             repo_name=completed.repo_name,
         )
@@ -6774,6 +6816,7 @@ def dispatch_review(
                 tranche_convention_note=tranche_convention_note_text,
                 native_visible=native_visible,
                 native_evidence_comment_bodies=native_evidence_bodies,
+                native_evidence_producer=native_evidence_producer,
             )
 
             payload = {
@@ -8888,7 +8931,7 @@ def dispatch_scoped_review(
         sealed_entrypoints=sealed_entrypoints,
         coordinator_doc_paths=coordinator_doc_paths,
         additive_only_entrypoints=additive_only_entrypoints,
-        native_visible=native_visible,
+        native_visible=native_visible and native_evidence_producer_available(repo),
         native_evidence_has_capture=native_evidence_has_capture,
         repo_name=entry.repo_name,
     )

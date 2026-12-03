@@ -39,6 +39,7 @@ from coord.review import (
     fetch_review_findings_from_github_many,
     maybe_scoped_review_for_completed_fix,
     native_evidence_capture_present,
+    native_evidence_producer_available,
     native_evidence_comment_bodies,
     parse_review_from_log,
     pick_reviewer_machine,
@@ -3907,11 +3908,15 @@ def test_mechanical_mandatory_verdict_not_native_visible_ignores_missing_capture
     ) is None
 
 
-def _native_visible_config(two_machine_config: Config) -> Config:
+def _native_visible_config(
+    two_machine_config: Config, *, native_run_cmd: str | None = "cargo run --example app",
+) -> Config:
     """#4287: a config whose diff-shape signal makes `src/macos/` native-
-    visible — no issue-text signal needed."""
+    visible — no issue-text signal needed. The repo has a native-evidence
+    producer (`native_run_cmd`) unless *native_run_cmd* is None."""
     return replace(
         two_machine_config,
+        repos=[replace(r, native_run_cmd=native_run_cmd) for r in two_machine_config.repos],
         smoke_tests=SmokeTestsConfig(
             capability_rules=[SmokeRule(files=["src/macos/"], requires=["macos"])],
         ),
@@ -4083,6 +4088,15 @@ def test_dispatch_review_skips_native_evidence_fetch_for_non_native_diff(
     assert result.status == "running"
 
 
+def _native_scoped_diff_fetcher(repo: str, base: str, ref: str) -> str:
+    """A native-visible branch whose resolution delta is non-empty, so a
+    scoped re-review has real work and only the native-evidence rule can
+    send it back to a full review."""
+    if ref == "oldsha":
+        return _NATIVE_VISIBLE_DIFF
+    return _NATIVE_VISIBLE_DIFF + "+and_the_follow_up_fix = True\n"
+
+
 def test_dispatch_scoped_review_falls_back_when_native_evidence_missing(
     two_machine_config: Config,
 ) -> None:
@@ -4097,18 +4111,129 @@ def test_dispatch_scoped_review_falls_back_when_native_evidence_missing(
     prior = _scoped_prior_review()
     client = _FakeHTTPClient({"id": "scoped-should-never-be-used"})
 
-    def _native_diff_fetcher(repo: str, base: str, ref: str) -> str:
-        return _NATIVE_VISIBLE_DIFF
-
     result = dispatch_scoped_review(
         entry, prior, board, cfg,
-        http_client=client, now=999.0, diff_fetcher=_native_diff_fetcher,
+        http_client=client, now=999.0, diff_fetcher=_native_scoped_diff_fetcher,
         issue_body_fetcher=lambda repo, num: "",
         native_evidence_comments_fetcher=lambda repo, num: [],
     )
 
     assert result is None
     assert client.calls == []
+
+
+def test_diff_is_native_visible_tolerates_uncached_labels() -> None:
+    """`cached_issue_labels` returns None on a cache miss; a repo with a
+    `native_run_cmd` must not crash on it."""
+    repo = Repo(
+        name="quadrapost", github="acme/quadrapost", depends_on=[],
+        default_branch="main", native_run_cmd="node src/main.ts --gui",
+    )
+    assert not diff_is_native_visible(
+        repo=repo, issue_body="", labels=None,
+        diff_text="diff --git a/src/app.ts b/src/app.ts\n@@ -1 +1 @@\n-a\n+b\n",
+        capability_rules=[],
+    )
+
+
+def test_native_evidence_producer_available_follows_native_run_cmd() -> None:
+    assert native_evidence_producer_available(
+        Repo(name="app", github="acme/app", depends_on=[], default_branch="main",
+             native_run_cmd="node src/main.ts --gui")
+    )
+    assert not native_evidence_producer_available(
+        Repo(name="lib", github="acme/lib", depends_on=[], default_branch="main")
+    )
+
+
+def test_briefing_native_evidence_unavailable_note_when_no_producer() -> None:
+    """A native-visible diff in a repo that cannot produce a capture gets an
+    "evidence unavailable" note telling the reviewer the missing capture is
+    not a finding — never the mandatory banner."""
+    briefing = build_review_briefing(
+        **_briefing_kwargs(
+            native_visible=True, native_evidence_comment_bodies=[],
+            native_evidence_producer=False,
+        )
+    )
+    assert "## Native evidence unavailable" in briefing
+    assert "NOT a finding" in briefing
+    assert "NATIVE EVIDENCE MISSING" not in briefing
+    assert "request-changes is mandatory" not in briefing
+
+
+def test_briefing_embeds_hand_posted_capture_even_without_producer() -> None:
+    body = format_native_evidence(
+        assignment_id="manual", capability="macos", machine_name="macmini",
+        tests=[{"id": "driver", "status": "pass", "message": ""}],
+        capture_paths=["/evidence/manual/open.png"],
+    )
+    briefing = build_review_briefing(
+        **_briefing_kwargs(
+            native_visible=True, native_evidence_comment_bodies=[body],
+            native_evidence_producer=False,
+        )
+    )
+    assert "## Native evidence (#4284" in briefing
+    assert "open.png" in briefing
+    assert "Native evidence unavailable" not in briefing
+
+
+def test_dispatch_review_no_producer_reviews_normally_without_capture(
+    two_machine_config: Config,
+) -> None:
+    """#4306: a native-visible diff in a repo with no `native_run_cmd` has no
+    way to ever get a capture — it must be dispatched to a real reviewer
+    (with the "unavailable" note), never mechanically rejected."""
+    cfg = _native_visible_config(two_machine_config, native_run_cmd=None)
+    board = Board()
+    completed = _completed_assignment(machine="laptop")
+    board.completed.append(completed)
+    client = _FakeHTTPClient({"id": "review-id-no-producer"})
+
+    result = dispatch_review(
+        completed, board, cfg,
+        http_client=client,
+        pr_lookup=lambda repo_github, **kw: {
+            "number": 62, "url": "https://github.com/acme/api/pull/62", "existed": True,
+        },
+        claude_md_reader=lambda p: None,
+        issue_body_fetcher=lambda repo, num: "",
+        now=123.0,
+        remote_branch_checker=lambda repo, branch: True,
+        diff_fetcher=lambda repo, num, **kw: _NATIVE_VISIBLE_DIFF,
+        native_evidence_comments_fetcher=lambda repo, num: [],
+    )
+
+    assert len(client.calls) == 1
+    assert result is not None
+    assert result.status == "running"
+    assert result.verdict_source is None
+    _, payload = client.calls[0]
+    assert "## Native evidence unavailable" in payload["briefing"]
+    assert "NATIVE EVIDENCE MISSING" not in payload["briefing"]
+
+
+def test_dispatch_scoped_review_no_producer_does_not_fall_back(
+    two_machine_config: Config,
+) -> None:
+    """#4306: the scoped re-review path applies the same producer rule — a
+    native-visible delta in a repo with no producer is reviewed in scope
+    rather than bounced to a full review that would reject it."""
+    cfg = _native_visible_config(two_machine_config, native_run_cmd=None)
+    board = Board()
+    entry = _scoped_entry()
+    prior = _scoped_prior_review()
+    client = _FakeHTTPClient({"id": "scoped-no-producer"})
+
+    dispatch_scoped_review(
+        entry, prior, board, cfg,
+        http_client=client, now=999.0, diff_fetcher=_native_scoped_diff_fetcher,
+        issue_body_fetcher=lambda repo, num: "",
+        native_evidence_comments_fetcher=lambda repo, num: [],
+    )
+
+    assert len(client.calls) == 1
 
 
 def test_briefing_additive_only_entrypoint_advisory_text_when_unviolated() -> None:
