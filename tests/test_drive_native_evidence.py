@@ -11,9 +11,12 @@ Covers the four pieces this slice adds:
   missing" verdict apart from an ordinary reviewer finding, so
   ``coord/drive.py`` never re-derives the mechanical check itself.
 * ``coord.drive._decide_review``'s routing branch: a worker fix round is
-  never dispatched for this finding, and the drive either waits (a
-  capability-matched machine exists somewhere) or parks durably (none
-  does) — never falls through to a merge.
+  never dispatched for this finding, and the drive always parks durably
+  with ``NATIVE_EVIDENCE_PARK_MARKER`` — with different human-facing
+  remediation text depending on whether a capability-matched machine
+  exists somewhere or not — never a bare WAIT (nothing yet dispatches the
+  #4286 evidence leg automatically or re-checks it on the next poll, so a
+  WAIT would loop silently until the drive deadline) and never a merge.
 * ``coord.drive_queue``'s parked pre-pass recognising the marker so a
   parked row never silently resumes to ``waiting``.
 
@@ -29,7 +32,7 @@ from __future__ import annotations
 import coord.dispatch as dispatch_mod
 import coord.drive as drive_mod
 import coord.state as state_mod
-from coord.drive import EXIT_TERMINAL_FAILURE, RUN, WAIT
+from coord.drive import EXIT_TERMINAL_FAILURE, RUN
 from coord.drive_queue import (
     STATE_PARKED,
     STATE_RUNNING,
@@ -131,16 +134,23 @@ def _native_evidence_missing_state(**kw):
     return requested_changes(**base)
 
 
-def test_native_evidence_missing_with_a_capable_host_waits_instead_of_fixing(monkeypatch):
+def test_native_evidence_missing_with_a_capable_host_parks_never_merges(monkeypatch):
     """Never a `coord fix` dispatch for this finding — a worker sandbox has
     no display, so it can only reproduce the identical mechanical verdict.
-    A capable host exists somewhere, so this waits rather than parking."""
+    A capable host exists somewhere, but nothing in coord/ dispatches the
+    #4286 evidence leg automatically yet, and nothing re-checks a later
+    evidence comment on the next poll — so a bare WAIT here would loop
+    silently until the drive deadline (#4288 review). This dies with the
+    park marker, exactly like the no-host case below, just with different
+    human-facing remediation text."""
     _patch_native_routing(monkeypatch, routed_machine="macmini")
     action = step(_native_evidence_missing_state())
-    assert action.kind == WAIT
+    assert action.is_exit
+    assert action.exit_code == EXIT_TERMINAL_FAILURE
+    assert NATIVE_EVIDENCE_PARK_MARKER in action.message
+    assert "native evidence" in action.message
+    assert "#4284" in action.message
     assert action.command == ()
-    assert "native evidence" in action.label
-    assert "#4284" in action.label
 
 
 def test_native_evidence_missing_with_no_capable_host_parks_and_never_merges(monkeypatch):
@@ -158,35 +168,42 @@ def test_native_evidence_missing_with_no_capable_host_parks_and_never_merges(mon
 
 
 def test_native_evidence_missing_checks_every_known_backend_before_parking(monkeypatch):
-    """A capable host for a DIFFERENT backend than the one checked first
-    must still be found — `_any_native_evidence_host_available` tries
-    every known native-UI capability, not just one."""
+    """A capable host for the LAST backend tried (in `sorted()` order) must
+    still be found — `_any_native_evidence_host_available` tries every
+    known native-UI capability, not just the first. Routing "windows" (the
+    last of `sorted(KNOWN_BACKEND_CAPABILITIES)` == ["gtk", "macos",
+    "windows"]) means a loop that stopped after the first backend would
+    wrongly report no host available."""
     calls: list[str] = []
 
     def fake_route(*, capability, **kwargs):
         calls.append(capability)
-        return "gtkbox" if capability == "gtk" else None
+        return "winbox" if capability == "windows" else None
 
     monkeypatch.setattr(state_mod, "build_board", lambda: object())
     monkeypatch.setattr(drive_mod, "_load_config_for_drive", lambda path: object())
     monkeypatch.setattr(dispatch_mod, "route_native_evidence_host", fake_route)
 
     action = step(_native_evidence_missing_state())
-    assert action.kind == WAIT
-    assert len(calls) >= 1  # it actually asked, not just assumed
+    assert action.is_exit
+    assert NATIVE_EVIDENCE_PARK_MARKER in action.message
+    assert calls == ["gtk", "macos", "windows"]  # every backend tried, in order
 
 
 def test_native_evidence_missing_fails_open_on_a_board_read_failure(monkeypatch):
     """A transient board/config read failure must never be mistaken for
-    "no host exists" — that would durably park a row a retry would have
-    resolved. It fails open to WAIT, never to a merge either way."""
+    "no host exists" — that would claim the stronger, unbacked "no host
+    anywhere" remediation text. It fails open to the "host available"
+    park message, never to a merge either way."""
 
     def boom():
         raise RuntimeError("daemon unreachable")
 
     monkeypatch.setattr(state_mod, "build_board", boom)
     action = step(_native_evidence_missing_state())
-    assert action.kind == WAIT
+    assert action.is_exit
+    assert action.exit_code == EXIT_TERMINAL_FAILURE
+    assert NATIVE_EVIDENCE_PARK_MARKER in action.message
 
 
 def test_an_ordinary_request_changes_verdict_still_dispatches_a_fix():
