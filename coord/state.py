@@ -2730,6 +2730,49 @@ def board_doctor_row_state(queue: str, key: str) -> dict:
     return rows.get(_board_doctor_row_key(queue, key), {})
 
 
+def prune_stale_head_sha_counters(
+    queue: str, row_key: str, namespace: str, *, keep_sha: str,
+) -> int:
+    """Drop every persisted *queue*/*row_key* counter under *namespace*
+    whose head-SHA suffix is not *keep_sha* (#4292).
+
+    A per-head-SHA counter is stored as ``f"{row_key}::{namespace}:{sha}"``
+    (see ``coord.board_doctor_policy._ci_infra_rerun_counter_key``) so a
+    fresh commit always starts its own fresh rerun budget. But the row
+    itself (*queue*/*row_key*) stays the SAME stuck row across pushes, so
+    :func:`board_doctor_tracked_rows`/:func:`clear_board_doctor_row` —
+    which key on the row surviving at all — never reach a superseded SHA's
+    counter: the row is still present, just pointed at a newer SHA. Left
+    alone, these pile up forever once a PR gets more than one
+    infra-triaged push. Called every time the current head SHA is
+    resolved, not just when a fresh counter is written, so a row that
+    stays past its rerun cap (never writing a new counter again) still
+    sheds its OLDER superseded entries on the next sweep that reads it.
+
+    Returns the number of counters actually dropped (``0`` on a decode
+    failure or when nothing matched) — best-effort like every other
+    ``board_meta`` write here.
+    """
+    conn = get_connection()
+    dropped = 0
+
+    def _write() -> None:
+        nonlocal dropped
+        rows = _load_board_doctor_rows_raw(conn)
+        prefix = f"{_board_doctor_row_key(queue, row_key)}::{namespace}:"
+        keep_full_key = f"{prefix}{keep_sha}"
+        stale = [k for k in rows if k.startswith(prefix) and k != keep_full_key]
+        if stale:
+            for k in stale:
+                del rows[k]
+            _save_board_doctor_rows_raw(conn, rows)
+        conn.commit()
+        dropped = len(stale)
+
+    retry_on_locked(_write)
+    return dropped
+
+
 def board_doctor_tracked_rows() -> list[tuple[str, str]]:
     """Every ``(queue, key)`` with a persisted convergence counter (#3758).
 

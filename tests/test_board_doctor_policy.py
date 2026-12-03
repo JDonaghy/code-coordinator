@@ -74,7 +74,7 @@ from coord.board_doctor_policy import (
     policy_tier_of,
     write_drive_escalation,
 )
-from coord.ci_store import CIFailureDetail
+from coord.ci_store import CheckRun, CIFailureDetail
 from coord.config import Config
 from coord.drive_queue import (
     Blocked,
@@ -5654,17 +5654,30 @@ class TestCiRedMechanicalCeilingBypass:
 
 
 class _FakeInfraCiStore:
-    """A minimal `coord.ci_store.CiStore`-shaped double exposing only
-    `rerun_failed_for_pr` — the one method
-    :func:`board_doctor_policy._ci_red_infra_rerun_bypass` calls."""
+    """A minimal `coord.ci_store.CiStore`-shaped double exposing
+    `rerun_failed_for_pr` and (#4292) `list_checks_for_pr` — the methods
+    :func:`board_doctor_policy._ci_red_infra_rerun_bypass` and
+    :func:`board_doctor_policy._failing_jobs_label` call.
 
-    def __init__(self, *, ok: bool = True) -> None:
+    *checks*, when given, is what `list_checks_for_pr` reports — letting a
+    test assert every still-failing required job gets named, not just the
+    one :class:`CIFailureDetail` happens to describe. Left ``None`` (the
+    default every pre-#4292 test still constructs), `list_checks_for_pr`
+    reports nothing, so `_failing_jobs_label` falls back to *detail*'s own
+    single name exactly as it did before this roster existed.
+    """
+
+    def __init__(self, *, ok: bool = True, checks: "list[CheckRun] | None" = None) -> None:
         self.ok = ok
         self.calls: list[tuple[str, int]] = []
+        self.checks = checks or []
 
     def rerun_failed_for_pr(self, repo: str, number: int) -> bool:
         self.calls.append((repo, number))
         return self.ok
+
+    def list_checks_for_pr(self, repo: str, number: int) -> "list[CheckRun]":
+        return self.checks
 
 
 class TestCiRedInfraRerunBypass:
@@ -5836,6 +5849,122 @@ class TestCiRedInfraRerunBypass:
         row = self._row()
         assert _investigate(row) is True
         assert store.calls == [("acme/widgets", 7)]
+
+    def test_requested_rerun_names_every_failing_required_job(
+        self, monkeypatch,
+    ) -> None:
+        """#4292: the audit/log line says a rerun was REQUESTED — what the
+        `gh run rerun --failed` exit code actually confirms — never
+        "reran", which would claim the CI run itself finished. Names every
+        currently-failing required check (`coord.ci_github.
+        failing_required_check_names`), not just the single one
+        `CIFailureDetail` happens to describe."""
+        from coord.audit import query_audit_log
+
+        detail = CIFailureDetail(
+            check_name="tui + win — windows-latest", job_name="tui + win",
+            step_name="Set up job", log_excerpt="", verdictless_job=True,
+        )
+        checks = [
+            CheckRun(
+                name="tui + win — windows-latest", status="completed",
+                conclusion="failure", url="", run_id="1",
+                started_at=None, completed_at=None,
+            ),
+            CheckRun(
+                name="tui + mac — macos-latest", status="completed",
+                conclusion="failure", url="", run_id="2",
+                started_at=None, completed_at=None,
+            ),
+        ]
+        store = self._patch_resolution(
+            monkeypatch, detail=detail, ci_store=_FakeInfraCiStore(checks=checks),
+        )
+
+        row = self._row()
+        assert _ci_red_infra_rerun_bypass(row, "acme/widgets", 40) is True
+        assert store.calls == [("acme/widgets", 7)]
+
+        log = query_audit_log(event_type="ci_infra_rerun", repo="acme/widgets", issue=40)
+        assert len(log["entries"]) == 1
+        summary = log["entries"][0]["summary"]
+        assert "requested rerun of" in summary
+        assert "reran" not in summary
+        assert "tui + win — windows-latest" in summary
+        assert "tui + mac — macos-latest" in summary
+
+    def test_cap_exceeded_escalation_names_every_failing_required_job(
+        self, monkeypatch,
+    ) -> None:
+        """#4292: past the cap, the escalation must list every job still
+        red — `build_ci_failure_detail` (which produced *detail*)
+        deliberately describes only ONE of several simultaneously-failing
+        checks (see its own docstring), so naming just that one would hide
+        every other still-red required job from the human being paged."""
+        from coord.merge_queue import MAX_CI_INFRA_RERUNS
+
+        detail = CIFailureDetail(
+            check_name="tui + win — windows-latest", job_name="tui + win",
+            step_name="Set up job", log_excerpt="", verdictless_job=True,
+        )
+        checks = [
+            CheckRun(
+                name="tui + win — windows-latest", status="completed",
+                conclusion="failure", url="", run_id="1",
+                started_at=None, completed_at=None,
+            ),
+            CheckRun(
+                name="tui + mac — macos-latest", status="completed",
+                conclusion="failure", url="", run_id="2",
+                started_at=None, completed_at=None,
+            ),
+        ]
+        store = self._patch_resolution(
+            monkeypatch, detail=detail, ci_store=_FakeInfraCiStore(checks=checks),
+        )
+        row = self._row()
+        counter_key = _ci_infra_rerun_counter_key(row, "sha-infra-red")
+        for _ in range(MAX_CI_INFRA_RERUNS):
+            state.record_board_doctor_observation(
+                "drive-queue", counter_key, "ci_infra_rerun",
+            )
+
+        assert _ci_red_infra_rerun_bypass(row, "acme/widgets", 40) is True
+        assert store.calls == []
+        escalation = state.get_drive_escalation("acme/widgets", 40)
+        assert escalation is not None
+        gate_readings = escalation["gate_readings"]
+        assert "tui + win — windows-latest" in gate_readings
+        assert "tui + mac — macos-latest" in gate_readings
+
+    def test_stale_head_sha_counter_pruned_once_branch_moves_on(
+        self, monkeypatch,
+    ) -> None:
+        """#4292: a per-head-SHA `ci_infra_rerun` counter for a SHA that is
+        no longer this row's live head is dropped the next time this path
+        resolves a fresh head SHA. `coord.board_doctor.sweep`'s own
+        absent-row cleanup (`board_doctor_tracked_rows`/
+        `clear_board_doctor_row`) never reaches it on its own — the ROW
+        itself (queue, row.key) is still present every sweep, just pointed
+        at a newer SHA, so without this the SHA-keyed counters pile up
+        forever across pushes."""
+        detail = CIFailureDetail(
+            check_name="tui + win — windows-latest", job_name="tui + win",
+            step_name="Set up job", log_excerpt="", verdictless_job=True,
+        )
+        self._patch_resolution(monkeypatch, detail=detail, branch_sha="sha-old")
+        row = self._row()
+        assert _ci_red_infra_rerun_bypass(row, "acme/widgets", 40) is True
+
+        old_counter_key = _ci_infra_rerun_counter_key(row, "sha-old")
+        assert state.board_doctor_row_state("drive-queue", old_counter_key) != {}
+
+        self._patch_resolution(monkeypatch, detail=detail, branch_sha="sha-new")
+        assert _ci_red_infra_rerun_bypass(row, "acme/widgets", 40) is True
+
+        new_counter_key = _ci_infra_rerun_counter_key(row, "sha-new")
+        assert state.board_doctor_row_state("drive-queue", old_counter_key) == {}
+        assert state.board_doctor_row_state("drive-queue", new_counter_key) != {}
 
 
 class TestCiRedConvergenceBypass(TestCiRedInfraRerunBypass):
