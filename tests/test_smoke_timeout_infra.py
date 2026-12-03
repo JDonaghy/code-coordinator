@@ -153,6 +153,28 @@ def test_low_load_timeout_with_passing_sibling_clears_for_retry(coord_db) -> Non
     assert retried == frozenset({"macos"})
 
 
+def test_low_load_timeout_retry_marker_keeps_the_environmental_tally(coord_db) -> None:
+    from coord.smoke import environmental_smoke_legs, environmental_smoke_tally
+
+    _seed_fanout_parent()
+    _seed_leg(leg_id="leg-a", repo_state="passed", reason="ok")
+    _seed_leg(leg_id="leg-b", repo_state="failed", reason=LOW_LOAD_REASON)
+    state.record_test_verdict(
+        assignment_id="w-fanout", test_state="running",
+        test_reason=(
+            "[[smoke-fanout:leg-a=gtk,leg-b=macos]]\n"
+            "Test stage running across 2 capability-partition leg(s) (#3182): "
+            f"[gtk]; [macos].\n{environmental_smoke_tally(2)} (2 of 3 ...)"
+        ),
+    )
+
+    finalize_smoke_fanout("w-fanout")
+
+    reason = state.load_assignment_test_reason("w-fanout")
+    assert environmental_smoke_legs(reason) == 2
+    assert smoke_timeout_retried_capability_sets(reason) == frozenset({"macos"})
+
+
 def test_second_low_load_timeout_at_the_same_head_records_skipped(coord_db) -> None:
     """#4301 acceptance: a SECOND low-load timeout (the retry already
     spent) parks at `skipped`, never `failed`, and never a fix round."""
@@ -627,3 +649,86 @@ def test_resolve_smoke_timeout_green_evidence_prefers_the_most_recent_match(
     assert work_state["api#9"] == "skipped"
     assert work_reason["api#9"] == fresh_reason
     assert ci_green["api#9"] is True
+
+
+# ── coord.board_doctor_policy: the position-0 requeue action ───────────────
+
+
+def _queue_order() -> list[int]:
+    return [e["issue_number"] for e in sorted(state.list_drive_queue(), key=lambda e: e["position"])]
+
+
+def test_smoke_timeout_green_is_an_auto_tier_drive_queue_requeue() -> None:
+    from coord.board_doctor import TIER_AUTO
+    from coord.board_doctor_policy import ALLOWLIST, policy_tier_of
+
+    assert ALLOWLIST[CAUSE_SMOKE_TIMEOUT_GREEN] == "drive_queue_requeue"
+    assert policy_tier_of(CAUSE_SMOKE_TIMEOUT_GREEN) == TIER_AUTO
+
+
+def test_smoke_timeout_green_row_is_requeued_at_position_zero(coord_db) -> None:
+    from coord.board_doctor_policy import AUTO_DISPATCHERS
+    from coord.drive_queue import fix_round_ceiling_blocked_for_issue
+
+    state.enqueue_drive_queue("acme/widgets", 301, after=[])
+    state.enqueue_drive_queue("acme/widgets", 302, after=[])
+    _seed_ceiling_blocked_entry("acme/widgets", 303)
+    assert _queue_order() == [301, 302, 303]
+    assert fix_round_ceiling_blocked_for_issue("acme/widgets", 303)
+
+    row = _row("acme/widgets#303", CAUSE_SMOKE_TIMEOUT_GREEN)
+    assert AUTO_DISPATCHERS[CAUSE_SMOKE_TIMEOUT_GREEN](row) is True
+
+    assert _queue_order() == [303, 301, 302]
+    assert not fix_round_ceiling_blocked_for_issue("acme/widgets", 303)
+    assert state.board_doctor_fixit_rebudget_spent("acme/widgets", 303) is True
+
+
+def test_smoke_timeout_green_requeue_is_once_per_issue(coord_db) -> None:
+    from coord.board_doctor_policy import AUTO_DISPATCHERS
+
+    state.enqueue_drive_queue("acme/widgets", 311, after=[])
+    _seed_ceiling_blocked_entry("acme/widgets", 312)
+    state.record_board_doctor_fixit_rebudget_spent("acme/widgets", 312)
+
+    row = _row("acme/widgets#312", CAUSE_SMOKE_TIMEOUT_GREEN)
+    assert AUTO_DISPATCHERS[CAUSE_SMOKE_TIMEOUT_GREEN](row) is False
+    assert _queue_order() == [311, 312]
+
+
+def test_smoke_timeout_green_requeue_refuses_a_stale_diagnosis(coord_db) -> None:
+    from coord.board_doctor_policy import AUTO_DISPATCHERS
+
+    state.enqueue_drive_queue("acme/widgets", 321, after=[])
+    _seed_ceiling_blocked_entry("acme/widgets", 322)
+
+    row = _row("acme/widgets#322", CAUSE_SMOKE_TIMEOUT_GREEN, fresh=False)
+    assert AUTO_DISPATCHERS[CAUSE_SMOKE_TIMEOUT_GREEN](row) is False
+    assert _queue_order() == [321, 322]
+    assert state.board_doctor_fixit_rebudget_spent("acme/widgets", 322) is False
+
+
+def test_smoke_timeout_green_requeue_noops_once_no_longer_ceiling_blocked(
+    coord_db,
+) -> None:
+    from coord.board_doctor_policy import AUTO_DISPATCHERS
+
+    state.enqueue_drive_queue("acme/widgets", 331, after=[])
+    state.enqueue_drive_queue("acme/widgets", 332, after=[])  # budget left
+
+    row = _row("acme/widgets#332", CAUSE_SMOKE_TIMEOUT_GREEN)
+    assert AUTO_DISPATCHERS[CAUSE_SMOKE_TIMEOUT_GREEN](row) is False
+    assert _queue_order() == [331, 332]
+    assert state.board_doctor_fixit_rebudget_spent("acme/widgets", 332) is False
+
+
+def test_sweep_drive_queue_requeue_keeps_its_slot_without_a_position(coord_db) -> None:
+    from coord.board_doctor_permissions import sweep_drive_queue_requeue
+
+    for n in (341, 342, 343):
+        state.enqueue_drive_queue("acme/widgets", n, after=[])
+
+    result = sweep_drive_queue_requeue("acme/widgets", 342)
+
+    assert result["requeued"] is True
+    assert _queue_order() == [341, 342, 343]

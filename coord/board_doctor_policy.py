@@ -235,6 +235,7 @@ from coord.board_doctor import (
     CAUSE_MERGE_PENDING_STUCK,
     CAUSE_NEXT_ACTION_UNPERFORMED,
     CAUSE_SMOKE_NO_VERDICT,
+    CAUSE_SMOKE_TIMEOUT_GREEN,
     CAUSE_STRANDED_PREREQ,
     CAUSE_TEST_FAILED,
     CAUSE_TEST_FAILED_AT_CEILING,
@@ -1719,6 +1720,81 @@ def _requeue_never_dispatched(row: StuckRow) -> bool:
     return True
 
 
+def _requeue_smoke_timeout_green(row: StuckRow) -> bool:
+    """Remove a ``smoke-timeout-green`` row and re-add it at the head of
+    the drive queue (position 0) — the by-hand recovery the quadraui#3227/
+    PR#3230 incident needed, run by the sweep instead of left at
+    ``alert-skipped``.
+
+    :func:`coord.board_doctor._reclassify_smoke_timeout_green` only mints
+    this cause for a fix-round-ceiling row whose sole red is a low-load
+    fan-out smoke timeout that already spent its retry, with that same
+    assignment's PR CI read green. ``drive_queue_requeue`` re-stamps
+    ``legs_at_enqueue``, so the re-added row has a fresh fix-round budget,
+    and its Test verdict (``skipped``) already reads as passing, so the
+    next tick moves straight on to Review/Merge rather than spending a fix
+    round on a branch with nothing to fix.
+
+    Guards, each a confirmed no-op (``False``, never a false success):
+
+    * the row must be :attr:`StuckRow.fresh` — a cause rebuilt from a
+      concluded `block_log` episode is not new evidence;
+    * the issue must not have already spent the fix-it tier's lifetime
+      auto-rebudget (`coord.state.board_doctor_fixit_rebudget_spent`) —
+      the same global, remove+add-resistant cap
+      :func:`_requeue_ceiling_blocked_mergeable` answers to, so a row that
+      keeps re-reaching the ceiling cannot be requeued forever;
+    * the row must still be fix-round-ceiling-blocked
+      (`coord.drive_queue.fix_round_ceiling_blocked_for_issue`), re-read
+      right before acting — an operator who already requeued it by hand
+      leaves nothing for this to do.
+
+    Runs inside :func:`_run_mechanical_action`, so a raising DB/daemon
+    read never aborts the whole sweep. On a confirmed requeue the
+    lifetime rebudget is recorded as spent.
+    """
+    parsed = _parse_row_key(row.key)
+    if parsed is None:
+        return False
+    repo_name, issue_number = parsed
+    if not row.fresh:
+        return _warn_noop(
+            "drive_queue_requeue", repo_name, issue_number,
+            "smoke-timeout-green diagnosis is not fresh this sweep",
+        )
+
+    def _body() -> bool:
+        from coord.drive_queue import fix_round_ceiling_blocked_for_issue  # noqa: PLC0415
+        from coord.state import (  # noqa: PLC0415
+            board_doctor_fixit_rebudget_spent,
+            record_board_doctor_fixit_rebudget_spent,
+        )
+
+        if board_doctor_fixit_rebudget_spent(repo_name, issue_number):
+            return _warn_noop(
+                "drive_queue_requeue", repo_name, issue_number,
+                "already spent its one lifetime fix-it auto-rebudget; "
+                "leaving the row for the alert tier",
+            )
+        if not fix_round_ceiling_blocked_for_issue(repo_name, issue_number):
+            return _warn_noop(
+                "drive_queue_requeue", repo_name, issue_number,
+                "no longer blocked on the fix-round ceiling",
+            )
+        result = dispatch_sweep_action(
+            "drive_queue_requeue", repo_name, issue_number, position=0,
+        )
+        if not result.get("requeued"):
+            return _warn_noop(
+                "drive_queue_requeue", repo_name, issue_number,
+                str(result.get("detail")),
+            )
+        record_board_doctor_fixit_rebudget_spent(repo_name, issue_number)
+        return True
+
+    return _run_mechanical_action("drive_queue_requeue", row, _body)
+
+
 def _requeue_after_prereqs_landed(row: StuckRow) -> bool:
     """#3901 (#3887 case 4): requeue a frozen `blocked`/`parked` row whose
     `--after` block cause no longer holds.
@@ -1850,6 +1926,11 @@ _register_auto_action(
     queue_diagnose.CAUSE_NEVER_DISPATCHED,
     "drive_queue_requeue",
     _requeue_never_dispatched,
+)
+_register_auto_action(
+    CAUSE_SMOKE_TIMEOUT_GREEN,
+    "drive_queue_requeue",
+    _requeue_smoke_timeout_green,
 )
 # #3887 (#3875 ask A): the sweep applies these four unambiguous queue
 # repairs itself, via the SAME #3881 investigator wrapper a human-attended

@@ -843,7 +843,9 @@ class DriveQueueRequeue(TypedDict):
     detail: str
 
 
-def sweep_drive_queue_requeue(repo_name: str, issue_number: int) -> DriveQueueRequeue:
+def sweep_drive_queue_requeue(
+    repo_name: str, issue_number: int, *, position: int | None = None,
+) -> DriveQueueRequeue:
     """Take a queued row down and put it back exactly as declared.
 
     The sweep's safe-tier "requeue a stuck-but-approved row" action, and the
@@ -861,6 +863,12 @@ def sweep_drive_queue_requeue(repo_name: str, issue_number: int) -> DriveQueueRe
     :class:`SweepPermissionError` before anything is removed, for the reason
     :func:`_refuse_if_gate_mid_flight` gives: that run state cannot be put
     back.
+
+    *position*, when given, re-adds the row at that slot instead of its
+    own (``0`` is the head of the queue) — every other declared field is
+    still carried through unchanged. Only a caller that has already
+    established the row should jump the queue passes it (the
+    ``smoke-timeout-green`` sweep action); omitted, the row keeps its slot.
 
     Returns a :class:`DriveQueueRequeue`; an issue that is not queued is not
     an error (nothing to requeue), it reports ``requeued=False``. Raises
@@ -883,6 +891,8 @@ def sweep_drive_queue_requeue(repo_name: str, issue_number: int) -> DriveQueueRe
 
     _refuse_if_gate_mid_flight(repo_name, issue_number, entry)
     declaration = _declaration_of(entry)
+    if position is not None:
+        declaration["position"] = position
     # Validated against the queue as it stands, BEFORE the remove: a re-add
     # refused for a cycle must not be able to leave the operator's row off
     # the queue entirely.

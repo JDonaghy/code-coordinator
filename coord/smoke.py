@@ -1374,9 +1374,8 @@ def finalize_smoke_fanout(work_parent_id: str) -> None:
                 )
             ):
                 failing_tags = {"+".join(sorted(caps)) for _, caps, _ in failing_legs}
-                retried_tags = smoke_timeout_retried_capability_sets(
-                    load_assignment_test_reason(work_parent_id)
-                )
+                parent_reason = load_assignment_test_reason(work_parent_id)
+                retried_tags = smoke_timeout_retried_capability_sets(parent_reason)
                 if not (failing_tags & retried_tags):
                     # First low-load timeout for every failing leg this
                     # round: clear each one's own row for a fresh dispatch
@@ -1400,11 +1399,22 @@ def finalize_smoke_fanout(work_parent_id: str) -> None:
                                 "load-timeout leg %s (#4301) for parent %s",
                                 leg_id, work_parent_id,
                             )
+                    # Carry any #3315 environmental tally already accruing
+                    # on the parent forward, the same way
+                    # `_build_fanout_running_reason` does — this write
+                    # replaces the whole reason field.
+                    prior_env_legs = environmental_smoke_legs(parent_reason)
+                    env_line = (
+                        f"{environmental_smoke_tally(prior_env_legs)} "
+                        f"({prior_env_legs} of {ENVIRONMENTAL_SMOKE_RETRY_BUDGET} "
+                        "consecutive environmental fan-out-leg death(s) so far, #3315)\n"
+                        if prior_env_legs else ""
+                    )
                     record_test_verdict(
                         assignment_id=work_parent_id,
                         test_state=None,
                         test_reason=(
-                            f"{manifest_line}\n"
+                            f"{manifest_line}\n{env_line}"
                             f"{smoke_timeout_retry_marker(retried_tags | failing_tags)}: "
                             "low-load smoke timeout (#4301) on capability "
                             f"set(s) {', '.join(sorted(failing_tags))} while "

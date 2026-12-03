@@ -24,6 +24,7 @@ from coord.board_doctor import (
     CAUSE_LATCH_STALE_MERGEABLE,
     CAUSE_MERGE_PENDING_STUCK,
     CAUSE_SMOKE_NO_VERDICT,
+    CAUSE_SMOKE_TIMEOUT_GREEN,
     CAUSE_STRANDED_PREREQ,
     CAUSE_TEST_FAILED,
     CAUSE_TEST_FAILED_AT_CEILING,
@@ -163,12 +164,15 @@ class TestPolicyTierOf:
         # action re-derived fresh and performed directly. #4269 adds a
         # fifteenth: a `blocked` row the drive itself already diagnosed as
         # the #1526 review/merge-gate divergence reuses the SAME "merge"
-        # action `CAUSE_MERGE_PENDING_STUCK` already does.
+        # action `CAUSE_MERGE_PENDING_STUCK` already does. #4301 adds a
+        # sixteenth: a fix-round-ceiling row whose only red is a low-load
+        # smoke timeout on a PR-CI-green branch is requeued at position 0.
         assert ALLOWLIST == {
             CAUSE_CEILING_BLOCKED_MERGEABLE: "drive_queue_requeue",
             queue_diagnose.CAUSE_PR_MERGED: "mark_done",
             CAUSE_SMOKE_NO_VERDICT: "smoke_requeue",
             queue_diagnose.CAUSE_NEVER_DISPATCHED: "drive_queue_requeue",
+            CAUSE_SMOKE_TIMEOUT_GREEN: "drive_queue_requeue",
             CAUSE_LATCH_STALE_MERGEABLE: "clear_latch",
             CAUSE_MERGE_PENDING_STUCK: "merge",
             CAUSE_CONFLICT_FIX_HEAD_UNMOVED: "conflict_fix_redispatch",
