@@ -232,7 +232,30 @@ class TestFormatNativeEvidence:
         )
         assert "no configured machine declares capability" in body
         assert "Parked" in body
-        assert "machine=" not in body or "machine= " not in body
+        assert "machine=" not in body
+
+    def test_capture_urls_render_as_inline_images_not_bare_paths(self) -> None:
+        """#4286 review: a path on the capture host's own disk carries no
+        picture into the PR or issue — a linked URL must render as an
+        actual Markdown image instead."""
+        body = format_native_evidence(
+            assignment_id="abc123", capability="macos", machine_name="macmini",
+            tests=[{"id": "001 capture", "status": "pass", "message": ""}],
+            capture_paths=["/tmp/evidence/001_capture.png"],
+            capture_urls=["https://raw.githubusercontent.com/acme/quadrapost/br/001.png"],
+        )
+        assert "![native capture](https://raw.githubusercontent.com/acme/quadrapost/br/001.png)" in body
+        # The urls take over from the bare path, which is not durably
+        # link-able from a PR comment.
+        assert "/tmp/evidence/001_capture.png" not in body
+
+    def test_routing_note_surfaced_when_given(self) -> None:
+        body = format_native_evidence(
+            assignment_id="abc123", capability="macos", machine_name="precision",
+            tests=[{"id": "001 capture", "status": "pass", "message": ""}],
+            routing_note="Routed to `macmini`, but this capture ran on `precision` instead.",
+        )
+        assert "Routed to `macmini`, but this capture ran on `precision` instead." in body
 
     def test_zero_steps_is_never_read_as_a_pass(self) -> None:
         """#2096: a run with zero observed steps can never certify the
@@ -256,6 +279,7 @@ class TestDispatchNativeEvidence:
                 board=Board(), config=config_with_macmini, assignment_id="abc123",
                 launch_command="node src/main.ts --gui", cwd="/work/quadrapost",
                 evidence_dir=str(tmp_path / "evidence"), calls=calls,
+                local_machine_name_fn=lambda _config: "macmini",
             )
         assert machine_name == "macmini"
         assert mock_comment.call_count == 2
@@ -275,8 +299,67 @@ class TestDispatchNativeEvidence:
                 board=Board(), config=config_with_macmini, assignment_id="abc123",
                 launch_command="node src/main.ts --gui", cwd="/work/quadrapost",
                 evidence_dir=str(tmp_path / "evidence"), calls=calls,
+                local_machine_name_fn=lambda _config: "macmini",
             )
         assert mock_comment.call_count == 1
+
+    def test_reports_the_host_it_actually_ran_on_not_the_routing_pick(
+        self, config_with_macmini: Config, tmp_path,
+    ) -> None:
+        """#4286 review: `route_native_evidence_host` only decides where
+        the leg SHOULD run — nothing dispatches it there yet, so this call
+        executes wherever it's actually invoked from. The comment and the
+        return value must say THAT host, never the routing decision, and
+        must call out the mismatch rather than hide it."""
+        calls = FakeMacCalls(capture_script=[b"window-png"])
+        with patch("coord.github_ops.post_issue_comment") as mock_comment:
+            machine_name = dispatch_native_evidence(
+                capability="macos", repo_name="quadrapost", repo_github="acme/quadrapost",
+                issue_number=100, pr_number=None, worker_machine_name="precision",
+                board=Board(), config=config_with_macmini, assignment_id="abc123",
+                launch_command="node src/main.ts --gui", cwd="/work/quadrapost",
+                evidence_dir=str(tmp_path / "evidence"), calls=calls,
+                # Routing would pick "macmini" (the only capable machine),
+                # but this call is actually executing somewhere else.
+                local_machine_name_fn=lambda _config: "precision",
+            )
+        assert machine_name == "precision"
+        body = mock_comment.call_args_list[0].args[2]
+        assert "machine=precision" in body
+        assert "machine=macmini" not in body
+        assert "Routed to `macmini`" in body
+        assert "ran in-process on `precision`" in body
+
+    def test_uploads_captures_to_a_branch_and_links_them_when_given_one(
+        self, config_with_macmini: Config, tmp_path,
+    ) -> None:
+        """#4286 review: a PR carries the window PNG only if it's linked
+        from somewhere, never a bare path on the capture host's disk."""
+        calls = FakeMacCalls(capture_script=[b"window-png-bytes"])
+        uploaded: list[tuple[str, str, str, bytes]] = []
+
+        def _fake_upload(repo_github: str, branch: str, path: str, data: bytes) -> str:
+            uploaded.append((repo_github, branch, path, data))
+            return f"https://raw.githubusercontent.com/{repo_github}/{branch}/{path}"
+
+        with patch("coord.github_ops.post_issue_comment") as mock_comment:
+            dispatch_native_evidence(
+                capability="macos", repo_name="quadrapost", repo_github="acme/quadrapost",
+                issue_number=100, pr_number=None, worker_machine_name="precision",
+                board=Board(), config=config_with_macmini, assignment_id="abc123",
+                launch_command="node src/main.ts --gui", cwd="/work/quadrapost",
+                evidence_dir=str(tmp_path / "evidence"), calls=calls,
+                local_machine_name_fn=lambda _config: "macmini",
+                branch="issue-100-fix", upload_image_fn=_fake_upload,
+            )
+        assert len(uploaded) == 1
+        repo_github, branch, path, data = uploaded[0]
+        assert repo_github == "acme/quadrapost"
+        assert branch == "issue-100-fix"
+        assert "abc123" in path
+        assert data == b"window-png-bytes"
+        body = mock_comment.call_args_list[0].args[2]
+        assert "![native capture](https://raw.githubusercontent.com/acme/quadrapost/issue-100-fix/" in body
 
     def test_no_capable_host_parks_and_never_runs_the_driver(self, repo: Repo, tmp_path) -> None:
         """#4284: when no native host is available, this must park with a
@@ -313,6 +396,7 @@ class TestDispatchNativeEvidence:
                 board=Board(), config=config_with_macmini, assignment_id="abc123",
                 launch_command="node src/main.ts --gui", cwd="/work/quadrapost",
                 evidence_dir=str(tmp_path / "evidence"), calls=calls,
+                local_machine_name_fn=lambda _config: "macmini",
             )
         assert machine_name == "macmini"
         assert mock_comment.call_count == 1
