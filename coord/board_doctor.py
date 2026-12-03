@@ -4634,11 +4634,12 @@ def _resolve_test_failure_evidence(
     return test_failure_evidence, base_failing_tests_by_repo, test_failure_triage_bucket
 
 
-#: Evidence-string marker recording the #4301 remediation this
-#: reclassifier recommends — the only channel available on a plain
-#: :class:`StuckRow` (mirrors :data:`TRIAGE_BUCKET_EVIDENCE_PREFIX` above).
-#: A row carrying this is the sweep's own signal that the SAFE action here
-#: is "remove and re-add at position 0" — exactly the by-hand recovery the
+#: Evidence-string marker naming the #4301 remediation for this cause, so
+#: an operator reading the row sees it (mirrors
+#: :data:`TRIAGE_BUCKET_EVIDENCE_PREFIX` above). The action itself is
+#: performed by `coord.board_doctor_policy._requeue_smoke_timeout_green`,
+#: registered as this cause's ``drive_queue_requeue`` auto-action: "remove
+#: and re-add at position 0" — exactly the by-hand recovery the
 #: quadraui#3227/PR#3230 incident needed — never the ordinary investigate-
 #: tier fix-it leg a plain `CAUSE_TEST_FAILED_AT_CEILING` row would get.
 SMOKE_TIMEOUT_GREEN_ACTION_EVIDENCE = "action=requeue-position-0"
