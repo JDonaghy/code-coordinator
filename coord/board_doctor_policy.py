@@ -1002,13 +1002,190 @@ def review_fix_remedy_target(
     return newest_review.assignment_id
 
 
+def _ci_fix_remedy_for_next_action(
+    row: StuckRow,
+    repo_name: str,
+    issue_number: int,
+    board: "Board",
+    config: "Config",
+    truth: Any,
+) -> dict[str, Any]:
+    """#4290: the remedy for a :data:`CAUSE_NEXT_ACTION_UNPERFORMED` row
+    whose FRESH *truth* reads :data:`~coord.entry_truth.
+    NEXT_ACTION_DISPATCH_CI_FIX` — the one ``next_action`` that cause
+    previously had no safe-tier primitive for (see :func:`coord.
+    board_doctor.next_action_unperformed_rows`'s own docstring before
+    #4290). Distinct from `queue_diagnose.CAUSE_CI_RED`'s own
+    investigate-tier remedy (:func:`_ci_red_infra_rerun_bypass`/
+    :func:`_ci_red_mechanic_bypass`, reached through :func:`_investigate`):
+    that path only ever runs for a row the MERGE QUEUE has already
+    classified ``CAUSE_CI_RED`` on, which ``covered_keys`` already excludes
+    from this cause entirely (`coord.board_doctor._collect_rows_with_board`'s
+    own ordering) — this fires for the complementary case, a row whose PR
+    is open and CI-red live but which never got (or no longer has) a
+    merge-queue-level diagnosis of its own.
+
+    Classifies the SAME way the merge-queue's own CI-red edge does
+    (:func:`coord.failure_triage.ci_log_infra_verdict`, #2096 — never a
+    second, independently-maintained verdict for "is this a lost runner or
+    a real failure") over *truth*'s own ``pr_number``/``head_sha`` — never
+    re-fetched, *truth* already probed both live a moment ago in the
+    caller. A lost/cancelled runner spends the SAME per-head-SHA budget
+    (:data:`_CI_INFRA_RERUN_NAMESPACE`/`coord.merge_queue.
+    MAX_CI_INFRA_RERUNS`) :func:`_ci_red_infra_rerun_bypass` spends for its
+    own cause — one counter per ``(row, head SHA)``, regardless of which
+    cause reached it, so a row that alternates between the two diagnoses
+    across sweeps cannot spend twice the budget for the identical remedy.
+    Past that cap, declines rather than escalating itself — a human
+    already gets exactly one escalation for this head SHA, via whichever
+    of the two causes hits the cap first; a second escalation from the
+    other cause would just be noise.
+
+    A substantive verdict (or no CI store/failure detail to classify at
+    all — the same fail-open posture `coord.ci_fix.dispatch_ci_fix`'s own
+    docstring documents for "every other verdict falls through to the
+    worker dispatch") falls through to an ordinary fix-it leg
+    (:func:`coord.board_doctor_permissions.sweep_dispatch_fixit_leg`, the
+    SAME primitive every other investigate-tier cause dispatches through),
+    gated by the SAME #2972/#3454 fix-round ceiling (`coord.drive_queue.
+    fix_round_ceiling_blocked_for_issue`) every other fix-it-leg dispatch
+    respects. A ceiling-blocked row is a confirmed no-op here — an
+    operator, or a later `CAUSE_CI_RED` investigate-tier pass (which does
+    carry its own rebudget-eligibility bypass), still owns escalating it;
+    this narrower cause has no reviewed-in-advance reason to grant one.
+    """
+    def _noop(detail: str) -> dict[str, Any]:
+        return {"acted": False, "detail": detail}
+
+    repo_cfg = config.repo(repo_name)
+    if repo_cfg is None or not getattr(repo_cfg, "github", None):
+        return _noop(f"{repo_name} has no github remote configured")
+    pr_number = truth.pr_number
+    if not pr_number:
+        return _noop(
+            f"{repo_name}#{issue_number} has no live PR number to classify "
+            "the CI failure against"
+        )
+
+    from coord.ci_github import build_ci_failure_detail  # noqa: PLC0415
+    from coord.ci_store import build_ci_store  # noqa: PLC0415
+    from coord.failure_triage import BUCKET_INFRA, ci_log_infra_verdict  # noqa: PLC0415
+
+    ci_cfg = config.ci_store
+    ci_store = None
+    detail = None
+    try:
+        ci_store = build_ci_store(
+            ci_cfg.type or "github", host=ci_cfg.host, token_env=ci_cfg.token_env,
+        )
+        detail = build_ci_failure_detail(ci_store, repo_cfg.github, int(pr_number))
+    except Exception:  # noqa: BLE001 — best-effort classification; fall through
+        detail = None
+
+    infra = False
+    if detail is not None:
+        log_text = "\n".join(
+            p for p in (
+                detail.check_name, detail.job_name, detail.step_name, detail.log_excerpt,
+            )
+            if p
+        )
+        try:
+            verdict = ci_log_infra_verdict(log_text, verdictless_job=detail.verdictless_job)
+        except Exception:  # noqa: BLE001 — best-effort; treat as not-infra
+            verdict = None
+        infra = verdict is not None and verdict.bucket == BUCKET_INFRA
+
+    if infra:
+        from coord.board_doctor_permissions import _in_flight_work_detail  # noqa: PLC0415
+
+        in_flight = _in_flight_work_detail(
+            repo_name, issue_number, board, verb="a CI infra rerun",
+        )
+        if in_flight is not None:
+            return _noop(in_flight)
+
+        from coord.merge_queue import MAX_CI_INFRA_RERUNS  # noqa: PLC0415
+        from coord.state import (  # noqa: PLC0415
+            board_doctor_row_state,
+            record_board_doctor_observation,
+        )
+
+        branch_sha = truth.head_sha or ""
+        counter_key = _ci_infra_rerun_counter_key(row, branch_sha)
+        prior = board_doctor_row_state(row.queue, counter_key) or None
+        attempts_already = int(prior.get("count", 0)) if prior else 0
+        if attempts_already >= MAX_CI_INFRA_RERUNS:
+            return _noop(
+                f"CI-infra rerun cap reached ({attempts_already}/"
+                f"{MAX_CI_INFRA_RERUNS}) for head SHA "
+                f"{branch_sha[:12] or 'unknown'} on PR #{pr_number} — needs a "
+                "human look at the runner/job itself, not another rerun"
+            )
+
+        authorize_sweep_action("ci_rerun")
+        rerun_failed_for_pr = getattr(ci_store, "rerun_failed_for_pr", None)
+        if rerun_failed_for_pr is None:
+            return _noop("the configured CI store has no rerun capability")
+        rerun_ok = bool(rerun_failed_for_pr(repo_cfg.github, int(pr_number)))
+        if not rerun_ok:
+            return _noop(
+                f"CI rerun for {repo_name}#{issue_number} PR #{pr_number} "
+                "did not confirm"
+            )
+
+        record_board_doctor_observation(row.queue, counter_key, _CI_INFRA_RERUN_NAMESPACE)
+
+        from coord.audit import record_audit  # noqa: PLC0415
+
+        record_audit(
+            tier="operational",
+            category="board_doctor",
+            event_type="ci_infra_rerun",
+            actor="daemon",
+            summary=(
+                f"board-doctor reran CI for {repo_name}#{issue_number} — its "
+                "idle next_action=dispatch_ci_fix triaged BUCKET_INFRA "
+                f"({attempts_already + 1}/{MAX_CI_INFRA_RERUNS} reruns spent "
+                f"for head SHA {branch_sha[:12] or 'unknown'})"
+            ),
+            repo=repo_name,
+            issue=issue_number,
+            details={"branch_sha": branch_sha, "pr_number": pr_number},
+        )
+        return {
+            "acted": True,
+            "detail": (
+                f"CI rerun triggered for {repo_name}#{issue_number} PR #{pr_number}"
+            ),
+        }
+
+    from coord.drive_queue import fix_round_ceiling_blocked_for_issue  # noqa: PLC0415
+
+    if fix_round_ceiling_blocked_for_issue(repo_name, issue_number):
+        return _noop(
+            f"{repo_name}#{issue_number} already gave up on the #2972/#3454 "
+            "fix-round ceiling — not dispatching another ci-fix leg for this "
+            "narrower cause"
+        )
+
+    from coord.board_doctor_permissions import sweep_dispatch_fixit_leg  # noqa: PLC0415
+
+    dispatch = sweep_dispatch_fixit_leg(
+        repo_name, issue_number, board, config,
+        cause=row.cause, evidence=row.evidence,
+    )
+    return {"acted": dispatch["dispatched"], "detail": dispatch["detail"]}
+
+
 def _perform_next_action_unperformed(row: StuckRow) -> bool:
     """#4045: re-derive *row*'s live :class:`~coord.entry_truth.EntryTruth`
     right before acting — never trusting :func:`coord.board_doctor.
     next_action_unperformed_rows`'s own classification, which can be a
     sweep or more stale — and perform whichever gated primitive its FRESH
-    ``next_action`` names: ``restage`` (review), ``merge``, or
-    ``mark_done``. Registered against :data:`coord.board_doctor.
+    ``next_action`` names: ``restage`` (review), ``merge``, ``mark_done``,
+    or (#4290) ``dispatch_ci_fix`` (:func:`_ci_fix_remedy_for_next_action`).
+    Registered against :data:`coord.board_doctor.
     CAUSE_NEXT_ACTION_UNPERFORMED` under the nominal action name
     ``"restage"`` (#4045's own motivating quadraui#2744 case, a stuck
     ``dispatch_review``) — every branch below still re-authorizes its REAL
@@ -1051,6 +1228,7 @@ def _perform_next_action_unperformed(row: StuckRow) -> bool:
 
         from coord import github_ops as gh_ops  # noqa: PLC0415
         from coord.entry_truth import (  # noqa: PLC0415
+            NEXT_ACTION_DISPATCH_CI_FIX,
             NEXT_ACTION_DISPATCH_REVIEW,
             NEXT_ACTION_MARK_DONE,
             NEXT_ACTION_MERGE,
@@ -1121,6 +1299,12 @@ def _perform_next_action_unperformed(row: StuckRow) -> bool:
             result = dispatch_investigator_action(
                 "mark_done", repo_name, issue_number, board, config,
                 reason=_SWEEP_REASON, actor="sweep",
+            )
+            acted = result["acted"]
+        elif truth.next_action == NEXT_ACTION_DISPATCH_CI_FIX:
+            action_name = "dispatch_ci_fix"
+            result = _ci_fix_remedy_for_next_action(
+                row, repo_name, issue_number, board, config, truth,
             )
             acted = result["acted"]
         else:
@@ -1634,8 +1818,8 @@ _register_auto_action(
 # #4045: a row whose live gates already name a dispatchable `next_action`
 # that nothing has performed — `_perform_next_action_unperformed` re-derives
 # that `next_action` fresh and routes to the matching `restage`/`merge`/
-# `mark_done` primitive itself; see its own docstring for why "restage" is
-# the nominal registration name here.
+# `mark_done`/`dispatch_ci_fix` (#4290) primitive itself; see its own
+# docstring for why "restage" is the nominal registration name here.
 _register_auto_action(
     CAUSE_NEXT_ACTION_UNPERFORMED,
     "restage",

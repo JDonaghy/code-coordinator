@@ -664,16 +664,22 @@ def next_action_unperformed_rows(
 
     Only :data:`~coord.entry_truth.NEXT_ACTION_DISPATCH_REVIEW`/
     :data:`~coord.entry_truth.NEXT_ACTION_MERGE`/:data:`~coord.entry_truth.
-    NEXT_ACTION_MARK_DONE` are "dispatchable" here.
-    :data:`~coord.entry_truth.NEXT_ACTION_DISPATCH_CI_FIX` and
-    :data:`~coord.entry_truth.NEXT_ACTION_CONFLICT_FIX` are deliberately
-    excluded: each already has its own dedicated detection/dispatch path in
+    NEXT_ACTION_MARK_DONE`/:data:`~coord.entry_truth.
+    NEXT_ACTION_DISPATCH_CI_FIX` are "dispatchable" here.
+    :data:`~coord.entry_truth.NEXT_ACTION_CONFLICT_FIX` is deliberately
+    excluded: it already has its own dedicated detection/dispatch path in
     this module (`queue_diagnose.CAUSE_MERGE_CONFLICT`,
-    :data:`CAUSE_CONFLICT_FIX_HEAD_UNMOVED`), and no safe-tier mechanical
-    primitive exists yet for an unattended CI-fix dispatch FROM this cause —
-    adding one is follow-up work, not a silent extension of this one.
+    :data:`CAUSE_CONFLICT_FIX_HEAD_UNMOVED`). :data:`~coord.entry_truth.
+    NEXT_ACTION_DISPATCH_CI_FIX` (#4290) is covered by
+    `coord.board_doctor_policy._perform_next_action_unperformed`'s own
+    ``dispatch_ci_fix`` branch — a plain CI rerun for an infra-triaged
+    failure, or an ordinary fix-it leg (gated by the #2972/#3454 fix-round
+    ceiling) for a substantive one — distinct from `queue_diagnose.
+    CAUSE_CI_RED`'s own investigate-tier remedy, which only ever reaches a
+    row the merge queue has ALREADY classified `CAUSE_CI_RED` on (and which
+    `covered_keys` therefore already excludes from this cause entirely).
     :data:`~coord.entry_truth.NEXT_ACTION_DISPATCH_TEST` is ALSO excluded,
-    for a sharper reason than the other two: `reconcile_entry`'s
+    for a sharper reason than :data:`NEXT_ACTION_CONFLICT_FIX`'s: `reconcile_entry`'s
     ``latest_worker_status`` check (what makes a leg genuinely in flight
     read as :data:`~coord.entry_truth.NEXT_ACTION_WAIT` instead of
     dispatchable) comes from `coord.gates.gate_columns_for_issue`, which
@@ -707,6 +713,7 @@ def next_action_unperformed_rows(
     """
     from coord.drive_queue import STATE_DONE_LIKE, STATE_WAITING  # noqa: PLC0415
     from coord.entry_truth import (  # noqa: PLC0415
+        NEXT_ACTION_DISPATCH_CI_FIX,
         NEXT_ACTION_DISPATCH_REVIEW,
         NEXT_ACTION_MARK_DONE,
         NEXT_ACTION_MERGE,
@@ -717,6 +724,7 @@ def next_action_unperformed_rows(
             NEXT_ACTION_DISPATCH_REVIEW,
             NEXT_ACTION_MERGE,
             NEXT_ACTION_MARK_DONE,
+            NEXT_ACTION_DISPATCH_CI_FIX,
         }
     )
     stamp = _utcnow().timestamp() if now is None else now
