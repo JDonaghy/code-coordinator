@@ -141,6 +141,8 @@ from coord.overlap_predict import (
     collect_candidate_files,
     declared_footprints,
     fanout_warnings,
+    fragment_directories,
+    fragment_directory_notes,
     inflight_footprints,
     malformed_files_warning,
     overlap_would_run_before,
@@ -801,6 +803,11 @@ def drive_queue_add(
             "rejected via --reject-after (not applied): " + ", ".join(all_rejected)
         )
     overlap_notes.extend(fanout_warnings(prediction))
+    # #4304: a dropped fragment-directory / added-file match, independent
+    # of whether an edge was actually applied this time around (the same
+    # posture as the fanout warning right above) — so the drop stays
+    # explainable instead of reading like the two sides never overlapped.
+    overlap_notes.extend(fragment_directory_notes(prediction))
     if malformed_note:
         overlap_notes.append(malformed_note)
     if coordinator_doc_note:
@@ -1365,6 +1372,18 @@ def _predict_overlap(
     baseline) never chains a `--after` edge on its own — milestone.py
     reuses this same function, so that caller is covered too.
 
+    #4304: also classifies every directory token (candidate's own, plus
+    every still-queued, not-yet-dispatched entry's) via
+    `overlap_predict.fragment_directories` — one `gh` listing per distinct
+    token, only when at least one is declared — and passes the result
+    through as `fragment_directories`, so a bare `changelog.d/`
+    declaration no longer chains against another issue's own, different,
+    per-issue fragment file. An in-flight BRANCH footprint doesn't need
+    this classification at all — its own real diff already says which of
+    its files were newly ADDED (`inflight_footprints`'s
+    `added_files_fetcher`), a stronger, ground-truth signal `predict_overlap`
+    applies on its own.
+
     Returns ``(prediction, staleness_note, malformed_warning, candidate_body)``
     — see `_candidate_body` for when the staleness note is non-empty, and
     :func:`coord.overlap_predict.malformed_files_warning` (#3258) for the
@@ -1426,9 +1445,24 @@ def _predict_overlap(
         )
     )
     surface_paths = _repo_surface_paths(config_path, repo)
+    # #4304: only a DECLARED footprint's directory tokens need classifying
+    # — a BRANCH one's own `added`-file signal (from `inflight_footprints`)
+    # already handles the ground-truth case, see `_path_match`. Candidate's
+    # own directory tokens are included too: it is the author's bare
+    # `changelog.d/` declaration that triggers the match in the first
+    # place (quadraui#3224's real shape).
+    directory_tokens = {p for p in candidate if p.endswith("/")}
+    for fp in footprints:
+        if fp.source == SOURCE_DECLARED:
+            directory_tokens.update(p for p in fp.files if p.endswith("/"))
+    frag_dirs = (
+        fragment_directories(directory_tokens, repo_github, base_branch)
+        if directory_tokens else frozenset()
+    )
     return (
         predict_overlap(
             candidate, footprints, exclude_keys={key}, surface_paths=surface_paths,
+            fragment_directories=frag_dirs,
         ),
         staleness_note,
         malformed_warning,

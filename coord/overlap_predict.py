@@ -110,6 +110,39 @@ reverse still lives in ``coord.commands.drive_queue`` (it needs the queue's
 positions and the write path to apply an edge onto an entry other than the
 one being added), so this module only supplies the pure primitives.
 
+#4304: ``paths_overlap``'s directory rule treats a changelog-fragment
+directory (``changelog.d/``) exactly like any other directory declaration —
+but a fragment directory's whole point is that every issue adds a NEW file
+named after its own number (``changelog.d/3193.fixed.md``), so two such
+files can never textually conflict even though the directory rule says they
+do. Two independent fixes, because the two shapes this module sees carry
+different evidence:
+
+* **Ground truth (branch footprints).** A real compare already says which
+  paths were ADDED (git status ``A``, see :func:`inflight_footprints`'s new
+  ``added_files_fetcher``) versus merely touched. An added path is never
+  matched through the directory rule — only an identical path counts — so a
+  candidate's bare ``changelog.d/`` declaration no longer swallows another
+  branch's brand-new fragment file. This is deliberately not scoped to
+  fragment directories specifically: ANY newly added file is, by
+  construction, not something another issue could already share.
+* **Declared vs. declared (no branch yet).** There is no diff to ask, so
+  :func:`fragment_directories` instead asks the base branch's tracked tree:
+  a directory where every file besides a README matches the per-issue
+  ``NNN.suffix`` shape (or has no tracked files at all) is classified a
+  fragment directory, and a directory-rule match against one is dropped —
+  :func:`is_fragment_directory_listing` is the pure predicate, scoped
+  exactly to this one shape so #2601's ordinary directories (``tests/``,
+  ``docs/``) are completely unaffected.
+
+Both land through the same seam: :func:`_intersect` takes the dropped
+reason as data (``other_added`` / ``fragment_dirs``), :func:`predict_overlap`
+diffs the suppressed result against the un-suppressed one to record what
+it dropped, and :data:`Prediction.fragment_drops` /
+:func:`fragment_directory_notes` carry that to `coord drive-queue add`'s
+output — rule 1 still holds, a drop only removes a false edge, it never
+adds a refusal.
+
 #4154: an intersection that falls ENTIRELY on a repo's declared
 ``integration_surfaces`` paths (#4151 — a mechanically-derived file like a
 ratchet-test fixture or a generated baseline, regenerated from source rather
@@ -467,6 +500,16 @@ class Footprint:
     # flight". `True` by default — a `declared` footprint never runs that
     # check at all, so "checked" is vacuously true for it.
     liveness_checked: bool = True
+    # #4304: the subset of `files` the branch's compare recorded as ADDED
+    # (git status "A"), rather than modified/deleted/renamed. Only ever
+    # populated for a `branch` footprint — see `inflight_footprints`'s
+    # `added_files_fetcher`; a `declared` footprint has no diff to ask, and
+    # defaults to empty like every provenance field above when a caller
+    # builds one by hand. `_intersect` matches an added path ONLY by exact
+    # equality, never through `paths_overlap`'s directory rule: two
+    # different brand-new files were never the same work just because they
+    # landed in the same directory (the changelog.d/<N>.fixed.md shape).
+    added: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -529,6 +572,15 @@ class Prediction:
 
     predicted_files: tuple[str, ...] = ()
     overlaps: tuple[Overlap, ...] = ()
+    # #4304: ``(other_key, dropped_paths)`` pairs — candidate paths a plain
+    # :func:`paths_overlap` directory-rule match found against *other_key*,
+    # but which the added-file / fragment-directory rule says were never
+    # the same work, so no :class:`Overlap` was recorded for them. Never
+    # changes the ORDER (rule 1 untouched by this field) — it is purely the
+    # explainability trail :func:`fragment_directory_notes` renders for
+    # `coord drive-queue add`'s output, so a dropped false positive reads
+    # differently from "never matched at all".
+    fragment_drops: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     def __bool__(self) -> bool:
         return bool(self.overlaps)
@@ -589,6 +641,29 @@ class Prediction:
         }
 
 
+def fragment_directory_notes(prediction: Prediction) -> list[str]:
+    """#4304: one line per footprint whose directory-rule match against
+    this candidate was dropped as a fragment-directory / added-file false
+    positive — see :data:`Prediction.fragment_drops`.
+
+    Same advisory posture as :func:`fanout_warnings`: the match is already
+    gone from `prediction.overlaps` (or never applied a `--after` edge),
+    this only says so, so the drop stays explainable instead of reading
+    like the two sides never overlapped at all.
+    """
+    out: list[str] = []
+    for key, dropped in prediction.fragment_drops:
+        shown = ", ".join(f"`{p}`" for p in dropped[:3])
+        if len(dropped) > 3:
+            shown += f" (+{len(dropped) - 3} more)"
+        out.append(
+            f"note: dropped a predicted overlap with {key} (#4304) — "
+            f"{shown} matched a directory rule but is a per-issue fragment "
+            "file, not shared work"
+        )
+    return out
+
+
 def paths_overlap(left: str, right: str) -> bool:
     """Whether two declared/actual paths name the same work.
 
@@ -604,6 +679,82 @@ def paths_overlap(left: str, right: str) -> bool:
     if left.endswith("/") and right.startswith(left):
         return True
     return bool(right.endswith("/") and left.startswith(right))
+
+
+# #4304: a fragment file is named after its own issue and nothing else —
+# `3193.fixed.md`, `3224.added`. Permissive on the suffix (any run of
+# letters/digits/dots/dashes/underscores after the first dot): the one
+# invariant every such naming convention shares is "digits, then a dot,
+# then a type", never a name two issues could plausibly BOTH write.
+_FRAGMENT_FILE_RE = re.compile(r"^\d+\.[A-Za-z][A-Za-z0-9_.\-]*$")
+_README_LIKE_RE = re.compile(r"^readme(\.[A-Za-z0-9]+)?$", re.IGNORECASE)
+
+
+def is_fragment_directory_listing(names: Iterable[str]) -> bool:
+    """#4304: whether *names* — tracked filenames directly under one
+    directory, the same shape :func:`coord.github_ops.list_repo_dir`
+    returns — are consistent with a changelog-fragment-style directory:
+    every file apart from a README matches the per-issue ``\\d+.suffix``
+    shape, or there are no tracked files besides a README (or none at all).
+
+    A pure predicate over a plain name list on purpose — the base-branch
+    listing itself is fetched by :func:`fragment_directories`; this is the
+    half a test can drive without faking `gh`.
+    """
+    non_readme = [
+        str(n or "").strip() for n in (names or ()) if not _README_LIKE_RE.match(str(n or "").strip())
+    ]
+    non_readme = [n for n in non_readme if n]
+    if not non_readme:
+        return True
+    return all(_FRAGMENT_FILE_RE.match(n) for n in non_readme)
+
+
+# ``(repo_github, base_branch, directory) -> tracked filenames directly
+# under *directory* on *base_branch*, or None on failure`` — same shape as
+# :func:`coord.github_ops.list_repo_dir`, injectable for tests.
+FragmentDirListingFetcher = Callable[[str, str, str], "list[str] | None"]
+
+
+def _default_fragment_dir_listing_fetcher(
+    repo_github: str, base_branch: str, directory: str,
+) -> list[str] | None:
+    from coord import github_ops  # noqa: PLC0415
+
+    try:
+        return github_ops.list_repo_dir(repo_github, directory.rstrip("/"), base_branch)
+    except RuntimeError:
+        return None
+
+
+def fragment_directories(
+    directories: Iterable[str],
+    repo_github: str,
+    base_branch: str,
+    *,
+    listing_fetcher: FragmentDirListingFetcher | None = None,
+) -> frozenset[str]:
+    """#4304: which of *directories* (trailing-slash tokens) are
+    changelog-fragment-style directories on *base_branch* right now.
+
+    Fails open PER DIRECTORY, same posture as every other fetch in this
+    module: a listing failure, or a directory that genuinely isn't one,
+    simply leaves that token OUT of the result — :func:`paths_overlap`'s
+    ordinary directory rule then stays in force for it, which is at worst
+    today's behaviour (rule 1), never a missed real collision.
+    """
+    fetch = listing_fetcher or _default_fragment_dir_listing_fetcher
+    out: set[str] = set()
+    for d in dict.fromkeys(str(p) for p in (directories or ()) if p):
+        if not d.endswith("/"):
+            continue
+        try:
+            names = fetch(repo_github, base_branch, d)
+        except Exception:  # noqa: BLE001 — a bad listing excludes this token only
+            names = None
+        if names is not None and is_fragment_directory_listing(names):
+            out.add(d)
+    return frozenset(out)
 
 
 def overlap_would_run_before(
@@ -712,13 +863,49 @@ def shared_surface(
     return None
 
 
+def _path_match(
+    path: str, other: str, *, other_added: frozenset[str], fragment_dirs: frozenset[str],
+) -> bool:
+    """Whether *path* (candidate) and *other* (a footprint's file) name the
+    same work — :func:`paths_overlap`, narrowed by #4304's two false-positive
+    rules.
+
+    An identical literal (non-directory) path always counts, ahead of
+    either rule — two branches genuinely adding/declaring the SAME fragment
+    file is a real collision (the one case #4304 explicitly keeps).
+    Otherwise: *other* having been recorded as an ADDED path on a real
+    branch (``other_added``, ground truth — see :func:`inflight_footprints`)
+    means only an identical path can match it, never
+    :func:`paths_overlap`'s directory rule — a brand-new file was never
+    shared work just because it landed in a directory another issue also
+    named. Failing that, a directory token (either side) that is itself a
+    classified fragment directory (``fragment_dirs`` — see
+    :func:`fragment_directories`, the declared-vs-declared case with no
+    diff to ask) is excluded from the directory rule the same way.
+    """
+    if path == other and not path.endswith("/"):
+        return True
+    if not paths_overlap(path, other):
+        return False
+    if other in other_added:
+        return False
+    directories = {p for p in (path, other) if p.endswith("/")}
+    return not (directories & fragment_dirs)
+
+
 def _intersect(
     candidate: Sequence[str],
     other: Sequence[str],
     *,
     surface_paths: Sequence[str] = (),
+    other_added: Sequence[str] = (),
+    fragment_dirs: Sequence[str] = (),
 ) -> tuple[str, ...]:
-    """The candidate paths that also appear in *other*, via :func:`paths_overlap`.
+    """The candidate paths that also appear in *other*, via :func:`_path_match`.
+
+    *other_added* / *fragment_dirs* default to ``()`` — a no-op, identical
+    to calling :func:`paths_overlap` directly, so every existing caller
+    that doesn't pass them keeps today's behaviour (#4304).
 
     #4154: when *surface_paths* is given, the whole match is dropped
     (``()``) only when EVERY candidate hit AND every ``other`` path it
@@ -733,10 +920,14 @@ def _intersect(
     decides whether the match counts as a collision at all, it does not
     selectively hide files from an edge that is real for another reason.
     """
+    added = frozenset(other_added or ())
+    frags = frozenset(fragment_dirs or ())
     hits: list[str] = []
     matched_other: set[str] = set()
     for path in candidate:
-        matches = [o for o in other if paths_overlap(path, o)]
+        matches = [
+            o for o in other if _path_match(path, o, other_added=added, fragment_dirs=frags)
+        ]
         if matches:
             if path not in hits:
                 hits.append(path)
@@ -756,6 +947,7 @@ def predict_overlap(
     *,
     exclude_keys: Iterable[str] = (),
     surface_paths: Iterable[str] = (),
+    fragment_directories: Iterable[str] = (),
 ) -> Prediction:
     """Pure core: intersect the candidate's predicted files with *footprints*.
 
@@ -770,17 +962,31 @@ def predict_overlap(
     all, so no :class:`Overlap` is recorded for it and `--after` is never
     applied for that reason alone. Defaults to ``()``, which is a no-op —
     every existing caller that doesn't pass it keeps today's behaviour.
+
+    ``fragment_directories`` (#4304) is the caller's precomputed result of
+    :func:`fragment_directories` — directory tokens classified as
+    changelog-fragment-style on the base branch. Only applied against a
+    :data:`SOURCE_DECLARED` footprint (a :data:`SOURCE_BRANCH` one already
+    has its own, stronger, ``added``-file signal — see :func:`_path_match`).
+    Also defaults to ``()``, same no-op posture.
     """
     files = tuple(dict.fromkeys(f for f in (candidate_files or ()) if f))
     if not files:
         return Prediction()
     skip = {str(k) for k in exclude_keys}
     surfaces = tuple(dict.fromkeys(str(p) for p in (surface_paths or ()) if p))
+    frag_dirs = frozenset(str(p) for p in (fragment_directories or ()) if p)
     overlaps: list[Overlap] = []
+    drops: list[tuple[str, tuple[str, ...]]] = []
     for fp in footprints or ():
         if not fp or fp.key in skip or not fp.files:
             continue
-        hits = _intersect(files, fp.files, surface_paths=surfaces)
+        other_added = fp.added if fp.source == SOURCE_BRANCH else frozenset()
+        other_frags = frag_dirs if fp.source == SOURCE_DECLARED else frozenset()
+        hits = _intersect(
+            files, fp.files, surface_paths=surfaces,
+            other_added=other_added, fragment_dirs=other_frags,
+        )
         if hits:
             overlaps.append(
                 Overlap(
@@ -793,7 +999,18 @@ def predict_overlap(
                     liveness_checked=fp.liveness_checked,
                 )
             )
-    return Prediction(predicted_files=files, overlaps=tuple(overlaps))
+        if other_added or other_frags:
+            # #4304: the explainability trail — what would `_intersect` have
+            # hit WITHOUT the added-file/fragment-directory rule, so the
+            # drop can be shown rather than looking identical to "never
+            # matched at all".
+            plain_hits = _intersect(files, fp.files, surface_paths=surfaces)
+            dropped = tuple(p for p in plain_hits if p not in hits)
+            if dropped:
+                drops.append((fp.key, dropped))
+    return Prediction(
+        predicted_files=files, overlaps=tuple(overlaps), fragment_drops=tuple(drops),
+    )
 
 
 # Above this many DISTINCT entries hit by one declared directory token, the
@@ -852,12 +1069,45 @@ TerminalChecker = Callable[[str, int, str], bool]
 # the compare's OWN provenance, so a later reader can tell WHAT was compared,
 # not just that a compare happened. Injectable the same way as the others.
 HeadShaFetcher = Callable[[str, str], "str | None"]
+# ``(repo_github, base, head) -> paths the compare recorded as ADDED (git
+# status "A"), or None on failure`` — #4304's ground truth for "this is a
+# brand new file, not shared with anything already on the base branch".
+# Injectable the same way as the others; a failure just leaves a
+# :class:`Footprint`'s ``added`` empty, which is today's behaviour.
+AddedFilesFetcher = Callable[[str, str, str], "list[str] | None"]
 
 
 def _default_diff_fetcher(repo_github: str, base: str, head: str) -> list[str] | None:
     from coord import github_ops  # noqa: PLC0415
 
     return github_ops.get_compare_files(repo_github, base, head)
+
+
+def _default_added_files_fetcher(repo_github: str, base: str, head: str) -> list[str] | None:
+    """#4304: the subset of the ``base...head`` compare's files with git
+    status ``added`` — one extra ``gh api`` call alongside
+    :func:`_default_diff_fetcher`'s, since the plain-filename ``--jq``
+    selector that function uses (and :func:`coord.overlap_fence`'s sibling
+    fetcher also relies on) carries no per-file status.
+
+    Uses ``github_ops._gh`` directly rather than a new ``github_ops``
+    wrapper — the same cross-module seam ``coord.smoke._fetch_deleted_files``
+    already uses for its own ``status=="removed"`` filter on the same
+    compare/PR-files shape. Returns ``None`` (not ``[]``) on failure so the
+    caller can tell "no files were added" apart from "couldn't ask" — the
+    latter must leave ``added`` empty, never pretend every file was added.
+    """
+    from coord import github_ops  # noqa: PLC0415
+
+    try:
+        raw = github_ops._gh(  # noqa: SLF001
+            "api", f"repos/{repo_github}/compare/{base}...{head}",
+            "--jq", '.files[] | select(.status=="added") | .filename',
+            caller="overlap_predict._default_added_files_fetcher",
+        )
+    except RuntimeError:
+        return None
+    return [line for line in (ln.strip() for ln in raw.splitlines()) if line]
 
 
 def _default_terminal_checker(repo_github: str, issue_number: int, branch: str) -> bool:
@@ -962,6 +1212,7 @@ def inflight_footprints(
     diff_files_fetcher: DiffFilesFetcher | None = None,
     terminal_checker: TerminalChecker | None = None,
     head_sha_fetcher: HeadShaFetcher | None = None,
+    added_files_fetcher: AddedFilesFetcher | None = None,
 ) -> list[Footprint]:
     """GROUND TRUTH: the real diff of every in-flight branch in *repo_name*.
 
@@ -987,6 +1238,13 @@ def inflight_footprints(
     provenance. A fetch failure leaves ``head_sha`` empty rather than
     dropping the footprint; the sha is detail on top of a real diff, not a
     precondition for trusting it.
+
+    #4304: also records which of those files were ADDED via
+    ``added_files_fetcher`` (default :func:`_default_added_files_fetcher`)
+    — same fail-open posture as the sha: a fetch failure (or an added path
+    the diff itself didn't also report) leaves ``added`` empty rather than
+    dropping the footprint, which is at worst today's over-broad directory
+    match, never a missed real collision.
     """
     try:
         if board is None:
@@ -1001,6 +1259,7 @@ def inflight_footprints(
 
     fetch = diff_files_fetcher or _default_diff_fetcher
     fetch_head_sha = head_sha_fetcher or _default_head_sha_fetcher
+    fetch_added = added_files_fetcher or _default_added_files_fetcher
     out: list[Footprint] = []
     seen: set[str] = set()
     for a in assignments:
@@ -1032,6 +1291,12 @@ def inflight_footprints(
             head_sha = fetch_head_sha(repo_github, str(a.branch or "")) or ""
         except Exception:  # noqa: BLE001 — the sha is detail, not load-bearing
             head_sha = ""
+        try:
+            added_raw = fetch_added(repo_github, base_branch, a.branch)
+        except Exception:  # noqa: BLE001 — the added set is a refinement, not load-bearing
+            added_raw = None
+        files_set = set(files)
+        added = frozenset(f for f in (added_raw or ()) if f in files_set)
         out.append(
             Footprint(
                 key=key,
@@ -1041,6 +1306,7 @@ def inflight_footprints(
                 branch=str(a.branch or ""),
                 head_sha=str(head_sha or ""),
                 liveness_checked=liveness_checked,
+                added=added,
             )
         )
     return out

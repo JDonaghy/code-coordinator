@@ -26,9 +26,12 @@ from coord.overlap_predict import (
     collect_candidate_files,
     declared_footprints,
     fanout_warnings,
+    fragment_directories,
+    fragment_directory_notes,
     has_files_heading,
     inflight_assignments,
     inflight_footprints,
+    is_fragment_directory_listing,
     malformed_files_warning,
     overlap_would_run_before,
     parse_declared_files,
@@ -315,6 +318,256 @@ def test_excluded_keys_never_become_pre_reqs():
         ["coord/a.py"], [footprint], exclude_keys={f"{REPO}#7"}
     )
     assert not prediction
+
+
+# ── #4304: changelog-fragment directories must not serialize unrelated rows ─
+
+
+def test_is_fragment_directory_listing_classifies_pure_fragment_names():
+    assert is_fragment_directory_listing(["3193.fixed.md", "3224.fixed.md"])
+
+
+def test_is_fragment_directory_listing_ignores_a_readme():
+    assert is_fragment_directory_listing(["README.md"])
+    assert is_fragment_directory_listing([])
+
+
+def test_is_fragment_directory_listing_false_for_an_ordinary_module_file():
+    assert not is_fragment_directory_listing(["3193.fixed.md", "helpers.py"])
+    assert not is_fragment_directory_listing(["conftest.py", "test_a.py"])
+
+
+def test_fragment_directories_classifies_via_the_injected_listing_fetcher():
+    result = fragment_directories(
+        ["changelog.d/", "tests/"],
+        GITHUB,
+        "main",
+        listing_fetcher=lambda repo, base, directory: {
+            "changelog.d/": ["README.md"],
+            "tests/": ["test_a.py", "test_b.py", "conftest.py"],
+        }[directory],
+    )
+    assert result == frozenset({"changelog.d/"})
+
+
+def test_fragment_directories_fails_open_per_directory_on_a_raising_fetcher():
+    def exploding(repo, base, directory):
+        raise RuntimeError("gh exploded")
+
+    assert fragment_directories(["changelog.d/"], GITHUB, "main", listing_fetcher=exploding) == (
+        frozenset()
+    )
+
+
+def test_fragment_directories_fails_open_when_the_fetcher_returns_none():
+    assert fragment_directories(
+        ["changelog.d/"], GITHUB, "main", listing_fetcher=lambda r, b, d: None,
+    ) == frozenset()
+
+
+def test_fragment_directories_skips_non_directory_tokens():
+    assert fragment_directories(
+        ["changelog.d/3193.fixed.md"], GITHUB, "main",
+        listing_fetcher=lambda r, b, d: ["README.md"],
+    ) == frozenset()
+
+
+def test_two_disjoint_added_fragment_files_give_no_edge():
+    # Both branches ADD a different per-issue fragment file and otherwise
+    # touch disjoint files — never a collision, fix or no fix, but this
+    # confirms the `other_added`-aware matching agrees.
+    footprint = Footprint(
+        key=f"{REPO}#3193",
+        issue_number=3193,
+        files=("changelog.d/3193.fixed.md", "coord/other_b.py"),
+        source=SOURCE_BRANCH,
+        branch="issue-3193",
+        added=frozenset({"changelog.d/3193.fixed.md"}),
+    )
+    prediction = predict_overlap(
+        ["changelog.d/3224.fixed.md", "coord/other_a.py"], [footprint],
+    )
+    assert not prediction
+
+
+def test_a_declared_bare_directory_does_not_match_another_branchs_added_fragment_file():
+    # The real quadraui#3224 shape: the candidate's OWN `## Files` just
+    # names the bare directory, and the OTHER side is a real in-flight
+    # branch's ground-truth diff that ADDED one fragment file beneath it.
+    # The directory rule used to match this every time (#4304's incident).
+    footprint = Footprint(
+        key=f"{REPO}#3193",
+        issue_number=3193,
+        files=("changelog.d/3193.fixed.md",),
+        source=SOURCE_BRANCH,
+        branch="issue-3193",
+        added=frozenset({"changelog.d/3193.fixed.md"}),
+    )
+    assert not predict_overlap(["changelog.d/"], [footprint])
+
+
+def test_two_branches_adding_the_same_fragment_path_still_overlap():
+    footprint = Footprint(
+        key=f"{REPO}#1",
+        issue_number=1,
+        files=("changelog.d/42.fixed.md",),
+        source=SOURCE_BRANCH,
+        branch="issue-1",
+        added=frozenset({"changelog.d/42.fixed.md"}),
+    )
+    prediction = predict_overlap(["changelog.d/42.fixed.md"], [footprint])
+    assert prediction
+    assert prediction.overlaps[0].files == ("changelog.d/42.fixed.md",)
+
+
+def test_both_declaring_the_bare_fragment_directory_gives_no_edge():
+    # #4304: a base tree of only `changelog.d/README.md` classifies the
+    # directory as fragment-only — two DECLARED (no branch yet) entries
+    # both naming the bare directory must not chain against each other.
+    footprint = Footprint(
+        key=f"{REPO}#3193", issue_number=3193, files=("changelog.d/",), source=SOURCE_DECLARED,
+    )
+    prediction = predict_overlap(
+        ["changelog.d/"], [footprint], fragment_directories=frozenset({"changelog.d/"}),
+    )
+    assert not prediction
+
+
+def test_both_declaring_an_ordinary_directory_still_overlaps():
+    # #2601's behaviour is unchanged for a directory NOT classified as a
+    # fragment directory (`tests/`, or any directory with real shared
+    # tracked files).
+    footprint = Footprint(
+        key=f"{REPO}#1", issue_number=1, files=("tests/",), source=SOURCE_DECLARED,
+    )
+    prediction = predict_overlap(["tests/"], [footprint])
+    assert prediction
+    assert prediction.overlaps[0].files == ("tests/",)
+    # Even when SOME directory token happens to be a classified fragment
+    # directory elsewhere, an unrelated ordinary one is untouched.
+    prediction = predict_overlap(
+        ["tests/"], [footprint], fragment_directories=frozenset({"changelog.d/"}),
+    )
+    assert prediction
+
+
+def test_fragment_directory_drop_is_only_applied_to_declared_footprints():
+    # A BRANCH footprint's directory-rule match is governed by its own
+    # `added` set (see `_path_match`), never by `fragment_directories` —
+    # a MODIFIED (not added) pre-existing file under a classified fragment
+    # directory is still real, shared work and must still match.
+    footprint = Footprint(
+        key=f"{REPO}#1",
+        issue_number=1,
+        files=("changelog.d/README.md",),
+        source=SOURCE_BRANCH,
+        branch="issue-1",
+        # Not in `added` — this branch only EDITED the README, didn't add it.
+    )
+    prediction = predict_overlap(
+        ["changelog.d/"], [footprint], fragment_directories=frozenset({"changelog.d/"}),
+    )
+    assert prediction
+    assert prediction.overlaps[0].files == ("changelog.d/",)
+
+
+def test_fragment_drops_are_recorded_for_the_cli_explainability_note():
+    footprint = Footprint(
+        key=f"{REPO}#3193", issue_number=3193, files=("changelog.d/",), source=SOURCE_DECLARED,
+    )
+    prediction = predict_overlap(
+        ["changelog.d/"], [footprint], fragment_directories=frozenset({"changelog.d/"}),
+    )
+    assert prediction.fragment_drops == ((f"{REPO}#3193", ("changelog.d/",)),)
+    notes = fragment_directory_notes(prediction)
+    assert len(notes) == 1
+    assert f"{REPO}#3193" in notes[0]
+    assert "changelog.d/" in notes[0]
+
+
+def test_fragment_directory_notes_empty_when_nothing_was_dropped():
+    assert fragment_directory_notes(predict_overlap(["coord/a.py"], [])) == []
+
+
+def test_regression_rebuild_quadraui_3224_footprint_gives_no_fragment_edges():
+    # #4304's own incident: `drive-queue add quadraui 3224` chained after
+    # #3193/#3223/#3194/#3195/#3220/#3221, every edge a `changelog.d/`
+    # directory-rule match against a different per-issue fragment file.
+    # Rebuilding the shape against the first three must give NO overlaps
+    # at all now, since the candidate's only declared file is the bare
+    # directory and every one of these is a branch footprint that only
+    # ADDED its own distinct fragment file.
+    footprints = [
+        Footprint(
+            key=f"{REPO}#{n}",
+            issue_number=n,
+            files=(f"changelog.d/{n}.fixed.md",),
+            source=SOURCE_BRANCH,
+            branch=f"issue-{n}",
+            added=frozenset({f"changelog.d/{n}.fixed.md"}),
+        )
+        for n in (3193, 3223, 3194)
+    ]
+    prediction = predict_overlap(["changelog.d/"], footprints)
+    assert not prediction
+    assert prediction.overlaps == ()
+
+
+# ── #4304: ground truth — inflight_footprints' added-file fetcher ──────────
+
+
+def test_inflight_footprints_record_which_files_were_added():
+    board = SimpleNamespace(active=[_assignment(issue_number=9, branch="issue-9")])
+    prints = inflight_footprints(
+        REPO, GITHUB, "main",
+        board=board,
+        diff_files_fetcher=lambda repo, base, head: [
+            "changelog.d/9.fixed.md", "coord/other.py",
+        ],
+        added_files_fetcher=lambda repo, base, head: ["changelog.d/9.fixed.md"],
+    )
+    assert prints[0].added == frozenset({"changelog.d/9.fixed.md"})
+
+
+def test_inflight_footprints_added_set_is_intersected_with_the_real_diff():
+    # A fetcher that (wrongly) reports an added path the diff itself never
+    # listed must not leak into `added` — it is detail on top of the real
+    # diff, not an independent source of truth.
+    board = SimpleNamespace(active=[_assignment(issue_number=9, branch="issue-9")])
+    prints = inflight_footprints(
+        REPO, GITHUB, "main",
+        board=board,
+        diff_files_fetcher=lambda repo, base, head: ["coord/a.py"],
+        added_files_fetcher=lambda repo, base, head: ["coord/a.py", "coord/phantom.py"],
+    )
+    assert prints[0].added == frozenset({"coord/a.py"})
+
+
+def test_a_raising_added_files_fetcher_leaves_the_footprint_intact():
+    board = SimpleNamespace(active=[_assignment(issue_number=9, branch="issue-9")])
+
+    def exploding(repo, base, head):
+        raise RuntimeError("gh exploded")
+
+    prints = inflight_footprints(
+        REPO, GITHUB, "main",
+        board=board,
+        diff_files_fetcher=lambda repo, base, head: ["coord/a.py"],
+        added_files_fetcher=exploding,
+    )
+    assert [f.key for f in prints] == [f"{REPO}#9"]
+    assert prints[0].added == frozenset()
+
+
+def test_a_none_returning_added_files_fetcher_leaves_added_empty():
+    board = SimpleNamespace(active=[_assignment(issue_number=9, branch="issue-9")])
+    prints = inflight_footprints(
+        REPO, GITHUB, "main",
+        board=board,
+        diff_files_fetcher=lambda repo, base, head: ["coord/a.py"],
+        added_files_fetcher=lambda repo, base, head: None,
+    )
+    assert prints[0].added == frozenset()
 
 
 # ── #4154: surface-only intersections are not collisions ───────────────────
