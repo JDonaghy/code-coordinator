@@ -2605,6 +2605,44 @@ def route_work_by_capability(
     )
 
 
+def route_native_evidence_host(
+    *,
+    capability: str,
+    repo_name: str,
+    worker_machine_name: str,
+    board: "Board",
+    config: Config,
+    now: "datetime | None" = None,
+) -> str | None:
+    """Pick the machine to run a #4286 native-evidence leg on: one that
+    declares *capability* (e.g. ``"macos"`` for the ``mac-native`` driver)
+    and can build *repo_name* — THE SAME ranking
+    :func:`coord.smoke.rank_smoke_machines` already uses to route an
+    ordinary Test-stage fan-out leg to a capable host (#2096, "one
+    question, one answer": whether a machine can run a given capability
+    for this repo must never be answered two different ways). Deferred
+    import for the same circularity reason :func:`route_work_by_capability`
+    already documents above: :mod:`coord.smoke` imports
+    ``AGENT_PORT``/``ASSIGN_POST_TIMEOUT_SECS`` from this module.
+
+    Returns the chosen machine's name, preferring *worker_machine_name*
+    when it is itself capable and idle (a warm checkout is nice to have
+    but not required — unlike an ordinary smoke leg, a native-evidence
+    capture is cheap and rare, so this never refuses an otherwise-capable
+    busy machine). Returns ``None`` when no configured machine declares
+    *capability* at all, or every one that does is paused, cordoned, or in
+    its quiet-hours window right now — the caller's signal to park the row
+    with a "needs native evidence" reason rather than silently skip the
+    check or merge without it (#4284).
+    """
+    from coord.smoke import rank_smoke_machines  # noqa: PLC0415
+
+    ranked = rank_smoke_machines(
+        [capability], repo_name, worker_machine_name, board, config, now=now,
+    )
+    return ranked[0].machine.name if ranked else None
+
+
 @dataclass(frozen=True)
 class LivenessRouting:
     """Outcome of routing a `type="work"` dispatch around an unreachable
