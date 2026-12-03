@@ -255,6 +255,56 @@ def test_after_declared_in_both_sections_is_accepted() -> None:
     assert parse_work_order(new_body).issue_numbers == (100, 200)
 
 
+def test_after_edge_to_closed_issue_is_dropped_not_rejected() -> None:
+    """#4293 (claude-coordinator#4282's own shape): an `after` target that
+    is CLOSED is already satisfied — :func:`drop_closed_after_edges` drops
+    it from every follow-up before `validate_plan` ever runs, so the plan
+    files instead of the whole thing being rejected over #4270 not being
+    declared in the epic's `## Work order`."""
+    plan = {
+        "items": [{"item": "B", "verified_still_missing": True}],
+        "follow_ups": [
+            {"key": "a", "title": "Piece A", "body": "A.", "after": ["#4270"]},
+            {"key": "b", "title": "Piece B", "body": "B.", "after": ["#4270"]},
+            {"key": "c", "title": "Piece C", "body": "C.", "after": ["#4270"]},
+        ],
+    }
+    disp, writer, sinks = _run(
+        _partial(), plan, issue_closed=lambda n: n == 4270,
+    )
+
+    assert disp.action == ft.ACTION_FILED
+    assert len(writer.created) == 3
+    # The dropped edge never reaches the writer at all.
+    assert all(after == () for _epic, _child, after in writer.children)
+    assert any(
+        "4270" in r and "dropped" in r for r in disp.reasons
+    ), disp.reasons
+    assert not sinks.alerts
+
+
+def test_after_edge_to_open_undeclared_issue_still_rejects() -> None:
+    """The #4293 drop is specific to CLOSED targets — an edge to an issue
+    `issue_closed` reports as still open is left for `validate_plan` to
+    require declared, exactly as before."""
+    plan = {
+        "items": [{"item": "B", "verified_still_missing": True}],
+        "follow_ups": [
+            {"key": "a", "title": "Piece A", "body": "A.", "after": ["#999"]},
+        ],
+    }
+    disp, writer, sinks = _run(
+        _partial(), plan, issue_closed=lambda n: False,
+    )
+
+    assert disp.action == ft.ACTION_REJECTED
+    assert any("not declared" in r for r in disp.reasons), disp.reasons
+    assert not writer.wrote_anything
+    # A genuinely rejected plan still escalates with the plan text (#4293).
+    assert len(sinks.alerts) == 1
+    assert "[still missing] B" in sinks.alerts[0][1]
+
+
 def test_cross_backend_check_inert_without_backend_rule() -> None:
     plan = {
         "items": [{"item": "B", "verified_still_missing": True}],
@@ -1296,6 +1346,62 @@ def test_single_short_resolution_text_leftover_check_inert() -> None:
     plan on the strength of a weak one-phrase match."""
     disp, writer, sinks = _run(_partial(), HAPPY_PLAN)
     assert disp.action == ft.ACTION_FILED
+
+
+# ── #4293: a clause claiming the remainder is DONE isn't a leftover ───────
+
+_THREE_CLAUSE_RESOLUTION_WITH_NEGATED_LEFTOVER = (
+    "ISSUE_RESOLUTION: partial — the menu-bar scenario needs covering; "
+    "and the cut leg of copy/cut/paste is not actually exercised; "
+    "and everything else in the blocking findings is fixed and tested."
+)
+
+
+def test_resolved_leftover_clause_does_not_require_a_plan_item() -> None:
+    """claude-coordinator#4282's own shape: among several `;`-separated
+    clauses, one that CLAIMS the remainder is already fixed/tested must
+    not itself be treated as an unaddressed leftover — only the two
+    clauses naming something actually missing may be."""
+    plan = {
+        "items": [
+            {"item": "menu-bar scenario", "verified_still_missing": False,
+             "evidence": "tests/test_menu.py:42 drives File > Open via the menu bar"},
+            {"item": "cut leg of copy/cut/paste", "verified_still_missing": False,
+             "evidence": "tests/test_clipboard.py:88 presses Ctrl+X and asserts "
+                         "the selection is removed and placed on the clipboard"},
+        ],
+        "follow_ups": [],
+    }
+    disp, writer, sinks = _run(
+        _partial(resolution_text=_THREE_CLAUSE_RESOLUTION_WITH_NEGATED_LEFTOVER), plan,
+    )
+    assert disp.action == ft.ACTION_ALL_LANDED
+    assert not any("leftover" in r for r in disp.reasons)
+    assert len(writer.closed) == 1
+
+
+def test_extract_resolution_leftovers_drops_resolved_clause() -> None:
+    assert ft.extract_resolution_leftovers(
+        "ISSUE_RESOLUTION: partial — A remains; "
+        "everything else in the blocking findings is fixed and tested."
+    ) == ["A remains"]
+
+
+def test_extract_resolution_leftovers_keeps_not_fixed_clause() -> None:
+    """"is NOT fixed" names a genuine leftover — the negation must not be
+    swallowed by the #4293 resolved-clause filter."""
+    assert ft.extract_resolution_leftovers(
+        "ISSUE_RESOLUTION: partial — the retry path is not fixed yet."
+    ) == ["the retry path is not fixed yet"]
+
+
+def test_extract_resolution_leftovers_wholly_resolved_text_returns_nothing() -> None:
+    """A single-clause description (no `;`, no bullets) that is ITSELF a
+    resolved claim must return `[]`, not fall back to treating the whole
+    claim as one unaddressed leftover."""
+    assert ft.extract_resolution_leftovers(
+        "ISSUE_RESOLUTION: partial — everything else is already fixed and tested."
+    ) == []
 
 
 # ── #4079c: an upstream-blocked partial is filed/linked, not ignored ───────
