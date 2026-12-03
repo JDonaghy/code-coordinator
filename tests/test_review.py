@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from coord.comments import format_native_evidence
 from coord.config import (
     Config,
     PipelineConfig,
@@ -18,6 +19,8 @@ from coord.config import (
     ProviderDef,
     ProvidersConfig,
     ReviewsConfig,
+    SmokeRule,
+    SmokeTestsConfig,
     load,
 )
 from coord.merge_queue import QueuedMerge
@@ -28,12 +31,15 @@ from coord.review import (
     build_review_briefing,
     build_scoped_review_briefing,
     compute_resolution_delta,
+    diff_is_native_visible,
     dispatch_pending_reviews,
     dispatch_review,
     dispatch_scoped_review,
     dispatch_scoped_reviews_for_queue,
     fetch_review_findings_from_github_many,
     maybe_scoped_review_for_completed_fix,
+    native_evidence_capture_present,
+    native_evidence_comment_bodies,
     parse_review_from_log,
     pick_reviewer_machine,
     repo_focus_lines,
@@ -3704,6 +3710,405 @@ def test_lane_entrypoint_violation_lines_empty_when_no_additive_entrypoints() ->
     assert _lane_entrypoint_violation_lines(diff, None) == (None, [])
     assert _lane_entrypoint_violation_lines(diff, []) == (None, [])
     assert _lane_entrypoint_violation_lines(None, ["smoke/tui-pty.yaml"]) == (None, [])
+
+
+# ── #4287: review gate on native evidence ────────────────────────────────────
+
+
+def test_diff_is_native_visible_reuses_config_predicate() -> None:
+    """`diff_is_native_visible` is a thin wrapper over
+    `coord.config.is_native_visible` — both signals ((a) issue text +
+    native_run_cmd, (b) diff-shape via capability_rules) must still fire
+    through it, and a diff with neither signal must not."""
+    native_repo = Repo(
+        name="quadrapost", github="acme/quadrapost", depends_on=[],
+        default_branch="main", native_run_cmd="node src/main.ts --gui",
+    )
+    assert diff_is_native_visible(
+        repo=native_repo,
+        issue_body="Fix the request bar overflow on the native (--gui) window.",
+        labels=[],
+        diff_text="diff --git a/src/app.ts b/src/app.ts\n@@ -1 +1 @@\n-a\n+b\n",
+        capability_rules=[],
+    )
+    assert not diff_is_native_visible(
+        repo=native_repo,
+        issue_body="Fix a typo in the server-side logging format string.",
+        labels=[],
+        diff_text="diff --git a/src/app.ts b/src/app.ts\n@@ -1 +1 @@\n-a\n+b\n",
+        capability_rules=[],
+    )
+    plain_repo = Repo(name="api", github="acme/api", depends_on=[], default_branch="main")
+    assert diff_is_native_visible(
+        repo=plain_repo,
+        issue_body="",
+        labels=[],
+        diff_text=(
+            "diff --git a/src/macos/backend.rs b/src/macos/backend.rs\n"
+            "@@ -1 +1 @@\n-a\n+b\n"
+        ),
+        capability_rules=[SmokeRule(files=["src/macos/"], requires=["macos"])],
+    )
+    assert not diff_is_native_visible(
+        repo=plain_repo,
+        issue_body="",
+        labels=[],
+        diff_text="diff --git a/coord/agent.py b/coord/agent.py\n@@ -1 +1 @@\n-a\n+b\n",
+        capability_rules=[SmokeRule(files=["src/macos/"], requires=["macos"])],
+    )
+
+
+def test_native_evidence_comment_bodies_filters_by_marker() -> None:
+    """Only the `coord:event=native_evidence` comments are returned — an
+    unrelated comment (even one that happens to mention the same words)
+    must not be picked up."""
+    evidence_body = format_native_evidence(
+        assignment_id="nat1", capability="macos", machine_name="macmini",
+        tests=[{"id": "launch", "status": "pass", "message": ""}],
+        capture_paths=["/evidence/nat1/window.png"],
+        capture_urls=["https://raw.githubusercontent.com/acme/quadrapost/main/x.png"],
+    )
+    comments = [
+        {"body": "Just a plain human comment about native UI work."},
+        {"body": evidence_body},
+        {"body": "<!-- coord:event=smoke_result -->\nunrelated marker"},
+    ]
+    bodies = native_evidence_comment_bodies(comments)
+    assert bodies == [evidence_body]
+
+
+def test_native_evidence_capture_present_true_with_a_capture() -> None:
+    body = format_native_evidence(
+        assignment_id="nat1", capability="macos", machine_name="macmini",
+        tests=[{"id": "launch", "status": "pass", "message": ""}],
+        capture_paths=["/evidence/nat1/window.png"],
+        capture_urls=[None],
+    )
+    assert native_evidence_capture_present([body])
+
+
+def test_native_evidence_capture_present_false_for_parked_comment() -> None:
+    """A 'no capable host was available' park comment carries no capture
+    heading — #4284 item 4 treats it as 'native check not performed',
+    same as no comment at all."""
+    body = format_native_evidence(
+        assignment_id="nat1", capability="macos", machine_name=None,
+        unavailable_reason="No configured machine declares capability 'macos'.",
+    )
+    assert not native_evidence_capture_present([body])
+
+
+def test_native_evidence_capture_present_false_for_zero_captures() -> None:
+    body = format_native_evidence(
+        assignment_id="nat1", capability="macos", machine_name="macmini",
+        tests=[{"id": "launch", "status": "pass", "message": ""}],
+    )
+    assert not native_evidence_capture_present([body])
+
+
+def test_native_evidence_capture_present_false_when_no_bodies() -> None:
+    assert not native_evidence_capture_present([])
+
+
+def test_briefing_native_evidence_embeds_capture_when_present() -> None:
+    body = format_native_evidence(
+        assignment_id="nat1", capability="macos", machine_name="macmini",
+        tests=[{"id": "launch", "status": "pass", "message": ""}],
+        capture_paths=["/evidence/nat1/window.png"],
+        capture_urls=["https://raw.githubusercontent.com/acme/quadrapost/main/x.png"],
+    )
+    briefing = build_review_briefing(
+        **_briefing_kwargs(native_visible=True, native_evidence_comment_bodies=[body])
+    )
+    assert "## Native evidence" in briefing
+    assert "window.png" in briefing or "raw.githubusercontent.com" in briefing
+    assert "NATIVE EVIDENCE MISSING" not in briefing
+
+
+def test_briefing_native_evidence_mandatory_banner_when_missing() -> None:
+    briefing = build_review_briefing(
+        **_briefing_kwargs(native_visible=True, native_evidence_comment_bodies=[])
+    )
+    assert "NATIVE EVIDENCE MISSING" in briefing
+    assert "request-changes is mandatory" in briefing
+
+
+def test_briefing_native_evidence_banner_fires_for_parked_comment_too() -> None:
+    """A 'no capable host' park comment is present but carries no capture —
+    the briefing must still render the mandatory banner, not the context
+    section, since there is nothing for the reviewer to look at."""
+    parked_body = format_native_evidence(
+        assignment_id="nat1", capability="macos", machine_name=None,
+        unavailable_reason="No configured machine declares capability 'macos'.",
+    )
+    briefing = build_review_briefing(
+        **_briefing_kwargs(
+            native_visible=True, native_evidence_comment_bodies=[parked_body],
+        )
+    )
+    assert "NATIVE EVIDENCE MISSING" in briefing
+    assert "## Native evidence (#4284" not in briefing
+
+
+def test_briefing_no_native_evidence_section_when_not_native_visible() -> None:
+    """native_visible defaults to False — a diff with no native-evidence
+    signal gets neither the context section nor the mandatory banner."""
+    briefing = build_review_briefing(**_briefing_kwargs())
+    assert "Native evidence" not in briefing
+    assert "NATIVE EVIDENCE MISSING" not in briefing
+
+
+def test_mechanical_mandatory_verdict_native_evidence_missing() -> None:
+    from coord.review import _mechanical_mandatory_verdict
+
+    result = _mechanical_mandatory_verdict(
+        assignment_type="work",
+        diff_text="diff --git a/src/macos/x.rs b/src/macos/x.rs\n@@ -1 +1 @@\n-a\n+b\n",
+        sealed_paths=None,
+        sealed_entrypoints=None,
+        coordinator_doc_paths=None,
+        native_visible=True,
+        native_evidence_has_capture=False,
+        repo_name="quadrapost",
+    )
+    assert result is not None
+    kind, touched, lines = result
+    assert kind == "native_evidence_missing"
+    assert any("NATIVE EVIDENCE MISSING" in line for line in lines)
+
+
+def test_mechanical_mandatory_verdict_native_evidence_present_is_not_a_violation() -> None:
+    from coord.review import _mechanical_mandatory_verdict
+
+    assert _mechanical_mandatory_verdict(
+        assignment_type="work",
+        diff_text="diff --git a/src/macos/x.rs b/src/macos/x.rs\n@@ -1 +1 @@\n-a\n+b\n",
+        sealed_paths=None,
+        sealed_entrypoints=None,
+        coordinator_doc_paths=None,
+        native_visible=True,
+        native_evidence_has_capture=True,
+        repo_name="quadrapost",
+    ) is None
+
+
+def test_mechanical_mandatory_verdict_not_native_visible_ignores_missing_capture() -> None:
+    from coord.review import _mechanical_mandatory_verdict
+
+    assert _mechanical_mandatory_verdict(
+        assignment_type="work",
+        diff_text="diff --git a/coord/agent.py b/coord/agent.py\n@@ -1 +1 @@\n-a\n+b\n",
+        sealed_paths=None,
+        sealed_entrypoints=None,
+        coordinator_doc_paths=None,
+        native_visible=False,
+        native_evidence_has_capture=False,
+        repo_name="api",
+    ) is None
+
+
+def _native_visible_config(two_machine_config: Config) -> Config:
+    """#4287: a config whose diff-shape signal makes `src/macos/` native-
+    visible — no issue-text signal needed."""
+    return replace(
+        two_machine_config,
+        smoke_tests=SmokeTestsConfig(
+            capability_rules=[SmokeRule(files=["src/macos/"], requires=["macos"])],
+        ),
+    )
+
+
+_NATIVE_VISIBLE_DIFF = (
+    "diff --git a/src/macos/backend.rs b/src/macos/backend.rs\n"
+    "--- a/src/macos/backend.rs\n"
+    "+++ b/src/macos/backend.rs\n"
+    "@@ -1,2 +1,3 @@\n"
+    "+rewrote_the_overflow_fix = True\n"
+)
+
+
+def test_dispatch_review_mechanical_short_circuit_for_native_evidence_missing(
+    two_machine_config: Config,
+) -> None:
+    """#4287 acceptance: a native-visible diff with no native-evidence
+    capture comment must record request-changes WITHOUT a review leg ever
+    being dispatched — the same #3180 short-circuit shape as the sealed-path
+    / coordinator-doc / lane-entrypoint mechanical checks above."""
+    cfg = _native_visible_config(two_machine_config)
+    board = Board()
+    completed = _completed_assignment(machine="laptop")
+    board.completed.append(completed)
+    client = _FakeHTTPClient({"id": "should-never-be-used"})
+
+    result = dispatch_review(
+        completed, board, cfg,
+        http_client=client,
+        pr_lookup=lambda repo_github, **kw: {
+            "number": 60, "url": "https://github.com/acme/api/pull/60", "existed": True,
+        },
+        claude_md_reader=lambda p: None,
+        issue_body_fetcher=lambda repo, num: "",
+        now=123.0,
+        remote_branch_checker=lambda repo, branch: True,
+        diff_fetcher=lambda repo, num, **kw: _NATIVE_VISIBLE_DIFF,
+        native_evidence_comments_fetcher=lambda repo, num: [],
+    )
+
+    assert client.calls == []
+    assert result is not None
+    assert result.review_verdict == "request-changes"
+    assert result.verdict_source == "mechanical"
+    assert "native evidence missing" in (result.verdict_source_reason or "")
+    assert "NATIVE EVIDENCE MISSING" in result.briefing
+    assert completed.review_state == "done"
+    assert completed.review_verdict == "request-changes"
+
+
+def test_dispatch_review_dispatches_normally_when_native_evidence_capture_present(
+    two_machine_config: Config,
+) -> None:
+    """#4287 acceptance: once a native-evidence capture comment exists, the
+    diff is reviewed normally — and the reviewer's own briefing carries the
+    capture as context, not just the diff."""
+    cfg = _native_visible_config(two_machine_config)
+    board = Board()
+    completed = _completed_assignment(machine="laptop")
+    board.completed.append(completed)
+    client = _FakeHTTPClient({"id": "review-id-native-ok"})
+    evidence_body = format_native_evidence(
+        assignment_id="nat1", capability="macos", machine_name="macmini",
+        tests=[{"id": "launch", "status": "pass", "message": ""}],
+        capture_paths=["/evidence/nat1/window.png"],
+        capture_urls=["https://raw.githubusercontent.com/acme/quadrapost/main/x.png"],
+    )
+
+    result = dispatch_review(
+        completed, board, cfg,
+        http_client=client,
+        pr_lookup=lambda repo_github, **kw: {
+            "number": 61, "url": "https://github.com/acme/api/pull/61", "existed": True,
+        },
+        claude_md_reader=lambda p: None,
+        issue_body_fetcher=lambda repo, num: "",
+        now=123.0,
+        remote_branch_checker=lambda repo, branch: True,
+        diff_fetcher=lambda repo, num, **kw: _NATIVE_VISIBLE_DIFF,
+        native_evidence_comments_fetcher=lambda repo, num: [{"body": evidence_body}],
+    )
+
+    assert len(client.calls) == 1
+    assert result is not None
+    assert result.status == "running"
+    assert result.verdict_source is None
+    _, payload = client.calls[0]
+    assert "## Native evidence" in payload["briefing"]
+    assert "window.png" in payload["briefing"] or "raw.githubusercontent.com" in payload["briefing"]
+
+
+def test_dispatch_review_native_evidence_fetch_failure_fails_open(
+    two_machine_config: Config,
+) -> None:
+    """#4287: a `gh` fetch failure for the native-evidence comment list is
+    an infra problem, not proof the evidence is missing — must never
+    mechanically block the review."""
+    cfg = _native_visible_config(two_machine_config)
+    board = Board()
+    completed = _completed_assignment(machine="laptop")
+    board.completed.append(completed)
+    client = _FakeHTTPClient({"id": "review-id-native-failopen"})
+
+    def _raising_fetcher(repo, num):
+        raise RuntimeError("gh: network unreachable")
+
+    result = dispatch_review(
+        completed, board, cfg,
+        http_client=client,
+        pr_lookup=lambda repo_github, **kw: {
+            "number": 62, "url": "https://github.com/acme/api/pull/62", "existed": True,
+        },
+        claude_md_reader=lambda p: None,
+        issue_body_fetcher=lambda repo, num: "",
+        now=123.0,
+        remote_branch_checker=lambda repo, branch: True,
+        diff_fetcher=lambda repo, num, **kw: _NATIVE_VISIBLE_DIFF,
+        native_evidence_comments_fetcher=_raising_fetcher,
+    )
+
+    assert len(client.calls) == 1
+    assert result is not None
+    assert result.status == "running"
+    assert result.verdict_source is None
+
+
+def test_dispatch_review_skips_native_evidence_fetch_for_non_native_diff(
+    two_machine_config: Config,
+) -> None:
+    """A diff with no native-visible signal at all must never pay the extra
+    `gh` round trip for native-evidence comments."""
+    board = Board()
+    completed = _completed_assignment(machine="laptop")
+    board.completed.append(completed)
+    client = _FakeHTTPClient({"id": "review-id-plain"})
+    calls: list[int] = []
+
+    def _tracking_fetcher(repo, num):
+        calls.append(num)
+        return []
+
+    diff = (
+        "diff --git a/coord/agent.py b/coord/agent.py\n"
+        "--- a/coord/agent.py\n"
+        "+++ b/coord/agent.py\n"
+        "@@ -1,2 +1,3 @@\n"
+        "+ordinary_change = True\n"
+    )
+
+    result = dispatch_review(
+        completed, board, two_machine_config,
+        http_client=client,
+        pr_lookup=lambda repo_github, **kw: {
+            "number": 63, "url": "https://github.com/acme/api/pull/63", "existed": True,
+        },
+        claude_md_reader=lambda p: None,
+        issue_body_fetcher=lambda repo, num: "",
+        now=123.0,
+        remote_branch_checker=lambda repo, branch: True,
+        diff_fetcher=lambda repo, num, **kw: diff,
+        native_evidence_comments_fetcher=_tracking_fetcher,
+    )
+
+    assert calls == []
+    assert len(client.calls) == 1
+    assert result is not None
+    assert result.status == "running"
+
+
+def test_dispatch_scoped_review_falls_back_when_native_evidence_missing(
+    two_machine_config: Config,
+) -> None:
+    """#4287: the scoped (delta-only) re-review path runs the same shared
+    mechanical check as the full `dispatch_review` — a native-visible
+    branch with no evidence comment must return None so the caller falls
+    back to a full `dispatch_review`, exactly like a sealed-path/lane-
+    entrypoint violation already does for this path."""
+    cfg = _native_visible_config(two_machine_config)
+    board = Board()
+    entry = _scoped_entry()
+    prior = _scoped_prior_review()
+    client = _FakeHTTPClient({"id": "scoped-should-never-be-used"})
+
+    def _native_diff_fetcher(repo: str, base: str, ref: str) -> str:
+        return _NATIVE_VISIBLE_DIFF
+
+    result = dispatch_scoped_review(
+        entry, prior, board, cfg,
+        http_client=client, now=999.0, diff_fetcher=_native_diff_fetcher,
+        issue_body_fetcher=lambda repo, num: "",
+        native_evidence_comments_fetcher=lambda repo, num: [],
+    )
+
+    assert result is None
+    assert client.calls == []
 
 
 def test_briefing_additive_only_entrypoint_advisory_text_when_unviolated() -> None:

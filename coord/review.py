@@ -35,6 +35,11 @@ Public entry points:
   to flag new code that duplicates an existing helper/module, and a prose
   scan that counts how many findings used the instructed "duplicates X at
   file:line" phrasing, for the `reuse=` count in the review verdict marker.
+- `diff_is_native_visible(...)`, `native_evidence_comment_bodies(...)`,
+  `native_evidence_capture_present(...)` — #4287: fold a #4286 native-
+  evidence capture into the reviewer's prompt as context for a native-
+  visible diff, and MANDATORY `request-changes` (via the shared #3180
+  `_mechanical_mandatory_verdict` short-circuit) when one's missing.
 
 Why a separate module: the work-dispatch path (`coord/dispatch.py`) is shaped
 around `Proposal` objects from the brain. Reviews are triggered by completion
@@ -2475,6 +2480,108 @@ def _lane_entrypoint_violation_lines(
     return touched, lines
 
 
+# ── #4287: native-evidence review gate ──────────────────────────────────────
+#
+# #4284/#4285/#4286 detect a native-visible diff (``coord.config.
+# is_native_visible``) and, when a capable host exists, post a
+# ``coord:event=native_evidence`` comment (``coord.comments.
+# format_native_evidence``) carrying a window capture. This slice is the
+# consumer: fold that capture into the reviewer's prompt as context when it
+# exists, and make its ABSENCE a MANDATORY ``request-changes`` the same way
+# `_sealed_path_violation_lines`/`_lane_entrypoint_violation_lines` above do —
+# a diff that changes what a native window shows must never be approved on
+# the strength of a diff read alone (the #37/#39/#41/quadraui#3192 incidents
+# this epic exists to close).
+
+_NATIVE_EVIDENCE_CAPTURE_HEADING = "### Window capture(s)"
+
+
+def diff_is_native_visible(
+    *,
+    repo,
+    issue_body: str,
+    labels: Iterable[str],
+    diff_text: str | None,
+    capability_rules,
+) -> bool:
+    """Is *diff_text* (for *repo*, issue text/*labels*) native-visible (#4285)?
+
+    Thin, review-local wrapper over :func:`coord.config.is_native_visible` —
+    the single predicate every caller (this module, the native-evidence
+    dispatch leg) shares, so "is this native-visible" can never answer
+    differently here than it does there (#2096, "one question, one
+    answer"). Derives *diff_paths* from *diff_text* via
+    :func:`coord.github_ops.diff_file_paths` — the same parse every other
+    diff-shape check in this module already uses — rather than requiring
+    each caller to compute that itself.
+    """
+    from coord.config import is_native_visible  # noqa: PLC0415
+
+    diff_paths = github_ops.diff_file_paths(diff_text) if diff_text else []
+    return is_native_visible(
+        native_run_cmd=getattr(repo, "native_run_cmd", None),
+        issue_body=issue_body or "",
+        labels=labels,
+        diff_paths=diff_paths,
+        capability_rules=capability_rules,
+    )
+
+
+def native_evidence_comment_bodies(comments: Iterable[dict]) -> list[str]:
+    """Bodies of #4286 ``coord:event=native_evidence`` comments in *comments*
+    (the shape :func:`coord.github_ops.get_issue_comments` returns).
+
+    Pure, no network — a caller fetches the comment list once and hands it
+    here. Order is preserved (oldest-first, matching the GitHub API), so a
+    caller wanting only the newest evidence should take the last entry.
+    """
+    from coord.comments import EVENT_NATIVE_EVIDENCE, parse_marker  # noqa: PLC0415
+
+    bodies = []
+    for c in comments:
+        body = c.get("body", "") if isinstance(c, dict) else str(c or "")
+        marker = parse_marker(body)
+        if marker is not None and marker.event == EVENT_NATIVE_EVIDENCE:
+            bodies.append(body)
+    return bodies
+
+
+def native_evidence_capture_present(comment_bodies: Iterable[str]) -> bool:
+    """True when at least one native-evidence comment body in
+    *comment_bodies* actually carries a window capture.
+
+    Checks for :func:`coord.comments.format_native_evidence`'s own
+    ``### Window capture(s)`` heading — emitted only when the capture leg
+    produced at least one PNG. A "no capable host was available" park
+    comment (*unavailable_reason* set) or a run with zero captures never
+    emits that heading, so both read as "no evidence" here — #4284 item 4
+    treats either as "the native check was not performed," not as evidence
+    a reviewer can look at.
+    """
+    return any(_NATIVE_EVIDENCE_CAPTURE_HEADING in b for b in comment_bodies)
+
+
+def _native_evidence_missing_lines(repo_name: str) -> list[str]:
+    """(#4287) The MANDATORY banner for a native-visible diff with no
+    native-evidence capture — the sibling of `_sealed_path_violation_lines`
+    / `_lane_entrypoint_violation_lines` above, same "shared source of
+    truth for the briefing text AND the mechanical short-circuit" shape.
+    """
+    return [
+        "## \U0001f6a8 NATIVE EVIDENCE MISSING",
+        "",
+        (
+            f"This diff changes what a native (non-headless) window shows "
+            f"for `{repo_name}` (#4284), but no `coord:event=native_evidence` "
+            "comment carrying a window capture was found on this issue/PR. "
+            "**request-changes is mandatory here**, regardless of anything "
+            "else in this diff — name the missing native evidence as the "
+            "blocking finding. A native-visible change cannot be approved "
+            "on the strength of a diff read alone; it must be seen running."
+        ),
+    ]
+
+
 # ── #3180: mandatory-verdict detection, shared by the briefing text AND the
 # dispatch-time mechanical short-circuit ────────────────────────────────────
 #
@@ -2598,6 +2705,9 @@ def _mechanical_mandatory_verdict(
     sealed_entrypoints: list[str] | None,
     coordinator_doc_paths: list[str] | None,
     additive_only_entrypoints: list[str] | None = None,
+    native_visible: bool = False,
+    native_evidence_has_capture: bool = True,
+    repo_name: str = "",
 ) -> tuple[str, list[str], list[str]] | None:
     """(#3180) The single check `dispatch_review` runs BEFORE spending a
     review leg: does this diff already, mechanically, trip a MANDATORY
@@ -2610,10 +2720,18 @@ def _mechanical_mandatory_verdict(
     path is never in `sealed_paths`, so a diff confined to one never trips
     the sealed-path check above; this is the only check standing between it
     and a worker silently deleting the smoke-spec step its own fix should
-    have made pass. Returns ``(kind, touched_paths, banner_lines)`` — *kind*
-    is ``"coordinator_doc"``, ``"sealed_path"``, or
-    ``"lane_entrypoint_weakened"``, used only to label the mechanical
-    verdict's own ``verdict_source_reason`` — the instant any of the three
+    have made pass. Then (#4287) the native-evidence rule: *native_visible*
+    is the caller's already-computed :func:`diff_is_native_visible` result,
+    and *native_evidence_has_capture* is the caller's already-computed
+    :func:`native_evidence_capture_present` result over whatever
+    native-evidence comments it fetched — this function never fetches or
+    detects either itself, so a caller that can't reach GitHub fails open
+    by passing ``native_evidence_has_capture=True`` (the default) rather
+    than this check inventing its own fetch-failure posture. Returns
+    ``(kind, touched_paths, banner_lines)`` — *kind* is
+    ``"coordinator_doc"``, ``"sealed_path"``, ``"lane_entrypoint_weakened"``,
+    or ``"native_evidence_missing"``, used only to label the mechanical
+    verdict's own ``verdict_source_reason`` — the instant any of the four
     fires, else ``None``.
     """
     touched_docs, doc_lines = _coordinator_doc_violation_lines(
@@ -2631,6 +2749,12 @@ def _mechanical_mandatory_verdict(
     )
     if touched_lane:
         return "lane_entrypoint_weakened", touched_lane, lane_lines
+    if native_visible and not native_evidence_has_capture:
+        return (
+            "native_evidence_missing",
+            ["(no native-evidence comment with a window capture)"],
+            _native_evidence_missing_lines(repo_name),
+        )
     return None
 
 
@@ -3039,6 +3163,8 @@ def build_review_briefing(
     exempt_dependency_warnings: list[str] | None = None,
     oracle_contract_note: str | None = None,
     tranche_convention_note: str | None = None,
+    native_visible: bool = False,
+    native_evidence_comment_bodies: list[str] | None = None,
 ) -> str:
     """Assemble the reviewer's prompt. Pure function — easy to test.
 
@@ -3206,6 +3332,24 @@ def build_review_briefing(
     tell "the epic explicitly deferred this to another issue" apart from
     "the worker silently dropped scope", and would request changes for the
     former exactly as it should for the latter.
+
+    *native_visible* (#4287) is the caller's pre-computed
+    :func:`diff_is_native_visible` result. *native_evidence_comment_bodies*
+    is the caller's pre-fetched list of #4286 ``coord:event=native_evidence``
+    comment bodies (:func:`native_evidence_comment_bodies`) — never fetched
+    here, same pre-fetched-by-the-caller contract as *gate_a_exempt_warning*.
+    When *native_visible* and at least one body carries a window capture
+    (:func:`native_evidence_capture_present`), those bodies are embedded
+    verbatim as review context — the reviewer is told to look at the
+    captured window state, not just the diff. When *native_visible* and
+    NONE do, a MANDATORY banner is rendered instead
+    (:func:`_native_evidence_missing_lines`) — the caller
+    (:func:`dispatch_review`) already short-circuits this exact case
+    BEFORE a review leg is ever dispatched (#3180's mechanical
+    short-circuit, extended for #4287), so in practice this branch is a
+    defensive second line, not the primary enforcement; it still has to
+    read correctly on its own for this function to stay independently
+    testable.
     """
 
     lines: list[str] = []
@@ -3434,6 +3578,28 @@ def build_review_briefing(
         lines.append("```diff")
         lines.append(diff_text.strip())
         lines.append("```")
+
+    if native_visible:
+        lines.append("")
+        _evidence_bodies = list(native_evidence_comment_bodies or [])
+        if native_evidence_capture_present(_evidence_bodies):
+            lines.append("## Native evidence (#4284/#4286)")
+            lines.append("")
+            lines.append(
+                "This diff changes what a native (non-headless) window "
+                "shows. A native-evidence leg already ran and posted the "
+                "capture(s) below — look at the captured window state as "
+                "part of this review, not just the diff."
+            )
+            for _body in _evidence_bodies:
+                if _NATIVE_EVIDENCE_CAPTURE_HEADING not in _body:
+                    continue
+                lines.append("")
+                lines.append("```")
+                lines.append(_body.strip())
+                lines.append("```")
+        else:
+            lines.extend(_native_evidence_missing_lines(repo_name))
 
     if sealed_paths:
         lines.append("")
@@ -4503,6 +4669,7 @@ def _record_mechanical_review_verdict(
         "coordinator_doc": "coordinator-owned doc(s) edited",
         "sealed_path": "sealed path(s) violated",
         "lane_entrypoint_weakened": "Tier-2 lane smoke-spec entry point weakened",
+        "native_evidence_missing": "native evidence missing for native-visible diff",
     }.get(kind, kind)
     touched_str = ", ".join(touched_paths)
     reason = f"{kind_label}: {touched_str}"
@@ -5313,6 +5480,7 @@ def dispatch_review(
     exempt_dependency_issue_is_closed_fetcher=None,
     tranche_open_issue_lister=None,
     tranche_closed_epic_lister=None,
+    native_evidence_comments_fetcher=None,
     require_full_review_for_out_of_delta_gate: bool = False,
 ) -> Assignment | None:
     """Open a PR for `completed` and dispatch a review assignment.
@@ -5416,6 +5584,14 @@ def dispatch_review(
     get_closed_epics`; inject stubs in tests so this advisory lookup never
     shells out to a live ``gh``. Entirely fail-open — see that function's
     docstring.
+
+    *native_evidence_comments_fetcher* (#4287) defaults to
+    :func:`coord.github_ops.get_issue_comments` — inject a stub in tests.
+    Only called when the diff is native-visible
+    (:func:`diff_is_native_visible`); a fetch failure fails OPEN (treated as
+    "evidence present," never a false mechanical block) since a transient
+    ``gh`` error is an infra problem, not proof the evidence is missing —
+    see the #4287 mechanical-gate call site below.
 
     *require_full_review_for_out_of_delta_gate* lets exactly one caller —
     the out-of-delta merge gate's own auto-dispatch — through the "one
@@ -6190,9 +6366,10 @@ def dispatch_review(
         # is never re-reviewed below `opus`.
         from coord.auto_loop import cached_issue_labels  # noqa: PLC0415
 
+        issue_labels = cached_issue_labels(completed.repo_name, completed.issue_number)
         review_model_alias = config.models.model_for_review(
             getattr(completed, "review_iteration", 0) or 0,
-            cached_issue_labels(completed.repo_name, completed.issue_number),
+            issue_labels,
         )
         review_model_wire = config.models.resolve(review_model_alias)
 
@@ -6392,6 +6569,46 @@ def dispatch_review(
             _claim_held = False  # released by the terminal write above (#3113)
             return gate_review
 
+        # #4287: is this diff native-visible, and — only if so — does
+        # GitHub already carry a #4286 native-evidence capture for it? Both
+        # computed BEFORE the #3180 mechanical short-circuit below so a
+        # missing capture can join that same short-circuit instead of a
+        # second, independently-maintained check (#2096, "one question, one
+        # answer"). The comment fetch is skipped entirely for a non-native-
+        # visible diff — no reason to pay a `gh` round trip most repos will
+        # never need.
+        native_visible = diff_is_native_visible(
+            repo=repo,
+            issue_body=issue_body,
+            labels=issue_labels,
+            diff_text=full_diff_text,
+            capability_rules=config.smoke_tests.capability_rules,
+        )
+        native_evidence_bodies: list[str] = []
+        native_evidence_has_capture = True
+        if native_visible:
+            fetch_native_comments = (
+                native_evidence_comments_fetcher or github_ops.get_issue_comments
+            )
+            try:
+                _native_comments = fetch_native_comments(
+                    repo.github, completed.issue_number
+                )
+            except Exception:  # noqa: BLE001 — fail-open: see docstring —
+                # a `gh` fetch failure is an infra problem, never proof the
+                # evidence is missing.
+                log.exception(
+                    "[review] %s: native-evidence comment fetch failed — "
+                    "treating evidence as present (fail-open)",
+                    completed.assignment_id,
+                )
+                _native_comments = None
+            if _native_comments is not None:
+                native_evidence_bodies = native_evidence_comment_bodies(_native_comments)
+                native_evidence_has_capture = native_evidence_capture_present(
+                    native_evidence_bodies
+                )
+
         # #3180: short-circuit BEFORE spending a review leg. `build_review_
         # briefing` below would compute this exact same check purely to
         # decide which paragraph to print in the reviewer's prompt — the
@@ -6408,6 +6625,9 @@ def dispatch_review(
             sealed_entrypoints=sealed_entrypoints,
             coordinator_doc_paths=coordinator_doc_paths,
             additive_only_entrypoints=additive_only_entrypoints,
+            native_visible=native_visible,
+            native_evidence_has_capture=native_evidence_has_capture,
+            repo_name=completed.repo_name,
         )
         if _mechanical is not None:
             mech_kind, mech_touched, mech_lines = _mechanical
@@ -6518,6 +6738,8 @@ def dispatch_review(
                 exempt_dependency_warnings=exempt_dependency_warnings_text,
                 oracle_contract_note=oracle_contract_note_text,
                 tranche_convention_note=tranche_convention_note_text,
+                native_visible=native_visible,
+                native_evidence_comment_bodies=native_evidence_bodies,
             )
 
             payload = {
@@ -8190,6 +8412,8 @@ def dispatch_scoped_review(
     parent_claim_held: bool = False,
     credential_fetcher=None,
     is_base_move: bool = False,
+    issue_body_fetcher=None,
+    native_evidence_comments_fetcher=None,
 ) -> Assignment | None:
     """Dispatch a SCOPED re-review (#1476, widened by #3161) for a merge
     entry whose approval was voided ONLY by a content-changing conflict-fix
@@ -8298,6 +8522,14 @@ def dispatch_scoped_review(
     would make this function decline its own caller).
     :func:`maybe_scoped_review_for_completed_fix` passes ``True`` only for
     the narrow case where its own claim key coincides with this one.
+
+    *issue_body_fetcher*/*native_evidence_comments_fetcher* (#4287) default
+    to :func:`_fetch_issue_body`/:func:`coord.github_ops.get_issue_comments`
+    — inject stubs in tests. Feed the same #4287 native-evidence mechanical
+    check :func:`dispatch_review` runs, via the shared
+    `_mechanical_mandatory_verdict` below, so a native-visible diff can't
+    slip through the cheaper scoped path just because it took the
+    conflict-fix/CI-fix/base-move route instead of a fresh work completion.
     """
     if not config.reviews.enabled or not config.reviews.auto_dispatch:
         return None
@@ -8580,6 +8812,41 @@ def dispatch_scoped_review(
         )
         return None
 
+    # #4287: same native-evidence check `dispatch_review` runs, fed through
+    # the same shared `_mechanical_mandatory_verdict` — see that function's
+    # docstring for why this must be the single source of truth rather than
+    # a second copy that could silently diverge (#2096).
+    native_visible = diff_is_native_visible(
+        repo=repo,
+        issue_body=(issue_body_fetcher or _fetch_issue_body)(
+            repo.github, entry.issue_number
+        ),
+        labels=cached_issue_labels(entry.repo_name, entry.issue_number),
+        diff_text=new_diff,
+        capability_rules=config.smoke_tests.capability_rules,
+    )
+    native_evidence_has_capture = True
+    if native_visible:
+        fetch_native_comments = (
+            native_evidence_comments_fetcher or github_ops.get_issue_comments
+        )
+        try:
+            _native_comments = fetch_native_comments(repo.github, entry.issue_number)
+        except Exception:  # noqa: BLE001 — fail-open, see dispatch_review's
+            # matching call: an infra fetch failure is never proof the
+            # evidence is missing.
+            log.exception(
+                "[review] scoped review for merge entry %s: native-evidence "
+                "comment fetch failed — treating evidence as present "
+                "(fail-open)",
+                entry.assignment_id,
+            )
+            _native_comments = None
+        if _native_comments is not None:
+            native_evidence_has_capture = native_evidence_capture_present(
+                native_evidence_comment_bodies(_native_comments)
+            )
+
     _mechanical = _mechanical_mandatory_verdict(
         assignment_type=entry.assignment_type,
         diff_text=new_diff,
@@ -8587,6 +8854,9 @@ def dispatch_scoped_review(
         sealed_entrypoints=sealed_entrypoints,
         coordinator_doc_paths=coordinator_doc_paths,
         additive_only_entrypoints=additive_only_entrypoints,
+        native_visible=native_visible,
+        native_evidence_has_capture=native_evidence_has_capture,
+        repo_name=entry.repo_name,
     )
     if _mechanical is not None:
         log.warning(
