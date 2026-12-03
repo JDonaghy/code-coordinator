@@ -130,6 +130,7 @@ from coord.models import (
     TrancheChild,
     TrancheRow,
     is_merge_landed_reason,
+    is_native_evidence_park_reason,
     is_needs_decomposition_reason,
     is_policy_refusal_reason,
     is_premise_refusal_reason,
@@ -7827,6 +7828,42 @@ def _reconcile_running(
             None,
         )
 
+    # #4284/#4288 rides the SAME evidence as `refused_policy`/`refused_
+    # premise`/`needs_decomposition` above — the drive's own `drive_exited`
+    # reason — for a FOURTH permanent shape: `coord.drive.decide`'s
+    # `_decide_review` marks the queue entry with `NATIVE_EVIDENCE_PARK_
+    # MARKER` (coord.models) when a native-visible drive's only open review
+    # finding is #4287's mechanical "native evidence missing" verdict and
+    # no capability-matched machine is available for any native backend
+    # right now. Parks with no attempt spent, same as the other three — a
+    # worker fix round can only reproduce the identical mechanical verdict,
+    # never resolve it, so relaunching one burns budget for nothing. Unlike
+    # `refused_policy`/`refused_premise`/`needs_decomposition`, the
+    # remediation is fleet capacity, not a retarget or a recheck assertion.
+    if own_reason and is_native_evidence_park_reason(own_reason):
+        reason = (
+            f"{own_reason} — parking without spending an attempt (#4284); "
+            "needs the coordinator, not a relaunch — add or un-pause a "
+            "capability-matched machine (macos/windows/gtk) for this repo, "
+            "or dispatch the native-evidence capture by hand and post the "
+            "coord:event=native_evidence comment yourself, then `coord "
+            "drive-queue remove` + `add` for a fresh queue row once done."
+        )
+        return (
+            Reconcile(
+                entry.key,
+                "parked",
+                reason,
+                occupies=False,
+                updates={
+                    "state": STATE_PARKED,
+                    "last_reason": reason,
+                    "session_name": None,
+                },
+            ),
+            None,
+        )
+
     # #2977: `coord assign` exited because `_gh`'s pre-call guard found a
     # shared GitHub rate-limit backoff already active and skipped the call
     # entirely (`GhRateLimitError(from_cache=True)`) — no `gh` call was ever
@@ -11492,6 +11529,21 @@ def plan_tick(
         # module. Stays parked until a human clears it by hand (`coord
         # drive-queue remove`).
         if is_upstream_gap_park_reason(entry.last_reason):
+            continue
+        # #4284/#4288: a needs-native-evidence park (`coord.drive.
+        # _decide_review`'s native-evidence routing branch) has the SAME
+        # "no external verdict to poll for" shape as the four checks just
+        # above — no capability-matched machine existing right now does not
+        # start existing on a timer, so this never resumes itself either.
+        # Without this check the row would read exactly like a cleared CI
+        # gate and fall straight into the #1891 default below, flipping
+        # back to `waiting` and relaunching a worker straight into a fix
+        # round that sandbox can never satisfy — re-reproducing the
+        # IDENTICAL mechanical "native evidence missing" verdict on the
+        # very next poll. Stays parked until a human adds/un-pauses a
+        # capable machine (or dispatches the capture by hand) and clears it
+        # by hand (`coord drive-queue remove`).
+        if is_native_evidence_park_reason(entry.last_reason):
             continue
         # #2977: a throttle-skip park (`github_ops.is_throttle_skip_reason`)
         # carries its OWN known wall-clock expiry (`until=<epoch>`, embedded

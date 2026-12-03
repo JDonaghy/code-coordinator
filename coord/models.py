@@ -1500,6 +1500,40 @@ def is_upstream_gap_park_reason(text: str | None) -> bool:
     return bool(text) and UPSTREAM_GAP_PARK_MARKER in text
 
 
+# #4284 (slice 4, #4288): the machine-readable tag `coord/drive.py`'s
+# `_decide_review` embeds in its `_die()` message when a native-visible
+# drive's ONLY open review finding is #4287's mechanical "native evidence
+# missing" verdict (`coord.review.is_native_evidence_missing_mechanical_
+# verdict`) and `coord.dispatch.route_native_evidence_host` found no
+# capability-matched machine available for ANY known native backend right
+# now — the #37/#39 shape #4284 reports: a worker sandbox has no display,
+# so every fix round only reproduces the identical mechanical verdict, and
+# merging the diff without ever looking at the native window is the defect
+# the whole epic exists to close.
+#
+# SAME SIBLING shape as `POLICY_REFUSAL_MARKER`/`PREMISE_REFUSAL_MARKER`/
+# `NEEDS_DECOMPOSITION_MARKER`/`UPSTREAM_GAP_PARK_MARKER` above: no external
+# verdict can arrive and clear this on its own — a paused/cordoned/absent
+# native-capable machine does not start existing on a timer — so
+# `coord/drive_queue.py`'s parked pre-pass recognises this marker and leaves
+# the entry parked rather than falling through to the CI-park "resume"
+# default, which would otherwise relaunch a worker straight into
+# re-emitting the identical mechanical verdict.
+NATIVE_EVIDENCE_PARK_MARKER = "[parked-needs-native-evidence #4284]"
+
+
+def is_native_evidence_park_reason(text: str | None) -> bool:
+    """Whether *text* is a #4284 needs-native-evidence park reason.
+
+    An operator clears it by adding or un-pausing a capability-matched
+    machine (or dispatching the capture by hand and posting the
+    ``coord:event=native_evidence`` comment themselves), then `coord
+    drive-queue remove` + `add` for a fresh queue row — the same two-step
+    every other permanent park above requires.
+    """
+    return bool(text) and NATIVE_EVIDENCE_PARK_MARKER in text
+
+
 # #2850: the machine-readable tag `coord.drive.decide` embeds in its
 # `_succeed()` message when the "terminal: merged" branch's own LIVE check
 # (`MergeVerifier.verify_merged`) confirms the issue has genuinely landed —

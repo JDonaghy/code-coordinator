@@ -150,6 +150,7 @@ from coord.models import (
     DELIVERABLE_ANALYSIS_LABEL,
     EPIC_DECOMPOSE_TYPE,
     MERGE_LANDED_MARKER,
+    NATIVE_EVIDENCE_PARK_MARKER,
     NEEDS_DECOMPOSITION_MARKER,
     POLICY_REFUSAL_MARKER,
     PREMISE_REFUSAL_MARKER,
@@ -4709,6 +4710,57 @@ def _decide_test(
     return Action(kind=WAIT, warnings=(f"unexpected test_state '{test_state}'",))
 
 
+def _any_native_evidence_host_available(
+    *, repo_name: str, worker_machine_name: str, opts: DriveOptions,
+) -> bool:
+    """Is a #4286 native-evidence leg routable for *repo_name* on ANY of
+    the known native-UI backends (#4284/#4288)?
+
+    Deliberately coarser than :func:`coord.dispatch.route_native_evidence_
+    host`'s own per-capability contract: #4287's mechanical "native
+    evidence missing" verdict names only that the diff was native-visible
+    AT ALL, never WHICH backend it needed, so this is the strongest
+    question `_decide_review` can honestly ask from that verdict alone —
+    does the fleet have at least one capability-matched, available machine
+    for this repo right now, on any of the three known backends? A later
+    slice that teaches the mechanical check to also record the specific
+    capability can narrow this to the real `route_native_evidence_host`
+    call; until then, ``False`` is #4284's "never merge the unverified
+    native check" signal to park rather than spend a fix round a worker
+    sandbox (no display) can never satisfy.
+
+    Fails OPEN (returns ``True``) on a transient board/config read
+    failure — a flaky daemon hiccup must never durably park a row a retry
+    would have resolved; it only ever gets ANOTHER chance to resolve
+    cleanly on the next poll, never a merge either way.
+    """
+    from coord.board_doctor_followthrough import (  # noqa: PLC0415
+        KNOWN_BACKEND_CAPABILITIES,
+    )
+    from coord.dispatch import route_native_evidence_host  # noqa: PLC0415
+    from coord.state import build_board  # noqa: PLC0415
+
+    try:
+        board = build_board()
+        config = _load_config_for_drive(opts.config_path)
+    except Exception:  # noqa: BLE001 — see docstring: fail open, never park
+        return True
+    for capability in sorted(KNOWN_BACKEND_CAPABILITIES):
+        try:
+            routed = route_native_evidence_host(
+                capability=capability,
+                repo_name=repo_name,
+                worker_machine_name=worker_machine_name,
+                board=board,
+                config=config,
+            )
+        except Exception:  # noqa: BLE001 — same fail-open posture, per capability
+            return True
+        if routed:
+            return True
+    return False
+
+
 def _decide_review(
     state: IssueState,
     opts: DriveOptions,
@@ -4903,9 +4955,58 @@ def _decide_review(
         )
 
     if verdict == "request-changes":
-        # The OUTER cap, and it stays FIRST: an exhausted review loop is
-        # terminal no matter how much of this drive's own fix budget is left,
-        # and `_dispatch_fix_for_review` would refuse the dispatch anyway
+        # #4284/#4288: checked BEFORE the outer fix-loop cap just below —
+        # when the review's ONLY finding is #4287's mechanical "native
+        # evidence missing" verdict, a worker fix round is pure waste: the
+        # worker sandbox has no display, so `coord fix` can only reproduce
+        # the IDENTICAL mechanical verdict on the next poll, burning
+        # `fix_rounds`/`work_review_iter` budget until one of the caps
+        # below eventually `_die()`s anyway — the #37/#39 shape #4284
+        # reports, several fix rounds spent for nothing. Route to a
+        # native-capable host when one exists (bounded WAIT — nothing here
+        # dispatches the capture leg itself yet; an operator or a future
+        # automated dispatcher runs it and posts the
+        # `coord:event=native_evidence` comment that flips the mechanical
+        # check), or park durably when none does — either way this never
+        # falls through to the fix dispatch below, and never merges.
+        from coord.review import (  # noqa: PLC0415
+            is_native_evidence_missing_mechanical_verdict,
+        )
+
+        if is_native_evidence_missing_mechanical_verdict(
+            state.review_verdict_source, state.review_verdict_source_reason
+        ):
+            if _any_native_evidence_host_available(
+                repo_name=state.repo, worker_machine_name=machine, opts=opts,
+            ):
+                return _wait(
+                    label=(
+                        f"REVIEW: {state.review_aid} needs native evidence "
+                        "(#4287) and a capability-matched machine is "
+                        "available — not spending a fix round on a worker "
+                        "sandbox that cannot run it (#4284); dispatch the "
+                        "native-evidence leg, or post the capture by hand"
+                    )
+                )
+            return _die(
+                "review requested changes because native evidence is "
+                f"missing ({state.review_aid}, #4287), and no capability-"
+                "matched machine is available for ANY native backend right "
+                "now (none configured, or every one is paused/cordoned/in "
+                "quiet hours) — refusing to merge the unverified native "
+                "check (#4284).\n"
+                "   Add or un-pause a capable machine, or dispatch the "
+                "capture by hand and post the coord:event=native_evidence "
+                f"comment yourself, then `coord drive-queue remove "
+                f"{state.repo} {state.issue}` + `add` once done.\n"
+                f"   {NATIVE_EVIDENCE_PARK_MARKER}"
+            )
+
+        # The OUTER cap (first among the ordinary fix-dispatch checks — the
+        # #4284/#4288 native-evidence check above is the only thing that
+        # runs earlier): an exhausted review loop is terminal no matter how
+        # much of this drive's own fix budget is left, and
+        # `_dispatch_fix_for_review` would refuse the dispatch anyway
         # (`next_iteration > max_review_iterations` → `max_iterations`, which
         # `coord fix` turns into a non-zero exit). Dying here reports the cap
         # instead of reporting a subprocess failure.
