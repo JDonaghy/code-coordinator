@@ -55,10 +55,16 @@ WORK_LIKE: frozenset[str] = WORK_LIKE_TYPES
 # `decide()`'s `active_count > 0` guard would wait on a row that already
 # reaped and never actually change state (see `coord.agent.REFUSED_POLICY`/
 # `REFUSED_PREMISE`/`NEEDS_DECOMPOSITION`).
+#
+# #4303: "lost" joins the set for the identical reason — a row
+# `coord.reconcile._reconcile_host_unreachable` reaped off a continuously
+# unreachable host has already been re-dispatched (or parked) elsewhere by
+# the time anything reads this; counting it as still active would make
+# `coord drive` wait on a leg that will never change state again.
 TERMINAL_STATUSES = frozenset(
     {
         "done", "failed", "cancelled", "merged", "advisory",
-        "refused_policy", "refused_premise", "needs_decomposition",
+        "refused_policy", "refused_premise", "needs_decomposition", "lost",
     }
 )
 

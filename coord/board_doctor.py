@@ -142,6 +142,31 @@ CAUSE_CEILING_BLOCKED_MERGEABLE = "ceiling-blocked-mergeable"
 #: requeue repeating forever.
 CAUSE_SMOKE_NO_VERDICT = "smoke-no-verdict"
 
+#: #4303: a row whose live Work/Test/Review leg sits ``running`` on a
+#: machine that has failed `/status` continuously long enough for
+#: :func:`coord.reconcile.reconcile_completed_assignments` to have reaped it
+#: to ``lost`` (or is about to, next tick) — see :func:`host_unreachable_rows`.
+#: Deliberately NOT registered in `coord.board_doctor_policy.ALLOWLIST`: the
+#: actual reap-and-redispatch mechanism already lives in
+#: :mod:`coord.reconcile`/:mod:`coord.smoke` and runs on the daemon's own
+#: passive tick independent of this sweep (#2096 — "one question, one
+#: answer": a SECOND sweep action reaping the same row would be a second,
+#: competing answer to "is this assignment still running"). This cause
+#: exists purely so a human/dashboard reading `coord doctor`'s report can
+#: see WHY a row is stuck without that competing action — never routed into
+#: the same same-host restage `CAUSE_TEST_STALE`/`CAUSE_REVIEW_STALE` use.
+CAUSE_HOST_UNREACHABLE = "host-unreachable"
+
+#: #4303: the human-facing description of what actually resolves
+#: :data:`CAUSE_HOST_UNREACHABLE` — reap the stuck leg to `lost`
+#: (:func:`coord.reconcile._reconcile_host_unreachable`) and let the
+#: stage's own dispatch pick a different capable machine
+#: (:func:`coord.smoke.dispatch_pending_smoke` /
+#: :func:`coord.review.dispatch_pending_reviews`), never a restage onto the
+#: SAME unreachable host the way the ordinary `test-stale`/`review-stale`
+#: causes restage.
+HOST_UNREACHABLE_ACTION = "reap + re-dispatch"
+
 #: A repo whose merge base has hit `coord.state.BASELINE_RED_STREAK_LIMIT`
 #: consecutive confirmed-red classifications (#3386) poisons every row in
 #: both queues for that repo — the rows are not individually stuck, the
@@ -3569,6 +3594,71 @@ def smoke_no_verdict_rows(board: Board) -> list[StuckRow]:
             cause=CAUSE_SMOKE_NO_VERDICT,
             confidence=queue_diagnose.CONFIDENCE_HIGH,
             evidence=(f"mute_smoke_legs={legs}",),
+            fresh=True,
+        )
+    return list(seen.values())
+
+
+def host_unreachable_rows(
+    board: Board, *, unreachable_minutes_fn=None,
+) -> list[StuckRow]:
+    """One :class:`StuckRow` per *issue* with a live leg stuck `running` on
+    a machine that `coord.reconcile` has been unable to reach continuously
+    for at least `coord.reconcile.HOST_UNREACHABLE_LOST_MINUTES` (#4303).
+
+    This is the board-doctor DIAGNOSIS for the exact incident #4303 was
+    filed for: quadrafiles#48's Test leg sat `status="running"` for 5.5
+    hours on a host Tailscale had already marked offline, and the board
+    doctor's own `test-stale` action made it WORSE by restaging the same
+    leg back onto the same dead host. This detector exists so `coord
+    doctor`/`coord status` can show the real cause — `host-unreachable`,
+    :data:`HOST_UNREACHABLE_ACTION` — rather than that misleading restage.
+
+    Deliberately read-only: the actual reap (to `lost`) and re-dispatch
+    happen in :mod:`coord.reconcile`/:mod:`coord.smoke` on the daemon's own
+    passive tick, independent of whether this sweep ever runs
+    (#2096 — "one question, one answer": a second sweep action reaping the
+    identical row would be a second, competing answer to "is this
+    assignment still running", not a complementary one). This function
+    only tells the two apart for a human/dashboard: it reports the cause,
+    never clears it.
+
+    *unreachable_minutes_fn* is the injectable seam for
+    `coord.reconcile.machine_unreachable_minutes` — defaults to the real
+    function; tests substitute a fake that never touches
+    `~/.coord/machine_unreachable.json`.
+
+    Deduped by issue, same convention as :func:`smoke_no_verdict_rows`: two
+    live legs on the same dead machine for the same issue (a work row and
+    its Test-stage child, say) produce exactly one `StuckRow`.
+    """
+    from coord.reconcile import HOST_UNREACHABLE_LOST_MINUTES
+
+    if unreachable_minutes_fn is None:
+        from coord.reconcile import machine_unreachable_minutes as unreachable_minutes_fn  # noqa: PLC0415
+
+    seen: dict[str, StuckRow] = {}
+    for assignment in board.active:
+        if assignment.status != "running":
+            continue
+        minutes = unreachable_minutes_fn(assignment.machine_name)
+        if minutes is None or minutes < HOST_UNREACHABLE_LOST_MINUTES:
+            continue
+        key = f"{assignment.repo_name}#{assignment.issue_number}"
+        if key in seen:
+            continue
+        seen[key] = StuckRow(
+            queue="host-unreachable",
+            key=key,
+            state="blocked",
+            cause=CAUSE_HOST_UNREACHABLE,
+            confidence=queue_diagnose.CONFIDENCE_HIGH,
+            evidence=(
+                f"machine={assignment.machine_name}",
+                f"unreachable_minutes={minutes:.1f}",
+                f"leg_type={assignment.type}",
+                f"action={HOST_UNREACHABLE_ACTION}",
+            ),
             fresh=True,
         )
     return list(seen.values())

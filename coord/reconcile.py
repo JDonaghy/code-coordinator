@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import tempfile
 import time
 import uuid
+
+from pathlib import Path
 
 import httpx
 
@@ -20,6 +25,7 @@ from coord.models import (
     Machine,
     trust_issue_closed_for,
 )
+from coord.platform_paths import default_coord_dir
 
 if TYPE_CHECKING:
     from coord.failure_class import FailureClassification
@@ -155,6 +161,16 @@ _LATE_REPORT_SAFE_TARGETS = frozenset(
     }
 )
 
+# #4303: the CURRENT-status set `reconcile_late_agent_reports` will revisit —
+# everything in `_LATE_REPORT_SAFE_TARGETS` (a `_reconcile_no_agent_record`
+# guess) PLUS `lost` (a `_reconcile_host_unreachable` guess). Deliberately a
+# separate constant from `_LATE_REPORT_SAFE_TARGETS` rather than adding
+# `"lost"` to it directly: that frozenset ALSO bounds the CORRECTION TARGET
+# (line below, "terminal not in _LATE_REPORT_SAFE_TARGETS"), and a late report
+# must never correct one guess straight into another guessed state — only
+# into a real agent-reported verdict.
+_LATE_REPORT_RECOGNIZED_GUESS_STATUSES = _LATE_REPORT_SAFE_TARGETS | {"lost"}
+
 
 def is_attended_session(a: object) -> bool:
     """True when *a* is a human-attended session, not an agent subprocess (#2275).
@@ -236,6 +252,236 @@ def _no_record_grace_elapsed(a: Assignment, *, now: float | None = None) -> bool
     except (TypeError, ValueError):
         return True
     return (time.time() if now is None else now) - dispatched >= _NO_RECORD_GRACE_SECONDS
+
+
+# ── #4303: a `running` assignment stuck on a continuously-unreachable host ──
+#
+# Before this, an unreachable agent hit a bare `continue` in
+# `reconcile_completed_assignments` — "leave the row, retry next tick" — with
+# no bound at all. A host that goes offline (Tailscale drops it, sshd times
+# out at the banner) left its `running` row exactly there until the host
+# physically came back, however long that took (quadrafiles#48's Test leg:
+# 5.5 hours). `coord drive-queue remove`/`add` didn't help (the new drive saw
+# the still-"running" smoke and waited on it), and the only way out was a
+# manual `coord stop <id>`.
+#
+# The fix tracks how long EACH MACHINE's `/status` has been continuously
+# failing — never how long any one assignment has been running, since a
+# genuinely long leg on a healthy host must not trip this — and reaps every
+# `running` row on it to `lost` once that streak crosses
+# :data:`HOST_UNREACHABLE_LOST_MINUTES`. `lost` is deliberately its own
+# terminal state, not `failed`: the machine disappeared, which is evidence
+# about the HOST, not a verdict on the work (the same #2553/#1605 reasoning
+# `_reconcile_no_agent_record` already applies to "the agent forgot").
+#
+# Tracked in a tiny local JSON sidecar file, the same pattern
+# `coord.machine_fault`/`coord.machine_pause` already use for per-machine
+# state that does not belong in the SQLite board (it answers "how long has
+# THIS clock's view of the machine been bad", not anything the board itself
+# needs to persist across a schema migration). Keyed by `machine_name` (not
+# the raw host string) so it lines up with every other per-machine
+# identifier this module already uses (`Assignment.machine_name`,
+# `coord.smoke.SmokeAttempt.machine_name`) — `coord.board_doctor`'s own
+# host-unreachable classifier (#4303) reads the exact same function rather
+# than re-deriving the streak a second way (#2096: "one question, one
+# answer").
+HOST_UNREACHABLE_LOST_MINUTES = float(
+    os.environ.get("COORD_HOST_UNREACHABLE_LOST_MINUTES", "20")
+)
+
+#: Substring embedded in every reason this module writes for a #4303 reap —
+#: the one thing distinguishing this module's own host-unreachable diagnosis
+#: from an ordinary worker-authored failure. Parsed back out by
+#: :func:`reconcile_late_agent_reports` (so a late, authoritative report from
+#: the recovered host can correct a `lost` guess) and by
+#: :mod:`coord.board_doctor`'s host-unreachable cause classifier.
+HOST_UNREACHABLE_REASON_MARKER = "host-unreachable: "
+
+_MACHINE_UNREACHABLE_FILENAME = "machine_unreachable.json"
+
+
+def _machine_unreachable_state_path() -> Path:
+    """Resolve the #4303 unreachable-streak state file path.
+
+    ``$COORD_MACHINE_UNREACHABLE_STATE`` overrides first — the same seam
+    ``coord.machine_fault``'s own ``_state_path`` uses, so a test can
+    redirect this with a one-line ``monkeypatch.setenv`` instead of writing
+    to the operator's real ``~/.coord``.
+    """
+    override = os.environ.get("COORD_MACHINE_UNREACHABLE_STATE")
+    if override:
+        return Path(override).expanduser()
+    return default_coord_dir() / _MACHINE_UNREACHABLE_FILENAME
+
+
+def _load_machine_unreachable_raw() -> dict:
+    path = _machine_unreachable_state_path()
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_machine_unreachable_raw(data: dict) -> None:
+    path = _machine_unreachable_state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Atomic write: tempfile in the same dir then rename — same pattern
+    # `coord.machine_fault._save_raw` uses for its sibling file, so a
+    # crashed writer can never leave a partially-written file in place.
+    fd, tmp = tempfile.mkstemp(
+        prefix=".machine_unreachable.", suffix=".tmp", dir=path.parent
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def record_machine_unreachable(machine_name: str, *, now: float | None = None) -> float:
+    """Record *machine_name* as unreachable right now.
+
+    Idempotent for an already-in-progress streak: returns the time the
+    CURRENT continuous streak started, never resetting it on a repeat call —
+    otherwise every poll would restart the clock and the streak could never
+    cross the threshold.
+    """
+    data = _load_machine_unreachable_raw()
+    existing = data.get(machine_name)
+    if isinstance(existing, dict) and isinstance(existing.get("since"), (int, float)):
+        return float(existing["since"])
+    since = now if now is not None else time.time()
+    data[machine_name] = {"since": since}
+    _save_machine_unreachable_raw(data)
+    return since
+
+
+def clear_machine_unreachable(machine_name: str) -> None:
+    """Reset *machine_name*'s unreachable streak — call this the moment its
+    agent answers ``/status`` again, so a later outage starts a fresh clock
+    rather than inheriting one that already elapsed."""
+    data = _load_machine_unreachable_raw()
+    if machine_name in data:
+        del data[machine_name]
+        _save_machine_unreachable_raw(data)
+
+
+def machine_unreachable_minutes(
+    machine_name: str, *, now: float | None = None
+) -> float | None:
+    """Minutes *machine_name* has been CONTINUOUSLY unreachable right now,
+    or ``None`` when it has no unreachable streak recorded (the
+    overwhelmingly common case: the machine answered the last time anything
+    polled it, or nothing ever has).
+    """
+    entry = _load_machine_unreachable_raw().get(machine_name)
+    if not isinstance(entry, dict):
+        return None
+    since = entry.get("since")
+    if not isinstance(since, (int, float)):
+        return None
+    moment = now if now is not None else time.time()
+    return (moment - since) / 60.0
+
+
+def _reconcile_host_unreachable(
+    a: Assignment,
+    aid: str,
+    machine_name: str,
+    host: str,
+    unreachable_minutes: float,
+    update_state_fn,
+    reconciled: list[dict],
+) -> None:
+    """#4303: flip a ``running`` row to ``lost`` once its machine's
+    ``/status`` has failed continuously for
+    :data:`HOST_UNREACHABLE_LOST_MINUTES`.
+
+    ``lost`` — never ``done`` (no verdict was ever produced; recording one
+    would manufacture a pass, the same #1534/#2275 reasoning every other arm
+    in this module applies) and never ``failed`` on its own account either,
+    so a human or ``coord diagnose`` reading the row can tell "the code
+    failed" apart from "the box vanished" at a glance, and so a terminal
+    ``lost`` is never mistaken for a test/review verdict by anything that
+    gates on one.
+
+    Mirrors :func:`_reconcile_no_agent_record`'s #1605 Test-stage
+    propagation exactly: a ``type="smoke"`` row's PARENT work row would
+    otherwise sit at ``test_state="running"`` forever, so this clears it the
+    same ``environmental=True`` way — which is what lets
+    :func:`coord.smoke.dispatch_pending_smoke` pick the Test stage back up
+    on its own next tick. That re-dispatch already routes around the dead
+    machine for free: a ``POST /assign`` to an unreachable agent fails and
+    :func:`coord.smoke._walk_candidates_and_dispatch` tries the next
+    capability-matched candidate (#1672); :func:`coord.smoke.
+    _report_unroutable_smoke` additionally parks the row (rather than
+    retrying forever) once EVERY remaining candidate is itself
+    host-unreachable for the same threshold.
+    """
+    reason = (
+        f"{HOST_UNREACHABLE_REASON_MARKER}{host} — machine {machine_name!r} "
+        f"has failed `/status` continuously for {unreachable_minutes:.1f} "
+        f"minutes (threshold {HOST_UNREACHABLE_LOST_MINUTES:.0f}, #4303). "
+        "The worker process is unreachable, not evidence it failed or "
+        "succeeded — recorded `lost`, never a test/review verdict, and "
+        "re-dispatchable once a capable machine answers."
+    )
+    update_state_fn(
+        assignment_id=aid,
+        terminal_status="lost",
+        branch=a.branch,
+        review_state=None,
+        failure_reason=reason,
+        exit_code=None,
+    )
+    if a.type == "smoke":
+        from coord.smoke import (  # noqa: PLC0415
+            finalize_smoke_fanout,
+            smoke_leg_capabilities,
+        )
+
+        # #4143-style split: a #3182 fan-out leg self-records onto its OWN
+        # row and folds the aggregate immediately, exactly like
+        # `_reconcile_no_agent_record`'s identical branch above.
+        leg_caps = smoke_leg_capabilities(a.issue_title)
+        if leg_caps is not None:
+            propagate_smoke_terminal_failure(
+                parent_assignment_id=aid,
+                failure_reason=reason,
+                fanout_parent_id=a.review_of_assignment_id,
+                environmental=True,
+            )
+            if a.review_of_assignment_id:
+                finalize_smoke_fanout(a.review_of_assignment_id)
+        else:
+            propagate_smoke_terminal_failure(
+                parent_assignment_id=a.review_of_assignment_id,
+                failure_reason=reason,
+                environmental=True,
+            )
+
+    reconciled.append(
+        {
+            "assignment_id": aid,
+            "issue_number": a.issue_number,
+            "repo": a.repo_name,
+            "type": a.type,
+            "to_status": "lost",
+            "plan_captured": False,
+            "reason": reason,
+        }
+    )
 
 
 def effective_agent_status(entry: dict) -> str:
@@ -432,7 +678,27 @@ def reconcile_completed_assignments(
             status_by_host[host] = agent_status_fn(host)
         status = status_by_host[host]
         if not status:
-            continue  # agent unreachable → leave the row, retry next tick
+            # #4303: track how long THIS MACHINE's `/status` has been
+            # continuously failing, and reap every row on it to `lost` once
+            # that streak crosses `HOST_UNREACHABLE_LOST_MINUTES` — never
+            # how long THIS assignment has been running, so a genuinely
+            # long leg on a healthy host is never mistaken for one stuck on
+            # a dead one. `is_attended_session` excludes an interactive
+            # tmux/PTY session for the same #2275 reason the no-record arm
+            # excludes it: it is never an agent subprocess, so its host
+            # being briefly unreachable says nothing about it being dead.
+            since = record_machine_unreachable(a.machine_name)
+            unreachable_minutes = (time.time() - since) / 60.0
+            if (
+                unreachable_minutes >= HOST_UNREACHABLE_LOST_MINUTES
+                and not is_attended_session(a)
+            ):
+                _reconcile_host_unreachable(
+                    a, aid, a.machine_name, host, unreachable_minutes,
+                    update_state_fn, reconciled,
+                )
+            continue  # leave the row (now possibly `lost`), retry next tick
+        clear_machine_unreachable(a.machine_name)
         entry = next(
             (e for e in status.get("completed", []) if e.get("id") == aid),
             None,
@@ -927,6 +1193,23 @@ def reconcile_late_agent_reports(
     :data:`_NO_AGENT_RECORD_GUESS_MARKER` — the only rows this pass has any
     business touching, found without a schema migration.
 
+    **#4303 — the identical race, for a ``lost`` host-unreachable guess.**
+    :func:`_reconcile_host_unreachable` makes the SAME kind of guess from
+    weaker evidence (a sustained ``/status`` failure) than an authoritative
+    agent report would — if the host comes back and its reap for THIS
+    assignment eventually lands in ``completed``, that is strictly better
+    evidence than the guess. This pass recognises a ``lost`` row the same
+    way (:data:`HOST_UNREACHABLE_REASON_MARKER` in its ``failure_reason``)
+    and corrects it exactly like a no-record guess — same age window, same
+    :data:`_LATE_REPORT_SAFE_TARGETS` bound, same ``update_state_fn``-only
+    write. It never re-runs the #1605 Test-stage propagation
+    (:func:`propagate_smoke_terminal_failure`): that already ran once, when
+    the row went ``lost``, against whatever leg was the parent's newest at
+    the time. A re-dispatched leg since then has its OWN fresh
+    ``assignment_id`` and writes the parent's ``test_state`` on its own
+    terminal transition — this pass only ever touches the OLD, now-stale
+    row by its own id, so it can never clobber a newer leg's verdict.
+
     Bounded three ways, deliberately narrower than the sibling arm:
 
     1. **Age** — only rows still inside
@@ -972,10 +1255,13 @@ def reconcile_late_agent_reports(
         aid = a.assignment_id
         if not aid:
             continue
-        if a.status not in _LATE_REPORT_SAFE_TARGETS:
+        if a.status not in _LATE_REPORT_RECOGNIZED_GUESS_STATUSES:
             continue  # not a status this arm could have guessed — never touch it
         reason = a.failure_reason or ""
-        if _NO_AGENT_RECORD_GUESS_MARKER not in reason:
+        if (
+            _NO_AGENT_RECORD_GUESS_MARKER not in reason
+            and HOST_UNREACHABLE_REASON_MARKER not in reason
+        ):
             continue  # terminal for a real reason — nothing to correct
         finished_at = a.finished_at
         if not finished_at or (now - finished_at) > _LATE_REPORT_CORRECTION_WINDOW_SECONDS:
