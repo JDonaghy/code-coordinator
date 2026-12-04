@@ -234,10 +234,15 @@ def resolve_parent_epic(partial: PartialMerge) -> PartialMerge:
     1. A candidate whose own ``## Sub-issues``/``## Work order`` checklist
        already declares *partial*'s issue number — the row IS that
        candidate's child, just not through the live sub-issue relation.
-    2. Failing that, the first candidate — in production this is the
-       row's milestone's sole ``epic``-labelled tracking issue, the
-       fallback the issue describes as "failing that, its milestone's
-       tracking epic".
+    2. Failing that, and only when there is EXACTLY ONE candidate, that
+       sole candidate — in production this is the row's milestone's sole
+       ``epic``-labelled tracking issue, the fallback the issue describes
+       as "failing that, its milestone's tracking epic". With several
+       candidates and no checklist match, which one is actually the
+       parent's epic is ambiguous — silently picking
+       ``epic_candidates[0]`` (whatever order the caller's own lookup
+       returned them in) could file follow-ups under the wrong epic, so
+       this falls back to the old no-epic behaviour instead.
 
     A candidate whose body does not parse as either checklist is skipped
     for step 1 rather than raising — this is advisory best-effort lookup,
@@ -254,8 +259,10 @@ def resolve_parent_epic(partial: PartialMerge) -> PartialMerge:
                 continue
             if partial.issue_number in order.issue_numbers:
                 return replace(partial, epic_number=candidate.number, epic_body=candidate.body)
-    first = partial.epic_candidates[0]
-    return replace(partial, epic_number=first.number, epic_body=first.body)
+    if len(partial.epic_candidates) == 1:
+        sole = partial.epic_candidates[0]
+        return replace(partial, epic_number=sole.number, epic_body=sole.body)
+    return partial
 
 
 def followthrough_signature(partial: PartialMerge) -> str:
@@ -830,22 +837,23 @@ _LEFTOVER_RESOLVED_RE = re.compile(
     re.IGNORECASE,
 )
 
-#: A clause/bullet that actually NAMES still-outstanding work — "B remains",
-#: "still missing", "not done", "TODO", "outstanding" — as opposed to one
-#: that merely reports progress toward it ("worked down 51→12", "fixed 4 of
-#: the 6", "reduced to one failure") without claiming anything is actually
-#: finished (#4319: a progress report is neither a leftover nor a
-#: :data:`_LEFTOVER_RESOLVED_RE` completion claim, and must not be flagged
-#: as either). `extract_resolution_leftovers` only counts a bullet/clause
-#: as a leftover when it matches this — a report that names no outstanding
-#: work at all has nothing for a plan item to address. The "not ... <done
-#: word>" branch allows a short gap ("is not actually exercised", "is not
-#: fixed yet") so a negated completion claim still counts.
-_LEFTOVER_NAMES_WORK_RE = re.compile(
-    r"\b(?:remain(?:s|ing)?|outstanding|still|todo|to-do)\b"
-    r"|\bnot\b[^.;]{0,30}\b(?:done|fixed|addressed|resolved|complete|"
-    r"completed|tested|covered|handled|finished|exercised|implemented)\b"
-    r"|\bneeds?\b[^.;]{0,20}\b(?:covering|fixing|doing|addressing|handling|testing)\b",
+#: A clause/bullet that reports PROGRESS toward a fix rather than naming
+#: something still outstanding — "worked down 51→12 real failures", "fixed
+#: 4 of the 6", "reduced to one failure" (#4319). Like
+#: :data:`_LEFTOVER_RESOLVED_RE` this is an EXCLUSION, not an allow-list: a
+#: bullet/clause matching it is dropped because it reports effort already
+#: spent, not a remaining item — it is NOT required for the rest of
+#: `extract_resolution_leftovers` to treat a bullet/clause as a leftover.
+#: The default stays #4079b's original rule: every bullet/clause is a
+#: leftover unless it claims completion (:data:`_LEFTOVER_RESOLVED_RE`) or
+#: is itself only a progress report (this). A plain remainder description
+#: ("the Windows port", "X is missing", "X deferred to a follow-up") that
+#: uses neither shape is still a leftover.
+_LEFTOVER_PROGRESS_RE = re.compile(
+    r"\bworked\s+down\b"
+    r"|\breduced\s+(?:to|from)\b"
+    r"|\bfixed\s+\d"
+    r"|\d+\s*(?:→|->)\s*\d+",
     re.IGNORECASE,
 )
 
@@ -854,8 +862,8 @@ def _leftover_looks_resolved(clause: str) -> bool:
     return bool(_LEFTOVER_RESOLVED_RE.search(clause))
 
 
-def _leftover_names_work(clause: str) -> bool:
-    return bool(_LEFTOVER_NAMES_WORK_RE.search(clause))
+def _leftover_is_progress_report(clause: str) -> bool:
+    return bool(_LEFTOVER_PROGRESS_RE.search(clause))
 
 
 def extract_resolution_leftovers(text: str) -> list[str]:
@@ -876,13 +884,15 @@ def extract_resolution_leftovers(text: str) -> list[str]:
 
     Any bullet/clause matching :data:`_LEFTOVER_RESOLVED_RE` (#4293) is
     dropped rather than returned — it names nothing missing, so there is
-    nothing for a plan item to address. So is one that does not match
-    :data:`_LEFTOVER_NAMES_WORK_RE` (#4319) — a sentence that only reports
-    progress ("audit re-derived and worked down 51→12 real failures") names
-    no outstanding work either, even though it is not a completion claim.
-    When that leaves nothing at all (a single-clause description that is
-    itself one of these), the result is `[]`, not the "no shape matched"
-    `[body]` fallback.
+    nothing for a plan item to address. So is one matching
+    :data:`_LEFTOVER_PROGRESS_RE` (#4319) — a sentence that only reports
+    progress ("audit re-derived and worked down 51→12 real failures")
+    names nothing outstanding either, even though it is not a completion
+    claim. Everything else — the default — counts as a leftover; there is
+    no allow-list of "work words" a plain remainder must match. When
+    excluding the above leaves nothing at all (a single-clause description
+    that is itself one of these), the result is `[]`, not the "no shape
+    matched" `[body]` fallback.
     """
     if not text:
         return []
@@ -899,7 +909,7 @@ def extract_resolution_leftovers(text: str) -> list[str]:
     if len(bullets) >= 2:
         return [
             b for b in bullets
-            if b and not _leftover_looks_resolved(b) and _leftover_names_work(b)
+            if b and not _leftover_looks_resolved(b) and not _leftover_is_progress_report(b)
         ]
     clauses = [c.strip() for c in re.split(r";\s*", " ".join(lines))]
     cleaned = [
@@ -908,11 +918,15 @@ def extract_resolution_leftovers(text: str) -> list[str]:
     ]
     cleaned = [
         c for c in cleaned
-        if c and not _leftover_looks_resolved(c) and _leftover_names_work(c)
+        if c and not _leftover_looks_resolved(c) and not _leftover_is_progress_report(c)
     ]
     if cleaned:
         return cleaned
-    return [] if (_leftover_looks_resolved(body) or not _leftover_names_work(body)) else [body]
+    return (
+        []
+        if (_leftover_looks_resolved(body) or _leftover_is_progress_report(body))
+        else [body]
+    )
 
 
 def _significant_words(text: str) -> set[str]:
@@ -965,7 +979,7 @@ def looks_like_bare_symbol_evidence(evidence: str) -> bool:
     return bool(_BARE_SYMBOL_RE.match(cleaned))
 
 
-def drop_closed_after_edges(
+def drop_satisfied_after_edges(
     plan: FollowThroughPlan,
     *,
     parent_issue_number: int | None = None,
@@ -1149,7 +1163,7 @@ def validate_plan(
             ref = _ISSUE_REF_RE.match(target)
             # An edge naming the parent issue itself is dropped before this
             # validator ever runs — see `run_followthrough`'s own
-            # `drop_closed_after_edges` call (#4319) — so the only `"#N"`
+            # `drop_satisfied_after_edges` call (#4319) — so the only `"#N"`
             # targets reaching here are ones that still need to be declared.
             if target.startswith("#") and ref:
                 if int(ref.group(1)) not in declared:
@@ -1598,7 +1612,7 @@ def run_followthrough(
     forwarded the same way, to reject a follow-up naming one of them in
     its own `files`.
 
-    *issue_closed* is applied via :func:`drop_closed_after_edges` BEFORE
+    *issue_closed* is applied via :func:`drop_satisfied_after_edges` BEFORE
     :func:`validate_plan` ever runs (#4293): an ``after`` edge naming an
     issue that is already closed is dropped from the plan rather than
     rejecting the whole plan over it being undeclared in the epic's
@@ -1761,7 +1775,7 @@ def run_followthrough(
                 alert(f"{key}: follow-through plan unreadable", str(exc))
             return _finish(ACTION_PLAN_FAILED)
 
-    plan, dropped_after_edges = drop_closed_after_edges(
+    plan, dropped_after_edges = drop_satisfied_after_edges(
         plan, parent_issue_number=partial.issue_number, issue_closed=issue_closed,
     )
     disposition.reasons.extend(dropped_after_edges)
