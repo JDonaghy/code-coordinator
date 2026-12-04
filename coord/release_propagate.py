@@ -1657,6 +1657,101 @@ class PropagationRecord:
         )
 
 
+#: ``coord release propagate --drain``'s exit code when it stops with at
+#: least one host accounted for by name rather than rolled — distinct from
+#: the generic `1` a hard failure/rollback or a blown `--give-up-after`
+#: deadline already uses, so a caller can tell "something is explicitly
+#: skipped" apart from "something broke" without parsing the message text.
+DRAIN_PARTIAL_EXIT_CODE = 3
+
+#: Lane-detail prefixes `propagate()`'s per-host loops already attach
+#: (``_paused_machine_busy``'s ``Busy.describe()`` for the first, the
+#: ``unreachable`` dict from `release_verify.gather` for the second) — see
+#: :func:`lane_skip_reason`.
+_PAUSED_LANE_PREFIX = "deferred — machine paused"
+_UNREACHABLE_LANE_PREFIX = "unreachable"
+
+
+def lane_skip_reason(lane: Mapping[str, Any]) -> str | None:
+    """Classify one ``record.lanes`` entry as a `--drain` skip reason, or
+    ``None`` when it is not one.
+
+    Reads only the free-text ``detail`` field `propagate()`'s own per-host
+    loops already attach — ``"deferred — machine paused: ..."`` for an
+    operator pause (``_paused_machine_busy``'s ``Busy`` feeding
+    ``quiescence.busy_reason_for_host``), ``"unreachable: ..."`` for a host
+    ``release_verify.gather`` could not reach at all. This adds no new
+    signal; it gives `_run_drain`'s summary a short, stable tag instead of
+    repeating that whole sentence once per host in the final line.
+
+    A host busy for any OTHER reason (a live assignment, a running
+    drive-queue entry, an interactive session) is deliberately NOT
+    classified here — those resolve on their own as the real work finishes,
+    so they stay inside the ordinary `remaining`/retry accounting rather
+    than being named a permanent "skip".
+    """
+    detail = str(lane.get("detail") or "")
+    if detail.startswith(_PAUSED_LANE_PREFIX):
+        return "paused"
+    if detail.startswith(_UNREACHABLE_LANE_PREFIX):
+        return "unreachable"
+    return None
+
+
+def record_skip_reasons(record: "PropagationRecord") -> dict[str, str]:
+    """Every host THIS attempt's lanes mark paused or unreachable.
+
+    One lane per host per attempt is the normal shape (`propagate()` emits
+    exactly one status lane for a host it does not roll), so a plain
+    dict build over ``record.lanes`` in order is sufficient — nothing here
+    needs to disambiguate a host appearing twice.
+    """
+    out: dict[str, str] = {}
+    for lane in record.lanes or ():
+        host = lane.get("host")
+        if not host:
+            continue
+        reason = lane_skip_reason(lane)
+        if reason:
+            out[str(host)] = reason
+    return out
+
+
+def lane_hosts(record: "PropagationRecord") -> set[str]:
+    """Every distinct host named in THIS attempt's lanes.
+
+    `propagate()` emits one lane per host it does not roll (already on
+    target, busy/deferred, or unreachable) plus one roll lane per host it
+    DOES roll — so the union across ``record.lanes`` is the whole fleet this
+    attempt actually reasoned about, with no separate config read needed.
+    Empty for an attempt that returned before ever reaching the per-host
+    loops (``STATUS_HOLDING``, a fleet-wide deferral) — callers must treat
+    that the same way they already treat an empty ``record.cordons`` for
+    those statuses: carry the previous attempt's reading forward rather than
+    reading zero as "no hosts".
+    """
+    return {str(lane["host"]) for lane in (record.lanes or ()) if lane.get("host")}
+
+
+def render_drain_outcome(
+    *, total_hosts: int, skipped: Mapping[str, str], attempt: int
+) -> str:
+    """The `[drain] ...` line `_run_drain` prints once another poll has
+    nothing left to gain — either every host converged, or every host still
+    outstanding is accounted for by name.
+
+    With no skips this is the plain convergence line. With at least one, it
+    is an honest count instead: never folds a paused/unreachable host into
+    "every host reached the target". Hosts are rendered sorted so the line
+    is stable across runs for the same input.
+    """
+    if not skipped:
+        return f"[drain] every host reached the target after {attempt} attempt(s)"
+    reached = max(0, total_hosts - len(skipped))
+    detail = ", ".join(f"{host} ({reason})" for host, reason in sorted(skipped.items()))
+    return f"[drain] {reached}/{total_hosts} hosts reached the target; skipped: {detail}"
+
+
 def journal_path(state_dir: Path) -> Path:
     return Path(state_dir) / JOURNAL_NAME
 
