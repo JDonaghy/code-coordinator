@@ -176,29 +176,14 @@ jobs:
       # into this job's ordinary pytest run.
       - run: pytest --ignore=tests/acceptance
 
-  # #4312: real macOS verification. The matrix `test` job above only ever
-  # runs `ubuntu-latest`, so GitHub CI on `main` stayed green while the
-  # fleet's own macmini Test leg for #4310 (2026-12-04) came back "108
-  # failed, 23310 passed" on the identical commit — the gap this job
-  # closes. `coord.platform_paths.default_coord_dir()` resolves darwin
-  # through `platformdirs` (`~/Library/Application Support/coord`) rather
-  # than `$HOME/.coord`; most of those 108 were test modules that isolate
-  # state by pointing `$HOME` at a private `tmp_path` and reading it back
-  # directly, which only works when `$HOME` is actually load-bearing for
-  # that resolution. `tests/conftest.py`'s autouse
-  # `_darwin_resolves_like_posix_for_tests` fixture (#4312) is the fix.
-  #
-  # `continue-on-error: true`, same posture as the `postgres` job below —
-  # this issue's own scope fixed the PATH-isolation root cause (the
-  # majority of the 108) but did not audit every remaining failure the
-  # issue's own truncated log sample flagged as possibly needing its own
-  # POSIX/Linux-assumption fix (`/proc`, GNU `sed`, systemd, …). Keeping
-  # the signal visible without blocking merges on an incompletely-audited
-  # list is the same tradeoff `postgres` already documents; flip this off
-  # once a real run against this branch is confirmed green end to end.
-  #
-  # The macOS-hosted GitHub runner is free for a public repo, same as
-  # `windows` above.
+  # #4312: real macOS verification — the matrix `test` job above only ever
+  # runs `ubuntu-latest`, so a darwin-specific regression only ever
+  # surfaces on a live fleet dispatch, not here. `continue-on-error: true`,
+  # same posture as the `postgres` job below: the signal stays visible
+  # without blocking merges on a list of failures still being audited;
+  # flip this off once a real run against this branch is confirmed green
+  # end to end. The macOS-hosted GitHub runner is free for a public repo,
+  # same as `windows` above.
   macos:
     runs-on: macos-latest
     timeout-minutes: 45
@@ -211,7 +196,10 @@ jobs:
       - run: pip install -e ".[dev]"
       # #2180: same split as the `test` job above — the sealed acceptance
       # suite is gated separately through the #2164 CI wrapper.
-      - run: pytest --ignore=tests/acceptance --timeout=120 --timeout-method=thread
+      # #4312 review: `-n auto`, matching the `test` job's own invocation
+      # shape above — a serial macOS run risks the 45-minute timeout on a
+      # GitHub-hosted runner slower than macmini's own ~16m.
+      - run: pytest -n auto --ignore=tests/acceptance --timeout=120 --timeout-method=thread
 
   # #1484: run the full suite with `gh` made unresolvable on PATH.
   #

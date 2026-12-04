@@ -142,17 +142,11 @@ def _darwin_resolves_like_posix_for_tests(request, monkeypatch):
 
     ``coord.platform_paths.default_coord_dir`` resolves darwin through
     ``platformdirs`` -> ``~/Library/Application Support/coord`` rather than
-    ``$HOME/.coord`` (#1156) — the right call for the *product*, since that
-    is the real macOS-native location. But ~20 test modules isolate state
-    by pointing ``$HOME`` at a private ``tmp_path`` and then reading back
-    ``$HOME / ".coord" / ...`` directly (the same pattern
-    ``tests/test_quiet_hours_store_2146.py`` and
-    ``tests/test_worktree.py::TestPullRebaseDefault`` use) — on a REAL
-    macOS Test leg that write lands in the sandboxed ``$HOME`` while
-    production code reads back the real, unmocked, OS-native
-    ``~/Library/Application Support/coord``, so the two never see the same
-    file. That is the exact mismatch macmini's `#4310` Test leg hit: 108
-    failures that GitHub CI's Linux-only runner can never reproduce.
+    ``$HOME/.coord`` — correct for the *product*, but a test that isolates
+    state by pointing ``$HOME`` at a private ``tmp_path`` and then reading
+    back ``$HOME / ".coord" / ...`` directly never sees that write on a
+    real macOS Test leg: the write lands in the sandboxed ``$HOME`` while
+    production code reads the real, unmocked, OS-native location.
 
     Excluding darwin from ``_NATIVE_DIR_PLATFORMS`` for the DURATION OF THE
     TEST SUITE — never in production, only here — makes
