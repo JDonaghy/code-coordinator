@@ -94,11 +94,18 @@ MV_BIN="$(resolve_bin /usr/bin/mv /bin/mv)" || {
 # `readlink` happens to be at $READLINK_BIN rather than requiring GNU
 # coreutils to be installed on top of the OS-provided one.
 resolve_f() {
-  local target="$1" link dir base
+  local target="$1" link dir base hops=0
   # Follow symlinks one hop at a time (plain `readlink`, no `-f`), the same
   # semantics `realpath(3)` uses — a relative link target is relative to
-  # its OWN containing directory, not the caller's cwd.
+  # its OWN containing directory, not the caller's cwd. Bound the hop count
+  # (40, matching glibc's MAXSYMLINKS) so a symlink cycle errors out instead
+  # of looping forever — `readlink -f` itself fails on a cycle.
   while [[ -L "$target" ]]; do
+    hops=$((hops + 1))
+    if [[ "$hops" -gt 40 ]]; then
+      echo "ERROR: $1 did not resolve after 40 symlink hops — likely a cycle." >&2
+      return 1
+    fi
     link="$("$READLINK_BIN" "$target")"
     case "$link" in
       /*) target="$link" ;;
@@ -107,8 +114,12 @@ resolve_f() {
   done
   # Canonicalize the containing directory (resolves any `..`/symlinked
   # ancestor directories too, e.g. macOS's `/tmp` -> `/private/tmp`);
-  # `cd -P` is POSIX, unlike `readlink -f`.
-  dir="$(cd -P "$(dirname "$target")" && pwd)"
+  # `cd -P` is POSIX, unlike `readlink -f`. A dangling link into a missing
+  # directory fails here rather than silently printing a bogus `/<basename>`.
+  dir="$(cd -P "$(dirname "$target")" 2>/dev/null && pwd)" || {
+    echo "ERROR: $1 resolves to $target, whose containing directory does not exist." >&2
+    return 1
+  }
   base="$(basename "$target")"
   if [[ "$base" == "/" ]]; then
     printf '%s' "$dir"
@@ -155,7 +166,7 @@ if [[ ! -L "$VENV_DIR" ]]; then
   exit 1
 fi
 
-CURRENT="$(resolve_f "$VENV_DIR")"
+CURRENT="$(resolve_f "$VENV_DIR")" || exit 1
 CURRENT="${CURRENT%/}"
 
 case "$CURRENT" in
@@ -190,8 +201,29 @@ say "sibling slot is healthy: $SIBLING — rolling back: $CURRENT -> $SIBLING"
 # Atomic publish — identical pattern to coord-web-rollback.sh / coord.
 # agent_update._atomic_swap: symlink under a temp name, then rename(2) over
 # the live name. No window where $VENV_DIR is missing or half-updated.
+#
+# The rename step needs an OS-specific flag to stop `mv` from treating
+# $VENV_DIR (itself a symlink-to-a-directory) as a directory to move INTO
+# rather than a file to replace: GNU coreutils uses `-T`/--no-target-directory;
+# BSD/macOS has no `-T` but has `-h` (don't follow a symlink target) instead.
+# Try both rather than branching on `uname`, so whichever `mv` is actually at
+# $MV_BIN decides, not an assumption about the host.
 "$LN_BIN" -sfn "$SIBLING" "$VENV_DIR.new"
-"$MV_BIN" -Tf "$VENV_DIR.new" "$VENV_DIR"
+if ! "$MV_BIN" -Tf "$VENV_DIR.new" "$VENV_DIR" 2>/dev/null \
+    && ! "$MV_BIN" -fh "$VENV_DIR.new" "$VENV_DIR"; then
+  say "ERROR: $MV_BIN could not atomically replace $VENV_DIR with $VENV_DIR.new (tried both -Tf and -fh) — refusing to report success. $VENV_DIR.new left in place for inspection."
+  exit 1
+fi
+
+# A reported success must come from something observed after the action
+# (#2096), not from the swap command merely returning 0 — confirm the link
+# now actually resolves onto the sibling before saying so.
+AFTER="$(resolve_f "$VENV_DIR")" || exit 1
+AFTER="${AFTER%/}"
+if [[ "$AFTER" != "$SIBLING" ]]; then
+  say "ERROR: $VENV_DIR resolves to $AFTER after the swap, not $SIBLING — refusing to report success."
+  exit 1
+fi
 
 say "done: $VENV_DIR -> $SIBLING"
 say "Any process already running out of $CURRENT (coord-agent, coord-serve, coord-web, coord-drive-queue.service, coord-notify.service, ...) keeps executing its already-open interpreter from the OLD slot until it restarts — the symlink flip alone does not evict it. Restart the affected unit(s):"
