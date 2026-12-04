@@ -2058,6 +2058,23 @@ def _run_drain(
     routes its own ``[drain] ...`` progress lines to stderr, and prints
     exactly ONE aggregated JSON summary to stdout right before exiting —
     see the local ``_emit_summary`` helper below.
+
+    ``remaining`` (the cordon-bucket view above) is not the only
+    thing that can be outstanding. A host `release_verify.gather` cannot
+    reach at all is never cordoned the first time this happens (an unreadable
+    version is never proof of drift — see `release_cordon.classify_hosts`),
+    so it can be invisible to `_drain_remaining_hosts` on attempt 1 even
+    though nothing about it was ever confirmed current; a host an operator
+    paused is cordoned like any other behind host, but polling again will
+    never change an explicit pause. :func:`rp.record_skip_reasons` reads
+    THIS attempt's own lanes (the one place `propagate()` already writes
+    "deferred — machine paused: ..." / "unreachable: ..." per host) for
+    both, independent of the cordon bookkeeping. `pending` below is the
+    union of the two, so neither "reached the target" claim nor the
+    give-up-after message can silently drop a host that was never actually
+    proven current. A paused host short-circuits the loop immediately
+    (another poll cannot un-pause it); an unreachable one still gets the
+    full `--give-up-after` window, since the next poll might reach it.
     """
     import json as _json  # noqa: PLC0415
     import time  # noqa: PLC0415
@@ -2092,18 +2109,47 @@ def _run_drain(
 
     attempt = 0
     last_remaining: set[str] | None = None
+    #: The latest attempt's `rp.record_skip_reasons` — hosts THIS attempt's
+    #: own lanes named paused or unreachable, independent of whatever
+    #: `_drain_remaining_hosts` could (or could not) read off
+    #: `record.cordons`. Carried forward like `last_remaining` through a
+    #: holding attempt, whose lanes are empty by construction (see the
+    #: holding-attempt paragraph above).
+    last_skip_reasons: dict[str, str] = {}
+    #: The fleet size THIS attempt's lanes actually reasoned about —
+    #: `len(rp.lane_hosts(record))`. Needed to turn a skip count into an
+    #: honest "R/M hosts reached" line; `0` means no attempt has populated
+    #: lanes yet (nothing to report against, so the give-up-after branch
+    #: below falls back to its plain wording rather than dividing by zero).
+    last_total_hosts = 0
     while True:
         attempt += 1
         if attempt > 1 and time.time() - start > deadline_seconds:
-            stragglers = ", ".join(sorted(last_remaining or ())) or "(unknown)"
+            pending = (last_remaining or set()) | set(last_skip_reasons)
+            if pending and last_total_hosts:
+                # Name WHY each straggler is still outstanding when this
+                # attempt's lanes said so — a plain "behind" for anything
+                # `rp.lane_skip_reason` did not recognise, so a host is
+                # never silently dropped from the line either.
+                skipped = {
+                    host: last_skip_reasons.get(host, "behind")
+                    for host in sorted(pending)
+                }
+                summary = rp.render_drain_outcome(
+                    total_hosts=last_total_hosts, skipped=skipped, attempt=attempt - 1,
+                )
+                detail = summary.split("] ", 1)[1]
+            else:
+                stragglers = ", ".join(sorted(pending)) or "(unknown)"
+                detail = f"still behind: {stragglers}"
             _echo(
                 f"[drain] --give-up-after deadline of {deadline_seconds:.0f}s reached "
-                f"after {attempt - 1} attempt(s) — still behind: {stragglers}",
+                f"after {attempt - 1} attempt(s) — {detail}",
                 force_stderr=True,
             )
             _emit_summary(
                 drain_status="give_up_after_exceeded", attempt=attempt - 1,
-                remaining=last_remaining or set(), record=None,
+                remaining=pending, record=None,
             )
             sys.exit(1)
 
@@ -2146,8 +2192,14 @@ def _run_drain(
             # can move a host out of `remaining` — carry the previous
             # attempt's set forward unchanged instead.
             remaining = last_remaining if last_remaining is not None else set()
+            skip_reasons = dict(last_skip_reasons)
         else:
             remaining = _drain_remaining_hosts(record)
+            skip_reasons = rp.record_skip_reasons(record)
+            total_hosts = len(rp.lane_hosts(record))
+            if total_hosts:
+                last_total_hosts = total_hosts
+        last_skip_reasons = skip_reasons
         if last_remaining is None:
             suffix = f" — still behind: {', '.join(sorted(remaining))}" if remaining else ""
             _echo(f"[drain] attempt {attempt}: {status}{suffix}")
@@ -2222,12 +2274,40 @@ def _run_drain(
                     record=record,
                 )
                 sys.exit(0)
-        elif not remaining:
-            _echo(f"[drain] every host reached the target after {attempt} attempt(s)")
-            _emit_summary(
-                drain_status="converged", attempt=attempt, remaining=remaining, record=record
-            )
-            sys.exit(0)
+        else:
+            # `remaining` alone is not "nothing outstanding" — a host this
+            # attempt's own lanes named paused or unreachable (`skip_
+            # reasons`) must count even when the cordon bookkeeping above
+            # never saw it (an unreadable host is never cordoned the first
+            # time that happens; see this function's docstring).
+            pending = set(remaining) | set(skip_reasons)
+            if not pending:
+                _echo(f"[drain] every host reached the target after {attempt} attempt(s)")
+                _emit_summary(
+                    drain_status="converged", attempt=attempt, remaining=remaining,
+                    record=record,
+                )
+                sys.exit(0)
+            if (
+                skip_reasons
+                and pending <= set(skip_reasons)
+                and last_total_hosts
+                and all(reason == "paused" for reason in skip_reasons.values())
+            ):
+                # Every still-outstanding host is an explicit operator
+                # pause, not a transient condition another poll might
+                # clear — report it now instead of silently spending the
+                # rest of `--give-up-after` on it.
+                summary = rp.render_drain_outcome(
+                    total_hosts=last_total_hosts, skipped=dict(skip_reasons),
+                    attempt=attempt,
+                )
+                _echo(summary, force_stderr=True)
+                _emit_summary(
+                    drain_status="skipped", attempt=attempt, remaining=pending,
+                    record=record,
+                )
+                sys.exit(rp.DRAIN_PARTIAL_EXIT_CODE)
         _sleep(poll_seconds)
 
 
