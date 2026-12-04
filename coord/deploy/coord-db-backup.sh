@@ -111,7 +111,21 @@ fi
 ln -sfn "$OUT" "$DEST_DIR/coord.db.latest"
 
 # Prune oldest beyond RETAIN. Never touches .REJECTED files.
-mapfile -t OLD < <(ls -1 "$DEST_DIR"/coord.db.2* 2>/dev/null | grep -v '\.REJECTED$' | sort | head -n -"$RETAIN")
+#
+# Neither `mapfile` (a bash-4+ builtin, absent on macOS's bundled bash 3.2 --
+# fails as "command not found" and leaves OLD unset, silently skipping
+# pruning entirely since this script runs under `set -u` without `-e`) nor
+# `head -n -N` (the negative-count "all but the last N lines" form is a GNU
+# coreutils extension; BSD head rejects it outright) are portable. A
+# `read`-loop plus an explicit count computed from `wc -l` works on both.
+total="$(ls -1 "$DEST_DIR"/coord.db.2* 2>/dev/null | grep -vc '\.REJECTED$')"
+prune_count=$(( total > RETAIN ? total - RETAIN : 0 ))
+OLD=()
+if [ "$prune_count" -gt 0 ]; then
+    while IFS= read -r f; do
+        [ -n "$f" ] && OLD+=("$f")
+    done < <(ls -1 "$DEST_DIR"/coord.db.2* 2>/dev/null | grep -v '\.REJECTED$' | sort | head -n "$prune_count")
+fi
 for f in "${OLD[@]:-}"; do [ -n "$f" ] && rm -f "$f"; done
 
 SIZE="$(du -h "$OUT" | cut -f1)"

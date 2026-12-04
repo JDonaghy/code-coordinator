@@ -15,8 +15,24 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
+
+import pytest
+
+# coord-web-rollback.sh uses `mapfile` (a bash-4+ builtin, absent on macOS's
+# bundled bash 3.2) and `date -Is` (BSD `date` rejects the glued
+# seconds-precision suffix GNU `date` accepts) -- real portability gaps in a
+# script that, per its own header, is reached "from a phone ssh client"
+# against the Linux coord-web daemon host, never run locally on a macOS
+# operator machine. Every test in this file executes the script for real
+# (see the module docstring), so the skip is file-wide.
+pytestmark = pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="coord-web-rollback.sh uses bash-4+ mapfile + GNU date -Is, both "
+    "absent on macOS; the script only ever runs on the Linux daemon host",
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ROLLBACK_SCRIPT = REPO_ROOT / "deploy" / "coord-web-rollback.sh"

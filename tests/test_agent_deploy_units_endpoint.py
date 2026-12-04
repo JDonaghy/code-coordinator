@@ -14,6 +14,7 @@ what is tested here is the HTTP contract the propagation shell depends on.
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,13 @@ from starlette.testclient import TestClient
 from coord import deploy_units as du
 from coord.agent import AgentServer
 from coord.agent_app import build_app
+
+pytestmark = pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="the /deploy-units endpoint drives real systemctl (daemon-reload, "
+    "timer enable) -- there is no systemd on macOS/Windows, so every fleet "
+    "machine this endpoint actually runs against is Linux-only by design",
+)
 
 
 @pytest.fixture()

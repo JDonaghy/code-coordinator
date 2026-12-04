@@ -20,6 +20,7 @@ config.
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
 import tomllib
 from collections.abc import Iterable
@@ -32,13 +33,38 @@ import httpx
 from coord import __version__
 from coord._board_mapping import assemble_board, infer_review_state
 from coord.models import Board
+from coord.platform_paths import default_coord_dir
 
-COORD_DIR = Path.home() / ".coord"
-CLIENT_TOML = COORD_DIR / "client.toml"
-# Local cache of the daemon-served coordinator.yml so the existing
-# coord.config.load() parser can consume it unchanged (config.py has no dict
-# round-trip — raw YAML is the lossless contract).
-REMOTE_CONFIG_CACHE = COORD_DIR / "coordinator.remote.yml"
+# COORD_DIR and the legacy file-path constants below are resolved lazily via
+# __getattr__ (PEP 562), not bound here, so they pick up the platform/test
+# state root of whichever call reads them -- see __getattr__ below.
+_LEGACY_FILE_NAMES = {
+    "CLIENT_TOML": "client.toml",
+    # Local cache of the daemon-served coordinator.yml so the existing
+    # coord.config.load() parser can consume it unchanged (config.py has no
+    # dict round-trip — raw YAML is the lossless contract).
+    "REMOTE_CONFIG_CACHE": "coordinator.remote.yml",
+}
+
+
+def __getattr__(name: str) -> Path:
+    """PEP 562 lazy fallback for ``COORD_DIR`` and the legacy file-path
+    constants above.
+
+    A module-level ``COORD_DIR = Path.home() / ".coord"`` binds eagerly at
+    import time, so it never reflects ``default_coord_dir()``'s platform
+    resolution (``~/Library/Application Support/coord`` on darwin) or a
+    ``$COORD_DIR``/test override applied after this module was first
+    imported. Computing it fresh here, only when normal attribute lookup
+    fails, matches ``coord.state``/``coord.db``/``coord.config`` (#2781) and
+    still lets ``monkeypatch.setattr(coord.client, "COORD_DIR", ...)`` take
+    priority as before.
+    """
+    if name == "COORD_DIR":
+        return default_coord_dir()
+    if name in _LEGACY_FILE_NAMES:
+        return sys.modules[__name__].COORD_DIR / _LEGACY_FILE_NAMES[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 _DEFAULT_TIMEOUT = 5.0
 # Writes can post a GitHub comment synchronously on the daemon, so give them a
@@ -59,9 +85,10 @@ def resolve_board_service(
     """Resolve the board service per the bootstrap contract, or ``None`` if unset."""
     url = flag_url or os.environ.get("COORD_SERVICE_URL")
     token = flag_token or os.environ.get("COORD_TOKEN")
-    if not url and CLIENT_TOML.exists():
+    client_toml = sys.modules[__name__].CLIENT_TOML
+    if not url and client_toml.exists():
         try:
-            data = tomllib.loads(CLIENT_TOML.read_text())
+            data = tomllib.loads(client_toml.read_text())
         except (tomllib.TOMLDecodeError, OSError):
             data = {}
         url = data.get("board_service")
@@ -662,21 +689,23 @@ def fetch_remote_config(svc: ServiceConfig, *, timeout: float = _DEFAULT_TIMEOUT
     """
     resp = httpx.get(f"{svc.url}/config", headers=_headers(svc), timeout=timeout)
     resp.raise_for_status()
-    COORD_DIR.mkdir(parents=True, exist_ok=True)
+    coord_dir = sys.modules[__name__].COORD_DIR
+    remote_config_cache = sys.modules[__name__].REMOTE_CONFIG_CACHE
+    coord_dir.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
-        prefix=".coordinator.remote.", suffix=".tmp", dir=str(COORD_DIR)
+        prefix=".coordinator.remote.", suffix=".tmp", dir=str(coord_dir)
     )
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(resp.text)
-        os.replace(tmp_name, REMOTE_CONFIG_CACHE)
+        os.replace(tmp_name, remote_config_cache)
     except BaseException:
         try:
             os.unlink(tmp_name)
         except OSError:
             pass
         raise
-    return REMOTE_CONFIG_CACHE
+    return remote_config_cache
 
 
 def fetch_issue_context(

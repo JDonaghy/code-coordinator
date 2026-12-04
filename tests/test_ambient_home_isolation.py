@@ -146,6 +146,36 @@ def _mask_sqlite3_off_path(mask_dir: Path) -> str:
     return str(mask_dir)
 
 
+def _coord_dir_for(home: Path) -> Path:
+    """Where :func:`coord.platform_paths.default_coord_dir` resolves if
+    ``$HOME``/``$USERPROFILE`` were *home* -- ``~/.coord`` on `precision`
+    (Linux), but a macOS runner resolves the real, OS-native directory
+    instead (``~/Library/Application Support/coord``).
+
+    Resolved in a FRESH SUBPROCESS, deliberately not by calling
+    ``default_coord_dir()`` in-process: ``tests/conftest.py``'s
+    ``_darwin_resolves_like_posix_for_tests`` autouse fixture (#4312)
+    monkeypatches ``coord.platform_paths._NATIVE_DIR_PLATFORMS`` to exclude
+    darwin for every OTHER test in the suite, so an in-process call here
+    would resolve the Linux-style path while the real subprocess this
+    module's tests spawn below -- a clean, unpatched interpreter -- resolves
+    the real, OS-native one. Querying the same way the thing being tested
+    does is the whole point of a black-box check; duplicating the
+    patched-vs-real split by hand here would silently drift from it.
+    """
+    proc = subprocess.run(
+        [sys.executable, "-c",
+         "from coord.platform_paths import default_coord_dir; "
+         "print(default_coord_dir())"],
+        env={**os.environ, "HOME": str(home), "USERPROFILE": str(home)},
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    return Path(proc.stdout.strip())
+
+
 def _seed_populated_coord_home(home: Path) -> None:
     """Give *home* the ``~/.coord/`` of a real thin client: a ``client.toml``
     naming a board daemon and a ``coordinator.remote.yml`` cache, and no
@@ -156,7 +186,7 @@ def _seed_populated_coord_home(home: Path) -> None:
     there is no local config for ``--config`` to be shadowed *by*. The
     shadowing is done by the daemon, over the network.
     """
-    coord_dir = home / ".coord"
+    coord_dir = _coord_dir_for(home)
     coord_dir.mkdir(parents=True, exist_ok=True)
     (coord_dir / "client.toml").write_text(_FAKE_CLIENT_TOML)
     (coord_dir / "coordinator.remote.yml").write_text(_FAKE_REMOTE_CACHE)
@@ -205,9 +235,10 @@ def test_the_hostile_environment_is_actually_hostile(tmp_path: Path) -> None:
         assert shutil.which(still_needed, path=env["PATH"]) is not None, still_needed
 
     # (2) `coord` would resolve a board service from this $HOME alone.
-    assert (home / ".coord" / "client.toml").is_file()
-    assert (home / ".coord" / "coordinator.remote.yml").is_file()
-    assert not (home / ".coord" / "coordinator.yml").exists()
+    coord_dir = _coord_dir_for(home)
+    assert (coord_dir / "client.toml").is_file()
+    assert (coord_dir / "coordinator.remote.yml").is_file()
+    assert not (coord_dir / "coordinator.yml").exists()
     assert "COORD_SERVICE_URL" not in env
 
     # (3) $TMPDIR sits *below* a pytest config file, which is what shifts a
@@ -229,9 +260,10 @@ def test_the_populated_home_really_would_make_coord_a_thin_client(
     subprocess under the seeded ``$HOME`` shows it returns a service — i.e. the
     hostile ``$HOME`` is hostile *to `coord`*, not merely to a path assertion.
 
-    A subprocess is required: ``coord.client.COORD_DIR`` is
-    ``Path.home() / ".coord"`` evaluated at import time, so an in-process
-    ``$HOME`` change would come too late.
+    A subprocess proves the resolution happens against a real process
+    environment rather than a monkeypatched one, and keeps this check
+    independent of whatever import-order assumptions the rest of the suite
+    makes elsewhere.
     """
     env = _hostile_env(tmp_path)
     proc = subprocess.run(

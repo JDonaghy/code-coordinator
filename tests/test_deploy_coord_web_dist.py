@@ -45,7 +45,23 @@ import os
 import re
 import stat
 import subprocess
+import sys
 from pathlib import Path
+
+import pytest
+
+#: coord-web-dist-build.sh uses `flock` (no macOS equivalent) and `date -Is`
+#: (BSD `date` rejects the glued seconds-precision suffix GNU `date` accepts)
+#: -- real portability gaps in a script that only ever runs as the Linux
+#: coord-web-dist-build.timer unit on the daemon host, never on a macOS
+#: operator machine. Applied per-test (not file-wide) because most of this
+#: file is content-pin assertions against the unit/script text, which need
+#: no execution and already pass on darwin.
+_LINUX_ONLY_SCRIPT_EXECUTION = pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="coord-web-dist-build.sh uses flock + GNU date -Is, both absent "
+    "on macOS; the script only ever runs on the Linux daemon host",
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WEB_UNIT = REPO_ROOT / "deploy" / "coord-web.service"
@@ -365,6 +381,7 @@ def _clone_as_base_checkout(origin_repo: Path, dest: Path) -> None:
     )
 
 
+@_LINUX_ONLY_SCRIPT_EXECUTION
 def test_build_script_refuses_to_republish_a_just_rolled_back_from_sha(
     tmp_path: Path,
 ) -> None:
@@ -428,6 +445,7 @@ def test_build_script_refuses_to_republish_a_just_rolled_back_from_sha(
     assert blocked_sha_file.read_text().strip() == bad_sha
 
 
+@_LINUX_ONLY_SCRIPT_EXECUTION
 def test_build_script_clears_sentinel_once_main_moves_past_the_blocked_sha(
     tmp_path: Path,
 ) -> None:
@@ -492,6 +510,7 @@ def test_build_script_clears_sentinel_once_main_moves_past_the_blocked_sha(
     assert not blocked_sha_file.exists()
 
 
+@_LINUX_ONLY_SCRIPT_EXECUTION
 def test_up_to_date_run_is_silent_and_writes_a_heartbeat(tmp_path: Path) -> None:
     """#2122 acceptance #1: with main unchanged, the script must not emit a
     log line -- assert on the actual journal-equivalent (subprocess stderr,
