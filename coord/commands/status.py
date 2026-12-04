@@ -1028,6 +1028,7 @@ def status(config_path: Path, machine_filter: str | None, no_reconcile: bool, ti
             check_gate_done_without_verdict,
             check_machines_busy_while_queue_empty,
             check_zero_turn_zero_cost_terminal,
+            smoke_leg_has_required_verdict,
         )
         from coord.state import list_drive_queue
         from coord.usage import build_session_usage
@@ -1058,11 +1059,16 @@ def status(config_path: Path, machine_filter: str | None, no_reconcile: bool, ti
         #     parseable `review_verdict` at all (#1956's own defect shape —
         #     `coord gates`' `review : ERROR` line surfaces this per-issue
         #     already; this is the SAME fact, fleet-wide, unprompted).
-        #   - a `type="smoke"` row that reached `status="done"` with no
-        #     `smoke_test` ever recorded — a smoke worker that ran to
-        #     completion without ever writing pass/fail, #3375's own
-        #     "5 smoke dispatches, 4 fully completed" shape.
-        for a in list(board.active) + list(board.completed):
+        #   - a `type="smoke"` row that reached `status="done"` whose
+        #     PARENT work row (via `review_of_assignment_id`) has no
+        #     satisfying `test_state` — a smoke leg never writes a
+        #     verdict to its OWN row (`notify._record_smoke_verdict`
+        #     promotes it to the parent instead), so reading the leg's
+        #     own field would false-positive on nearly every smoke leg;
+        #     the parent row is where the verdict actually lands.
+        pool = list(board.active) + list(board.completed)
+        by_assignment_id = {p.assignment_id: p for p in pool if p.assignment_id}
+        for a in pool:
             if a.status != "done":
                 continue
             if a.type == "review" and a.review_verdict is None:
@@ -1071,12 +1077,17 @@ def status(config_path: Path, machine_filter: str | None, no_reconcile: bool, ti
                     status=a.status,
                     has_required_verdict=False,
                 )
-            elif a.type == "smoke" and a.smoke_test is None:
-                alarm = check_gate_done_without_verdict(
-                    stage=f"smoke ({a.assignment_id or '?'})",
-                    status=a.status,
-                    has_required_verdict=False,
-                )
+            elif a.type == "smoke":
+                parent = by_assignment_id.get(a.review_of_assignment_id)
+                parent_test_state = getattr(parent, "test_state", None)
+                if smoke_leg_has_required_verdict(parent_test_state=parent_test_state):
+                    alarm = None
+                else:
+                    alarm = check_gate_done_without_verdict(
+                        stage=f"smoke ({a.assignment_id or '?'})",
+                        status=a.status,
+                        has_required_verdict=False,
+                    )
             else:
                 alarm = None
             if alarm is not None:

@@ -7,6 +7,8 @@ to fail").
 
 from __future__ import annotations
 
+import pytest
+
 from coord.invariant_alarms import (
     ALARM_GATE_DONE_NO_VERDICT,
     ALARM_HOST_STAGED_STALE,
@@ -18,6 +20,7 @@ from coord.invariant_alarms import (
     check_machines_busy_while_queue_empty,
     check_queue_stalled,
     check_zero_turn_zero_cost_terminal,
+    smoke_leg_has_required_verdict,
 )
 
 
@@ -103,6 +106,29 @@ class TestGateDoneWithoutVerdict:
             stage="review", status="merged", has_required_verdict=False,
         )
         assert alarm is not None
+
+
+class TestSmokeLegHasRequiredVerdict:
+    """A smoke leg's own row never carries the verdict
+    (`_record_smoke_verdict` promotes it to the PARENT work row) — this
+    resolves `has_required_verdict` against the parent's `test_state`."""
+
+    @pytest.mark.parametrize("parent_test_state", ["passed", "skipped"])
+    def test_satisfied_when_parent_passed_or_skipped(
+        self, parent_test_state: str,
+    ) -> None:
+        assert smoke_leg_has_required_verdict(
+            parent_test_state=parent_test_state,
+        ) is True
+
+    def test_unsatisfied_when_parent_has_no_verdict_yet(self) -> None:
+        assert smoke_leg_has_required_verdict(parent_test_state=None) is False
+
+    def test_unsatisfied_when_parent_failed(self) -> None:
+        # A failed parent is not "no verdict" — but it is also not one of
+        # the states the merge Test gate accepts, so it must not read as
+        # satisfied either.
+        assert smoke_leg_has_required_verdict(parent_test_state="failed") is False
 
 
 class TestHostStagedStale:

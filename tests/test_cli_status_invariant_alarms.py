@@ -380,6 +380,91 @@ class TestGateDoneWithoutVerdictAlarm:
         assert "smoke1" in result.output
         assert "without ever recording the verdict" in result.output
 
+    def test_fires_on_a_done_smoke_whose_parent_has_no_recorded_verdict(
+        self, config_file: Path, coord_dir: Path,
+    ) -> None:
+        """The smoke leg's own `smoke_test`/`test_state` is ``None`` by
+        design (`notify._record_smoke_verdict` promotes the result to the
+        PARENT row, not here) — so the gate must still be able to fail
+        when the parent it points at genuinely has no verdict either."""
+        from coord.models import Assignment, Board
+        from coord.state import save_board
+
+        save_board(Board(completed=[
+            Assignment(
+                machine_name="laptop", repo_name="api", issue_number=7,
+                issue_title="Work", assignment_id="work1",
+                status="done", type="work", test_state=None,
+            ),
+            Assignment(
+                machine_name="laptop", repo_name="api", issue_number=7,
+                issue_title="Smoked", assignment_id="smoke2",
+                status="done", type="smoke",
+                review_of_assignment_id="work1",
+            ),
+        ]))
+
+        with patch("coord.network.check_all", return_value=_one_online_machine()), \
+             patch(
+                 "coord.network.fetch_status",
+                 return_value=network.StatusResult(data={"active": [], "completed": []}),
+             ), \
+             patch("coord.state.list_drive_queue", return_value=[]):
+            result = CliRunner().invoke(main, ["status", "--config", str(config_file)])
+
+        assert result.exit_code == 0, result.output
+        assert "INVARIANT ALARMS" in result.output
+        assert "smoke2" in result.output
+        assert "without ever recording the verdict" in result.output
+
+    @pytest.mark.parametrize("parent_test_state", ["passed", "skipped"])
+    def test_silent_on_a_done_smoke_whose_parent_has_a_satisfying_verdict(
+        self, config_file: Path, coord_dir: Path, parent_test_state: str,
+    ) -> None:
+        """The parent work row is where `_record_smoke_verdict` actually
+        writes the Test verdict — the same row the merge Test gate
+        (`merge_queue.has_smoke_verdict`) reads. A smoke leg `done` with
+        no verdict on its OWN row must not alarm when its parent is
+        already `passed`/`skipped`."""
+        from coord.models import Assignment, Board
+        from coord.state import save_board
+        from coord.usage import AssignmentUsage
+
+        save_board(Board(completed=[
+            Assignment(
+                machine_name="laptop", repo_name="api", issue_number=7,
+                issue_title="Work", assignment_id="work2",
+                status="done", type="work", test_state=parent_test_state,
+            ),
+            Assignment(
+                machine_name="laptop", repo_name="api", issue_number=7,
+                issue_title="Smoked", assignment_id="smoke3",
+                status="done", type="smoke",
+                review_of_assignment_id="work2",
+            ),
+        ]))
+
+        # Real captured usage for both rows — otherwise alarm 5 (zero
+        # turns / $0 cost) would independently fire and this test is only
+        # pinning alarm 3.
+        real_usage = AssignmentUsage(
+            assignment_id="placeholder", repo_name="api", issue_number=7,
+            issue_title="Work", status="done",
+            total_cost_usd=0.10, num_turns=3,
+        )
+        with patch("coord.network.check_all", return_value=_one_online_machine()), \
+             patch(
+                 "coord.network.fetch_status",
+                 return_value=network.StatusResult(data={"active": [], "completed": []}),
+             ), \
+             patch("coord.state.list_drive_queue", return_value=[]), \
+             patch("coord.usage.parse_usage_from_log", return_value=real_usage):
+            result = CliRunner().invoke(main, ["status", "--config", str(config_file)])
+
+        assert result.exit_code == 0, result.output
+        assert "smoke3" not in result.output
+        assert "without ever recording the verdict" not in result.output
+
     def test_silent_on_a_done_review_with_a_recorded_verdict(
         self, config_file: Path, coord_dir: Path,
     ) -> None:
