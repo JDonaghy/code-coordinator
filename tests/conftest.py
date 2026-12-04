@@ -135,6 +135,53 @@ def _non_terminal_work(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _darwin_resolves_like_posix_for_tests(request, monkeypatch):
+    """#4312: a test's own ``monkeypatch.setenv("HOME", tmp_path)`` must
+    isolate the coordinator state root on macOS exactly the way it already
+    does on Linux.
+
+    ``coord.platform_paths.default_coord_dir`` resolves darwin through
+    ``platformdirs`` -> ``~/Library/Application Support/coord`` rather than
+    ``$HOME/.coord`` (#1156) — the right call for the *product*, since that
+    is the real macOS-native location. But ~20 test modules isolate state
+    by pointing ``$HOME`` at a private ``tmp_path`` and then reading back
+    ``$HOME / ".coord" / ...`` directly (the same pattern
+    ``tests/test_quiet_hours_store_2146.py`` and
+    ``tests/test_worktree.py::TestPullRebaseDefault`` use) — on a REAL
+    macOS Test leg that write lands in the sandboxed ``$HOME`` while
+    production code reads back the real, unmocked, OS-native
+    ``~/Library/Application Support/coord``, so the two never see the same
+    file. That is the exact mismatch macmini's `#4310` Test leg hit: 108
+    failures that GitHub CI's Linux-only runner can never reproduce.
+
+    Excluding darwin from ``_NATIVE_DIR_PLATFORMS`` for the DURATION OF THE
+    TEST SUITE — never in production, only here — makes
+    ``default_coord_dir()`` fall through to the same ``Path.home() /
+    ".coord"`` branch POSIX already uses, computed fresh on every call (the
+    function is not memoised, see its own docstring), so a test's `$HOME`
+    monkeypatch reaches it exactly like it does on Linux today, regardless
+    of which real platform happens to run this process.
+
+    ``tests/test_platform_paths.py`` itself needs the REAL darwin ->
+    ``platformdirs`` behaviour intact to test it — those specific cases
+    request the ``real_native_dir_platforms`` marker to opt back out of
+    this fixture; see that module's own tests for the one case this
+    matters for (a test that sets ``sys.platform = "darwin"`` and asserts
+    the result is NOT ``~/.coord``).
+    """
+    if request.node.get_closest_marker("real_native_dir_platforms") is not None:
+        return
+
+    import coord.platform_paths as platform_paths_mod
+
+    monkeypatch.setattr(
+        platform_paths_mod,
+        "_NATIVE_DIR_PLATFORMS",
+        tuple(p for p in platform_paths_mod._NATIVE_DIR_PLATFORMS if p != "darwin"),
+    )
+
+
+@pytest.fixture(autouse=True)
 def _no_board_service(monkeypatch, tmp_path):
     """#584/#590: keep board-service resolution UNSET by default so tests never
     pick up the dev machine's real ``~/.coord/client.toml`` or
