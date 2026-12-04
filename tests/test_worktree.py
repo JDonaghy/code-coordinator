@@ -547,6 +547,29 @@ class TestPullRebaseDefault:
     time makes that same `git pull` rebase instead, keeping history linear.
     """
 
+    @pytest.fixture(autouse=True)
+    def _isolated_git_config(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Isolates every git invocation below from the machine's real
+        ``~/.gitconfig`` and ``/etc/gitconfig`` (#4318).
+
+        Without this, a developer box that already sets ``pull.rebase``
+        globally (common, since #1468 itself recommends it) makes
+        ``test_pull_rebase_set_on_worktree_not_on_base_checkout``'s assertion
+        that the *base checkout* has no ``pull.rebase`` set fail — git falls
+        back to the ambient global value, which this test isn't exercising,
+        instead of reporting "unset". ``GIT_CONFIG_GLOBAL`` repoints git at an
+        empty file instead of ``~/.gitconfig``; ``GIT_CONFIG_NOSYSTEM`` skips
+        ``/etc/gitconfig`` entirely. Both are inherited by every subprocess
+        spawned in this test — the module-level ``_git`` helper, the direct
+        ``subprocess.run`` push/pull calls, and the server's own git calls.
+        """
+        empty_global = tmp_path / "empty.gitconfig"
+        empty_global.write_text("")
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty_global))
+        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
     def _assignment(self, spec: AssignmentSpec, log_path: Path) -> AgentAssignment:
         a = AgentAssignment(id="a-" + spec.branch, spec=spec, status=PENDING)
         a.log_path = str(log_path)
