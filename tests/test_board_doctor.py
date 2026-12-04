@@ -7391,6 +7391,87 @@ class TestBuildPartialMerge:
         assert partial.epic_number is None and partial.epic_body == ""
         assert partial.claude_md == "" and partial.resolution_text == ""
 
+    def test_epic_candidates_from_milestone_when_no_live_parent(self, monkeypatch) -> None:
+        """No live sub-issue parent: every open ``epic``-labelled issue under
+        the row's milestone becomes a candidate, excluding the row itself,
+        non-epic issues, and any candidate whose body read fails."""
+        import coord.board_doctor as board_doctor_mod
+
+        epic = [{"name": "epic"}]
+        bodies = {40: "## Sub-issues\n- [ ] #4314\n", 41: "other epic"}
+
+        def fake_get_issue(repo, number):
+            if number == 4314:
+                return {
+                    "number": 4314, "title": "T", "body": "B",
+                    "milestone": {"title": "M85"},
+                }
+            if number == 42:
+                raise RuntimeError("unreadable")
+            return {"number": number, "body": bodies[number]}
+
+        ms_calls: list[tuple[str, str]] = []
+
+        def fake_ms_issues(repo, title, *, state="all"):
+            ms_calls.append((title, state))
+            return [
+                {"number": 4314, "labels": epic},
+                {"number": 40, "labels": epic},
+                {"number": 41, "labels": [{"name": "bug"}, {"name": "epic"}]},
+                {"number": 42, "labels": epic},
+                {"number": 43, "labels": [{"name": "bug"}]},
+            ]
+
+        monkeypatch.setattr("coord.github_ops.get_issue", fake_get_issue)
+        monkeypatch.setattr("coord.github_ops.get_issue_parent", lambda repo, number: None)
+        monkeypatch.setattr("coord.github_ops.get_milestone_issues", fake_ms_issues)
+        monkeypatch.setattr("coord.github_ops.get_repo_file", lambda *a, **k: "")
+
+        partial = board_doctor_mod.build_partial_merge(
+            "quadraui", 4314, config=Config(repos=[], machines=[]), board=Board(),
+        )
+
+        assert ms_calls == [("M85", "open")]
+        assert [(c.number, c.body) for c in partial.epic_candidates] == [
+            (40, bodies[40]), (41, bodies[41]),
+        ]
+        assert partial.epic_number is None
+
+    def test_no_epic_candidates_when_live_parent_or_milestone_read_fails(
+        self, monkeypatch,
+    ) -> None:
+        import coord.board_doctor as board_doctor_mod
+
+        monkeypatch.setattr(
+            "coord.github_ops.get_issue",
+            lambda repo, number: {
+                "number": number, "title": "T", "body": "B",
+                "milestone": {"title": "M85"},
+            },
+        )
+        monkeypatch.setattr("coord.github_ops.get_repo_file", lambda *a, **k: "")
+        monkeypatch.setattr(
+            "coord.github_ops.get_milestone_issues",
+            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("gh down")),
+        )
+        monkeypatch.setattr("coord.github_ops.get_issue_parent", lambda repo, number: None)
+        partial = board_doctor_mod.build_partial_merge(
+            "quadraui", 7, config=Config(repos=[], machines=[]), board=Board(),
+        )
+        assert partial.epic_candidates == ()
+
+        def must_not_call(*a, **k):
+            raise AssertionError("milestone lookup must be skipped with a live parent")
+
+        monkeypatch.setattr("coord.github_ops.get_milestone_issues", must_not_call)
+        monkeypatch.setattr(
+            "coord.github_ops.get_issue_parent", lambda repo, number: {"number": 50},
+        )
+        partial = board_doctor_mod.build_partial_merge(
+            "quadraui", 7, config=Config(repos=[], machines=[]), board=Board(),
+        )
+        assert partial.epic_number == 50 and partial.epic_candidates == ()
+
 
 class _FakeFollowThroughWriter:
     def __init__(self) -> None:
