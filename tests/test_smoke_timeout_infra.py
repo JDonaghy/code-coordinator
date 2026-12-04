@@ -133,6 +133,77 @@ def test_infra_timeout_leg_returns_none_for_no_reason() -> None:
     assert infra_timeout_leg(None, NO_VERDICT_LOG) is None
 
 
+# ── infra_timeout_leg: a truncated log must fail closed (#4321 review) ─────
+#
+# Production reaches `test_output/<leg_id>.txt` already truncated TWICE:
+# `coord.agent._tail_text` to 8000 chars (splicing a `"...[truncated, "`
+# marker in), then `coord.progress._extract_smoke_verdict_from_text`'s own
+# `coord.revalidate._tail` call cuts that again to the last 4000 chars
+# (`"…(truncated)…"`), dropping everything else — including a real stage
+# failure that printed early and then scrolled out as later stages ran. A
+# clean `extract_failure_evidence(log).failed_stages` read of what's left
+# then means "no failure survived truncation", not "no stage failed" —
+# `infra_timeout_leg` must refuse to call that infra.
+
+#: A 20-stage runner shape (quadraui's own `FAILED STAGES` runner): stage 3
+#: fails and prints its error, then 17 more stages of passing cargo output
+#: scroll it out of the stored log's own tail before the timeout hits.
+_STAGE_3_FAILURE = "error: test failed, to rerun pass '--lib tests::widget_resize'\n"
+_LATER_STAGE_NOISE = "   Compiling crate-n v0.1.0\n    Finished dev [unoptimized] target(s)\n" * 200
+TRUNCATED_LOG_WITH_SCROLLED_OUT_FAILURE = (
+    f"stage 1/20: cargo fmt --check ... ok\n"
+    f"stage 2/20: cargo clippy ... ok\n"
+    f"stage 3/20: cargo test --lib ... {_STAGE_3_FAILURE}"
+    f"{_LATER_STAGE_NOISE}"
+    "...[truncated, 41203 chars omitted — first 2000 + last 6000 shown]...\n"
+    "stage 20/20: cargo doc ... ok\n"
+    "(killed by the smoke timeout before the summary printed)\n"
+)
+#: Same shape, but truncated by `coord.revalidate._tail`'s tail-only marker
+#: instead — the SECOND truncation layer, applied on top of the first.
+TRUNCATED_LOG_WITH_TAIL_ONLY_MARKER = (
+    "…(truncated)…\n"
+    "stage 20/20: cargo doc ... ok\n"
+    "(killed by the smoke timeout before the summary printed)\n"
+)
+
+
+def test_infra_timeout_leg_refuses_a_truncated_log_even_with_a_scrolled_out_failure() -> None:
+    # The failure is still IN the text (so `extract_failure_evidence` could
+    # in principle find it), but a truncation marker is present, so this
+    # must not rely on a clean `failed_stages` read either way — refuse.
+    assert (
+        infra_timeout_leg(SATURATED_LOAD_REASON, TRUNCATED_LOG_WITH_SCROLLED_OUT_FAILURE)
+        is None
+    )
+
+
+def test_infra_timeout_leg_refuses_a_truncated_log_with_no_visible_failure() -> None:
+    # The blocking case from the #4321 review: the real failure has been
+    # cut away entirely, so there is nothing left in the text to find —
+    # must still refuse rather than reading that absence as "no failure".
+    assert infra_timeout_leg(SATURATED_LOAD_REASON, TRUNCATED_LOG_WITH_TAIL_ONLY_MARKER) is None
+
+
+def test_infra_timeout_leg_still_grants_an_untruncated_clean_log() -> None:
+    # Sanity: the fail-closed rule is about truncation, not length — an
+    # untruncated log with no verdict line still grants, same as before.
+    long_clean_log = "test foo::bar ... ok\n" * 500
+    assert infra_timeout_leg(SATURATED_LOAD_REASON, long_clean_log) == (9.62, 8)
+
+
+def test_infra_timeout_leg_refuses_a_printed_test_assertion_without_a_stages_summary() -> None:
+    # #4321 review (non-blocking): a `thread '...' panicked at ...` line
+    # printed before the kill is a real failure even when the command never
+    # reached its own `FAILED STAGES`/`test result:` tally line.
+    log = (
+        "running 3 tests\n"
+        "thread 'tests::widget_resize' panicked at 'assertion failed'\n"
+        "(killed before the tally printed)\n"
+    )
+    assert infra_timeout_leg(SATURATED_LOAD_REASON, log) is None
+
+
 # ── the retry-tally marker round-trips ──────────────────────────────────────
 
 

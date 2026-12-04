@@ -1143,11 +1143,22 @@ def _pre_existing_notes(leg_output: str) -> list[str]:
 
 
 def _leg_test_output(leg_id: str) -> str | None:
-    """The leg's own full (pre-truncation) smoke log, or `None` when it was
-    never persisted or can't be read — the ONE place that reads
+    """The leg's own stored smoke log, or `None` when it was never
+    persisted or can't be read — the ONE place that reads
     `coord.state.COORD_DIR / "test_output" / f"{leg_id}.txt"`, shared by
     :func:`_write_fanout_failure_evidence` and :func:`infra_timeout_leg`
     rather than each keeping its own copy of the same read (#2096).
+
+    #4321: this is NOT the full pre-truncation log despite earlier
+    docstrings here claiming otherwise. By the time a plain-runner
+    timeout's output reaches this file, it has already been truncated
+    twice — once to 8000 chars by `coord.agent._tail_text` (head + spliced
+    evidence block + tail), then again to the last 4000 chars by
+    `coord.progress._extract_smoke_verdict_from_text`'s own
+    `coord.revalidate._tail` call, which drops everything but the raw
+    tail, including the spliced evidence block. :func:`infra_timeout_leg`
+    treats either truncation marker in the returned text as a signal that
+    it cannot trust "no failed stage found in this text" and fails closed.
     """
     from coord.state import COORD_DIR  # noqa: PLC0415
 
@@ -1360,13 +1371,16 @@ def finalize_smoke_fanout(work_parent_id: str) -> None:
         )
 
         if worst == "failed":
-            # #4301: a FAN-OUT-SPECIFIC shape — every failing leg timed out
-            # at a low host load, while at least one sibling leg passed —
-            # is infra, not a code failure, and gets its own bounded
-            # one-retry-then-skip handling BEFORE the ordinary "failed"
-            # fold below ever runs. Anything that does not match (a
-            # genuine test failure, a high-load timeout, no passing
-            # sibling) falls straight through unchanged.
+            # #4301/#4321: a FAN-OUT-SPECIFIC shape — every failing leg's
+            # timeout is infra per :func:`infra_timeout_leg` (a low host
+            # load, OR a higher one with the leg's own untruncated log
+            # showing no stage ever reported a verdict), while at least
+            # one sibling leg passed — is infra, not a code failure, and
+            # gets its own bounded one-retry-then-skip handling BEFORE the
+            # ordinary "failed" fold below ever runs. Anything that does
+            # not match (a genuine test failure, a load/log
+            # `infra_timeout_leg` can't clear, no passing sibling) falls
+            # straight through unchanged.
             failing_legs = [
                 (leg_id, caps, reason)
                 for leg_id, caps, state, reason, _command in leg_states
@@ -1387,14 +1401,15 @@ def finalize_smoke_fanout(work_parent_id: str) -> None:
                 parent_reason = load_assignment_test_reason(work_parent_id)
                 retried_tags = smoke_timeout_retried_capability_sets(parent_reason)
                 if not (failing_tags & retried_tags):
-                    # First low-load timeout for every failing leg this
-                    # round: clear each one's own row for a fresh dispatch
-                    # — never written as "failed", since there is no code
-                    # failure here to grade — and release its claim so the
-                    # fan-out dispatcher picks it straight back up, this
-                    # time at `SMOKE_TIMEOUT_RETRY_MULTIPLIER`x the
-                    # timeout (`_dispatch_smoke_fanout` reads the SAME
-                    # marker this write stamps on the parent, just below).
+                    # First infra timeout (#4301/#4321) for every failing
+                    # leg this round: clear each one's own row for a fresh
+                    # dispatch — never written as "failed", since there is
+                    # no code failure here to grade — and release its
+                    # claim so the fan-out dispatcher picks it straight
+                    # back up, this time at
+                    # `SMOKE_TIMEOUT_RETRY_MULTIPLIER`x the timeout
+                    # (`_dispatch_smoke_fanout` reads the SAME marker this
+                    # write stamps on the parent, just below).
                     for leg_id, caps, _reason in failing_legs:
                         try:
                             record_test_verdict(
@@ -1405,8 +1420,9 @@ def finalize_smoke_fanout(work_parent_id: str) -> None:
                             )
                         except Exception:  # noqa: BLE001 — never block the fold
                             logger.exception(
-                                "finalize_smoke_fanout: failed to clear low-"
-                                "load-timeout leg %s (#4301) for parent %s",
+                                "finalize_smoke_fanout: failed to clear "
+                                "infra-timeout leg %s (#4301/#4321) for "
+                                "parent %s",
                                 leg_id, work_parent_id,
                             )
                     # Carry any #3315 environmental tally already accruing
@@ -3816,13 +3832,37 @@ def low_load_timeout_leg(reason: str | None) -> tuple[float, int] | None:
 #: risk calling a genuinely contended host "infra" on no evidence at all,
 #: so :func:`infra_timeout_leg` widens the SIGNAL instead: a load up to
 #: :data:`INFRA_TIMEOUT_LOAD_CEILING_MULTIPLIER` x the core count is also
-#: infra, but only when the leg's own (pre-truncation) smoke log positively
-#: shows no stage ever printed a verdict — no `FAILED STAGES` summary, no
-#: per-stage cargo/pytest failure marker
+#: infra, but only when the leg's own stored smoke log positively shows no
+#: stage ever printed a verdict — no `FAILED STAGES` summary, no per-stage
+#: cargo/pytest failure marker
 #: (:func:`coord.failure_evidence.extract_failure_evidence`). A stage that
 #: DID report a failure before the kill is a real, timing-adjacent failure,
-#: never infra, regardless of how low the load was.
+#: never infra, regardless of how low the load was. The stored log is
+#: itself truncated (twice — see :func:`_leg_test_output`), so "no failure
+#: found in it" only counts when the log shows no sign of having been cut;
+#: see :func:`_log_shows_truncation`.
 INFRA_TIMEOUT_LOAD_CEILING_MULTIPLIER = 2
+
+#: #4321: the exact marker substrings the two truncation layers between a
+#: plain-runner timeout's full output and the leg's stored
+#: `test_output/<leg_id>.txt` file splice in when they cut the text —
+#: `coord.agent._tail_text`'s head+tail splice (`"...[truncated, "`) and
+#: `coord.revalidate._tail`'s tail-only cut (`"…(truncated)…"`), the one
+#: `coord.progress._extract_smoke_verdict_from_text` re-applies on top.
+#: Either one present means the text :func:`infra_timeout_leg` is reading
+#: is NOT the full log, so "no failed stage found in it" is not the same
+#: claim as "no stage failed" — the real failure may simply have scrolled
+#: out of whichever slice survived.
+_TRUNCATION_MARKERS = ("…(truncated)…", "[truncated,")
+
+
+def _log_shows_truncation(log: str) -> bool:
+    """`True` when *log* carries either of :data:`_TRUNCATION_MARKERS` —
+    i.e. the stored smoke log has had its own text actually cut, so a
+    "no failure found" read of it cannot be trusted to mean "no stage
+    failed" (#4321).
+    """
+    return any(marker in log for marker in _TRUNCATION_MARKERS)
 
 
 def infra_timeout_leg(reason: str | None, log: str | None) -> tuple[float, int] | None:
@@ -3834,13 +3874,17 @@ def infra_timeout_leg(reason: str | None, log: str | None) -> tuple[float, int] 
 
     Beyond that floor, a load up to
     :data:`INFRA_TIMEOUT_LOAD_CEILING_MULTIPLIER` x the core count is ALSO
-    infra, but only when *log* is non-empty and
+    infra, but only when *log* is non-empty, shows no sign of having been
+    truncated (:func:`_log_shows_truncation`), and
     :func:`coord.failure_evidence.extract_failure_evidence` finds no
     ``failed_stages`` in it — i.e. the command was killed before any stage
     ever reported a verdict, success or failure. No *log* (never persisted,
     or a read failure) answers nothing either way and must never silently
     take the permissive branch (#2096) — it degrades to exactly
-    :func:`low_load_timeout_leg`'s own verdict, nothing more.
+    :func:`low_load_timeout_leg`'s own verdict, nothing more. A *log* that
+    HAS been truncated is the same "answers nothing" case: the real
+    failure may have been cut away, so this fails closed (not infra)
+    rather than trusting an absence it can't actually see.
     """
     narrow = low_load_timeout_leg(reason)
     if narrow is not None:
@@ -3853,9 +3897,12 @@ def infra_timeout_leg(reason: str | None, log: str | None) -> tuple[float, int] 
     load1, cores = parsed
     if cores <= 0 or load1 >= INFRA_TIMEOUT_LOAD_CEILING_MULTIPLIER * cores:
         return None
+    if _log_shows_truncation(log):
+        return None
     from coord.failure_evidence import extract_failure_evidence  # noqa: PLC0415
 
-    if extract_failure_evidence(log).failed_stages:
+    evidence = extract_failure_evidence(log)
+    if evidence.failed_stages or evidence.signals.test_assertion or evidence.signals.compile_error:
         return None
     return load1, cores
 
