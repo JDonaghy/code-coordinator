@@ -3267,6 +3267,33 @@ def _review_delta_is_context_only(
 CI_STALE_PREFIX = "CI stale:"
 
 
+# #4120: the reason string prefix `_entry_gate_status` returns for a PR
+# whose CI genuinely reported one or more failing checks — as opposed to
+# `CI_ABSENT_PREFIX` (no checks ever reported), `CI_PENDING_PREFIX` (still
+# running) or `CI_STALE_PREFIX` (passed, but predates the base's current
+# head). Named so a caller outside this module — `coord.board_doctor`'s
+# orphan sweep, which needs to tell "every OTHER gate already read clear
+# and CI is the one open question" apart from "some earlier gate (review,
+# smoke, UAT) is what's blocking" — can match on it without re-deriving
+# `_entry_gate_status`'s own gate ORDER itself (#2096: one question, one
+# answer). This text predates the constant (`_entry_gate_status` wrote it
+# as a bare literal); the constant only names what was already there.
+CI_FAILED_PREFIX = "CI failed:"
+
+
+def is_ci_failed_reason(reason: str | None) -> bool:
+    """True when *reason* is :func:`entry_gate_status`'s plain CI-failed
+    block (#4120) — a real, reported-red check, as opposed to
+    :func:`is_ci_absent_reason`/:func:`is_ci_pending_reason`/the CI-stale
+    shape. Every gate `_entry_gate_status` checks before CI (review, smoke,
+    UAT, epic-closing-keyword, the #3886 reservation) already read clear by
+    the time this text is produced — see that function's own gate order —
+    so this is also the signal that CI is the ONLY thing standing between
+    *entry* and :data:`PLAN_READY` right now.
+    """
+    return (reason or "").startswith(CI_FAILED_PREFIX)
+
+
 # #1891: the reason string prefix `_entry_gate_status` (board-render time)
 # and `process()`'s live `checks_pending` event (real merge-attempt time)
 # BOTH use for "checks exist on GitHub but have not reported a conclusion
@@ -3957,6 +3984,27 @@ def _ci_infra_reason(
         f"{CI_INFRA_PREFIX} {summary} — no verdict about the code (never "
         "assigned a runner, or died before checkout)"
     )
+
+
+def ci_infra_reason(
+    ci: "CiStore", repo: str, number: int, failed: "list[CheckRun]"
+) -> str | None:
+    """Public seam onto :func:`_ci_infra_reason` (#4120), for callers outside
+    this module that need the SAME verdictless-failure classification
+    :func:`process` already pays for on its own live attempt.
+
+    ``coord.board_doctor``'s orphan sweep (:func:`_confirm_merge_pending_stuck`)
+    is the one caller: a row stuck on :func:`is_ci_failed_reason` is not
+    automatically retried by a live drive the ordinary way (that drive may
+    have already exited — #4120's whole premise), so without this the
+    #1892 auto-rerun a live `process()` call would have applied never gets
+    a chance to run at all. Reusing this classifier rather than a second
+    one keeps "is this CI failure verdictless" a single question
+    (#2096) — the sweep still only ACTS on the answer by handing the row to
+    `process()` itself (via the same `merge` action every other confirmed
+    merge-queue cause already uses), never by declaring success here.
+    """
+    return _ci_infra_reason(ci, repo, number, failed)
 
 
 def _ci_stuck_names(
@@ -7722,7 +7770,7 @@ def _entry_gate_status(
                     return PLAN_BLOCKED, unreadable_reason
             else:
                 summary = ", ".join(f"{c.name} ({c.conclusion})" for c in failed)
-                return PLAN_BLOCKED, f"CI failed: {summary}"
+                return PLAN_BLOCKED, f"{CI_FAILED_PREFIX} {summary}"
         else:
             pending = in_flight_checks(checks)
             if pending:

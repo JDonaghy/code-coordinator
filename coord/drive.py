@@ -8246,6 +8246,30 @@ class Driver:
                 self._last_exit_message = (
                     f"deadline of {self.opts.deadline_mins:g}m exceeded"
                 )
+                # #4120: this observer's own wall-clock budget running out
+                # says nothing about whether the ROW is actually stuck —
+                # see #1660 (the worker/test/review this drive was watching
+                # keep running on the fleet after this exit). When the last
+                # state this drive read already shows review approved and
+                # Test passed, there is no further work/fix leg this row
+                # could spend even with a fresh budget: the only open gate
+                # is merge/CI, which neither this drive's death nor another
+                # relaunch can affect. Name that plainly in the one place
+                # this driver's own voice is recorded (its audit trail/exit
+                # message) so nothing downstream has to infer "fix-round
+                # ceiling" from a bare "deadline exceeded" — exactly the
+                # quadraui#3009 incident this closes.
+                if (
+                    state is not None
+                    and state.review_verdict == "approve"
+                    and state.work_test_state in ("passed", "skipped")
+                ):
+                    self._last_exit_message += (
+                        " — review approved and Test passed; the only gate "
+                        "still open is merge/CI (#4120): no work/fix leg is "
+                        "owed here, this is a merge-only wait, not a "
+                        "fix-round ceiling"
+                    )
                 self.warn(self._last_exit_message)
                 if state is not None:
                     print(

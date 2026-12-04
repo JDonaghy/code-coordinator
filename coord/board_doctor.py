@@ -274,11 +274,13 @@ CAUSE_LATCH_STALE_MERGEABLE = "latch-stale-mergeable"
 #: stuck` re-confirms, LIVE, via `coord.merge_queue.entry_gate_status`
 #: (review/smoke/CI/epic-keyword/reservation, the SAME order `process()`
 #: evaluates), and drops the row entirely unless that read is
-#: `coord.merge_queue.PLAN_READY` — only THEN does this cause survive to
-#: the `merge` action (`coord.merge_queue.process()` via #3881's
-#: investigator wrapper, `coord.board_doctor_permissions.
+#: `coord.merge_queue.PLAN_READY` — or (#4120) every OTHER gate reads clear
+#: and the only open one is CI, failing in the specific verdictless shape
+#: `coord.merge_queue.ci_infra_reason` already classifies — only THEN does
+#: this cause survive to the `merge` action (`coord.merge_queue.process()`
+#: via #3881's investigator wrapper, `coord.board_doctor_permissions.
 #: investigator_merge`), which re-confirms every gate live a second time
-#: right before merging anything.
+#: right before merging (or, for the #4120 shape, auto-rerunning) anything.
 CAUSE_MERGE_PENDING_STUCK = "merge-pending-not-progressing"
 
 #: #3887, pairs with #3871: a `HUMAN_REQUIRED` merge-queue row whose
@@ -3357,10 +3359,36 @@ def _confirm_merge_pending_stuck(
     the next sweep, while a false "stuck" label would otherwise burn a
     convergence-ladder slot (and eventually a human page) for a row that
     was never wrong.
+
+    #4120: a SECOND, narrower way to confirm this cause — a row whose live
+    gate reads :func:`coord.merge_queue.is_ci_failed_reason` (every OTHER
+    gate — review, smoke, UAT, epic-keyword, the #3886 reservation —
+    already read clear; CI is the one open question) AND whose failing
+    check(s) are ALL classified verdictless by
+    :func:`coord.merge_queue.ci_infra_reason` (never assigned a runner, or
+    died before checkout — #1892's own GitHub-capacity signature, e.g. a
+    macOS runner cancellation). A live drive already auto-reruns exactly
+    this shape under `ci_infra_reruns`'s bound before ever spending a
+    launch attempt on it; a drive that exited first (its deadline, or the
+    #2972 fix-round ceiling) leaves the PR permanently stuck on a failure
+    that says nothing about the code, with nothing left to retry it,
+    because this sweep used to require the FULL gate read clear before
+    acting at all. This still never claims the row is `PLAN_READY` — it
+    stays confirmed on this narrower evidence and is handed, unmodified,
+    to the SAME `merge` action (`coord.merge_queue.process()`), which
+    re-confirms every gate live a second time and only ever reruns/merges
+    if ITS OWN read agrees; a genuinely red or still-pending check is
+    simply left alone by both classifiers and this row is dropped like any
+    other unconfirmed reading.
     """
     from coord import github_ops  # noqa: PLC0415
-    from coord.ci_store import build_ci_store  # noqa: PLC0415
-    from coord.merge_queue import PLAN_READY, entry_gate_status  # noqa: PLC0415
+    from coord.ci_store import build_ci_store, failed_checks  # noqa: PLC0415
+    from coord.merge_queue import (  # noqa: PLC0415
+        PLAN_READY,
+        ci_infra_reason,
+        entry_gate_status,
+        is_ci_failed_reason,
+    )
 
     entries_by_key = {
         f"{entry.repo_name}#{entry.issue_number}": entry for entry in merge_entries
@@ -3372,16 +3400,37 @@ def _confirm_merge_pending_stuck(
             continue
         entry = entries_by_key.get(row.key)
         live_ready = False
+        verdictless_note = ""
         if entry is not None:
             try:
                 ci_cfg = config.ci_store
                 ci_store = build_ci_store(
                     ci_cfg.type or "github", host=ci_cfg.host, token_env=ci_cfg.token_env,
                 )
-                status, _reason = entry_gate_status(
+                status, reason = entry_gate_status(
                     entry, board, config, ci_store, github_ops,
                 )
                 live_ready = status == PLAN_READY
+                if (
+                    not live_ready
+                    and is_ci_failed_reason(reason)
+                    and entry.pr_number
+                ):
+                    checks = ci_store.list_checks_for_pr(
+                        entry.repo_github, entry.pr_number,
+                    )
+                    infra_reason = ci_infra_reason(
+                        ci_store, entry.repo_github, entry.pr_number,
+                        failed_checks(checks),
+                    )
+                    if infra_reason is not None:
+                        live_ready = True
+                        verdictless_note = (
+                            f"merge_queue: {infra_reason} — every other "
+                            "gate already reads clear (#4120); handing off "
+                            "to `coord merge --only` for the #1892 "
+                            "auto-rerun rather than waiting on a dead drive"
+                        )
             except Exception:  # noqa: BLE001 — best-effort live confirm; see docstring
                 _log.debug(
                     "board-doctor: merge-pending-stuck live confirm failed for %s",
@@ -3389,7 +3438,11 @@ def _confirm_merge_pending_stuck(
                 )
                 live_ready = False
         if live_ready:
-            confirmed.append(row)
+            confirmed.append(
+                replace(row, evidence=row.evidence + (verdictless_note,))
+                if verdictless_note
+                else row
+            )
         # else: not confirmed stuck THIS sweep — drop it rather than act
         # (or escalate) on an unconfirmed reading.
     return confirmed

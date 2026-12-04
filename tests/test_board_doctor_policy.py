@@ -3858,6 +3858,104 @@ class TestConfirmMergePendingStuck:
         )
         assert confirmed == [other]
 
+    def test_confirms_the_row_on_a_verdictless_ci_failure_with_everything_else_clear(
+        self, monkeypatch,
+    ) -> None:
+        """#4120 (quadraui#3009): every gate `entry_gate_status` checks
+        before CI already read clear — only its `CI_FAILED_PREFIX` block
+        remains — and the failing check is classified verdictless (never
+        assigned a runner). This is NOT `PLAN_READY`, but it is the exact
+        shape a live drive's own #1892 auto-rerun would already have
+        handled; this sweep must confirm it too, so a dead drive does not
+        leave it permanently stuck."""
+        from coord import merge_queue as mq
+        from coord.ci_store import JobRun
+
+        entry = self._entry(pr_number=42)
+        monkeypatch.setattr(
+            mq, "entry_gate_status",
+            lambda *a, **k: (
+                mq.PLAN_BLOCKED,
+                f"{mq.CI_FAILED_PREFIX} wheel (macos-latest) (cancelled)",
+            ),
+        )
+
+        class _FakeCi:
+            is_available = True
+
+            def list_checks_for_pr(self, repo, number):
+                return [
+                    CheckRun(
+                        name="wheel (macos-latest)", status="completed",
+                        conclusion="cancelled", url="", run_id="999",
+                        started_at=None, completed_at=None,
+                    ),
+                ]
+
+            def list_jobs_for_run(self, repo, run_id):
+                return [
+                    JobRun(
+                        name="wheel (macos-latest)", conclusion="cancelled",
+                        runner_name="", steps=[],
+                    ),
+                ]
+
+        monkeypatch.setattr("coord.ci_store.build_ci_store", lambda *a, **k: _FakeCi())
+
+        confirmed = _confirm_merge_pending_stuck(
+            [self._row()], [entry], board=Board(), config=_widgets_config(),
+        )
+
+        assert len(confirmed) == 1
+        assert confirmed[0].cause == CAUSE_MERGE_PENDING_STUCK
+        assert any("#4120" in e for e in confirmed[0].evidence)
+
+    def test_does_not_confirm_a_plain_ci_failed_block_that_is_not_verdictless(
+        self, monkeypatch,
+    ) -> None:
+        """A genuinely red check (a real test failure, not a never-assigned
+        runner) must NOT be confirmed by the #4120 fallback — only
+        `coord.merge_queue.ci_infra_reason` saying so makes this row safe
+        to hand to `process()` outside a live drive."""
+        from coord import merge_queue as mq
+        from coord.ci_store import JobRun, JobStep
+
+        entry = self._entry(pr_number=42)
+        monkeypatch.setattr(
+            mq, "entry_gate_status",
+            lambda *a, **k: (
+                mq.PLAN_BLOCKED,
+                f"{mq.CI_FAILED_PREFIX} pytest (failure)",
+            ),
+        )
+
+        class _FakeCi:
+            is_available = True
+
+            def list_checks_for_pr(self, repo, number):
+                return [
+                    CheckRun(
+                        name="pytest", status="completed", conclusion="failure",
+                        url="", run_id="999", started_at=None, completed_at=None,
+                    ),
+                ]
+
+            def list_jobs_for_run(self, repo, run_id):
+                return [
+                    JobRun(
+                        name="pytest", conclusion="failure", runner_name="r1",
+                        steps=[JobStep(name="Run pytest", conclusion="failure")],
+                    ),
+                ]
+
+        monkeypatch.setattr("coord.ci_store.build_ci_store", lambda *a, **k: _FakeCi())
+
+        confirmed = _confirm_merge_pending_stuck(
+            [self._row()], [entry], board=Board(), config=_widgets_config(),
+        )
+
+        assert confirmed == []
+
 
 class TestReclassifyStaleLatch:
     """#3887 case 2, quadraui#2034: a CONFLICT/HUMAN_REQUIRED merge-queue
