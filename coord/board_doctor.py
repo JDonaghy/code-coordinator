@@ -66,7 +66,7 @@ from typing import TYPE_CHECKING, Any, Callable, Collection, Mapping, Sequence
 
 from coord import board_doctor_followthrough, queue_diagnose
 from coord.dao import TERMINAL_STATUSES as _ASSIGNMENT_TERMINAL_STATUSES
-from coord.models import Board, coordinator_owned_docs
+from coord.models import Assignment, Board, coordinator_owned_docs
 
 if TYPE_CHECKING:
     from coord.entry_truth import EntryTruth
@@ -3413,15 +3413,36 @@ def host_env_baseline_red_host(board: Board, repo_name: str) -> str | None:
     """Name the single host behind *repo_name*'s current baseline-red
     streak, when the streak is host-specific rather than repo-wide (#4312).
 
-    Walks *repo_name*'s Test-stage assignments (both `board.active` and
+    Walks *repo_name*'s Test-stage verdicts (both `board.active` and
     `board.completed`) newest-first and reconstructs the SAME consecutive
     window `coord.state._record_test_verdict_local` counts into the
     persisted streak: a `skipped`/`baseline_red`-confirmed verdict extends
-    the window, a genuine (non-`baseline_red`) `passed` verdict closes it,
-    and anything else (`failed`, an unconfirmed `passed`) is skipped over
-    without affecting either — mirroring that function's own increment/
-    clear branches rather than inventing a second, possibly-disagreeing
-    window (#2096: one question, one answer).
+    the window, a genuine `passed` verdict (`coord.state.
+    is_genuine_test_pass` — the SAME predicate that function uses to clear
+    the streak, #2096: one question, one answer) closes it, and anything
+    else (`failed`, an unconfirmed `passed`) is skipped over without
+    affecting either.
+
+    `record_test_verdict` writes a verdict onto the PARENT `type="work"`
+    row (`coord.notify`'s `review_of_assignment_id` fold), whose own
+    `machine_name` is the WORK host, not the host that ran the Test leg —
+    those are routinely different machines (`coord.smoke.
+    rank_smoke_machines` deliberately prefers a host different from the
+    worker). Every verdict is therefore attributed to the `type="smoke"`
+    child row `review_of_assignment_id` points at — that row's
+    `machine_name` IS the Test leg's actual host — falling back to the
+    verdict row's own `machine_name` only when no such child is found (the
+    row already IS the smoke leg itself, e.g. a fan-out partition that
+    self-records its own verdict, #3182).
+
+    A #3182 capability-partition fan-out self-records each leg's own
+    verdict directly onto that leg's `type="smoke"` row, THEN folds the
+    worst-wins aggregate onto the same parent `record_test_verdict` would
+    have written a single-leg verdict to (`coord.smoke.
+    finalize_smoke_fanout`). Counting the parent's aggregate as a SECOND
+    verdict on top of each leg's own would double up every fanned-out Test
+    round, so a parent whose children already carry their own verdicts is
+    dropped — each leg is counted once, under its own real host.
 
     Returns the one machine name behind every verdict in that window when,
     and only when, (a) that window names exactly one machine, and (b) at
@@ -3434,8 +3455,38 @@ def host_env_baseline_red_host(board: Board, repo_name: str) -> str | None:
     :data:`CAUSE_BASELINE_RED` unless this positively identifies a single
     disagreeing host.
     """
+    from coord.state import is_genuine_test_pass  # noqa: PLC0415
+
     assignments = [a for a in (*board.active, *board.completed) if a.repo_name == repo_name]
-    verdicts = [a for a in assignments if a.test_state is not None]
+
+    def _test_host(a: Assignment) -> str:
+        if a.type != "smoke":
+            child = next(
+                (
+                    c for c in assignments
+                    if c.type == "smoke" and c.review_of_assignment_id == a.assignment_id
+                ),
+                None,
+            )
+            if child is not None:
+                return child.machine_name
+        return a.machine_name
+
+    # #3182: a fan-out leg self-records its own verdict onto ITS OWN
+    # `type="smoke"` row before `finalize_smoke_fanout` folds the
+    # worst-wins aggregate onto the parent — excluding any parent that has
+    # such a child keeps each leg's verdict counted exactly once, under
+    # its own real host, instead of once per leg PLUS once more for the
+    # parent's derived fold of the same round.
+    fanned_out_parents = {
+        a.review_of_assignment_id
+        for a in assignments
+        if a.type == "smoke" and a.test_state is not None and a.review_of_assignment_id
+    }
+    verdicts = [
+        a for a in assignments
+        if a.test_state is not None and a.assignment_id not in fanned_out_parents
+    ]
     verdicts.sort(key=lambda a: a.finished_at or a.dispatched_at or 0.0, reverse=True)
 
     red_hosts: set[str] = set()
@@ -3445,10 +3496,11 @@ def host_env_baseline_red_host(board: Board, repo_name: str) -> str | None:
     in_window = True
     for a in verdicts:
         is_red_skip = a.test_state == "skipped" and a.test_confirmation == "baseline_red"
-        is_genuine_pass = a.test_state == "passed" and a.test_confirmation != "baseline_red"
+        is_genuine_pass = is_genuine_test_pass(a.test_state, a.test_confirmation)
+        host = _test_host(a)
         if in_window:
             if is_red_skip:
-                red_hosts.add(a.machine_name)
+                red_hosts.add(host)
                 if a.test_base_sha:
                     red_base_shas.add(a.test_base_sha)
                 continue
@@ -3459,9 +3511,9 @@ def host_env_baseline_red_host(board: Board, repo_name: str) -> str | None:
                 # increment/clear branches agree) — skip over it.
                 continue
         if is_genuine_pass:
-            other_pass_hosts_any.add(a.machine_name)
+            other_pass_hosts_any.add(host)
             if a.test_base_sha and a.test_base_sha in red_base_shas:
-                other_pass_hosts_same_base.add(a.machine_name)
+                other_pass_hosts_same_base.add(host)
 
     if len(red_hosts) != 1:
         return None

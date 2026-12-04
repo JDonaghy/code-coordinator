@@ -1979,6 +1979,23 @@ def _reclassify_infra_test_failure(
     )
 
 
+def is_genuine_test_pass(test_state: str | None, test_confirmation: str | None) -> bool:
+    """Whether a ``(test_state, test_confirmation)`` pair is real, positive
+    evidence a branch's merge base is clean (#4312: one question, one
+    answer).
+
+    The ONE predicate :func:`_record_test_verdict_local` uses to decide
+    whether a verdict clears the per-repo baseline-red streak — an
+    `"unconfirmed"` pass (`coord.confirm_test`'s #2464 fallback for a
+    machine with no independent re-run, e.g. a missing toolchain) is zero
+    evidence either way, so it does not count. Callers outside this module
+    (`coord.board_doctor.host_env_baseline_red_host`) reuse this directly
+    rather than re-deriving the same check, so the two can never disagree
+    about what counts as a genuine pass.
+    """
+    return test_state == "passed" and test_confirmation != "unconfirmed"
+
+
 def _record_test_verdict_local(
     *,
     assignment_id: str,
@@ -2133,7 +2150,7 @@ def _record_test_verdict_local(
             # test_literal_matches_the_canonical_confirm_test_constant`.
             if test_state == "skipped" and test_confirmation == "baseline_red":
                 _record_baseline_red_classification_raw(conn, streak_row["repo_name"])
-            elif test_state == "passed" and test_confirmation != "unconfirmed":
+            elif is_genuine_test_pass(test_state, test_confirmation):
                 # #3386 review: an UNCONFIRMED "passed" (`coord.confirm_test`'s
                 # #2464 fallback — `coord.notify._confirmed_pass_verdict`
                 # stamps this whenever no independent re-run was possible on
