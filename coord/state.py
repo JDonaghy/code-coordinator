@@ -3066,6 +3066,78 @@ def record_board_doctor_fixit_rebudget_spent(repo_name: str, issue_number: int) 
     retry_on_locked(_write)
 
 
+# #4310: the `resume-cap-stale` cause's own one-shot auto-requeue cap — the
+# identical "at most once per issue, ever, across any number of remove+add
+# cycles" shape :data:`_BOARD_DOCTOR_FIXIT_REBUDGET_META_KEY` already uses,
+# for the identical reason: without it, a row whose `after=` graph reads
+# healthy right now but goes on to re-block and re-cap for some OTHER cause
+# later would get auto-requeued again and again, forever — the exact
+# unbounded loop `coord.board_doctor.resume_cap_stale_for_entry` must never
+# become. A separate `board_meta` key from the fix-it rebudget's, since the
+# two tiers' lifetime budgets are independent of each other.
+_BOARD_DOCTOR_RESUME_CAP_STALE_META_KEY = "board_doctor_resume_cap_stale"
+
+#: Same bound, same rationale, as :data:`BOARD_DOCTOR_FIXIT_REBUDGET_LIMIT`.
+BOARD_DOCTOR_RESUME_CAP_STALE_LIMIT = 1000
+
+
+def _board_doctor_resume_cap_stale_key(repo_name: str, issue_number: int) -> str:
+    return f"{repo_name}#{issue_number}"
+
+
+def _load_board_doctor_resume_cap_stales_raw(conn) -> dict[str, bool]:
+    row = sql.execute(
+        conn, "SELECT value FROM board_meta WHERE key = ?",
+        (_BOARD_DOCTOR_RESUME_CAP_STALE_META_KEY,),
+    ).fetchone()
+    if row is None or not row["value"]:
+        return {}
+    try:
+        data = json.loads(row["value"])
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def board_doctor_resume_cap_stale_spent(repo_name: str, issue_number: int) -> bool:
+    """Has board-doctor's `resume-cap-stale` cause already spent its one
+    lifetime auto-requeue leg on *repo_name*#*issue_number* (#4310)?
+
+    **Local-DB read only** — same limitation as
+    :func:`board_doctor_fixit_rebudget_spent`: this flag lives in
+    ``board_meta`` on the canonical board (the daemon host), so a
+    thin-client read would otherwise see an empty/stale local copy.
+    """
+    _thin_client_local_board_guard("board_doctor_resume_cap_stale_spent")
+    data = _load_board_doctor_resume_cap_stales_raw(get_connection())
+    return bool(data.get(_board_doctor_resume_cap_stale_key(repo_name, issue_number), False))
+
+
+def record_board_doctor_resume_cap_stale_spent(repo_name: str, issue_number: int) -> None:
+    """Mark *repo_name*#*issue_number* as having spent its one lifetime
+    `resume-cap-stale` auto-requeue leg (#4310).
+
+    Idempotent — recording an already-spent issue is a no-op write, not an
+    increment, since this is a boolean flag rather than a count.
+    """
+    conn = get_connection()
+
+    def _write() -> None:
+        data = _load_board_doctor_resume_cap_stales_raw(conn)
+        key = _board_doctor_resume_cap_stale_key(repo_name, issue_number)
+        data[key] = True
+        if len(data) > BOARD_DOCTOR_RESUME_CAP_STALE_LIMIT:
+            data = dict(list(data.items())[-BOARD_DOCTOR_RESUME_CAP_STALE_LIMIT:])
+        sql.upsert(
+            conn, "board_meta", ["key", "value"],
+            (_BOARD_DOCTOR_RESUME_CAP_STALE_META_KEY, json.dumps(data)),
+            conflict_columns=["key"],
+        )
+        conn.commit()
+
+    retry_on_locked(_write)
+
+
 # ── #3859: per-repo merge-gate reservation (checks_stale sibling races) ────
 #
 # Persisted in `board_meta`, the same one-JSON-blob-per-key seam

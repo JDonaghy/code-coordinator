@@ -5064,9 +5064,21 @@ def _resolve_prereqs(
     for that shape contradicts the very reason it is quoting; this instead
     returns an ordinary unsatisfied deferral ("waiting on ... retrying"),
     which keeps the dependent's position and re-derives a fresh verdict next
-    tick — exactly like waiting on any other still-in-flight dep. A dep
-    ABSENT here, or `blocked`/`failed` for any OTHER reason, keeps the
-    pre-#3368 "it will never satisfy" verdict unchanged.
+    tick — exactly like waiting on any other still-in-flight dep.
+
+    #4310 widens the SAME *dep_reasons* check with a second retryable
+    shape: a dep sitting `blocked` on :func:`is_resume_ceiling_oscillation_
+    reason` — one of this module's own "staying blocked rather than ..."
+    notes — is, by that note's own text, dead-ended on *dep*'s OWN
+    dispatch/merge-gate failure, never a permanent #1844/#2019 refusal, so
+    it is recoverable (an operator `remove`+`add`, or board-doctor's own
+    `resume-cap-stale` auto-tier) the same way an unconfirmed probe failure
+    is — treating it as permanent here is exactly backwards, and is what
+    let a chain of several such deps in turn (claude-coordinator#4310's
+    incident) make every dependent's verdict read permanently unsatisfiable.
+
+    A dep ABSENT here, or `blocked`/`failed` for any OTHER reason, keeps
+    the pre-#3368/#4310 "it will never satisfy" verdict unchanged.
 
     *prereq_truth* (#3934) maps a dep key to its LIVE, just-reconciled
     :class:`~coord.entry_truth.EntryTruth`, when the caller has one — see
@@ -5338,6 +5350,29 @@ def _resolve_prereqs(
                         "reading is an unconfirmed probe failure, not a "
                         "confirmed-still-shut gate — retrying, not blocked "
                         "permanently, #3368)",
+                    )
+                if dep_state == STATE_BLOCKED and _is_resume_ceiling_oscillation_reason(
+                    dep_reason
+                ):
+                    # #4310: *dep*'s own text already says it is dead-ended
+                    # on ITS OWN dispatch/merge-gate oscillation ceiling
+                    # (`_is_resume_ceiling_oscillation_reason` — every
+                    # "staying blocked rather than ..." note this module
+                    # writes), never a permanent #1844/#2019 refusal.
+                    # Rendering this dependent's verdict as permanent would
+                    # be exactly backwards: *dep* is recoverable — an
+                    # operator `remove`+`add`, or board-doctor's own
+                    # `resume-cap-stale` auto-tier, same as any other
+                    # ordinary own-failure ceiling — so this is an ordinary
+                    # deferral, not a block, the same treatment #3368's
+                    # unconfirmed-probe-failure branch above already gives
+                    # a different retryable dep-block shape.
+                    return _Verdict(
+                        False,
+                        False,
+                        f"waiting on {dep} (queued, blocked on its own "
+                        "resume-ceiling oscillation, not a permanent "
+                        "refusal — retrying once it is requeued, #4310)",
                     )
                 dep_intervention = (dep_interventions or {}).get(dep)
                 if dep_intervention:
@@ -5619,6 +5654,48 @@ def is_unconfirmed_block_reason(text: str | None) -> bool:
     :func:`is_unsatisfiable_prereq_reason`.
     """
     return _is_unconfirmed_block_reason(text)
+
+
+# #4310: the substring every "oscillating" reconcile in this module writes —
+# `_reconcile_blocked`'s merge-gate ceiling, `_reconcile_blocked_test_
+# routing`'s and `_reconcile_blocked_credential_routing`'s routing ceilings,
+# and the merge-only fast path's own ceiling (`"...rather than relaunching
+# unbounded..."`) all share it. A dep resting on ONE of these notes is, by
+# that note's own text, dead-ended on THAT row's OWN dispatch/merge-gate
+# failure, never on a permanent #1844/#2019 refusal — recoverable the exact
+# way `_blocked_resume_ceiling_remedy_command` already names (an operator
+# `remove`+`add`, or board-doctor's own `resume-cap-stale` auto-tier) —
+# so a DEPENDENT chained after it must read this the same retryable way
+# :data:`_UNCONFIRMED_BLOCK_MARKER` already is, not as "it will never
+# satisfy". Before this, `_resolve_prereqs` treated any `blocked`/`failed`
+# dep without that OTHER marker as permanently dead — which is exactly
+# backwards for a dep merely sitting at its OWN resume ceiling: the
+# claude-coordinator#4310 incident's chain of pre-reqs (#3193, #3227, #3228,
+# #3229), several of which were themselves capped on this note in turn,
+# each in turn made EVERY dependent's `after=` verdict read permanently
+# unsatisfiable instead of "still waiting on a recoverable dep".
+_RESUME_CEILING_OSCILLATION_MARKER = "staying blocked rather than"
+
+
+def _is_resume_ceiling_oscillation_reason(text: str | None) -> bool:
+    """Whether *text* is one of this module's own-failure resume-ceiling
+    "oscillating" verdicts — see :data:`_RESUME_CEILING_OSCILLATION_MARKER`.
+    """
+    if not text:
+        return False
+    return _RESUME_CEILING_OSCILLATION_MARKER in text
+
+
+def is_resume_ceiling_oscillation_reason(text: str | None) -> bool:
+    """Public alias for :func:`_is_resume_ceiling_oscillation_reason`.
+
+    #4310: `coord.board_doctor.resume_cap_stale_for_entry` needs to tell a
+    row that is ITSELF capped on its own dispatch/merge-gate oscillation
+    ceiling apart from one whose `after=`-unsatisfiable marker was merely
+    overwritten by something else — the former must never be auto-requeued
+    by that cause; see its own docstring.
+    """
+    return _is_resume_ceiling_oscillation_reason(text)
 
 
 # ── #2944: the guaranteed-false wait ─────────────────────────────────────────

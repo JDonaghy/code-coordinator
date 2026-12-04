@@ -5490,20 +5490,43 @@ def resume_cap_stale_for_entry(
       resume ceiling at all), so there is nothing here for board-doctor
       to rescue; this cause exists for exactly the row that marker has
       already been overwritten for;
+    * `entry.last_reason` is ALSO NOT one of THIS module's own own-failure
+      resume-ceiling "oscillating" notes (`coord.drive_queue.
+      is_resume_ceiling_oscillation_reason` — every `_reconcile_blocked`/
+      `_reconcile_blocked_test_routing`/`_reconcile_blocked_credential_
+      routing`/merge-only-fast-path "staying blocked rather than ..."
+      write). A row carrying ONE of those IS the #2230 oscillation ceiling
+      this review finding warns against disturbing: its OWN dispatch or
+      merge-gate failure is why it is blocked, not its `after=` graph,
+      whatever that graph happens to read right now — an unrelated,
+      possibly coincidental `--after` edge must never let this cause
+      override that ceiling and requeue it anyway;
     * every named pre-req is NOT itself sitting `blocked`/`failed` in the
       queue right now (`coord.drive_queue.STATE_BLOCKED`/`STATE_FAILED`)
       — a dep absent from the queue (landed, or never queued at all) or
       present as `waiting`/`running`/`done` all count as healthy; this is
       the deliberate complement of :func:`blocked_on_prereq_dep_for_entry`,
-      which looks for the opposite (a dep still genuinely dead).
+      which looks for the opposite (a dep still genuinely dead);
+    * board-doctor has NOT already spent its one lifetime requeue on this
+      exact `(repo, issue)` (`coord.state.board_doctor_resume_cap_stale_
+      spent`) — same remove+add-resistant, per-issue (never per-row-key)
+      cap :func:`coord.board_doctor_policy._fixit_rebudget_eligible` uses
+      for its own lifetime auto-rebudget leg, for the identical reason:
+      without it a row that oscillates back up to the ceiling a second
+      time — for whatever cause — would get auto-requeued again and
+      again, forever, which is exactly the unbounded loop this cause must
+      never become.
     """
     from coord.drive_queue import (  # noqa: PLC0415
         MAX_BLOCKED_RESUMES,
         STATE_BLOCKED,
         STATE_FAILED,
         is_permanent_block_reason,
+        is_resume_ceiling_oscillation_reason,
         is_unsatisfiable_prereq_reason,
     )
+    from coord.drive_queue import parse_key as _parse_row_key  # noqa: PLC0415
+    from coord.state import board_doctor_resume_cap_stale_spent  # noqa: PLC0415
 
     if entry.state != STATE_BLOCKED:
         return False
@@ -5513,10 +5536,15 @@ def resume_cap_stale_for_entry(
         return False
     if is_unsatisfiable_prereq_reason(entry.last_reason):
         return False
+    if is_resume_ceiling_oscillation_reason(entry.last_reason):
+        return False
     for dep in entry.after:
         dep_entry = entries_by_key.get(dep)
         if dep_entry is not None and dep_entry.state in (STATE_BLOCKED, STATE_FAILED):
             return False
+    parsed = _parse_row_key(entry.key)
+    if parsed is not None and board_doctor_resume_cap_stale_spent(*parsed):
+        return False
     return True
 
 

@@ -69,6 +69,7 @@ from coord.board_doctor_policy import (
     _requeue_after_prereqs_landed,
     _requeue_ceiling_blocked_mergeable,
     _requeue_never_dispatched,
+    _requeue_resume_cap_stale,
     _row_triage_bucket,
     dismiss_resolved_escalation,
     escalation_alert_dispatcher,
@@ -5020,6 +5021,115 @@ class TestRequeueAfterPrereqsLanded:
         )
 
         assert _requeue_after_prereqs_landed(self._row()) is False
+
+
+class TestRequeueResumeCapStale:
+    """#4310: :func:`_requeue_resume_cap_stale` re-derives
+    :func:`resume_cap_stale_for_entry` live immediately before dispatching,
+    and — #4310 review — spends this cause's own one lifetime auto-requeue
+    leg (`coord.state.board_doctor_resume_cap_stale_spent`) only once the
+    requeue is CONFIRMED, never on a reported no-op."""
+
+    def _row(self) -> StuckRow:
+        return _row(
+            "acme/widgets#40", CAUSE_RESUME_CAP_STALE,
+            confidence=queue_diagnose.CONFIDENCE_NONE, fresh=True,
+        )
+
+    def _entries(self):
+        from coord.drive_queue import MAX_BLOCKED_RESUMES, QueueEntry
+
+        entry = QueueEntry(
+            repo="acme/widgets", issue=40, position=1, state="blocked",
+            after=("acme/widgets#39",), resumes=MAX_BLOCKED_RESUMES,
+            last_reason="an unrelated note overwrote this row's cause",
+        )
+        dep = QueueEntry(
+            repo="acme/widgets", issue=39, position=0, state="waiting",
+        )
+        return [entry, dep]
+
+    def test_dispatches_and_records_the_spend_on_confirmed_requeue(
+        self, monkeypatch,
+    ) -> None:
+        monkeypatch.setattr(state, "list_drive_queue", lambda *a, **k: [])
+        monkeypatch.setattr(
+            "coord.drive_queue.entries_from_rows", lambda rows: self._entries(),
+        )
+        calls: list[tuple] = []
+
+        def fake_dispatch(action, repo_name, issue_number, *args, **kwargs):
+            calls.append((action, repo_name, issue_number))
+            return {"requeued": True, "detail": "requeued"}
+
+        monkeypatch.setattr(
+            board_doctor_policy, "dispatch_sweep_action", fake_dispatch,
+        )
+
+        assert _requeue_resume_cap_stale(self._row()) is True
+        assert calls == [("drive_queue_requeue", "acme/widgets", 40)]
+        assert state.board_doctor_resume_cap_stale_spent("acme/widgets", 40) is True
+
+    def test_already_spent_refuses_without_dispatching(self, monkeypatch) -> None:
+        state.record_board_doctor_resume_cap_stale_spent("acme/widgets", 40)
+        monkeypatch.setattr(state, "list_drive_queue", lambda *a, **k: [])
+        monkeypatch.setattr(
+            "coord.drive_queue.entries_from_rows", lambda rows: self._entries(),
+        )
+
+        def boom(*args, **kwargs):
+            raise AssertionError(
+                "dispatch_sweep_action must not run once this issue already "
+                "spent its one lifetime resume-cap-stale auto-requeue leg"
+            )
+
+        monkeypatch.setattr(board_doctor_policy, "dispatch_sweep_action", boom)
+
+        assert _requeue_resume_cap_stale(self._row()) is False
+
+    def test_a_reported_noop_does_not_burn_the_lifetime_leg(self, monkeypatch) -> None:
+        monkeypatch.setattr(state, "list_drive_queue", lambda *a, **k: [])
+        monkeypatch.setattr(
+            "coord.drive_queue.entries_from_rows", lambda rows: self._entries(),
+        )
+        monkeypatch.setattr(
+            board_doctor_policy,
+            "dispatch_sweep_action",
+            lambda *a, **k: {"requeued": False, "detail": "no longer queued"},
+        )
+
+        assert _requeue_resume_cap_stale(self._row()) is False
+        assert state.board_doctor_resume_cap_stale_spent("acme/widgets", 40) is False
+
+    def test_a_row_no_longer_matching_the_shape_is_a_noop(self, monkeypatch) -> None:
+        # The live entry has since self-resumed (`waiting`, not `blocked`)
+        # — the SAME re-derivation that lets an operator's hand `remove`+
+        # `add` win a race must also decline here.
+        from coord.drive_queue import MAX_BLOCKED_RESUMES, QueueEntry
+
+        resumed = QueueEntry(
+            repo="acme/widgets", issue=40, position=1, state="waiting",
+            resumes=MAX_BLOCKED_RESUMES,
+        )
+        monkeypatch.setattr(state, "list_drive_queue", lambda *a, **k: [])
+        monkeypatch.setattr(
+            "coord.drive_queue.entries_from_rows", lambda rows: [resumed],
+        )
+
+        def boom(*args, **kwargs):
+            raise AssertionError("dispatch_sweep_action must not run")
+
+        monkeypatch.setattr(board_doctor_policy, "dispatch_sweep_action", boom)
+
+        assert _requeue_resume_cap_stale(self._row()) is False
+
+    def test_unparseable_key_does_not_raise(self) -> None:
+        row = _row(
+            "no-hash-separator", CAUSE_RESUME_CAP_STALE,
+            confidence=queue_diagnose.CONFIDENCE_NONE, fresh=True,
+        )
+
+        assert _requeue_resume_cap_stale(row) is False
 
 
 class TestSweepMarkDoneThenTickWritesMergedPartial:

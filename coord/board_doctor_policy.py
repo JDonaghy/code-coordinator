@@ -1924,7 +1924,14 @@ def _requeue_resume_cap_stale(row: StuckRow) -> bool:
     board_doctor._reclassify_resume_cap_stale` used to mint this cause in
     the first place (#2096) — immediately before dispatching: a stored
     diagnosis can be arbitrarily old, and an operator may have already
-    run `coord drive-queue remove`+`add` by hand in between.
+    run `coord drive-queue remove`+`add` by hand in between. That same
+    predicate ALSO checks `coord.state.board_doctor_resume_cap_stale_
+    spent` — this issue's own one lifetime auto-requeue leg — so this
+    re-derivation doubles as the re-check for that cap; this only RECORDS
+    the spend, the same "only once dispatch is CONFIRMED to have actually
+    fired" discipline :func:`_fixit_rebudget_eligible`'s own callers use,
+    so a row that turns out to be an unparseable key or a reported no-op
+    never burns the lifetime leg it never used.
     """
     parsed = _parse_row_key(row.key)
     if parsed is None:
@@ -1934,7 +1941,10 @@ def _requeue_resume_cap_stale(row: StuckRow) -> bool:
     def _body() -> bool:
         from coord.board_doctor import resume_cap_stale_for_entry  # noqa: PLC0415
         from coord.drive_queue import entries_from_rows  # noqa: PLC0415
-        from coord.state import list_drive_queue  # noqa: PLC0415
+        from coord.state import (  # noqa: PLC0415
+            list_drive_queue,
+            record_board_doctor_resume_cap_stale_spent,
+        )
 
         entries_by_key = {e.key: e for e in entries_from_rows(list_drive_queue())}
         entry = entries_by_key.get(row.key)
@@ -1943,7 +1953,8 @@ def _requeue_resume_cap_stale(row: StuckRow) -> bool:
                 "drive_queue_requeue", repo_name, issue_number,
                 "no longer matches the resume-cap-stale shape this cause "
                 "was diagnosed from (an operator may have already "
-                "resumed it, or a prereq's reading changed)",
+                "resumed it, its one lifetime auto-requeue leg is already "
+                "spent, or a prereq's reading changed)",
             )
         result = dispatch_sweep_action("drive_queue_requeue", repo_name, issue_number)
         if not result.get("requeued"):
@@ -1951,6 +1962,7 @@ def _requeue_resume_cap_stale(row: StuckRow) -> bool:
                 "drive_queue_requeue", repo_name, issue_number,
                 str(result.get("detail")),
             )
+        record_board_doctor_resume_cap_stale_spent(repo_name, issue_number)
         return True
 
     return _run_mechanical_action("drive_queue_requeue", row, _body)
