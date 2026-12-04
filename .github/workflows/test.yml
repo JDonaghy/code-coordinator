@@ -178,16 +178,27 @@ jobs:
 
   # #4312: real macOS verification — the matrix `test` job above only ever
   # runs `ubuntu-latest`, so a darwin-specific regression only ever
-  # surfaces on a live fleet dispatch, not here. `continue-on-error: true`,
-  # same posture as the `postgres` job below: the signal stays visible
-  # without blocking merges on a list of failures still being audited;
-  # flip this off once a real run against this branch is confirmed green
-  # end to end. The macOS-hosted GitHub runner is free for a public repo,
-  # same as `windows` above.
+  # surfaces on a live fleet dispatch, not here. #4312 and its remainder
+  # issues (#4314, #4316, #4317) landed with `continue-on-error: true`,
+  # same posture as the `postgres` job below, while the darwin-specific
+  # failures it turned up were being fixed one at a time.
+  #
+  # #4318: NO `continue-on-error` any more — THIS IS A REAL GATE NOW, same
+  # posture as the `windows` job above (#2000). The known failures (the
+  # macOS `readlink -f`/`mv -T` portability bugs fixed in #4317, the
+  # `coord/agent.py` failures closed in #4316, and this issue's own
+  # `pull.rebase` ambient-git-config leak in
+  # tests/test_worktree.py::TestPullRebaseDefault) are all fixed, so a red
+  # run here is a real regression, not noise still being triaged. Do NOT
+  # re-add `continue-on-error` as a shortcut if this job goes red again —
+  # #2026 found the job-level flag softens the workflow-run conclusion
+  # while the check itself still reports `failure` to the Checks API, which
+  # is what stalled the whole drive queue overnight on 2026-08-08. The
+  # macOS-hosted GitHub runner is free for a public repo, same as `windows`
+  # above.
   macos:
     runs-on: macos-latest
     timeout-minutes: 45
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
