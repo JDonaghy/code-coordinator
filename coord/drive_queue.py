@@ -431,6 +431,37 @@ def is_fix_round_ceiling_reason(reason: str | None) -> bool:
     return "(#2972)" in reason
 
 
+def _is_deadline_merge_only_exit_reason(reason: str | None) -> bool:
+    """#4120: does *reason* carry `coord.drive`'s own "deadline exceeded,
+    but review approved and Test passed" annotation (the `Driver.run` poll
+    loop's deadline branch) — i.e. the drive died on ITS OWN wall-clock
+    budget (#1660: the worker/test/review it was watching keep running on
+    the fleet after this exit), not because any work/fix leg failed, with
+    the board already showing nothing left to spend a fresh budget on but
+    merge/CI.
+
+    Matches as a SUBSTRING, same convention as
+    :func:`_is_merge_gate_block_reason`/
+    :func:`coord.drive.is_review_gate_disagreement_reason` — the stored
+    drive-queue ``own_reason`` wraps this driver's own exit message, so the
+    literal text sits mid-string, never at position 0.
+
+    Deliberately NOT wired into :data:`_PERMANENT_BLOCK_MARKERS` or any
+    ceiling-exemption boolean: unlike :func:`_is_merge_gate_block_reason`'s
+    `ceiling_exempt_merge_stage_exit`, this has no FRESH live re-derivation
+    behind it (only the drive's own last-read, possibly a poll interval
+    stale, board state) — see `_running_merge_gate_reading`'s docstring for
+    why that distinction matters: an exemption from the ceiling itself must
+    never rest on evidence this unconfirmed. This predicate only changes
+    the WORDING of an unavoidable #2972 give-up (below), never whether one
+    fires — the #4120 incident's complaint was specifically that the
+    message LIED about the cause, not that the row kept blocking.
+    """
+    if not reason:
+        return False
+    return "(#4120)" in reason and "merge-only wait" in reason
+
+
 def is_review_fix_budget_stop_reason(reason: str | None) -> bool:
     """#4117: does *reason* name ``coord.drive``'s "review requested
     changes after N fix round(s) this drive — stopping" give-up — the
@@ -8534,13 +8565,34 @@ def _reconcile_running(
             if infra_legs
             else ""
         )
+        # #4120: `own_reason` names this exact death as a deadline timeout
+        # with review approved and Test passed already on the board —
+        # i.e. the LAST drive session spent zero work/fix legs discovering
+        # anything wrong; it simply ran out of its own wall-clock budget
+        # watching a merge gate it cannot itself resolve. The "#2972"
+        # ceiling marker and disposition (`blocked`, no further relaunch)
+        # are UNCHANGED — see `_is_deadline_merge_only_exit_reason`'s own
+        # docstring for why this is wording-only, never a fresh exemption —
+        # but an operator (and `coord board-doctor`) reading "fix-round
+        # ceiling reached" for a row with nothing left to fix is exactly
+        # the quadraui#3009 incident this note exists to head off.
+        deadline_merge_only_note = (
+            " — NOTE (#4120): the triggering exit was a deadline timeout, "
+            "not a failed work/fix leg; review was approved and Test had "
+            "passed at that point, so this row has nothing left to fix — "
+            "the open gate is merge/CI, not this ceiling; see `coord merge "
+            f"--plan --repo {entry.repo}`"
+            if _is_deadline_merge_only_exit_reason(own_reason)
+            else ""
+        )
         reason = (
             f"fix-round ceiling reached across relaunches (#2972): "
             f"{row_legs} work leg(s) already run against this row's own "
             f"budget of {budget} (1 work dispatch + "
             f"{effective_max_fix_rounds(entry, fix_round_config_default)} fix "
             f"round(s)){infra_note} — giving up rather than relaunching with "
-            f"a fresh budget{dispatch_note}{gate_note}. Stopped (#3454): no further "
+            f"a fresh budget{dispatch_note}{gate_note}{deadline_merge_only_note}. "
+            f"Stopped (#3454): no further "
             f"relaunch, gate-clear resume, or auto-dispatched stale-rebase "
             f"conflict-fix "
             f"(from any of this fleet's independent dispatchers) will fire "

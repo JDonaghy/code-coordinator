@@ -8796,6 +8796,71 @@ def test_driver_banner_reports_normal_drive_under_no_acceptance(driver_factory, 
     assert "--no-acceptance set" in out
 
 
+def test_deadline_exit_names_the_merge_only_wait_when_review_approved_and_test_passed(
+    driver_factory, capsys,
+):
+    """#4120 (quadraui#3009): this observer's own wall-clock budget running
+    out must not read as a work/fix-round problem when the last state it
+    read already shows review approved and Test passed — CI is the only
+    gate still open, and no amount of relaunching a work/fix leg could
+    have changed that. The exit message is the one place this driver's own
+    voice survives into `coord.drive_queue`'s reconciliation and an
+    operator's own reading of the audit trail, so it must say so plainly
+    instead of a bare "deadline exceeded"."""
+    payload = board(
+        status="done", test_state="passed", review_state="done", review_iteration=0,
+    )
+    payload["assignments"].append(
+        {
+            "repo_name": REPO,
+            "issue_number": ISSUE,
+            "type": "review",
+            "assignment_id": "r1",
+            "dispatched_at": 2.0,
+            "status": "done",
+            "review_of_assignment_id": "w1",
+            "review_verdict": "approve",
+        }
+    )
+    # A raw merge-queue row still reading `CI running:` — `_decide_merge`
+    # WAITs on this (see `test_a_blocked_merge_waits_and_reports_the_gate`)
+    # rather than dispatching another `coord merge --only` attempt, so the
+    # loop idles all the way to the deadline with review/test untouched.
+    payload["merge_queue"] = [
+        {
+            "repo_name": REPO, "issue_number": ISSUE, "assignment_id": "w1",
+            "state": "pending", "error": "CI running: build",
+        }
+    ]
+    driver = driver_factory(
+        [payload],
+        opts=DriveOptions(machine="precision", poll=1.0, deadline_mins=0.2),
+    )
+    assert driver.run() == EXIT_DEADLINE
+    err = capsys.readouterr().err
+    assert "deadline of" in err
+    assert "merge-only wait" in err
+    assert "(#4120)" in err
+
+
+def test_deadline_exit_stays_generic_without_a_confirmed_approve_and_pass(
+    driver_factory, capsys,
+):
+    """The #4120 annotation must never fire on a guess — a plain `advisory`
+    row with no review/test gates satisfied gets the ORIGINAL bare
+    "deadline exceeded" wording, unchanged."""
+    driver = driver_factory(
+        [board(status="advisory", branch="issue-1392-x")],
+        opts=DriveOptions(machine="precision", poll=1.0, deadline_mins=0.2),
+        verifier=FakeVerifier(has_commits=None),
+    )
+    assert driver.run() == EXIT_DEADLINE
+    err = capsys.readouterr().err
+    assert "deadline of" in err
+    assert "merge-only wait" not in err
+    assert "(#4120)" not in err
+
+
 def test_driver_shells_out_to_coord_and_never_calls_internals(driver_factory):
     """The CLI boundary, end to end: the merge really is a `coord` argv."""
     payload = board(

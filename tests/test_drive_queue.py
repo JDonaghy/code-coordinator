@@ -2202,6 +2202,62 @@ def test_a_plain_fix_round_ceiling_exit_still_blocks_despite_the_4117_exemption(
     assert len(plan.blocked) == 1
 
 
+def test_a_deadline_merge_only_exit_still_blocks_but_names_the_real_cause():
+    """#4120 (quadraui#3009): `own_reason` carries `coord.drive`'s own
+    deadline+approved+passed annotation — this drive died on ITS OWN
+    wall-clock budget with nothing left to fix, not a failed work/fix leg.
+    The #2972 disposition is UNCHANGED (still `exhausted`/`blocked` — see
+    `_is_deadline_merge_only_exit_reason`'s own docstring for why this is
+    wording-only), but the reason must name the real cause instead of
+    reading as a bare fix-round ceiling."""
+    key = entry_key(REPO, 1650)
+    own_reason = (
+        f"drive exited for {key} (exit_code=3): deadline of 240m exceeded "
+        "— review approved and Test passed; the only gate still open is "
+        "merge/CI (#4120): no work/fix leg is owed here, this is a "
+        "merge-only wait, not a fix-round ceiling"
+    )
+    facts = IssueFacts(known=True, issue_state="open", work_leg_count=3)
+    view = BoardView(issues={key: facts})
+    plan = plan_tick(
+        [_dead_running_entry(max_fix_rounds=2, attempts=0)],
+        view,
+        capacity=1,
+        now=NOW,
+        fix_round_config_default=None,
+        exit_reasons={key: own_reason},
+    )
+    reconcile = plan.reconciles[0]
+    assert reconcile.outcome == "exhausted"
+    assert "fix-round ceiling" in reconcile.reason
+    assert "(#2972)" in reconcile.reason
+    assert "NOTE (#4120)" in reconcile.reason
+    assert "nothing left to fix" in reconcile.reason
+    assert len(plan.blocked) == 1
+
+
+def test_is_deadline_merge_only_exit_reason_matches_only_that_shape():
+    from coord.drive_queue import _is_deadline_merge_only_exit_reason
+
+    full = (
+        "deadline of 240m exceeded — review approved and Test passed; the "
+        "only gate still open is merge/CI (#4120): no work/fix leg is "
+        "owed here, this is a merge-only wait, not a fix-round ceiling"
+    )
+    assert _is_deadline_merge_only_exit_reason(full)
+    # A bare deadline exceeded with no #4120 annotation (review not yet
+    # approved, or Test not yet passed at the moment of death) must not
+    # match.
+    assert not _is_deadline_merge_only_exit_reason("deadline of 240m exceeded")
+    assert not _is_deadline_merge_only_exit_reason(None)
+    assert not _is_deadline_merge_only_exit_reason("")
+    # The unrelated #2972 lifetime ceiling wording must never match either.
+    assert not _is_deadline_merge_only_exit_reason(
+        "fix-round ceiling reached across relaunches (#2972): 3 work "
+        "leg(s) already run against this row's own budget of 3"
+    )
+
+
 def test_is_review_fix_budget_stop_reason_matches_only_that_shape():
     from coord.drive_queue import is_review_fix_budget_stop_reason
 

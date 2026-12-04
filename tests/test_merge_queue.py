@@ -12225,6 +12225,49 @@ class TestCiInfraReason:
         assert ci.calls == [("acme/api", "999")]
 
 
+class TestCiInfraReasonPublicAlias:
+    """#4120: `ci_infra_reason` is a thin public seam onto `_ci_infra_reason`
+    for `coord.board_doctor`'s orphan sweep — asserts the two never diverge,
+    rather than re-testing the classification itself (already covered by
+    `TestCiInfraReason`)."""
+
+    class _Ci:
+        def __init__(self, jobs_by_run):
+            self._jobs_by_run = jobs_by_run
+
+        def list_jobs_for_run(self, repo, run_id):
+            return self._jobs_by_run.get(run_id, [])
+
+    def test_public_alias_matches_private_classification(self) -> None:
+        from coord.ci_store import JobRun as _JobRun
+
+        checks = [_check("e2e", conclusion="cancelled")]
+        checks[0].run_id = "999"
+        ci = self._Ci({"999": [_JobRun(name="e2e", conclusion="cancelled", runner_name="", steps=[])]})
+        assert mq.ci_infra_reason(ci, "acme/api", 1, checks) == mq._ci_infra_reason(
+            ci, "acme/api", 1, checks,
+        )
+
+
+class TestIsCiFailedReason:
+    """#4120: `is_ci_failed_reason`/`CI_FAILED_PREFIX` — the classifier
+    `coord.board_doctor`'s orphan sweep uses to tell "every other gate
+    already read clear, CI is the one open question" apart from any other
+    `entry_gate_status` block."""
+
+    def test_matches_entry_gate_status_own_wording(self) -> None:
+        assert mq.is_ci_failed_reason("CI failed: wheel (macos-latest) (cancelled)")
+
+    def test_does_not_match_other_block_shapes(self) -> None:
+        assert not mq.is_ci_failed_reason("review not approved")
+        assert not mq.is_ci_failed_reason(f"{mq.CI_PENDING_PREFIX} wheel (macos-latest)")
+        assert not mq.is_ci_failed_reason(f"{mq.CI_ABSENT_PREFIX} no checks reported")
+
+    def test_none_and_empty_are_false(self) -> None:
+        assert not mq.is_ci_failed_reason(None)
+        assert not mq.is_ci_failed_reason("")
+
+
 class TestCiStuckNames:
     """#4070: `_ci_stuck_names` — the classification helper, isolated from
     `process()`'s I/O. Mirrors `TestCiInfraReason`'s shape, but matches
