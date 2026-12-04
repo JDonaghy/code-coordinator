@@ -146,7 +146,7 @@ def test_dispatch_fails_when_origin_configured_but_unreachable(
         machine_name="t", repos=["api"],
         repo_paths={"api": str(clone)},
         state_dir=tmp_path / "state",
-        worker_command=lambda spec: ["/bin/true"],
+        worker_command=lambda spec: ["true"],
     )
     spec = AssignmentSpec(
         repo_name="api", repo_path=str(clone),
@@ -182,7 +182,7 @@ def test_no_remote_falls_back_to_local(
         machine_name="t", repos=["api"],
         repo_paths={"api": str(clone)},
         state_dir=tmp_path / "state",
-        worker_command=lambda spec: ["/bin/true"],
+        worker_command=lambda spec: ["true"],
     )
     spec = AssignmentSpec(
         repo_name="api", repo_path=str(clone),
@@ -212,7 +212,7 @@ def test_unpushed_commits_warning_in_log(
         machine_name="t", repos=["api"],
         repo_paths={"api": str(clone)},
         state_dir=tmp_path / "state",
-        worker_command=lambda spec: ["/bin/true"],
+        worker_command=lambda spec: ["true"],
     )
     spec = AssignmentSpec(
         repo_name="api", repo_path=str(clone),
@@ -385,7 +385,7 @@ def test_setup_worktree_frees_stale_branch(tmp_path: Path) -> None:
         machine_name="t", repos=["api"],
         repo_paths={"api": str(repo)},
         state_dir=tmp_path / "state",
-        worker_command=lambda spec: ["/bin/true"],
+        worker_command=lambda spec: ["true"],
     )
     spec = AssignmentSpec(
         repo_name="api", repo_path=str(repo),
@@ -457,7 +457,7 @@ def test_cleanup_worktree_prunes_when_dir_gone(tmp_path: Path) -> None:
         machine_name="t", repos=["api"],
         repo_paths={"api": str(repo)},
         state_dir=tmp_path / "state",
-        worker_command=lambda spec: ["/bin/true"],
+        worker_command=lambda spec: ["true"],
     )
 
     # Create a worktree manually and then delete its directory without
@@ -515,7 +515,7 @@ def test_clean_worktrees_bypasses_cooldown_for_pending_branch(tmp_path: Path) ->
         machine_name="t", repos=["api"],
         repo_paths={"api": str(repo)},
         state_dir=state_dir,
-        worker_command=lambda spec: ["/bin/true"],
+        worker_command=lambda spec: ["true"],
     )
 
     # Manually plant a terminal assignment + its worktree directory.

@@ -8873,6 +8873,34 @@ class AgentServer:
         caller (`_cached_local_health`) wraps this in its own try/except
         so a bug here can never blind the rest of the health block.
 
+        Deferring to an in-flight base-checkout refresh (not one of the
+        numbered guards above — this is about not duplicating
+        `_refresh_base_checkouts`'s own work, not about this method's
+        correctness in isolation): that pass marks a path
+        `_graph_refresh_pending` the instant its own fast-forward moves
+        HEAD, and only clears it once its own `_rebuild_refreshed_graph`
+        has rebuilt (or given up on) that same HEAD, so a path still
+        pending below is skipped as still that pass's responsibility — a
+        cheap check, but not sufficient alone: `report` was computed
+        earlier in this same health tick, on this same thread, and by the
+        time this loop reaches a given checkout the OTHER thread may have
+        fast-forwarded AND rebuilt it already. `report`'s "stale" is then a
+        true statement about a HEAD that is no longer current, not a false
+        one, so trusting it would still fire a redundant rebuild. Right
+        before the actual `_graphify_update` call below, the verdict is
+        re-derived live via `graph_status` — the same thing `fix_graph`'s
+        `--fix` path does, for the identical reason: a report value is
+        evidence of what was true when it was produced, never of what is
+        true now — and skipped if that confirms the graph already matches
+        HEAD. Without both checks this raced a second, redundant `graphify
+        update .` against the exact checkout `_refresh_base_checkouts` was
+        already mid-handling — not from two pollers of THIS method
+        overlapping (the concurrent-poller note below, via
+        `_graph_rebuild_in_progress`, already covers that), but from this
+        pass and the refresh pass each independently answering "is this
+        checkout's graph stale" from information that was true when it was
+        read and false by the time it was acted on.
+
         Concurrent-poller note (#1729 fix iteration 1): `_cached_local_health`
         recomputes without a lock, so more than one thread can reach this
         method at once, each having independently decided the same checkout
@@ -8930,6 +8958,13 @@ class AgentServer:
             if values.get("is_symlink") or _is_linked_worktree(repo_path):
                 continue
 
+            # See this method's docstring, "Deferring to an in-flight
+            # base-checkout refresh": `_refresh_base_checkouts` already owns
+            # this HEAD's rebuild once it marks the path pending — stale
+            # here just means "not rebuilt yet", not "nobody is on it".
+            if path_str in self._graph_refresh_pending:
+                continue
+
             head_sha = values.get("head_sha")
             # Guard 3. A HEAD this checkout already failed against keeps
             # surfacing that failure (guard 4) on every poll, not just the
@@ -8954,6 +8989,27 @@ class AgentServer:
                 self._graph_rebuild_in_progress.add(path_str)
 
             try:
+                # The pending pre-check above reads `_graph_refresh_
+                # pending` as it stood when this loop iteration started —
+                # `_refresh_base_checkouts` runs on its own thread and can
+                # both fast-forward AND rebuild (clearing that same pending
+                # entry) in the time it took this poll to reach here, which
+                # is exactly the window that pre-check cannot close. `report`
+                # itself is just as capable of describing a HEAD that is no
+                # longer current by now. Re-deriving the verdict live —
+                # the same thing `fix_graph`'s `--fix` path does, and for
+                # the identical reason: a 0 exit code or a report value is
+                # evidence of what was true when it was produced, never of
+                # what is true now — is the only way to tell "still
+                # genuinely stale" from "was stale when `report` ran, fixed
+                # by the refresh pass since" without racing a second,
+                # redundant `graphify update .` against a checkout the
+                # refresh pass already finished handling.
+                from coord.graph_health import graph_status  # noqa: PLC0415
+
+                fresh = graph_status(repo_path, values.get("default_branch") or "main")
+                if fresh.present and not fresh.stale:
+                    continue
                 ok, detail = _graphify_update(repo_path)
             finally:
                 with self._lock:
