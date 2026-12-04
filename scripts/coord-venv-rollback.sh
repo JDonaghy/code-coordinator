@@ -89,13 +89,33 @@ MV_BIN="$(resolve_bin /usr/bin/mv /bin/mv)" || {
 }
 
 # `readlink -f` is a GNU coreutils extension — the BSD `readlink` shipped on
-# macOS (the Mac mini agent host, docs/MAC_MINI.md) has no `-f` at all. Check
-# up front and fail with a clear message rather than let a silent option
-# error downstream masquerade as "not a recognized .blue/.green suffix".
-if ! "$READLINK_BIN" -f / >/dev/null 2>&1; then
-  echo "ERROR: $READLINK_BIN does not support '-f' (looks like a non-GNU readlink, e.g. BSD/macOS) — this script needs GNU coreutils." >&2
-  exit 1
-fi
+# macOS (the Mac mini agent host, docs/MAC_MINI.md) has no `-f` at all. Resolve
+# fully-canonical paths without it, so this script works with whichever
+# `readlink` happens to be at $READLINK_BIN rather than requiring GNU
+# coreutils to be installed on top of the OS-provided one.
+resolve_f() {
+  local target="$1" link dir base
+  # Follow symlinks one hop at a time (plain `readlink`, no `-f`), the same
+  # semantics `realpath(3)` uses — a relative link target is relative to
+  # its OWN containing directory, not the caller's cwd.
+  while [[ -L "$target" ]]; do
+    link="$("$READLINK_BIN" "$target")"
+    case "$link" in
+      /*) target="$link" ;;
+      *) target="$(dirname "$target")/$link" ;;
+    esac
+  done
+  # Canonicalize the containing directory (resolves any `..`/symlinked
+  # ancestor directories too, e.g. macOS's `/tmp` -> `/private/tmp`);
+  # `cd -P` is POSIX, unlike `readlink -f`.
+  dir="$(cd -P "$(dirname "$target")" && pwd)"
+  base="$(basename "$target")"
+  if [[ "$base" == "/" ]]; then
+    printf '%s' "$dir"
+  else
+    printf '%s/%s' "$dir" "$base"
+  fi
+}
 
 VENV_DIR="${VENV_DIR:-$HOME/.coord-venv}"
 
@@ -135,7 +155,7 @@ if [[ ! -L "$VENV_DIR" ]]; then
   exit 1
 fi
 
-CURRENT="$("$READLINK_BIN" -f "$VENV_DIR")"
+CURRENT="$(resolve_f "$VENV_DIR")"
 CURRENT="${CURRENT%/}"
 
 case "$CURRENT" in
