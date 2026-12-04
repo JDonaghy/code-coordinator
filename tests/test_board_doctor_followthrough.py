@@ -257,7 +257,7 @@ def test_after_declared_in_both_sections_is_accepted() -> None:
 
 def test_after_edge_to_closed_issue_is_dropped_not_rejected() -> None:
     """#4293 (claude-coordinator#4282's own shape): an `after` target that
-    is CLOSED is already satisfied — :func:`drop_closed_after_edges` drops
+    is CLOSED is already satisfied — :func:`drop_satisfied_after_edges` drops
     it from every follow-up before `validate_plan` ever runs, so the plan
     files instead of the whole thing being rejected over #4270 not being
     declared in the epic's `## Work order`."""
@@ -1248,7 +1248,7 @@ def test_after_target_pointing_at_parent_dropped_and_filed() -> None:
     parent issue it is replacing, despite `build_plan_leg_prompt` telling it
     never to — the follow-ups ARE the parent's own remainder, and this
     disposition is about to close it, so the edge is already satisfied the
-    moment it does. Dropping it (like `drop_closed_after_edges` already
+    moment it does. Dropping it (like `drop_satisfied_after_edges` already
     does for a closed target) must let an otherwise-correct plan file,
     not reject the whole plan over a hazard the rest of this disposition
     already handles."""
@@ -1584,6 +1584,22 @@ class TestFollowthroughSignature:
         b = _partial(resolution_text="partial — something else remains")
         assert ft.followthrough_signature(a) != ft.followthrough_signature(b)
 
+    def test_merged_diff_and_review_findings_do_not_affect_the_signature(self) -> None:
+        # Neither field is ever populated by the only production builder
+        # (`build_partial_merge` leaves both unset by design), so hashing
+        # them would add nothing and could only mislead about what was
+        # actually compared (#4215 review).
+        a = _partial()
+        b = _partial(merged_diff="+a\n+b", review_findings="looks good")
+        assert ft.followthrough_signature(a) == ft.followthrough_signature(b)
+
+    def test_milestone_and_epic_body_do_not_affect_the_signature(self) -> None:
+        # Neither describes the remainder itself — a milestone rename or an
+        # epic checklist edit must not re-open a stale rejection.
+        a = _partial()
+        b = _partial(milestone="M9", epic_body="totally different epic body")
+        assert ft.followthrough_signature(a) == ft.followthrough_signature(b)
+
 
 # ── #4319: after-edge-to-parent, missing parent epic, progress leftover ────
 #
@@ -1644,6 +1660,22 @@ class TestResolveParentEpic:
         resolved = ft.resolve_parent_epic(partial)
         assert resolved.epic_number == 4040
         assert resolved.epic_body == other_body
+
+    def test_several_ambiguous_candidates_do_not_fall_back(self) -> None:
+        """Two candidates, neither's checklist naming the parent — which
+        one is actually the parent's epic is ambiguous, so this must keep
+        the old no-epic behaviour rather than silently picking
+        `epic_candidates[0]`."""
+        body_a = "Epic A.\n\n## Work order\n- #1\n- #2\n"
+        body_b = "Epic B.\n\n## Work order\n- #3\n- #4\n"
+        partial = _partial(
+            issue_number=4314, epic_number=None, epic_body="",
+            epic_candidates=(
+                ft.EpicCandidate(number=4040, body=body_a),
+                ft.EpicCandidate(number=4041, body=body_b),
+            ),
+        )
+        assert ft.resolve_parent_epic(partial) is partial
 
 
 _PROGRESS_LEFTOVER_RESOLUTION = (
@@ -1720,6 +1752,49 @@ def test_genuine_unaddressed_outstanding_leftover_still_rejects() -> None:
     assert not writer.wrote_anything
 
 
+def test_bulleted_remaining_header_leftovers_still_reject_when_uncovered() -> None:
+    """A "Remaining:" lead-in followed by plain bullets — neither bullet
+    itself uses a "work word" like "remains"/"outstanding" — must still
+    come back as two genuine leftovers and still reject a plan that
+    addresses neither. #4319 only excludes completion claims and progress
+    reports; it is not an allow-list a plain bullet must match."""
+    resolution = (
+        "ISSUE_RESOLUTION: partial — Remaining:\n"
+        "- macOS CI gate\n"
+        "- venv rollback script"
+    )
+    assert ft.extract_resolution_leftovers(resolution) == [
+        "macOS CI gate",
+        "venv rollback script",
+    ]
+    disp, writer, sinks = _run(
+        _partial(resolution_text=resolution), {"items": [], "follow_ups": []},
+    )
+    assert disp.action == ft.ACTION_REJECTED
+    assert any("leftover" in r and "macOS CI gate" in r for r in disp.reasons)
+    assert not writer.wrote_anything
+
+
+def test_bare_single_clause_remainder_still_rejects_when_uncovered() -> None:
+    """Bare `;`-separated clauses with no bullets and no "work word" of
+    their own ("the Windows port", "the Linux port") are still genuine
+    leftovers under the default rule — only a completion claim or a
+    progress report is excluded. A single such clause alone is exempt
+    from the coverage check by the pre-existing #4079b "needs 2+ distinct
+    leftovers" rule (see `test_single_short_resolution_text_leftover_check
+    _inert`), so this uses two to actually exercise rejection."""
+    resolution = "ISSUE_RESOLUTION: partial — the Windows port; the Linux port."
+    assert ft.extract_resolution_leftovers(resolution) == [
+        "the Windows port", "the Linux port",
+    ]
+    disp, writer, sinks = _run(
+        _partial(resolution_text=resolution), {"items": [], "follow_ups": []},
+    )
+    assert disp.action == ft.ACTION_REJECTED
+    assert any("leftover" in r and "the Windows port" in r for r in disp.reasons)
+    assert not writer.wrote_anything
+
+
 def test_4314_plan_replay_drops_self_edge_resolves_epic_ignores_progress() -> None:
     """End-to-end replay of the #4314 07:19 UTC plan (#4319): follow-up
     `a`'s `after` edge names the parent itself (dropped, not rejected),
@@ -1770,22 +1845,6 @@ def test_4314_plan_replay_drops_self_edge_resolves_epic_ignores_progress() -> No
     wo = parse_work_order(writer.bodies[4040])
     assert wo.node(c_number).after == (a_number, b_number)
     assert not sinks.pages
-
-    def test_merged_diff_and_review_findings_do_not_affect_the_signature(self) -> None:
-        # Neither field is ever populated by the only production builder
-        # (`build_partial_merge` leaves both unset by design), so hashing
-        # them would add nothing and could only mislead about what was
-        # actually compared (#4215 review).
-        a = _partial()
-        b = _partial(merged_diff="+a\n+b", review_findings="looks good")
-        assert ft.followthrough_signature(a) == ft.followthrough_signature(b)
-
-    def test_milestone_and_epic_body_do_not_affect_the_signature(self) -> None:
-        # Neither describes the remainder itself — a milestone rename or an
-        # epic checklist edit must not re-open a stale rejection.
-        a = _partial()
-        b = _partial(milestone="M9", epic_body="totally different epic body")
-        assert ft.followthrough_signature(a) == ft.followthrough_signature(b)
 
 
 class TestRunFollowthroughSweepRobustness:
