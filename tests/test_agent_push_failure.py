@@ -391,7 +391,7 @@ def test_push_failure_with_zero_commits_is_failed_not_advisory(
         repos=["api"],
         repo_paths={"api": str(clone)},
         state_dir=tmp_path / "state",
-        worker_command=lambda spec: ["/bin/true"],
+        worker_command=lambda spec: ["true"],
     )
     spec = AssignmentSpec(
         repo_name="api",

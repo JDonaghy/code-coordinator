@@ -552,7 +552,9 @@ def test_worktree_clean_no_body_still_works(tmp_path: Path) -> None:
     assert {"cleaned", "kept", "bytes_freed"} <= set(r.json())
 
 
-def test_worktree_clean_does_not_block_concurrent_health(tmp_path: Path) -> None:
+def test_worktree_clean_does_not_block_concurrent_health(
+    tmp_path: Path, monkeypatch
+) -> None:
     """#3145: a slow ``clean_worktrees`` (real life: a per-repo pre-stash
     ``build_command`` blocking on ``subprocess.run(..., timeout=600)``, see
     ``coord/agent.py``'s ``_run_pre_stash_build``) must not freeze the
@@ -575,7 +577,19 @@ def test_worktree_clean_does_not_block_concurrent_health(tmp_path: Path) -> None
     calls from separate threads never actually share a loop to contend
     over — that would pass even against the un-fixed handler and prove
     nothing.
+
+    ``$HOME`` is pinned to an empty directory so ``/health``'s own cost is
+    never the thing under test here. ``coord.health.checks.cargo_targets``
+    walks ``$HOME/.coord/cargo-target`` on every uncached call, and on a
+    real dev checkout (this test's own ambient ``$HOME`` has dozens of
+    cargo-using repos — macmini measured 7.6s for this one check alone,
+    nowhere near the 1.5s `cargo_scan_budget_secs` default) that walk can
+    cost far more than the 2s bound below leaves for genuine event-loop
+    contention. An empty ``$HOME`` has nothing to walk, so the bound stays
+    a test of concurrency, not of whichever machine happens to run it.
     """
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "home").mkdir()
     client, server = _client(tmp_path)
 
     started = threading.Event()
