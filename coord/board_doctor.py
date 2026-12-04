@@ -1335,8 +1335,17 @@ def build_partial_merge(
     non-load-bearing — the prompt already tells it to verify everything
     against the code, not trust supplied context — so the degradation is
     "a slightly thinner prompt", not "an unreliable plan".
+
+    ``epic_candidates`` (#4319) is populated only when the live sub-issue
+    relation finds no parent at all: every OPEN, ``epic``-labelled issue
+    under the row's own milestone, each with its real body so
+    :func:`~coord.board_doctor_followthrough.resolve_parent_epic` can check
+    ``## Sub-issues``/``## Work order`` membership before falling back to
+    "the milestone's sole tracking epic". Best-effort like the rest of this
+    builder — any read failure leaves it empty, same as an unset epic today.
     """
     from coord import github_ops  # noqa: PLC0415
+    from coord.milestone_order import TRACKING_ISSUE_LABEL  # noqa: PLC0415
 
     github_repo = _github_slug(repo_name, config)
 
@@ -1350,6 +1359,41 @@ def build_partial_merge(
             epic_body = github_ops.get_issue(github_repo, epic_number).get("body") or ""
         except Exception:  # noqa: BLE001 — epic body is advisory context only
             epic_body = ""
+
+    # #4319: `get_issue_parent` only answers the live GitHub sub-issue
+    # relation — a row can be unambiguously a child of an epic (named in
+    # that epic's own `## Sub-issues`/`## Work order` checklist, or simply
+    # the sole `epic`-labelled tracking issue of the row's own milestone)
+    # without that relation ever having been set. `epic_candidates` lets
+    # `board_doctor_followthrough.resolve_parent_epic` try both before
+    # giving up — best-effort, so any read failure here just leaves the
+    # row with no candidates, the existing (pre-#4319) behavior.
+    epic_candidates: tuple[board_doctor_followthrough.EpicCandidate, ...] = ()
+    if epic_number is None and milestone.get("title"):
+        try:
+            ms_issues = github_ops.get_milestone_issues(
+                github_repo, milestone["title"], state="open",
+            )
+            tracking_numbers = [
+                i["number"] for i in ms_issues
+                if i.get("number") != issue_number
+                and any(
+                    (lbl.get("name") == TRACKING_ISSUE_LABEL)
+                    for lbl in (i.get("labels") or [])
+                )
+            ]
+            candidates = []
+            for number in tracking_numbers:
+                try:
+                    body = github_ops.get_issue(github_repo, number).get("body") or ""
+                except Exception:  # noqa: BLE001 — one unreadable candidate must not sink the rest
+                    continue
+                candidates.append(
+                    board_doctor_followthrough.EpicCandidate(number=number, body=body)
+                )
+            epic_candidates = tuple(candidates)
+        except Exception:  # noqa: BLE001 — epic_candidates is advisory context only
+            epic_candidates = ()
 
     resolution_text = ""
     for a in reversed(list(board.completed)):
@@ -1375,6 +1419,7 @@ def build_partial_merge(
         resolution_text=resolution_text,
         epic_number=epic_number,
         epic_body=epic_body,
+        epic_candidates=epic_candidates,
         milestone=milestone.get("title"),
         claude_md=claude_md,
     )

@@ -1243,12 +1243,15 @@ def test_follow_up_naming_file_under_coordinator_owned_directory_rejects() -> No
     assert not writer.wrote_anything
 
 
-def test_after_target_pointing_at_parent_rejects() -> None:
-    """Same self-pointing hazard as `already_covered_by` (#4079a review):
-    an `after` edge naming the parent would splice a dependency on the very
-    issue this plan leg is meant to replace. The parent is normally
-    declared in the epic's own `## Work order`, so the ordinary
-    `declared`-membership check alone would pass this silently."""
+def test_after_target_pointing_at_parent_dropped_and_filed() -> None:
+    """#4319: a plan leg sometimes writes an `after` edge naming the very
+    parent issue it is replacing, despite `build_plan_leg_prompt` telling it
+    never to — the follow-ups ARE the parent's own remainder, and this
+    disposition is about to close it, so the edge is already satisfied the
+    moment it does. Dropping it (like `drop_closed_after_edges` already
+    does for a closed target) must let an otherwise-correct plan file,
+    not reject the whole plan over a hazard the rest of this disposition
+    already handles."""
     plan = {
         "items": [{"item": "B", "verified_still_missing": True}],
         "follow_ups": [
@@ -1257,11 +1260,12 @@ def test_after_target_pointing_at_parent_rejects() -> None:
     }
     disp, writer, sinks = _run(_partial(), plan)  # _partial()'s issue_number is 101
 
-    assert disp.action == ft.ACTION_REJECTED
+    assert disp.action == ft.ACTION_FILED
     assert any(
-        "after" in r and "parent issue #101" in r for r in disp.reasons
+        "dropped" in r and "after" in r and "parent issue #101" in r
+        for r in disp.reasons
     )
-    assert not writer.wrote_anything
+    assert writer.children == [(50, 200, ())]
 
 
 # ── #4079b: every named leftover must be addressed, not just claimed ───────
@@ -1579,6 +1583,193 @@ class TestFollowthroughSignature:
         a = _partial()
         b = _partial(resolution_text="partial — something else remains")
         assert ft.followthrough_signature(a) != ft.followthrough_signature(b)
+
+
+# ── #4319: after-edge-to-parent, missing parent epic, progress leftover ────
+#
+# Replays the shapes a real `merged-partial` follow-through run for
+# claude-coordinator#4314 rejected on 2026-12-04: a plan leg that wrote an
+# `after` edge naming the parent itself, a parent whose epic the native
+# sub-issue lookup never found (even though it is the milestone's sole
+# tracking epic and already lists the parent in its own `## Sub-issues`),
+# and a resolution sentence that reports progress rather than naming
+# anything left to do.
+
+_EPIC_4040_BODY = """Epic body for milestone 85.
+
+## Sub-issues
+- #4300
+- #4314
+
+## Work order
+- #4300
+- #4314  {after: #4300}
+"""
+
+
+class TestResolveParentEpic:
+    """:func:`ft.resolve_parent_epic`."""
+
+    def test_epic_number_already_set_is_unchanged(self) -> None:
+        partial = _partial(
+            epic_number=50, epic_candidates=(ft.EpicCandidate(number=4040, body=_EPIC_4040_BODY),),
+        )
+        assert ft.resolve_parent_epic(partial) is partial
+
+    def test_no_candidates_is_unchanged(self) -> None:
+        partial = _partial(epic_number=None, epic_body="")
+        assert ft.resolve_parent_epic(partial) is partial
+
+    def test_sub_issues_membership_resolves_the_epic(self) -> None:
+        """#4314 is named in #4040's own `## Sub-issues` checklist — that
+        membership alone is enough to resolve it as the parent epic, with
+        no native sub-issue relation involved."""
+        partial = _partial(
+            issue_number=4314, epic_number=None, epic_body="",
+            epic_candidates=(ft.EpicCandidate(number=4040, body=_EPIC_4040_BODY),),
+        )
+        resolved = ft.resolve_parent_epic(partial)
+        assert resolved.epic_number == 4040
+        assert resolved.epic_body == _EPIC_4040_BODY
+
+    def test_falls_back_to_the_sole_candidate_when_membership_does_not_match(self) -> None:
+        """No candidate's checklist names the parent — fall back to "the
+        milestone's tracking epic", i.e. the (normally sole) candidate the
+        caller already narrowed down to that milestone."""
+        other_body = "Epic body.\n\n## Work order\n- #1\n- #2\n"
+        partial = _partial(
+            issue_number=4314, epic_number=None, epic_body="",
+            epic_candidates=(ft.EpicCandidate(number=4040, body=other_body),),
+        )
+        resolved = ft.resolve_parent_epic(partial)
+        assert resolved.epic_number == 4040
+        assert resolved.epic_body == other_body
+
+
+_PROGRESS_LEFTOVER_RESOLUTION = (
+    "ISSUE_RESOLUTION: partial — audit re-derived and worked down 51→12 "
+    "real failures (+1 environment artifact); the macOS pid probe fix is "
+    "still outstanding; and the venv rollback script needs fixing."
+)
+
+
+def test_extract_resolution_leftovers_drops_progress_report() -> None:
+    """The exact #4314 shape: a clause reporting progress toward a fix is
+    neither a completion claim nor a named leftover — it must not come
+    back as either of the genuine ones."""
+    leftovers = ft.extract_resolution_leftovers(_PROGRESS_LEFTOVER_RESOLUTION)
+    assert leftovers == [
+        "the macOS pid probe fix is still outstanding",
+        "the venv rollback script needs fixing",
+    ]
+
+
+def test_extract_resolution_leftovers_wholly_progress_text_returns_nothing() -> None:
+    """A single-clause description that only reports progress (no bullets,
+    no `;`) must return `[]`, not fall back to treating the progress report
+    itself as the one leftover."""
+    assert ft.extract_resolution_leftovers(
+        "ISSUE_RESOLUTION: partial — audit re-derived and worked down "
+        "51→12 real failures."
+    ) == []
+
+
+def test_progress_leftover_not_required_to_be_addressed() -> None:
+    """A plan that addresses both genuine leftovers, but says nothing
+    about the progress-report clause, must not be rejected over it."""
+    plan = {
+        "items": [
+            {"item": "macOS pid probe fix", "verified_still_missing": True,
+             "evidence": "coord/agent.py:140 has no macOS branch"},
+            {"item": "venv rollback script", "verified_still_missing": True,
+             "evidence": "scripts/coord-venv-rollback.sh:174 uses GNU mv -T"},
+        ],
+        "follow_ups": [
+            {"key": "a", "title": "Fix macOS pid probe", "body": "..."},
+            {"key": "b", "title": "Fix venv rollback script", "body": "..."},
+        ],
+    }
+    disp, writer, sinks = _run(
+        _partial(resolution_text=_PROGRESS_LEFTOVER_RESOLUTION), plan,
+    )
+    assert disp.action == ft.ACTION_FILED
+    assert not any("leftover" in r for r in disp.reasons)
+
+
+def test_genuine_unaddressed_outstanding_leftover_still_rejects() -> None:
+    """The flip side: a genuine "is still outstanding" leftover that no
+    plan item addresses must still be rejected — #4319 only narrows what
+    counts as a leftover, it does not weaken the #4079b coverage check."""
+    plan = {
+        "items": [
+            {"item": "macOS pid probe fix", "verified_still_missing": True,
+             "evidence": "coord/agent.py:140 has no macOS branch"},
+        ],
+        "follow_ups": [
+            {"key": "a", "title": "Fix macOS pid probe", "body": "..."},
+        ],
+    }
+    disp, writer, sinks = _run(
+        _partial(resolution_text=_PROGRESS_LEFTOVER_RESOLUTION), plan,
+    )
+    assert disp.action == ft.ACTION_REJECTED
+    assert any(
+        "leftover" in r and "venv rollback script needs fixing" in r
+        for r in disp.reasons
+    )
+    assert not writer.wrote_anything
+
+
+def test_4314_plan_replay_drops_self_edge_resolves_epic_ignores_progress() -> None:
+    """End-to-end replay of the #4314 07:19 UTC plan (#4319): follow-up
+    `a`'s `after` edge names the parent itself (dropped, not rejected),
+    the parent's epic #4040 is only discoverable through its own
+    `## Sub-issues` membership (the native sub-issue relation found
+    nothing), and the resolution text's progress sentence must not block
+    anything. `c after a, b` must land in #4040's own `## Work order`."""
+    partial = _partial(
+        repo_name="claude-coordinator", issue_number=4314,
+        title="fix real macOS portability bugs",
+        body="Fix the macOS pid probe and the venv rollback script.",
+        resolution_text=_PROGRESS_LEFTOVER_RESOLUTION,
+        epic_number=None, epic_body="", milestone="milestone 85",
+        epic_candidates=(ft.EpicCandidate(number=4040, body=_EPIC_4040_BODY),),
+    )
+    plan = {
+        "items": [
+            {"item": "macOS pid probe fix", "verified_still_missing": True,
+             "evidence": "coord/agent.py:140 has no macOS branch"},
+            {"item": "venv rollback script", "verified_still_missing": True,
+             "evidence": "scripts/coord-venv-rollback.sh:174 uses GNU mv -T"},
+        ],
+        "follow_ups": [
+            {"key": "a", "title": "Fix macOS pid probe", "body": "...",
+             "after": ["#4314"]},
+            {"key": "b", "title": "Fix venv rollback script", "body": "..."},
+            {"key": "c", "title": "Gate macOS CI on both", "body": "...",
+             "after": ["a", "b"]},
+        ],
+    }
+    writer = FakeWriter()
+    writer.bodies[4040] = _EPIC_4040_BODY
+    disp, writer, sinks = _run(partial, plan, writer=writer)
+
+    assert disp.action == ft.ACTION_FILED
+    assert any(
+        "dropped" in r and "parent issue #4314" in r for r in disp.reasons
+    )
+    assert not any("leftover" in r for r in disp.reasons)
+    # All three follow-ups filed under the epic resolved via `## Sub-issues`
+    # membership, #4040 — not the (unset) `partial.epic_number` itself.
+    assert {epic for epic, _child, _after in writer.children} == {4040}
+    a_number, b_number, c_number = (
+        disp.follow_up_keys["a"], disp.follow_up_keys["b"], disp.follow_up_keys["c"],
+    )
+    [c_after] = [after for _epic, child, after in writer.children if child == c_number]
+    assert c_after == (a_number, b_number)
+    wo = parse_work_order(writer.bodies[4040])
+    assert wo.node(c_number).after == (a_number, b_number)
+    assert not sinks.pages
 
     def test_merged_diff_and_review_findings_do_not_affect_the_signature(self) -> None:
         # Neither field is ever populated by the only production builder

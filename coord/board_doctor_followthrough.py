@@ -187,6 +187,18 @@ class PartialMerge:
     milestone: str | None = None
     claude_md: str = ""
     github_repo: str = ""
+    #: Candidate parent epics to try when the native sub-issue relationship
+    #: (:attr:`epic_number`) comes back unset (#4319): a row's parent is
+    #: not always linked through that live relation, even when it is
+    #: unambiguously a child of one of these on GitHub — declared in the
+    #: candidate's own ``## Sub-issues``/``## Work order`` checklist, or
+    #: (failing that) the row's milestone's sole tracking (``epic``-labelled)
+    #: issue. See :func:`resolve_parent_epic`, which consumes this field;
+    #: the real production builder (`coord.board_doctor.build_partial_
+    #: merge`) populates it from the row's milestone when the native lookup
+    #: finds nothing. Empty for every existing caller/test, which keeps
+    #: :attr:`epic_number` the sole source of truth for them, unchanged.
+    epic_candidates: tuple["EpicCandidate", ...] = ()
 
     @property
     def github_slug(self) -> str:
@@ -195,6 +207,55 @@ class PartialMerge:
         ``github_repo`` is unset, which keeps every existing caller/test
         that already treats the local name as the slug unchanged."""
         return self.github_repo or self.repo_name
+
+
+@dataclass(frozen=True)
+class EpicCandidate:
+    """One candidate parent epic for :func:`resolve_parent_epic` — a number
+    plus enough of its own body text to check ``## Sub-issues``/``##
+    Work order`` membership. See :attr:`PartialMerge.epic_candidates`."""
+
+    number: int
+    body: str
+
+
+def resolve_parent_epic(partial: PartialMerge) -> PartialMerge:
+    """Fill in *partial*'s :attr:`~PartialMerge.epic_number`/``epic_body``
+    from :attr:`~PartialMerge.epic_candidates` when the native sub-issue
+    lookup found nothing (#4319).
+
+    Returns *partial* unchanged when :attr:`PartialMerge.epic_number` is
+    already set, or when there are no candidates to try — the existing,
+    already-covered behaviour for every caller that never populates
+    ``epic_candidates``.
+
+    Tries, in order:
+
+    1. A candidate whose own ``## Sub-issues``/``## Work order`` checklist
+       already declares *partial*'s issue number — the row IS that
+       candidate's child, just not through the live sub-issue relation.
+    2. Failing that, the first candidate — in production this is the
+       row's milestone's sole ``epic``-labelled tracking issue, the
+       fallback the issue describes as "failing that, its milestone's
+       tracking epic".
+
+    A candidate whose body does not parse as either checklist is skipped
+    for step 1 rather than raising — this is advisory best-effort lookup,
+    not a hard dependency; :func:`validate_plan` still rejects outright
+    when the chosen epic's own ``## Work order`` fails to parse.
+    """
+    if partial.epic_number is not None or not partial.epic_candidates:
+        return partial
+    for candidate in partial.epic_candidates:
+        for parser in (parse_sub_issues, parse_work_order):
+            try:
+                order = parser(candidate.body)
+            except WorkOrderError:
+                continue
+            if partial.issue_number in order.issue_numbers:
+                return replace(partial, epic_number=candidate.number, epic_body=candidate.body)
+    first = partial.epic_candidates[0]
+    return replace(partial, epic_number=first.number, epic_body=first.body)
 
 
 def followthrough_signature(partial: PartialMerge) -> str:
@@ -769,9 +830,32 @@ _LEFTOVER_RESOLVED_RE = re.compile(
     re.IGNORECASE,
 )
 
+#: A clause/bullet that actually NAMES still-outstanding work — "B remains",
+#: "still missing", "not done", "TODO", "outstanding" — as opposed to one
+#: that merely reports progress toward it ("worked down 51→12", "fixed 4 of
+#: the 6", "reduced to one failure") without claiming anything is actually
+#: finished (#4319: a progress report is neither a leftover nor a
+#: :data:`_LEFTOVER_RESOLVED_RE` completion claim, and must not be flagged
+#: as either). `extract_resolution_leftovers` only counts a bullet/clause
+#: as a leftover when it matches this — a report that names no outstanding
+#: work at all has nothing for a plan item to address. The "not ... <done
+#: word>" branch allows a short gap ("is not actually exercised", "is not
+#: fixed yet") so a negated completion claim still counts.
+_LEFTOVER_NAMES_WORK_RE = re.compile(
+    r"\b(?:remain(?:s|ing)?|outstanding|still|todo|to-do)\b"
+    r"|\bnot\b[^.;]{0,30}\b(?:done|fixed|addressed|resolved|complete|"
+    r"completed|tested|covered|handled|finished|exercised|implemented)\b"
+    r"|\bneeds?\b[^.;]{0,20}\b(?:covering|fixing|doing|addressing|handling|testing)\b",
+    re.IGNORECASE,
+)
+
 
 def _leftover_looks_resolved(clause: str) -> bool:
     return bool(_LEFTOVER_RESOLVED_RE.search(clause))
+
+
+def _leftover_names_work(clause: str) -> bool:
+    return bool(_LEFTOVER_NAMES_WORK_RE.search(clause))
 
 
 def extract_resolution_leftovers(text: str) -> list[str]:
@@ -792,9 +876,13 @@ def extract_resolution_leftovers(text: str) -> list[str]:
 
     Any bullet/clause matching :data:`_LEFTOVER_RESOLVED_RE` (#4293) is
     dropped rather than returned — it names nothing missing, so there is
-    nothing for a plan item to address. When that leaves nothing at all
-    (a single-clause description that is itself one of these claims), the
-    result is `[]`, not the "no shape matched" `[body]` fallback.
+    nothing for a plan item to address. So is one that does not match
+    :data:`_LEFTOVER_NAMES_WORK_RE` (#4319) — a sentence that only reports
+    progress ("audit re-derived and worked down 51→12 real failures") names
+    no outstanding work either, even though it is not a completion claim.
+    When that leaves nothing at all (a single-clause description that is
+    itself one of these), the result is `[]`, not the "no shape matched"
+    `[body]` fallback.
     """
     if not text:
         return []
@@ -809,16 +897,22 @@ def extract_resolution_leftovers(text: str) -> list[str]:
     lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
     bullets = [ln.lstrip("-*").strip() for ln in lines if ln.lstrip().startswith(("-", "*"))]
     if len(bullets) >= 2:
-        return [b for b in bullets if b and not _leftover_looks_resolved(b)]
+        return [
+            b for b in bullets
+            if b and not _leftover_looks_resolved(b) and _leftover_names_work(b)
+        ]
     clauses = [c.strip() for c in re.split(r";\s*", " ".join(lines))]
     cleaned = [
         _LEFTOVER_LEAD_RE.sub("", c).strip().rstrip(".").strip()
         for c in clauses if c.strip()
     ]
-    cleaned = [c for c in cleaned if c and not _leftover_looks_resolved(c)]
+    cleaned = [
+        c for c in cleaned
+        if c and not _leftover_looks_resolved(c) and _leftover_names_work(c)
+    ]
     if cleaned:
         return cleaned
-    return [] if _leftover_looks_resolved(body) else [body]
+    return [] if (_leftover_looks_resolved(body) or not _leftover_names_work(body)) else [body]
 
 
 def _significant_words(text: str) -> set[str]:
@@ -874,11 +968,12 @@ def looks_like_bare_symbol_evidence(evidence: str) -> bool:
 def drop_closed_after_edges(
     plan: FollowThroughPlan,
     *,
+    parent_issue_number: int | None = None,
     issue_closed: Callable[[int], bool] = lambda _n: False,
 ) -> tuple[FollowThroughPlan, list[str]]:
     """Strip every follow-up ``after`` edge that names an issue already
-    CLOSED, returning the adjusted plan plus a log line per edge dropped
-    (#4293).
+    CLOSED, or that names *parent_issue_number* itself (#4319), returning
+    the adjusted plan plus a log line per edge dropped.
 
     :func:`validate_plan` otherwise rejects the WHOLE plan over an ``after``
     target that is not declared in the epic's ``## Work order`` — right,
@@ -887,11 +982,24 @@ def drop_closed_after_edges(
     nothing left to order against and nothing to splice into the epic's own
     checklist. Dropping it here, before :func:`validate_plan` ever sees it,
     means a plan naming a stale/closed prerequisite files instead of being
-    rejected outright over an edge that was never going to matter.
+    rejected outright over an edge that was never going to matter (#4293).
+
+    *parent_issue_number* (normally the row's own ``partial.issue_number``)
+    is the SAME shape of hazard: this disposition is about to close that
+    very issue, so an edge naming it is satisfied the instant it closes —
+    there is nothing left to order against either. The plan leg's own
+    prompt (:func:`build_plan_leg_prompt`) already tells it never to use
+    the parent's own number here, but a plan leg does not always follow
+    that instruction, and the follow-ups it proposes ARE the parent's own
+    remainder — rejecting the whole plan over its own closing issue would
+    throw away a correct plan for a hazard that the rest of this
+    disposition already handles (closing the parent once the follow-ups
+    are filed). ``None`` (the default) drops nothing on this basis, which
+    keeps every existing caller/test that does not pass it unchanged.
 
     Only ``"#N"``-shaped targets are checked — a bare key (an earlier
     follow-up in the SAME plan) never names an already-existing issue, so
-    *issue_closed* is never asked about one.
+    neither check is ever asked about one.
 
     *issue_closed* defaults to always-``False`` (never drop) — the safe
     direction when a caller doesn't wire a live read: an edge this cannot
@@ -905,6 +1013,14 @@ def drop_closed_after_edges(
         kept: list[str] = []
         for target in fu.after:
             ref = _ISSUE_REF_RE.match(target) if target.startswith("#") else None
+            if ref and parent_issue_number is not None and int(ref.group(1)) == parent_issue_number:
+                dropped.append(
+                    f"follow-up {fu.key!r}: dropped `after` target {target} — "
+                    f"it points at the parent issue #{parent_issue_number} itself, "
+                    "which this disposition is about to close, so the edge is "
+                    "already satisfied"
+                )
+                continue
             if ref and issue_closed(int(ref.group(1))):
                 dropped.append(
                     f"follow-up {fu.key!r}: dropped `after` target {target} — "
@@ -1031,16 +1147,11 @@ def validate_plan(
             reasons.append(f"{label}: duplicate key")
         for target in fu.after:
             ref = _ISSUE_REF_RE.match(target)
-            if target.startswith("#") and ref and int(ref.group(1)) == partial.issue_number:
-                # #4079a: same self-pointing hazard as `already_covered_by`
-                # below — an `after` edge naming the parent would splice a
-                # dependency on the very issue this plan leg is meant to
-                # replace.
-                reasons.append(
-                    f"{label}: `after` target {target} points at the parent "
-                    f"issue #{partial.issue_number} itself"
-                )
-            elif target.startswith("#") and ref:
+            # An edge naming the parent issue itself is dropped before this
+            # validator ever runs — see `run_followthrough`'s own
+            # `drop_closed_after_edges` call (#4319) — so the only `"#N"`
+            # targets reaching here are ones that still need to be declared.
+            if target.startswith("#") and ref:
                 if int(ref.group(1)) not in declared:
                     reasons.append(
                         f"{label}: `after` target {target} is not declared in the "
@@ -1491,8 +1602,11 @@ def run_followthrough(
     :func:`validate_plan` ever runs (#4293): an ``after`` edge naming an
     issue that is already closed is dropped from the plan rather than
     rejecting the whole plan over it being undeclared in the epic's
-    ``## Work order`` — a closed dependency is already satisfied. Every
-    dropped edge is logged on the disposition's own `reasons`, win or lose.
+    ``## Work order`` — a closed dependency is already satisfied. The same
+    call also drops any edge naming *partial*'s own issue number (#4319) —
+    this disposition is about to close it, so an edge to it is satisfied
+    the same way. Every dropped edge is logged on the disposition's own
+    `reasons`, win or lose.
 
     *process_upstream_gaps* (#4079c) is checked right after the depth
     limit, before any plan leg runs: when `partial.resolution_text` itself
@@ -1522,6 +1636,7 @@ def run_followthrough(
     changed since, so this never dispatches a fresh plan leg to re-learn
     the identical verdict — see :data:`ACTION_REJECTED_UNCHANGED`.
     """
+    partial = resolve_parent_epic(partial)
     key = f"{partial.repo_name}#{partial.issue_number}"
     disposition = Disposition(
         repo_name=partial.repo_name, issue_number=partial.issue_number,
@@ -1646,7 +1761,9 @@ def run_followthrough(
                 alert(f"{key}: follow-through plan unreadable", str(exc))
             return _finish(ACTION_PLAN_FAILED)
 
-    plan, dropped_after_edges = drop_closed_after_edges(plan, issue_closed=issue_closed)
+    plan, dropped_after_edges = drop_closed_after_edges(
+        plan, parent_issue_number=partial.issue_number, issue_closed=issue_closed,
+    )
     disposition.reasons.extend(dropped_after_edges)
     disposition.plan = plan
     disposition.rendered_plan = render_plan(plan)
