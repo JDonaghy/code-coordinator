@@ -61,6 +61,7 @@ __all__ = [
     "check_gate_done_without_verdict",
     "check_host_staged_stale",
     "check_zero_turn_zero_cost_terminal",
+    "smoke_leg_has_required_verdict",
 ]
 
 ALARM_QUEUE_EMPTY_MACHINES_BUSY = "queue_empty_machines_busy"
@@ -85,6 +86,10 @@ DEFAULT_STAGED_RUN_THRESHOLD = 1
 
 _DEFAULT_TERMINAL_SUCCESS_STATUSES = frozenset({"done", "merged"})
 _DEFAULT_TERMINAL_STATUSES = frozenset({"done", "failed"})
+
+# The terminal `test_state` values the merge Test gate
+# (`merge_queue.has_smoke_verdict`) treats as "Test is satisfied".
+_SMOKE_SATISFYING_TEST_STATES = frozenset({"passed", "skipped"})
 
 
 @dataclass(frozen=True)
@@ -200,6 +205,28 @@ def check_gate_done_without_verdict(
             details={"stage": stage, "status": status},
         )
     return None
+
+
+def smoke_leg_has_required_verdict(*, parent_test_state: str | None) -> bool:
+    """Resolve ``has_required_verdict`` for a ``type="smoke"`` leg against
+    its PARENT work row's ``test_state``, not the smoke leg's own fields.
+
+    A smoke leg never records a verdict on its own row — the worker
+    promotes the result straight into the parent work row's
+    ``test_state``, so the smoke leg's own ``test_state``/``smoke_test``
+    stays ``None`` forever by design. Reading the smoke leg's own row for
+    "did Test ever conclude" is reading the wrong row. The merge Test gate
+    (`merge_queue.has_smoke_verdict`) already reads the parent; this
+    answers the same question the same way, scoped to the one field
+    `coord status` has on hand without a live branch/SHA staleness
+    re-check.
+
+    *parent_test_state* is ``None`` both when the parent has not yet
+    recorded a verdict AND when no parent row could be resolved at all —
+    either way, "no verdict reachable" must stay a violation so the gate
+    this feeds stays able to fail.
+    """
+    return parent_test_state in _SMOKE_SATISFYING_TEST_STATES
 
 
 def check_host_staged_stale(
