@@ -50,7 +50,10 @@ update_epic_env() {
         cp "$EPIC_ENV" "$tmp"
         printf 'SOURCE_IMAGE_ID=%s\n' "$image_id" >> "$tmp"
     fi
-    chmod --reference="$EPIC_ENV" "$tmp"
+    # `chmod --reference` is a GNU coreutils extension -- absent on macOS's
+    # BSD chmod. `stat`'s format flag also differs (GNU `-c`, BSD `-f`), so
+    # try both rather than picking one.
+    chmod "$(stat -c '%a' "$EPIC_ENV" 2>/dev/null || stat -f '%OLp' "$EPIC_ENV")" "$tmp"
     mv "$tmp" "$EPIC_ENV"
 
     log "$EPIC_ENV updated"

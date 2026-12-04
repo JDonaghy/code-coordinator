@@ -237,7 +237,12 @@ dr_family_for_sku() {
     series="${body%%[0-9]*}"           # D
     suffix="${body##*[0-9]}"           # as
     [[ -n "$series" && -n "$ver" ]] || return 1
-    echo "Standard${series^}${suffix}v${ver}Family"
+    # `${series^}` (uppercase-first-char) is a bash 4+ parameter-expansion
+    # operator -- "bad substitution" on macOS's bundled bash 3.2. Substring
+    # expansion + `tr` is supported since bash 2.x and portable either way.
+    local series_cap
+    series_cap="$(printf '%s' "${series:0:1}" | tr '[:lower:]' '[:upper:]')${series:1}"
+    echo "Standard${series_cap}${suffix}v${ver}Family"
 }
 
 # dr_quota_free <usage-json> <family> -> "<free> <limit>", non-zero when the

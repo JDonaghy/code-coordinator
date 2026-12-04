@@ -90,8 +90,9 @@ def _hermetic_home(tmp_path, monkeypatch):
     supplies -- ``~/.coord/client.toml``, ``~/.coord/coordinator.yml``,
     ``~/.coord/coordinator.remote.yml``.
 
-    ``coord.client.COORD_DIR`` is ``Path.home() / ".coord"`` evaluated at
-    *import* time, which is why redirecting ``$HOME`` works at all here: each
+    ``coord.client.COORD_DIR`` resolves lazily through
+    ``coord.platform_paths.default_coord_dir()`` (PEP 562, computed fresh on
+    each access), which is why redirecting ``$HOME`` works at all here: each
     check runs in a fresh interpreter (see the module docstring) that resolves
     it against the value set below.
 

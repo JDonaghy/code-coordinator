@@ -42,6 +42,7 @@ from coord.agent_update import (
 )
 from coord.audit import query_audit_log
 from coord.platform_paths import venv_bin, venv_exe, venv_pip, venv_python
+from coord.restart_cmd import local_supervisor, restart_shell_command
 
 @pytest.fixture
 def proc_root(tmp_path: Path) -> Path:
@@ -253,7 +254,10 @@ class TestActiveColourIsImmutable:
         error = result.error or ""
         assert "pid 8080" in error
         assert "coord agent" in error
-        assert "systemctl --user restart coord-agent" in error
+        # The exact restart command is per-supervisor (systemd vs. launchd,
+        # #3366) -- route through the same helper the production message
+        # does rather than hardcoding the Linux-only spelling here.
+        assert restart_shell_command(local_supervisor()) in error
 
     def test_a_differently_spelled_symlink_target_is_still_the_active_colour(
         self, tmp_path: Path, proc_root: Path

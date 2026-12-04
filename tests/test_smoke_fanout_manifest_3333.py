@@ -120,8 +120,8 @@ def _child_env(coord_dir: Path, home: Path, lock_path: Path) -> dict[str, str]:
     # have no `client.toml`: `_board_service()` resolves to None there, so
     # the merge runs LOCALLY in each of these processes rather than being
     # funnelled through one shared daemon process. That is the whole reason
-    # a process-local lock is not enough. (`coord.client.CLIENT_TOML` is
-    # bound off `Path.home()` at import, hence $HOME rather than a patch.)
+    # a process-local lock is not enough. (`coord.client.CLIENT_TOML` resolves
+    # off `Path.home()` in the child process, hence $HOME rather than a patch.)
     env["HOME"] = str(home)
     env.pop("COORD_SERVICE_URL", None)
     env.pop("COORD_TOKEN", None)

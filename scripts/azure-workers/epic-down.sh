@@ -147,7 +147,11 @@ if not names:
 print(f"  validated: {len(names)} machines remain")
 PYEOF
 
-chmod --reference="$CFG" "$TMP"
+# `chmod --reference` is a GNU coreutils extension -- absent on macOS's BSD
+# chmod, which this can run under when an operator drives it from their own
+# laptop rather than dellserver itself. `stat`'s format flag also differs
+# (GNU `-c`, BSD `-f`), so try both rather than picking one.
+chmod "$(stat -c '%a' "$CFG" 2>/dev/null || stat -f '%OLp' "$CFG")" "$TMP"
 mv "$TMP" "$CFG"
 trap - EXIT
 echo "  coordinator.yml updated"

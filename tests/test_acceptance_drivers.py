@@ -511,8 +511,17 @@ class TestRunDriverCliPytest:
     def test_crash_before_report_written_returns_no_tests(self, tmp_path) -> None:
         # A command that dies before pytest ever runs (e.g. a typo) leaves no
         # junit-xml file behind — surfaced as "0 tests found", not a crash.
+        #
+        # The trailing `#` matters: `_run_cli_pytest` appends
+        # ` --junit-xml=<path>` to whatever command it's given, and macOS's
+        # `/bin/sh` (bash in POSIX mode) rejects the shell builtin `exit`
+        # with more than one argument ("too many arguments") where Linux's
+        # `/bin/sh` (dash) silently ignores the extras -- a shell comment
+        # discards the appended flag identically on both before `exit` ever
+        # sees it, so this exercises the same "died before pytest ran"
+        # shape everywhere rather than a POSIX grey area in `exit` itself.
         result = run_driver(
-            "cli-pytest", "exit 2", cwd=str(tmp_path),
+            "cli-pytest", "exit 2 #", cwd=str(tmp_path),
         )
         assert result.exit_code == 2
         assert result.tests == []

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -175,6 +176,13 @@ def test_live_config_missing_entirely_is_also_a_regression(tmp_path: Path) -> No
 
 
 @pytest.mark.skipif(shutil.which("sed") is None, reason="sed not available")
+@pytest.mark.skipif(
+    sys.platform == "darwin",
+    reason="BSD sed's -i refuses to edit through a symlink at all "
+    "('in-place editing only works for regular files', exit 1) instead of "
+    "replacing it -- the opposite of the GNU-sed incident (#1832) this "
+    "reproduces, so there is nothing to detect here on macOS",
+)
 def test_sed_i_over_the_symlink_breaks_it_and_is_detected(tmp_path: Path) -> None:
     """#1832: the exact reproduction from the incident. `sed -i` (and most
     editors) do NOT write through a symlink — they write a temp file and
