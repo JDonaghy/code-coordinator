@@ -1142,6 +1142,21 @@ def _pre_existing_notes(leg_output: str) -> list[str]:
     return notes[:_MAX_PRE_EXISTING_NOTES]
 
 
+def _leg_test_output(leg_id: str) -> str | None:
+    """The leg's own full (pre-truncation) smoke log, or `None` when it was
+    never persisted or can't be read — the ONE place that reads
+    `coord.state.COORD_DIR / "test_output" / f"{leg_id}.txt"`, shared by
+    :func:`_write_fanout_failure_evidence` and :func:`infra_timeout_leg`
+    rather than each keeping its own copy of the same read (#2096).
+    """
+    from coord.state import COORD_DIR  # noqa: PLC0415
+
+    try:
+        return (COORD_DIR / "test_output" / f"{leg_id}.txt").read_text()
+    except OSError:
+        return None
+
+
 def _write_fanout_failure_evidence(
     work_parent_id: str,
     leg_states: list[tuple[str, tuple[str, ...], str | None, str | None, str | None]],
@@ -1159,7 +1174,6 @@ def _write_fanout_failure_evidence(
         extract_failure_evidence,
         format_evidence_block,
     )
-    from coord.state import COORD_DIR  # noqa: PLC0415
 
     sections: list[str] = []
     for leg_id, caps, state, reason, command in leg_states:
@@ -1168,11 +1182,7 @@ def _write_fanout_failure_evidence(
         header = f"capability set [{'+'.join(caps)}] failed"
         if command:
             header += f" (ran `{_bounded_command_label(command)}`)"
-        leg_output = ""
-        try:
-            leg_output = (COORD_DIR / "test_output" / f"{leg_id}.txt").read_text()
-        except OSError:
-            leg_output = ""
+        leg_output = _leg_test_output(leg_id) or ""
         block = format_evidence_block(extract_failure_evidence(leg_output)) if leg_output else ""
         # #4166: the extractor keeps compiler/test lines and drops
         # everything else, including the agent's own pre-existing-failure
@@ -1369,8 +1379,8 @@ def finalize_smoke_fanout(work_parent_id: str) -> None:
                 failing_legs
                 and siblings_passed
                 and all(
-                    low_load_timeout_leg(reason) is not None
-                    for _, _, reason in failing_legs
+                    infra_timeout_leg(reason, _leg_test_output(leg_id)) is not None
+                    for leg_id, _, reason in failing_legs
                 )
             ):
                 failing_tags = {"+".join(sorted(caps)) for _, caps, _ in failing_legs}
@@ -3736,12 +3746,39 @@ def abandoned_background_smoke_tally(count: int) -> str:
 # downstream quadraui row behind the fix-round ceiling.
 #
 # Scoped deliberately to the shape the incidents actually showed: EVERY
-# failing leg in the fold is a low-load timeout (:func:`low_load_timeout_
-# leg` below) AND at least one sibling leg passed. A high-load timeout (the
-# host genuinely busy — load at or above roughly one per core, or anything
-# this module cannot confirm is low) is NOT this shape and falls straight
-# through to the ordinary "failed" fold below, unchanged — #4130's existing
-# behaviour the acceptance criteria ask to keep.
+# failing leg in the fold is an infra timeout (:func:`infra_timeout_leg`
+# below) AND at least one sibling leg passed. Anything that function cannot
+# confirm — no timeout-kill shape at all, a load at/above its generous
+# ceiling, or a stage that DID report a failure before the kill — is NOT
+# this shape and falls straight through to the ordinary "failed" fold
+# below, unchanged — #4130's existing behaviour the acceptance criteria ask
+# to keep.
+#
+# #4321: `infra_timeout_leg` itself widens WHICH timeouts count past
+# `low_load_timeout_leg`'s own narrow, load-only rule — see its own
+# docstring just above `low_load_timeout_leg` for why a load-only ceiling
+# stopped being enough once cargo's own build/test saturates every core.
+
+
+def _parsed_timeout_kill_load(reason: str) -> tuple[float, int] | None:
+    """``(load1, cores)`` parsed out of *reason*'s own
+    ``coord.failure_triage._TIMEOUT_KILL_RE`` match — ``None`` for no match
+    at all, or a load the host couldn't measure (``"unknown"``).
+
+    The ONE place both :func:`low_load_timeout_leg` and
+    :func:`infra_timeout_leg` pull the raw figures from (#2096) — neither
+    keeps its own copy of the same regex-and-parse, so the two can never
+    read the SAME marker text two different ways.
+    """
+    from coord.failure_triage import _TIMEOUT_KILL_RE  # noqa: PLC0415
+
+    match = _TIMEOUT_KILL_RE.search(reason)
+    if match is None or match.group(1) is None or match.group(2) is None:
+        return None
+    try:
+        return float(match.group(1)), int(match.group(2))
+    except ValueError:  # pragma: no cover — regex only matches digits
+        return None
 
 
 def low_load_timeout_leg(reason: str | None) -> tuple[float, int] | None:
@@ -3760,17 +3797,65 @@ def low_load_timeout_leg(reason: str | None) -> tuple[float, int] | None:
     """
     if not reason:
         return None
-    from coord.failure_triage import _TIMEOUT_KILL_RE  # noqa: PLC0415
-
-    match = _TIMEOUT_KILL_RE.search(reason)
-    if match is None or match.group(1) is None or match.group(2) is None:
+    parsed = _parsed_timeout_kill_load(reason)
+    if parsed is None:
         return None
-    try:
-        load1 = float(match.group(1))
-        cores = int(match.group(2))
-    except ValueError:  # pragma: no cover — regex only matches digits
-        return None
+    load1, cores = parsed
     if cores <= 0 or load1 >= cores:
+        return None
+    return load1, cores
+
+
+#: #4321: a Rust smoke's own `cargo test`/`clippy` saturates every core for
+#: the whole run, so a genuine wall-clock timeout on a cargo repo routinely
+#: measures load AT or ABOVE one per core — :func:`low_load_timeout_leg`'s
+#: own ceiling — even though nothing is actually broken. That makes the
+#: low-load rule almost never fire for exactly the repos #4301 was written
+#: for, and the branch falls through to an ordinary `coord fix` round with
+#: nothing to fix (quadraui#3241). Widening the LOAD ceiling alone would
+#: risk calling a genuinely contended host "infra" on no evidence at all,
+#: so :func:`infra_timeout_leg` widens the SIGNAL instead: a load up to
+#: :data:`INFRA_TIMEOUT_LOAD_CEILING_MULTIPLIER` x the core count is also
+#: infra, but only when the leg's own (pre-truncation) smoke log positively
+#: shows no stage ever printed a verdict — no `FAILED STAGES` summary, no
+#: per-stage cargo/pytest failure marker
+#: (:func:`coord.failure_evidence.extract_failure_evidence`). A stage that
+#: DID report a failure before the kill is a real, timing-adjacent failure,
+#: never infra, regardless of how low the load was.
+INFRA_TIMEOUT_LOAD_CEILING_MULTIPLIER = 2
+
+
+def infra_timeout_leg(reason: str | None, log: str | None) -> tuple[float, int] | None:
+    """``(load1, cores)`` when *reason*/*log* together prove a Test-stage
+    leg's timeout was infra (#4321) — strictly a SUPERSET of
+    :func:`low_load_timeout_leg`'s own narrower, load-only verdict, never a
+    narrower one: whatever that function already grants, this grants too,
+    with no *log* required.
+
+    Beyond that floor, a load up to
+    :data:`INFRA_TIMEOUT_LOAD_CEILING_MULTIPLIER` x the core count is ALSO
+    infra, but only when *log* is non-empty and
+    :func:`coord.failure_evidence.extract_failure_evidence` finds no
+    ``failed_stages`` in it — i.e. the command was killed before any stage
+    ever reported a verdict, success or failure. No *log* (never persisted,
+    or a read failure) answers nothing either way and must never silently
+    take the permissive branch (#2096) — it degrades to exactly
+    :func:`low_load_timeout_leg`'s own verdict, nothing more.
+    """
+    narrow = low_load_timeout_leg(reason)
+    if narrow is not None:
+        return narrow
+    if not reason or not log:
+        return None
+    parsed = _parsed_timeout_kill_load(reason)
+    if parsed is None:
+        return None
+    load1, cores = parsed
+    if cores <= 0 or load1 >= INFRA_TIMEOUT_LOAD_CEILING_MULTIPLIER * cores:
+        return None
+    from coord.failure_evidence import extract_failure_evidence  # noqa: PLC0415
+
+    if extract_failure_evidence(log).failed_stages:
         return None
     return load1, cores
 
