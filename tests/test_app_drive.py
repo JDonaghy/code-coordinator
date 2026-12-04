@@ -108,10 +108,6 @@ def _real_windows_side_python() -> tuple[str | None, str | None]:
     return argv0, None
 
 
-def _pid_exists(pid: int) -> bool:
-    return os.path.exists(f"/proc/{pid}")
-
-
 @pytest.fixture(autouse=True)
 def _sandbox_coord_dir(tmp_path, monkeypatch):
     """#3590 review: every real ``open_session`` in this module writes a
@@ -154,7 +150,7 @@ class TestTuiPtyAppDriveBlackBox:
         assert opened.exit_code == 0, opened.output
         session_id = json.loads(opened.output)["session_id"]
         handle = load_session(session_id)
-        assert _pid_exists(handle.pid)
+        assert _pid_alive(handle.pid)
 
         # #3590 review: the acceptance criterion this test exists for is
         # "leaves no CHILD process behind" (run 1 leaked 134 orphaned
@@ -166,7 +162,7 @@ class TestTuiPtyAppDriveBlackBox:
         assert handle.app_pid is not None, "daemon did not report the real app's pid"
         assert handle.app_pid != handle.pid
         app_pid = handle.app_pid
-        assert _pid_exists(app_pid)
+        assert _pid_alive(app_pid)
 
         sent = runner.invoke(
             app_drive_group, ["send", "--session", session_id, "--text", "hi there\n"],
@@ -202,10 +198,10 @@ class TestTuiPtyAppDriveBlackBox:
         # #2096: confirmed by re-observing BOTH pids, never assumed from
         # the mere absence of an error above.
         deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and (_pid_exists(handle.pid) or _pid_exists(app_pid)):
+        while time.monotonic() < deadline and (_pid_alive(handle.pid) or _pid_alive(app_pid)):
             time.sleep(0.1)
-        assert not _pid_exists(handle.pid), "daemon process leaked after close"
-        assert not _pid_exists(app_pid), "the real app/pty child process leaked after close (#3583 leak class)"
+        assert not _pid_alive(handle.pid), "daemon process leaked after close"
+        assert not _pid_alive(app_pid), "the real app/pty child process leaked after close (#3583 leak class)"
 
         with pytest.raises(AppDriveError):
             load_session(session_id)
@@ -442,6 +438,17 @@ class TestOpenSessionCloseSession:
             finally:
                 close_session(handle)
 
+    @pytest.mark.skipif(
+        sys.platform != "linux",
+        reason=(
+            "gtk-native is Linux-only by construction (coord.gtk_native_driver."
+            "LinuxGtkCalls raises GtkNativeRuntimeError for any other platform "
+            "before session_available() is even reached, per its own module "
+            "docstring's 'Missing-display precheck' note) — a missing display "
+            "is 'unavailable', but a non-Linux host is a hard construction "
+            "failure, a different condition this test does not cover"
+        ),
+    )
     def test_open_gtk_native_on_a_headless_box_reports_unavailable_not_a_crash(self):
         """#3510/#3566, exercised for real (no fake): this CI sandbox has
         neither `$DISPLAY` nor `$WAYLAND_DISPLAY` set, so `gtk-native`'s own
