@@ -128,6 +128,34 @@ def test_other_posix_platform_resolves_to_dot_coord(monkeypatch) -> None:
     assert default_coord_dir() == Path.home() / ".coord"
 
 
+# ── #4312: tests/conftest.py's autouse darwin-override fixture ─────────────
+#
+# These exercise the OTHER half of the #4312 fix directly, from outside
+# tests/conftest.py: every ordinary test (this one included — it carries
+# no `real_native_dir_platforms` marker) should see `default_coord_dir()`
+# follow `$HOME` on a simulated darwin platform exactly like POSIX, because
+# the autouse `_darwin_resolves_like_posix_for_tests` fixture has already
+# excluded darwin from `_NATIVE_DIR_PLATFORMS` for THIS test process.
+
+
+def test_autouse_fixture_makes_darwin_follow_home_like_posix(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert default_coord_dir() == tmp_path / ".coord"
+
+
+def test_autouse_fixture_does_not_touch_win32(monkeypatch) -> None:
+    """Only darwin is excluded by the test-only override — win32 keeps its
+    real `platformdirs` resolution even under the autouse fixture."""
+    import platformdirs
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(platformdirs, "user_data_dir", lambda *a, **k: r"C:\native")
+
+    assert default_coord_dir() == Path(r"C:\native")
+
+
+@pytest.mark.real_native_dir_platforms
 def test_darwin_resolves_via_platformdirs_not_dot_coord(monkeypatch) -> None:
     """macOS is POSIX (fcntl/termios/tty all work there) but still gets an
     OS-native dir per the issue's explicit "Windows/mac" scope, not ~/.coord.
@@ -138,6 +166,13 @@ def test_darwin_resolves_via_platformdirs_not_dot_coord(monkeypatch) -> None:
     below) this stubs ``platformdirs.user_data_dir`` itself rather than
     relying on the real macOS backend running under a late ``sys.platform``
     monkeypatch, which would only work by accident of import order.
+
+    #4312: ``tests/conftest.py``'s autouse ``_darwin_resolves_like_posix_
+    for_tests`` fixture excludes darwin from ``_NATIVE_DIR_PLATFORMS`` for
+    every OTHER test, so a test's own ``$HOME`` monkeypatch isolates state
+    on a real macOS Test leg the same way it already does on POSIX. This
+    test exists to pin the OPPOSITE, real behaviour -- it opts back out via
+    the ``real_native_dir_platforms`` marker.
     """
     import platformdirs
 

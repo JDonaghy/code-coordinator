@@ -302,4 +302,12 @@ markers = [
     # so these tests are greppable as a single set. The set should shrink as
     # CP-1/CP-5/CP-7 port each mechanism; see docs/CROSS_PLATFORM.md.
     "posix_only: needs a POSIX-only OS primitive (pty.fork/fcntl.flock/tmux) not yet ported to Windows",
+    # #4312: opts a test back out of tests/conftest.py's autouse
+    # `_darwin_resolves_like_posix_for_tests` fixture, which excludes
+    # darwin from `coord.platform_paths._NATIVE_DIR_PLATFORMS` for every
+    # OTHER test so a `$HOME` monkeypatch isolates state on macOS the same
+    # way it already does on POSIX. tests/test_platform_paths.py's own
+    # darwin-vs-platformdirs assertions need the REAL behaviour intact to
+    # test it at all.
+    "real_native_dir_platforms: needs the real darwin/win32 native-dir resolution, not tests/conftest.py's test-only darwin override",
 ]

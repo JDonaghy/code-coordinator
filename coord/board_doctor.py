@@ -177,6 +177,21 @@ HOST_UNREACHABLE_ACTION = "reap + re-dispatch"
 #: so a repo with ten blocked PRs produces one alert, not ten.
 CAUSE_BASELINE_RED = "baseline-red"
 
+#: #4312: a sharper variant of :data:`CAUSE_BASELINE_RED` for the streak
+#: where every confirmed-red run landed on ONE host while another host ran
+#: the SAME base and got a genuine `passed` — macmini running the full
+#: suite on macOS while the Linux hosts stayed green on an identical base
+#: is the motivating case. That is not "the base is red", it is "this
+#: host's environment disagrees with the base" (a missing toolchain, a
+#: platform-specific test assumption, …) — a human should go fix the HOST
+#: or the test's platform guard, not treat `main` itself as broken.
+#: Never registered in `coord.board_doctor_policy.ALLOWLIST`, same as
+#: :data:`CAUSE_BASELINE_RED` — there is no safe auto-action for either
+#: shape, only a human decision. :func:`host_env_baseline_red_host` is the
+#: detector; :func:`baseline_red_rows` mints this cause instead of the
+#: plain one whenever that detector names a host.
+CAUSE_HOST_ENV_BASELINE_RED = "host-env-baseline-red"
+
 #: A narrow cause minted by :func:`_reclassify_checks_stale_race`, never by
 #: `queue_diagnose` itself (#3859) — mirrors :data:`CAUSE_CEILING_BLOCKED_
 #: MERGEABLE`'s own "promote only an independently-confirmed subset of
@@ -3342,7 +3357,10 @@ def _confirm_merge_pending_stuck(
 _BASELINE_RED_ROW_ISSUE = 0
 
 
-def baseline_red_rows(blocked_streaks: Mapping[str, int]) -> list[StuckRow]:
+def baseline_red_rows(
+    blocked_streaks: Mapping[str, int],
+    host_env_red_hosts: Mapping[str, str] | None = None,
+) -> list[StuckRow]:
     """One :class:`StuckRow` per repo whose base is confirmed red (#3386).
 
     *blocked_streaks* is ``{repo: streak}`` for every repo already past
@@ -3355,19 +3373,105 @@ def baseline_red_rows(blocked_streaks: Mapping[str, int]) -> list[StuckRow]:
     rows that repo has in either queue, so the escalation ladder files ONE
     alert for the repo, not one per stuck PR: the rows underneath are not
     individually wrong, the base is.
+
+    *host_env_red_hosts* (#4312) is ``{repo: host}`` for every repo in
+    *blocked_streaks* whose streak :func:`host_env_baseline_red_host` has
+    pinned to a SINGLE host that disagrees with every other host running
+    the same base — e.g. a macOS-only Test leg going red while Linux hosts
+    stay green on an identical commit. A repo present there gets
+    :data:`CAUSE_HOST_ENV_BASELINE_RED` instead of the plain
+    :data:`CAUSE_BASELINE_RED`, naming the host in *evidence*, so this
+    never reads as "the repo-wide base is broken" when the evidence only
+    supports "this one host's environment is". Defaults to ``None`` (every
+    existing caller keeps the pre-#4312 plain classification).
     """
-    return [
-        StuckRow(
-            queue="baseline-red",
-            key=f"{repo_name}#{_BASELINE_RED_ROW_ISSUE}",
-            state="blocked",
-            cause=CAUSE_BASELINE_RED,
-            confidence=queue_diagnose.CONFIDENCE_HIGH,
-            evidence=(f"baseline_red_streak={streak}",),
-            fresh=True,
+    host_env_red_hosts = host_env_red_hosts or {}
+    rows = []
+    for repo_name, streak in blocked_streaks.items():
+        host = host_env_red_hosts.get(repo_name)
+        evidence = (f"baseline_red_streak={streak}",)
+        if host is not None:
+            cause = CAUSE_HOST_ENV_BASELINE_RED
+            evidence = evidence + (f"host={host}",)
+        else:
+            cause = CAUSE_BASELINE_RED
+        rows.append(
+            StuckRow(
+                queue="baseline-red",
+                key=f"{repo_name}#{_BASELINE_RED_ROW_ISSUE}",
+                state="blocked",
+                cause=cause,
+                confidence=queue_diagnose.CONFIDENCE_HIGH,
+                evidence=evidence,
+                fresh=True,
+            )
         )
-        for repo_name, streak in blocked_streaks.items()
-    ]
+    return rows
+
+
+def host_env_baseline_red_host(board: Board, repo_name: str) -> str | None:
+    """Name the single host behind *repo_name*'s current baseline-red
+    streak, when the streak is host-specific rather than repo-wide (#4312).
+
+    Walks *repo_name*'s Test-stage assignments (both `board.active` and
+    `board.completed`) newest-first and reconstructs the SAME consecutive
+    window `coord.state._record_test_verdict_local` counts into the
+    persisted streak: a `skipped`/`baseline_red`-confirmed verdict extends
+    the window, a genuine (non-`baseline_red`) `passed` verdict closes it,
+    and anything else (`failed`, an unconfirmed `passed`) is skipped over
+    without affecting either — mirroring that function's own increment/
+    clear branches rather than inventing a second, possibly-disagreeing
+    window (#2096: one question, one answer).
+
+    Returns the one machine name behind every verdict in that window when,
+    and only when, (a) that window names exactly one machine, and (b) at
+    least one OTHER machine has a genuine `passed` verdict for the same
+    `test_base_sha` the window's own verdicts carry (falling back to any
+    other machine's genuine `passed` at all, for the rare case none of the
+    window's own verdicts recorded a `test_base_sha`). Returns ``None``
+    otherwise — including when every host agrees, or when nothing else
+    contradicts the redness — so callers default to the repo-wide
+    :data:`CAUSE_BASELINE_RED` unless this positively identifies a single
+    disagreeing host.
+    """
+    assignments = [a for a in (*board.active, *board.completed) if a.repo_name == repo_name]
+    verdicts = [a for a in assignments if a.test_state is not None]
+    verdicts.sort(key=lambda a: a.finished_at or a.dispatched_at or 0.0, reverse=True)
+
+    red_hosts: set[str] = set()
+    red_base_shas: set[str] = set()
+    other_pass_hosts_same_base: set[str] = set()
+    other_pass_hosts_any: set[str] = set()
+    in_window = True
+    for a in verdicts:
+        is_red_skip = a.test_state == "skipped" and a.test_confirmation == "baseline_red"
+        is_genuine_pass = a.test_state == "passed" and a.test_confirmation != "baseline_red"
+        if in_window:
+            if is_red_skip:
+                red_hosts.add(a.machine_name)
+                if a.test_base_sha:
+                    red_base_shas.add(a.test_base_sha)
+                continue
+            if is_genuine_pass:
+                in_window = False
+            else:
+                # Neither extends nor closes the window (#3386's own
+                # increment/clear branches agree) — skip over it.
+                continue
+        if is_genuine_pass:
+            other_pass_hosts_any.add(a.machine_name)
+            if a.test_base_sha and a.test_base_sha in red_base_shas:
+                other_pass_hosts_same_base.add(a.machine_name)
+
+    if len(red_hosts) != 1:
+        return None
+    red_host = next(iter(red_hosts))
+    other_pass_hosts_same_base.discard(red_host)
+    other_pass_hosts_any.discard(red_host)
+
+    if red_base_shas:
+        return red_host if other_pass_hosts_same_base else None
+    return red_host if other_pass_hosts_any else None
 
 
 #: Synthetic queue for the one-row-per-root alert a repo idling entirely
@@ -7217,7 +7321,12 @@ def _collect_rows_with_board(
             return row
 
         rows = [_suppress_if_blocked(row) for row in rows]
-        rows.extend(baseline_red_rows(blocked_streaks))
+        host_env_red_hosts = {
+            repo_name: host
+            for repo_name in blocked_streaks
+            if (host := host_env_baseline_red_host(board, repo_name)) is not None
+        }
+        rows.extend(baseline_red_rows(blocked_streaks, host_env_red_hosts))
 
     # A live read over *entries*, cross-referenced against every row this
     # walk has classified so far — independent of where in the walk it
