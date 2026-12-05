@@ -6796,6 +6796,27 @@ def is_merge_gate_block_reason(reason: str | None) -> bool:
     return _is_merge_gate_block_reason(reason)
 
 
+def is_merge_stage_death_reason(reason: str | None) -> bool:
+    """#4332: does *reason* name EITHER of the two shapes
+    `_reconcile_running`'s #2972 ceiling exemption treats as "nothing left
+    to fix, the only open gate is merge/CI" — :func:`is_merge_gate_block_reason`
+    (#3577's merge-attempted-N-times/stale-CI/gate-divergence shapes) OR
+    :func:`_is_deadline_merge_only_exit_reason` (#4120's own-deadline exit
+    with review approved and Test passed).
+
+    ONE predicate for both callers that need this exact question answered
+    — `_reconcile_running` here, and `coord.commands.drive_queue.
+    _fetch_live_running_merge_gate`'s target filter — so they classify the
+    same death the same way by construction, never by two text matches
+    kept in sync by hand. Before this, the shell-level fetch filtered on
+    `is_merge_gate_block_reason` alone, so a deadline-exit death (named
+    only by the second shape) never got a live probe at all: the dying
+    drive's own stale reading made the case for exemption, but nothing
+    fresh ever confirmed it in production — the exact gap #4332 closes.
+    """
+    return is_merge_gate_block_reason(reason) or _is_deadline_merge_only_exit_reason(reason)
+
+
 def _is_empty_branch_death_reason(reason: str | None) -> bool:
     """#2363: does *reason* name the "claimed success, wrote nothing"
     signature — an acceptance-author or plain work session that exited
@@ -8515,19 +8536,12 @@ def _reconcile_running(
     # never asked about Test/Review in the first place. Unifying the two
     # would mean teaching one of them to re-derive evidence it doesn't need.
     #
-    # #4332 (follow-up on #4120's "Expected #1"): a dead drive's OWN
-    # wall-clock deadline (:func:`_is_deadline_merge_only_exit_reason`) is
-    # the SAME shape as a merge-gate-shaped death for this purpose — both
-    # say "nothing left to fix, the only open gate is merge/CI" — so it is
-    # ORed into the same predicate rather than given a parallel boolean.
-    # The live-confirmation requirement is unconditional for EITHER shape:
-    # `own_reason`'s own text (whichever of the two matched) is never
-    # itself the evidence, only the trigger to go look for fresh evidence —
-    # see `_is_deadline_merge_only_exit_reason`'s docstring for why a
-    # dead drive's last board read, alone, must never be trusted as current.
-    own_reason_is_merge_stage_death = _is_merge_gate_block_reason(
-        own_reason
-    ) or _is_deadline_merge_only_exit_reason(own_reason)
+    # #4332: `is_merge_stage_death_reason` covers both shapes (merge-gate-
+    # blocked AND #4120's deadline-exit) with ONE predicate — see its own
+    # docstring. The live-confirmation requirement right below is
+    # unconditional either way: `own_reason`'s text is only ever the
+    # trigger to go look for fresh evidence, never the evidence itself.
+    own_reason_is_merge_stage_death = is_merge_stage_death_reason(own_reason)
     ceiling_exempt_merge_stage_exit = (
         own_reason_is_merge_stage_death
         and _running_merge_gate_reading(entry, facts, live_running_merge_gate)

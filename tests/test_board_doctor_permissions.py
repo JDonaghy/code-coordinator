@@ -8,6 +8,8 @@ uses for its own module.
 
 from __future__ import annotations
 
+import types
+
 import pytest
 
 from coord import queue_diagnose, state
@@ -2462,6 +2464,88 @@ class TestInvestigatorClearLatchAndMerge:
 
         assert result["acted"] is False
         assert "no approval bound" in result["detail"]
+
+    def test_merge_leaves_a_stale_merging_entry_alone_once_already_merged_on_github(
+        self, monkeypatch,
+    ) -> None:
+        """#4332: a `MERGING` row whose PR already landed on GitHub (the
+        call that set this state crashed between a successful `merge_pr`
+        and persisting `MERGED`, never mid-attempt) must never be
+        re-attempted — `gh pr merge` on an already-merged PR errors, it is
+        not a harmless no-op. `process()` must not even be called; the
+        stale row is left for `coord.merge_queue.prune_stale_queue_entries`
+        to clean up."""
+        from coord import merge_queue as mq
+        from coord.board_doctor_permissions import investigator_merge
+
+        repo = _fixit_repo()
+        config = _fixit_config(repo)
+        board = Board()
+        entry = mq.QueuedMerge(
+            assignment_id="w1", repo_name="api", repo_github="acme/api",
+            branch="issue-1-fix", target_branch="main", issue_number=1,
+            issue_title="Fix the thing", state=mq.MERGING,
+        )
+        mq.save_queue([entry])
+
+        def _process_must_not_run(*a, **k):
+            raise AssertionError("process() must not run on an already-merged row")
+
+        monkeypatch.setattr(mq, "process", _process_must_not_run)
+        gh_ops = types.SimpleNamespace(pr_is_merged=lambda repo, branch: True)
+
+        result = investigator_merge(
+            "api", 1, board, config, gh_ops=gh_ops, reason="stale merging row",
+        )
+
+        assert result["acted"] is False
+        assert "already merged" in result["detail"]
+        queue_after = mq.load_queue()
+        assert queue_after[0].state == mq.MERGING
+
+    def test_merge_resets_a_stale_merging_entry_not_yet_merged_and_retries(
+        self, monkeypatch,
+    ) -> None:
+        """The other way a `MERGING` row can go stale (#4332): the
+        `gh_ops.merge_pr` call that set this state never actually landed
+        (the process crashed mid-call) — confirmed by a live
+        `pr_is_merged` read coming back `False`. The row is reset to
+        `PENDING` and handed to the ordinary flow, which re-confirms
+        approval and attempts the merge for real — the SAME action a
+        fresh `pending` candidate gets, not a permanent no-op."""
+        from coord import merge_queue as mq
+        from coord.board_doctor_permissions import investigator_merge
+
+        repo = _fixit_repo()
+        config = _fixit_config(repo)
+        board = Board()
+        entry = mq.QueuedMerge(
+            assignment_id="w1", repo_name="api", repo_github="acme/api",
+            branch="issue-1-fix", target_branch="main", issue_number=1,
+            issue_title="Fix the thing", state=mq.MERGING,
+        )
+        mq.save_queue([entry])
+
+        monkeypatch.setattr(mq, "has_approved_review", lambda *a, **k: True)
+        captured: dict = {}
+
+        def _fake_process(items, gh_ops, **kwargs):
+            captured["state_at_process"] = items[0].state
+            items[0].state = mq.MERGED
+            return [mq.MergeEvent(items[0], "merged", "merged cleanly")]
+
+        monkeypatch.setattr(mq, "process", _fake_process)
+        gh_ops = types.SimpleNamespace(pr_is_merged=lambda repo, branch: False)
+
+        result = investigator_merge(
+            "api", 1, board, config, gh_ops=gh_ops, reason="stale merging row",
+        )
+
+        assert result["acted"] is True
+        assert result["detail"] == "merged cleanly"
+        assert captured["state_at_process"] == mq.PENDING
+        queue_after = mq.load_queue()
+        assert queue_after[0].state == mq.MERGED
 
     def test_clear_latch_acts_once_approval_and_live_mergeability_both_confirm(
         self, monkeypatch,
