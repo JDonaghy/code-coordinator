@@ -2258,6 +2258,78 @@ def test_is_deadline_merge_only_exit_reason_matches_only_that_shape():
     )
 
 
+def test_a_deadline_merge_only_exit_with_a_live_clear_gate_exempts_the_ceiling():
+    """#4332 (follow-up on #4120's "Expected #1"): the SAME deadline-exit
+    shape as test_a_deadline_merge_only_exit_still_blocks_but_names_the_
+    real_cause, but this time with a `live_running_merge_gate` override
+    confirming `PLAN_READY` for this entry — exactly what `coord.
+    commands.drive_queue._fetch_live_running_merge_gate` would hand
+    `plan_tick` in production on the very next tick after the dead drive's
+    own deadline exit. This is the live hand-off the issue asked for: the
+    row goes straight to `merge_only` instead of burning its #2972 lifetime
+    budget and landing `blocked`."""
+    key = entry_key(REPO, 1650)
+    own_reason = (
+        f"drive exited for {key} (exit_code=3): deadline of 240m exceeded "
+        "— review approved and Test passed; the only gate still open is "
+        "merge/CI (#4120): no work/fix leg is owed here, this is a "
+        "merge-only wait, not a fix-round ceiling"
+    )
+    facts = IssueFacts(known=True, issue_state="open", work_leg_count=3)
+    view = BoardView(issues={key: facts})
+    dead = _dead_running_entry(max_fix_rounds=2, attempts=0)
+    plan = plan_tick(
+        [dead],
+        view,
+        capacity=1,
+        now=NOW,
+        fix_round_config_default=None,
+        exit_reasons={key: own_reason},
+        live_running_merge_gate={key: False},
+    )
+    reconcile = plan.reconciles[0]
+    assert reconcile.outcome == "merge_only"
+    assert own_reason in reconcile.reason
+    assert "(#2972)" not in reconcile.reason
+    assert len(plan.blocked) == 0
+    assert plan.merge_only == (dead,)
+
+
+def test_a_deadline_merge_only_exit_with_a_live_shut_gate_keeps_the_ceiling():
+    """The inverse: a `live_running_merge_gate` override confirming the
+    gate is STILL shut (``True``) — e.g. CI went red between the dying
+    drive's own last read and this tick's live probe — must not be
+    mistaken for an exemption. The deadline-exit own_reason's OWN stale
+    text is never enough on its own; only a FRESH confirmed-clear reading
+    is."""
+    key = entry_key(REPO, 1650)
+    own_reason = (
+        f"drive exited for {key} (exit_code=3): deadline of 240m exceeded "
+        "— review approved and Test passed; the only gate still open is "
+        "merge/CI (#4120): no work/fix leg is owed here, this is a "
+        "merge-only wait, not a fix-round ceiling"
+    )
+    facts = IssueFacts(known=True, issue_state="open", work_leg_count=3)
+    view = BoardView(issues={key: facts})
+    plan = plan_tick(
+        [_dead_running_entry(max_fix_rounds=2, attempts=0)],
+        view,
+        capacity=1,
+        now=NOW,
+        fix_round_config_default=None,
+        exit_reasons={key: own_reason},
+        live_running_merge_gate={key: True},
+        live_running_merge_gate_reason={key: "CI now failing"},
+    )
+    reconcile = plan.reconciles[0]
+    assert reconcile.outcome == "exhausted"
+    assert "fix-round ceiling" in reconcile.reason
+    assert "(#2972)" in reconcile.reason
+    assert "NOTE (#4120)" in reconcile.reason
+    assert "CI now failing" in reconcile.reason
+    assert len(plan.blocked) == 1
+
+
 def test_is_review_fix_budget_stop_reason_matches_only_that_shape():
     from coord.drive_queue import is_review_fix_budget_stop_reason
 

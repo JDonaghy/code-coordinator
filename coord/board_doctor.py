@@ -95,9 +95,13 @@ CONVERGENCE_LIMIT = 3
 #: SAME counter the hourly sweep still relies on for these causes.
 MECHANICAL_SWEEP_COUNTER_NAMESPACE = "mechanical-only"
 
-#: Merge-queue states this sweep treats as "stuck". A row merely waiting
-#: its turn (``pending``/``merging``) or past (``merged``/``skipped``) is
-#: not this doctor's problem — only a row that cannot progress on its own.
+#: Merge-queue states this sweep treats as "stuck" UNCONDITIONALLY, with no
+#: staleness check at all. A row merely waiting its turn (``pending``) or
+#: past (``merged``/``skipped``) is not this doctor's problem on its own —
+#: but see :func:`merge_queue_rows`'s own #4332 paragraph: ``pending`` AND
+#: ``merging`` both still get a STALENESS-gated fallback candidate below,
+#: since either can also mean "stuck", just not unconditionally the way
+#: ``conflict``/``human_required`` are.
 _MERGE_QUEUE_STUCK_CAUSE: dict[str, str] = {
     "conflict": queue_diagnose.CAUSE_MERGE_CONFLICT,
     "human_required": queue_diagnose.CAUSE_GATE_BLOCKED,
@@ -3253,9 +3257,10 @@ def merge_queue_rows(
       reading of the SAME live evidence `_MERGE_QUEUE_STUCK_CAUSE` already
       has in hand, not a reclassification of a settled verdict, so it
       belongs here rather than in a post-hoc ``_reclassify_*`` pass.
-    * A ``pending`` entry (otherwise invisible to this function entirely —
-      waiting its turn is not stuck) whose ``last_attempt`` is set and at
-      least :data:`MERGE_PENDING_STALE_AFTER_SECONDS` old is labelled
+    * A ``pending`` OR ``merging`` entry (otherwise invisible to this
+      function entirely — waiting its turn, or mid-attempt, is not stuck)
+      whose ``last_attempt`` is set and at least
+      :data:`MERGE_PENDING_STALE_AFTER_SECONDS` old is labelled
       :data:`CAUSE_MERGE_PENDING_STUCK` — but only as a cheap candidate
       filter. Staleness alone is not proof the row is actually stuck
       (see :func:`_confirm_merge_pending_stuck`'s docstring), so this
@@ -3276,6 +3281,27 @@ def merge_queue_rows(
       the owning drive is very likely still alive and polling, so leaving
       this entry OFF this filter is what lets that shape see it.
 
+      #4332 (follow-up on #4120's own "Expected #1"): ``merging`` joins
+      ``pending`` in this filter because it is the SAME "stale candidate,
+      not yet proof" shape, one state later — :func:`coord.merge_queue.
+      process` sets ``entry.state = MERGING`` and ``entry.last_attempt =
+      time.time()`` together, immediately before the single `gh_ops.
+      merge_pr` call that resolves to ``merged``/``conflict`` within the
+      SAME function call; a persisted row still reading ``merging`` after
+      the staleness floor means that one call never returned — the
+      process crashed or was killed mid-attempt — not that a merge is
+      genuinely in flight. Before this, such a row was invisible to this
+      ENTIRE sweep: :data:`_MERGE_QUEUE_STUCK_CAUSE` has no entry for
+      ``merging`` (it is not a cause `queue_diagnose` recognises as
+      "stuck" on its own — a live attempt is normal, not a problem), and
+      the ``pending``-only fallback above never matched it either. #4120's
+      review=approved/Test=passed + CI-stranded incident shape is not
+      specific to the drive-queue row's own last known state; a dead
+      process can leave a merge-queue row stuck exactly this way too, and
+      :func:`_confirm_merge_pending_stuck`'s live re-check below already
+      re-derives the real gate fresh — it is never more trusting of a
+      ``merging`` candidate than a ``pending`` one.
+
     *now* defaults to :func:`time.time` — overridable so a replay test can
     assert on a fixed, reproducible staleness window.
 
@@ -3290,7 +3316,11 @@ def merge_queue_rows(
     """
     import time as _time  # noqa: PLC0415
 
-    from coord.merge_queue import CONFLICT_FIX_HEAD_UNMOVED_SIGNAL, PENDING  # noqa: PLC0415
+    from coord.merge_queue import (  # noqa: PLC0415
+        CONFLICT_FIX_HEAD_UNMOVED_SIGNAL,
+        MERGING,
+        PENDING,
+    )
 
     moment = _time.time() if now is None else now
     stale_after = (
@@ -3305,8 +3335,12 @@ def merge_queue_rows(
         ):
             cause = CAUSE_CONFLICT_FIX_HEAD_UNMOVED
         if cause is None:
+            # #4332: `merging` joins `pending` here — see the docstring's
+            # #4332 paragraph for why a persisted `merging` row past the
+            # SAME staleness floor is the identical "stale candidate, not
+            # yet proof" shape, never a merge genuinely still in flight.
             if (
-                entry.state == PENDING
+                entry.state in (PENDING, MERGING)
                 and entry.last_attempt is not None
                 and moment - entry.last_attempt >= stale_after
             ):
@@ -3351,7 +3385,12 @@ def _confirm_merge_pending_stuck(
     SAME order `process()` would — one re-derivation covers both
     counterexamples above, the same "ask the live gate, don't guess"
     posture `coord.board_doctor_policy._sealed_confined_lines` already
-    takes for a different cause. Fail-closed throughout: no matching
+    takes for a different cause. This re-derivation never reads
+    *entry*'s own stored ``state`` at all (see its own docstring) — a
+    #4332 ``merging``-stale candidate (:func:`merge_queue_rows`'s own
+    #4332 paragraph) is re-checked by the identical call, on equal
+    footing with a ``pending``-stale one; nothing here needs to special-
+    case which state produced the candidate. Fail-closed throughout: no matching
     merge-queue entry, no CI store configured, a `gh` read that raises, or
     a gate that reads anything other than `coord.merge_queue.PLAN_READY`
     all drop the row from this sweep rather than mint a cause this sweep

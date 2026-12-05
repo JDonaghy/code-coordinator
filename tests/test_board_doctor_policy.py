@@ -3777,6 +3777,42 @@ class TestMergeQueueRowHeadUnmovedAndStalePendingClassification:
 
         assert rows == []
 
+    def test_stale_merging_entry_gets_flagged(self) -> None:
+        """#4332 (follow-up on #4120's own "Expected #1"): a row still
+        `merging` past the staleness floor means the single `process()`
+        call that set `state=MERGING`/`last_attempt=now` right before
+        attempting the merge never returned — a crash, not a live
+        attempt — so it gets the SAME `CAUSE_MERGE_PENDING_STUCK`
+        candidate a stale `pending` row does, not silence."""
+        from coord import merge_queue as mq
+
+        entry = self._entry(state=mq.MERGING, last_attempt=1000.0)
+
+        rows = merge_queue_rows([entry], now=1000.0 + MERGE_PENDING_STALE_AFTER_SECONDS)
+
+        assert len(rows) == 1
+        assert rows[0].cause == CAUSE_MERGE_PENDING_STUCK
+
+    def test_freshly_attempted_merging_entry_is_not_this_doctors_problem(self) -> None:
+        # A merge attempt that is still genuinely in flight — must never
+        # be flagged just because its state happens to read `merging`.
+        from coord import merge_queue as mq
+
+        entry = self._entry(state=mq.MERGING, last_attempt=1000.0)
+
+        rows = merge_queue_rows([entry], now=1000.0 + 60.0)
+
+        assert rows == []
+
+    def test_merging_entry_never_attempted_is_not_this_doctors_problem(self) -> None:
+        from coord import merge_queue as mq
+
+        entry = self._entry(state=mq.MERGING, last_attempt=None)
+
+        rows = merge_queue_rows([entry], now=1_000_000.0)
+
+        assert rows == []
+
 
 class TestConfirmMergePendingStuck:
     """#3887 review: `merge_queue_rows`'s ``last_attempt``-staleness read is
@@ -3813,6 +3849,22 @@ class TestConfirmMergePendingStuck:
 
     def test_keeps_the_cause_when_the_live_gate_reads_ready(self) -> None:
         entry = self._entry()
+        confirmed = _confirm_merge_pending_stuck(
+            [self._row()], [entry], board=Board(), config=_widgets_config(),
+        )
+        assert len(confirmed) == 1
+        assert confirmed[0].cause == CAUSE_MERGE_PENDING_STUCK
+
+    def test_keeps_the_cause_for_a_merging_candidate_when_the_live_gate_reads_ready(
+        self,
+    ) -> None:
+        """#4332: `_entry_gate_status` never reads the entry's own stored
+        ``state`` (see its docstring) — a candidate `merge_queue_rows`
+        minted off a stale ``merging`` row is confirmed through the exact
+        same live re-check as a stale ``pending`` one."""
+        from coord import merge_queue as mq
+
+        entry = self._entry(state=mq.MERGING)
         confirmed = _confirm_merge_pending_stuck(
             [self._row()], [entry], board=Board(), config=_widgets_config(),
         )
