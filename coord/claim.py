@@ -298,6 +298,47 @@ def review_covers(
     return True
 
 
+def review_covers_head(
+    a,
+    leg: Assignment | None,
+    *,
+    include_dead: bool = True,
+    board: Board | None = None,
+) -> bool:
+    """True when *a* covers *leg* — either by identity (:func:`review_covers`)
+    or because *a*'s own ``review_head_sha`` exactly matches *leg*'s own
+    recorded head (*leg.test_head_sha*, captured when *leg*'s Test verdict
+    landed) (#4328).
+
+    A leg dispatched to address a Test failure that turns out not to need
+    any code change at all (a flaky/infra failure, confirmed by a retry) is
+    a DIFFERENT assignment id than the leg a prior review named, but it is
+    the SAME commit — the branch head never moved. `review_covers`'s plain
+    identity match cannot see that; this is the belt-and-braces widening
+    that lets every caller which previously asked "does a review cover this
+    leg?" (:func:`coord.review.superseded_review_gap`'s #3668 diagnostic,
+    `coord.review.dispatch_pending_reviews`'s #1565 self-heal backstop) agree
+    with :func:`coord.merge_queue.head_already_approved`'s #4002 content-based
+    verdict about the exact same commit, instead of two implementations that
+    only happen to agree when nothing has actually changed since the review.
+
+    Mirrors `head_already_approved`'s own final equality check
+    (``review.review_head_sha == branch_head_sha``) — a review with no
+    recorded ``review_head_sha`` at all never satisfies this half of the
+    check, so a pre-#821 row can't be mistaken for "same commit" just
+    because both sides are unknown.
+    """
+    if leg is None:
+        return False
+    if review_covers(a, leg.assignment_id, include_dead=include_dead, board=board):
+        return True
+    if not include_dead and getattr(a, "status", None) in _DEAD_REVIEW_STATUSES:
+        return False
+    review_sha = getattr(a, "review_head_sha", None)
+    leg_sha = getattr(leg, "test_head_sha", None)
+    return bool(review_sha and leg_sha and review_sha == leg_sha)
+
+
 def has_active_followup(
     board: Board,
     *,

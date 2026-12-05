@@ -1326,6 +1326,87 @@ def test_review_covers_dead_reviews_only_when_asked() -> None:
     assert not review_covers(dead, "w", include_dead=False)
 
 
+# ── #4328: review_covers_head widens identity with an exact-commit match ──
+
+
+def test_review_covers_head_matches_by_identity() -> None:
+    """Plain identity coverage (the `review_covers` case) still counts."""
+    from coord.claim import review_covers_head
+
+    leg = Assignment(
+        machine_name="m", repo_name="r", issue_number=1, issue_title="t",
+        assignment_id="leg-a", status="done", type="work",
+    )
+    assert review_covers_head(_rev(review_of_assignment_id="leg-a"), leg)
+    assert not review_covers_head(_rev(review_of_assignment_id="other"), leg)
+    assert not review_covers_head(_rev(review_of_assignment_id="leg-a"), None)
+
+
+def test_review_covers_head_matches_a_different_leg_sharing_the_same_commit() -> None:
+    """#4328: a leg dispatched to address a Test failure that needed no code
+    change at all shares its predecessor's exact head under a DIFFERENT
+    assignment id. A review that approved that commit already covers it,
+    even though `review_of_assignment_id` names the earlier leg."""
+    from coord.claim import review_covers_head
+
+    approved_leg = Assignment(
+        machine_name="m", repo_name="r", issue_number=1, issue_title="t",
+        assignment_id="leg-a", status="done", type="work",
+    )
+    review = _rev(
+        review_of_assignment_id="leg-a",
+        review_verdict="approve",
+        review_head_sha="deadbeef",
+    )
+    newest_leg = Assignment(
+        machine_name="m", repo_name="r", issue_number=1, issue_title="t",
+        assignment_id="leg-b", status="done", type="work",
+        # Retried the Test gate without pushing a new commit — same head.
+        test_head_sha="deadbeef",
+    )
+
+    assert review_covers_head(review, newest_leg)
+    # Sanity: the review also covers the leg it directly named, by identity.
+    assert review_covers_head(review, approved_leg)
+
+
+def test_review_covers_head_rejects_a_genuinely_different_commit() -> None:
+    """A different leg with a DIFFERENT recorded head is not covered just
+    because some review approved the issue at some earlier point."""
+    from coord.claim import review_covers_head
+
+    review = _rev(
+        review_of_assignment_id="leg-a",
+        review_verdict="approve",
+        review_head_sha="deadbeef",
+    )
+    newest_leg = Assignment(
+        machine_name="m", repo_name="r", issue_number=1, issue_title="t",
+        assignment_id="leg-b", status="done", type="work",
+        test_head_sha="f00dcafe",
+    )
+
+    assert not review_covers_head(review, newest_leg)
+
+
+def test_review_covers_head_rejects_when_either_sha_is_missing() -> None:
+    from coord.claim import review_covers_head
+
+    leg_no_sha = Assignment(
+        machine_name="m", repo_name="r", issue_number=1, issue_title="t",
+        assignment_id="leg-b", status="done", type="work", test_head_sha=None,
+    )
+    review_no_sha = _rev(review_of_assignment_id="leg-a", review_head_sha=None)
+    leg_with_sha = Assignment(
+        machine_name="m", repo_name="r", issue_number=1, issue_title="t",
+        assignment_id="leg-c", status="done", type="work", test_head_sha="abc123",
+    )
+    review_with_sha = _rev(review_of_assignment_id="leg-a", review_head_sha="abc123")
+
+    assert not review_covers_head(review_with_sha, leg_no_sha)
+    assert not review_covers_head(review_no_sha, leg_with_sha)
+
+
 def test_has_active_followup_sees_an_in_flight_scoped_review() -> None:
     from coord.claim import has_active_followup
 
@@ -1566,3 +1647,36 @@ def test_superseded_review_gap_catches_mis_stamped_scoped_review() -> None:
     newest, latest = gap
     assert newest.assignment_id == "leg-b"
     assert latest.assignment_id == "review-r"
+
+
+def test_superseded_review_gap_sees_no_gap_when_the_newest_leg_shares_the_approved_commit() -> None:
+    """#4328: the newest leg is a DIFFERENT assignment id than the one the
+    approving review named, but shares its exact head — a Test-failure
+    retry that needed no code change at all. `coord.merge_queue.
+    head_already_approved` (#4002's dispatch gate) already treats that
+    commit as approved; `superseded_review_gap` must agree and not report
+    a gap that would only ever recommend a `coord review` call #4002
+    refuses, wedging the item."""
+    from coord.review import superseded_review_gap
+
+    leg_a = Assignment(
+        machine_name="m", repo_name="api", issue_number=16, issue_title="t",
+        assignment_id="leg-a", status="done", type="work",
+        dispatched_at=0.0, finished_at=50.0,
+    )
+    review_r = Assignment(
+        machine_name="m", repo_name="api", issue_number=16, issue_title="t",
+        assignment_id="review-r", status="done", type="review",
+        review_of_assignment_id="leg-a", review_verdict="approve",
+        review_head_sha="deadbeef",
+        dispatched_at=90.0, finished_at=100.0,
+    )
+    leg_b = Assignment(
+        machine_name="m", repo_name="api", issue_number=16, issue_title="t",
+        assignment_id="leg-b", status="done", type="work",
+        dispatched_at=200.0, finished_at=250.0,
+        test_head_sha="deadbeef",
+    )
+    board = Board(active=[], completed=[leg_a, review_r, leg_b])
+
+    assert superseded_review_gap(board, "api", 16) is None
