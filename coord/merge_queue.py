@@ -34,7 +34,11 @@ from coord.audit import record_audit
 # cache-miss `None` is a deliberate, unrelated fail-open convention — see
 # `evaluate_smoke_verdict`) raises a plain `TypeError` instead, caught by the
 # generic `except Exception` alongside it and never mistaken for this.
-from coord.github_ops import GhTransientError
+#
+# #4330: `GhBranchNotFoundError`/`is_confirmed_branch_gone_error` are the
+# CONFIRMED-permanent counterpart — recognized the same opt-in way, via
+# `get_branch_sha`'s independent `raise_on_confirmed_absent` kwarg.
+from coord.github_ops import GhBranchNotFoundError, GhTransientError, is_confirmed_branch_gone_error
 from coord.ci_store import (
     CheckRun,
     CiCheckSummary,
@@ -560,10 +564,38 @@ UNKNOWN_BRANCH_HEAD_REASON = (
     "unreachable, unauthenticated, or rate-limited; retry once it recovers)"
 )
 
+# #4330: the bracketed suffix `unknown_branch_head_reason` appends when
+# *probe_error* is a CONFIRMED-permanent `GhBranchNotFoundError` — never
+# "retry once it recovers" wording, because nothing ever will. Kept as its
+# own substring (rather than reusing the #2809 rate-limit bracket shape) so
+# `is_branch_head_confirmed_gone_reason` below can tell the two bracket
+# kinds apart without re-deriving the error's own type, and so
+# `coord.drive`'s auto-loop can route a confirmed-permanent row to
+# reconcile/escalate instead of its #2704/#3479 wait-and-reprobe arm, which
+# exists specifically for the OTHER case (a probe that can still recover).
+BRANCH_HEAD_CONFIRMED_GONE_MARKER = "confirmed gone:"
 
-def unknown_branch_head_reason(probe_error: "GhTransientError | None" = None) -> str:
+
+def is_branch_head_confirmed_gone_reason(reason: str | None) -> bool:
+    """True when *reason* (any :func:`unknown_branch_head_reason` result)
+    names a CONFIRMED-permanent branch absence rather than a transient probe
+    failure — see :data:`BRANCH_HEAD_CONFIRMED_GONE_MARKER`.
+
+    #4330: the ``UNKNOWN_BRANCH_HEAD_REASON`` prefix is unchanged either
+    way (see that function's own docstring), so a caller that only
+    substring-matches the PREFIX (every existing ``_merge_gate_kind`` call
+    site) still recognizes this as the same gate kind; a caller that needs
+    to react differently to the permanent case specifically — never wait
+    for a probe that cannot recover — calls this too.
+    """
+    return bool(reason) and BRANCH_HEAD_CONFIRMED_GONE_MARKER in reason.lower()
+
+
+def unknown_branch_head_reason(
+    probe_error: "GhTransientError | GhBranchNotFoundError | None" = None,
+) -> str:
     """:data:`UNKNOWN_BRANCH_HEAD_REASON`, enriched with *probe_error*'s
-    structured detail when there is any to add (#2809).
+    structured detail when there is any to add (#2809, extended by #4330).
 
     #2809: the generic string collapses three very different causes — GitHub
     unreachable, `gh` unauthenticated, or rate-limited — into one sentence an
@@ -574,6 +606,18 @@ def unknown_branch_head_reason(probe_error: "GhTransientError | None" = None) ->
     real HTTP status, GitHub request ID, and (when GitHub sent one) the
     ``Retry-After`` wait — exactly the detail the issue's evidence shows was
     being silently discarded.
+
+    #4330: when *probe_error* is a
+    :class:`~coord.github_ops.GhBranchNotFoundError` — a CONFIRMED 404, not
+    a transient failure — this appends the
+    :data:`BRANCH_HEAD_CONFIRMED_GONE_MARKER`-tagged detail instead: a
+    permanent fact (the branch does not exist on GitHub), never a "retry
+    once it recovers" claim. Checked ahead of the generic
+    status/request-id/retry-after read below, which would otherwise find
+    none of those attributes on a `GhBranchNotFoundError` and silently
+    collapse it to the bare, misleadingly-transient-sounding constant —
+    exactly the #4330 incident: two permanently-dead rows read as
+    transient and never cleared.
 
     Returns the UNCHANGED constant — byte for byte — whenever *probe_error*
     is ``None`` or carries no structured detail (e.g. a plain
@@ -586,6 +630,12 @@ def unknown_branch_head_reason(probe_error: "GhTransientError | None" = None) ->
     """
     if probe_error is None:
         return UNKNOWN_BRANCH_HEAD_REASON
+    if isinstance(probe_error, GhBranchNotFoundError):
+        return (
+            f"{UNKNOWN_BRANCH_HEAD_REASON} [{BRANCH_HEAD_CONFIRMED_GONE_MARKER} "
+            f"{probe_error} — stale row, branch gone; reconcile or escalate, "
+            "do not retry (#4330)]"
+        )
     status = getattr(probe_error, "status_code", None)
     request_id = getattr(probe_error, "request_id", None)
     retry_after = getattr(probe_error, "retry_after_s", None)
@@ -4514,12 +4564,17 @@ def _abandoned_running_marker(
 # for byte; only a `get_branch_sha` that opted in ever sees the kwarg.
 _RAISE_ON_TRANSIENT_KW = "raise_on_transient"
 
+# #4330: same detect-before-passing convention as `_RAISE_ON_TRANSIENT_KW`
+# above, for `get_branch_sha`'s independent `raise_on_confirmed_absent`
+# kwarg — a `gh_ops` stand-in may support one, both, or neither.
+_RAISE_ON_CONFIRMED_ABSENT_KW = "raise_on_confirmed_absent"
+
 
 def _gh_get_branch_sha(
     gh_ops: "GhOps", repo: str, branch: str
-) -> tuple[str | None, bool, "GhTransientError | None"]:
+) -> tuple[str | None, bool, "GhTransientError | GhBranchNotFoundError | None"]:
     """``(sha, probe_failed_transiently, error)`` for one
-    ``gh_ops.get_branch_sha`` call (#2704, extended by #2809).
+    ``gh_ops.get_branch_sha`` call (#2704, extended by #2809 and #4330).
 
     ``probe_failed_transiently`` is ``True`` only when *gh_ops* both
     declares support for ``raise_on_transient`` and raised
@@ -4529,27 +4584,46 @@ def _gh_get_branch_sha(
     for why support is detected rather than assumed.
 
     #2809: ``error`` is the caught exception itself (``None`` unless
-    ``probe_failed_transiently``) — often the
-    :class:`~coord.github_ops.GhRateLimitError` subclass, which carries the
-    HTTP status/request-id/retry-after this issue asks to preserve rather
-    than fold into a bare bool. Callers that only need the #2704 bool keep
-    ignoring the third element; :func:`unknown_branch_head_reason` is what
-    turns it into operator-facing detail.
+    ``probe_failed_transiently`` or the #4330 confirmed-gone case just
+    below) — often the :class:`~coord.github_ops.GhRateLimitError`
+    subclass, which carries the HTTP status/request-id/retry-after this
+    issue asks to preserve rather than fold into a bare bool. Callers that
+    only need the #2704 bool keep ignoring the third element;
+    :func:`unknown_branch_head_reason` is what turns it into operator-facing
+    detail.
+
+    #4330: a :class:`~coord.github_ops.GhBranchNotFoundError` — a CONFIRMED
+    404, never transient — also returns on the third element with
+    ``probe_failed_transiently=False`` (it is not a transient failure, so
+    callers that only read the second element still fail closed exactly as
+    before). Before this, the identical #2809 ``except Exception: return
+    None, False, None`` fallback silently discarded a 404 this specific —
+    callers had no way to tell a genuinely-deleted branch apart from an
+    unclassifiable ``gh`` hiccup, both read back as a bare ``None`` error.
     """
     fn = gh_ops.get_branch_sha
     try:
-        supports = _RAISE_ON_TRANSIENT_KW in inspect.signature(fn).parameters
+        params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
-        supports = False
-    if not supports:
+        params = {}
+    supports_transient = _RAISE_ON_TRANSIENT_KW in params
+    supports_confirmed_absent = _RAISE_ON_CONFIRMED_ABSENT_KW in params
+    if not supports_transient and not supports_confirmed_absent:
         try:
             return fn(repo, branch), False, None
         except Exception:  # noqa: BLE001 — fail-safe: unknown SHA is not blocking
             return None, False, None
+    kwargs: dict[str, bool] = {}
+    if supports_transient:
+        kwargs[_RAISE_ON_TRANSIENT_KW] = True
+    if supports_confirmed_absent:
+        kwargs[_RAISE_ON_CONFIRMED_ABSENT_KW] = True
     try:
-        return fn(repo, branch, raise_on_transient=True), False, None
+        return fn(repo, branch, **kwargs), False, None
     except GhTransientError as exc:
         return None, True, exc
+    except GhBranchNotFoundError as exc:
+        return None, False, exc
     except Exception:  # noqa: BLE001 — fail-safe: unknown SHA is not blocking
         return None, False, None
 
@@ -7653,12 +7727,40 @@ def _entry_gate_status(
         # whose approved review predates #1475) is computed on demand rather
         # than displaying a stale "review not approved" the plan can't fix.
         if requires_review(entry, config):
+            # #4330: on-demand live probe, same "fetch once, cache on the
+            # entry" shape `_backfill_branch_patch_id` already uses a few
+            # lines below (and `process()` uses for every PENDING entry) —
+            # without this, `entry.branch_head_sha`/`branch_head_probe_error`
+            # can sit at whatever a stale persisted row carries (often both
+            # `None`, from before this fix existed), and `scan_approved_
+            # reviews` below has no way to tell a probe that was never
+            # attempted here apart from one that already confirmed the
+            # branch gone. In-memory only — `plan()`'s own docstring promises
+            # no DB writes, and nothing here calls `save_queue`.
+            if (
+                gh_ops is not None
+                and entry.branch_head_sha is None
+                and entry.branch
+                and getattr(gh_ops, "get_branch_sha", None) is not None
+            ):
+                entry.branch_head_sha, _, _probe_error = _gh_get_branch_sha(
+                    gh_ops, entry.repo_github, entry.branch
+                )
+                if _probe_error is not None:
+                    entry.branch_head_probe_error = _probe_error
             review_scan = scan_approved_reviews(entry, board, gh_ops, config=config)
             if not review_scan.approved:
-                # #2704: don't render "not approved" for a branch head this
-                # scan couldn't even read — see `ApprovalScan.unknown_head`.
+                # #2704/#4330: don't render "not approved" for a branch head
+                # this scan couldn't even read — see `ApprovalScan.
+                # unknown_head`. `unknown_branch_head_reason` distinguishes a
+                # CONFIRMED-permanent absence (`branch_head_probe_error` is a
+                # `GhBranchNotFoundError`) from a merely-unreachable probe,
+                # instead of the bare constant always implying "retry once
+                # it recovers" even when nothing ever will.
                 return PLAN_BLOCKED, (
-                    UNKNOWN_BRANCH_HEAD_REASON
+                    unknown_branch_head_reason(
+                        getattr(entry, "branch_head_probe_error", None)
+                    )
                     if review_scan.unknown_head
                     else "review not approved"
                 )
@@ -10199,10 +10301,20 @@ def process(
                 # #821: populate branch_head_sha for the commit-bound approval
                 # staleness check in has_approved_review.  Only when the board
                 # is live (board=None blocks unconditionally; no SHA needed).
+                # #4330: routed through `_gh_get_branch_sha` (not a bare
+                # `gh_ops.get_branch_sha(...)`) so a CONFIRMED transient or
+                # permanent (branch-gone) probe failure is captured onto
+                # `branch_head_probe_error` instead of collapsing to the same
+                # bare `None` either way — the swallow `live_anchor_entry`'s
+                # own #2809/#4330 docstrings already name for the `--only`
+                # path, reproduced here for the ordinary tick that persists
+                # this entry's anchors in the first place.
                 if board is not None and entry.branch_head_sha is None:
-                    entry.branch_head_sha = gh_ops.get_branch_sha(
-                        entry.repo_github, entry.branch
+                    entry.branch_head_sha, _, _probe_error = _gh_get_branch_sha(
+                        gh_ops, entry.repo_github, entry.branch
                     )
+                    if _probe_error is not None:
+                        entry.branch_head_probe_error = _probe_error
                 # #1475/#1479: populate branch_patch_id alongside
                 # branch_head_sha so has_approved_review / has_smoke_verdict
                 # can carry a verdict forward across a content-identical
@@ -10263,14 +10375,19 @@ def process(
                         else scan_approved_reviews(entry, board, gh_ops, config=config)
                     )
                     if board is None or not _review_scan.approved:
-                        # #2704: don't report a confirmed refusal ("not
+                        # #2704/#4330: don't report a confirmed refusal ("not
                         # approved") for a branch head this scan couldn't even
-                        # read — see `ApprovalScan.unknown_head`.
+                        # read — see `ApprovalScan.unknown_head`. Threading
+                        # the entry's own confirmed probe error distinguishes
+                        # a CONFIRMED-permanent branch absence from a merely
+                        # unreachable probe.
                         _why = (
                             "board unavailable to confirm review approval"
                             if board is None
                             else (
-                                UNKNOWN_BRANCH_HEAD_REASON
+                                unknown_branch_head_reason(
+                                    getattr(entry, "branch_head_probe_error", None)
+                                )
                                 if _review_scan.unknown_head
                                 else "review required but not approved"
                             )
@@ -10655,6 +10772,26 @@ def process(
                         body=_briefing_body(entry, board, gh_ops, config=config),
                     )
                 except Exception as e:  # noqa: BLE001 — surface gh failure as event
+                    # #4330: GitHub's PR-create mutation reports a branch it
+                    # cannot resolve at all with its own validation wording
+                    # ("Head sha can't be blank", "No commits between ... and
+                    # ...", "Head ref must be a branch" — the #4330 incident's
+                    # own reproduction) rather than a plain 404 — the branch
+                    # is CONFIRMED gone, not merely unreachable. Left PENDING
+                    # (the pre-existing behaviour), this entry would retry
+                    # `create_pr` — and hit the identical confirmed failure —
+                    # every single tick forever. Escalate once instead, with
+                    # a reason that says plainly nothing will ever change.
+                    if is_confirmed_branch_gone_error(e):
+                        entry.state = HUMAN_REQUIRED
+                        entry.error = (
+                            f"stale row, branch gone — {entry.branch} no "
+                            f"longer exists on GitHub (confirmed via PR "
+                            f"create failure): {e}; this will never recover "
+                            "on retry — reconcile or drop this queue entry"
+                        )
+                        events.append(MergeEvent(entry, "branch_gone", entry.error))
+                        continue
                     events.append(MergeEvent(entry, "error", f"create_pr failed: {e}"))
                     continue
                 entry.pr_number = pr.get("number")
@@ -10700,10 +10837,21 @@ def process(
             # #821: populate branch_head_sha for the commit-bound approval
             # staleness check in has_approved_review.  Only when the board
             # is live (board=None blocks unconditionally; no SHA needed).
+            # #4330: routed through `_gh_get_branch_sha` (not a bare
+            # `gh_ops.get_branch_sha(...)`) so a CONFIRMED transient or
+            # permanent (branch-gone) probe failure is captured onto
+            # `branch_head_probe_error` — persisted onto this entry below —
+            # instead of collapsing to the same bare `None` either way. This
+            # is the live path whose `entry.error` is what a persisted board
+            # row's `merge_reason` actually reads back (#4330's incident: two
+            # dead rows read as transient and never cleared because this
+            # exact call discarded the real 404 every tick).
             if board is not None and entry.branch_head_sha is None:
-                entry.branch_head_sha = gh_ops.get_branch_sha(
-                    entry.repo_github, entry.branch
+                entry.branch_head_sha, _, _probe_error = _gh_get_branch_sha(
+                    gh_ops, entry.repo_github, entry.branch
                 )
+                if _probe_error is not None:
+                    entry.branch_head_probe_error = _probe_error
             # #1475/#1479: populate branch_patch_id alongside branch_head_sha
             # so has_approved_review / has_smoke_verdict can carry a verdict
             # forward across a content-identical rebase instead of
@@ -10765,14 +10913,19 @@ def process(
                     else scan_approved_reviews(entry, board, gh_ops, config=config)
                 )
                 if board is None or not _review_scan.approved:
-                    # #2704: don't report a confirmed refusal ("not
+                    # #2704/#4330: don't report a confirmed refusal ("not
                     # approved") for a branch head this scan couldn't even
-                    # read — see `ApprovalScan.unknown_head`.
+                    # read — see `ApprovalScan.unknown_head`. Threading the
+                    # entry's own confirmed probe error distinguishes a
+                    # CONFIRMED-permanent branch absence (never "retry once
+                    # it recovers") from a merely unreachable probe.
                     msg = (
                         "review required but board unavailable to confirm approval"
                         if board is None
                         else (
-                            UNKNOWN_BRANCH_HEAD_REASON
+                            unknown_branch_head_reason(
+                                getattr(entry, "branch_head_probe_error", None)
+                            )
                             if _review_scan.unknown_head
                             else "review required but not approved"
                         )
