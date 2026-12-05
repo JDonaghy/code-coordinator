@@ -3891,6 +3891,29 @@ class TestReviewGate:
         assert "merged" not in kinds
         assert items[0].error == mq.UNKNOWN_BRANCH_HEAD_REASON
 
+    def test_process_reports_confirmed_branch_gone_not_a_retryable_unknown(self) -> None:
+        """#4330: when the live probe CONFIRMS the branch is gone (a 404,
+        not a transient failure), `process()`'s persisted `entry.error` —
+        what a board row's `merge_reason` actually reads back — must say so
+        plainly, never the generic "retry once it recovers" wording a
+        permanently-dead row can never satisfy."""
+        from tests.test_merge_queue import _BranchGoneGh  # noqa: PLC0415
+
+        cfg = self._config()
+        work = self._work("w1")
+        review = self._review("w1", verdict="approve")
+        review.review_head_sha = "sha-any"
+        board = self._board(completed=[work, review])
+        items = [_q("w1", size=10)]
+        gh = _BranchGoneGh()
+        events = process(items, gh, config=cfg, board=board)
+
+        kinds = [e.kind for e in events]
+        assert "review_required" in kinds
+        assert "merged" not in kinds
+        assert mq.is_branch_head_confirmed_gone_reason(items[0].error)
+        assert items[0].error.startswith(mq.UNKNOWN_BRANCH_HEAD_REASON)
+
     def test_process_proceeds_when_review_is_approved(self) -> None:
         cfg = self._config()
         board = self._board(completed=[
@@ -6349,6 +6372,17 @@ class TestGhGetBranchShaThreeTuple:
         assert error.status_code == 403
         assert error.request_id == "E126:C7B0E:4B13E6D"
 
+    def test_confirmed_branch_gone_returns_the_error_object_not_transient(self) -> None:
+        """#4330: a CONFIRMED 404 is NOT transient — `probe_failed`
+        (the #2704 bool, "will this clear on its own") must stay `False`,
+        but the error itself must survive onto the third element instead of
+        collapsing to the identical `None` an unclassifiable failure gets."""
+        gh = _BranchGoneGh()
+        sha, probe_failed, error = mq._gh_get_branch_sha(gh, "acme/api", "deleted-branch")
+        assert sha is None
+        assert probe_failed is False
+        assert isinstance(error, mq.GhBranchNotFoundError)
+
 
 class TestLiveGateEntryRateLimitPropagation:
     """`live_gate_entry` is the exact swallow site #2809 named
@@ -6367,6 +6401,19 @@ class TestLiveGateEntryRateLimitPropagation:
         assert entry.branch_head_probe_error is not None
         assert entry.branch_head_probe_error.status_code == 403
         assert entry.branch_head_probe_error.secondary is True
+
+    def test_confirmed_branch_gone_is_captured_on_the_entry(self) -> None:
+        """#4330: the same propagation, for a branch GitHub confirms is
+        gone rather than merely unreachable."""
+        a = Assignment(
+            machine_name="m1", repo_name="api", issue_number=3261, issue_title="t",
+            assignment_id="w1", type="work", status="done",
+            branch="issue-3261-epic-deleted",
+        )
+        entry = mq.live_gate_entry(a, "acme/api", "main", _BranchGoneGh())
+
+        assert entry.branch_head_sha is None
+        assert isinstance(entry.branch_head_probe_error, mq.GhBranchNotFoundError)
 
     def test_no_gh_ops_leaves_probe_error_none(self) -> None:
         a = Assignment(
@@ -6398,6 +6445,141 @@ class TestLiveGateEntryRateLimitPropagation:
         assert "HTTP 403" in review_failure.reason
         assert "E126:C7B0E:4B13E6D" in review_failure.reason
         assert review_failure.reason.startswith(mq.UNKNOWN_BRANCH_HEAD_REASON)
+
+    def test_merge_gate_failures_reports_confirmed_branch_gone(self) -> None:
+        """#4330: the end-to-end counterpart for a CONFIRMED-gone branch —
+        `merge_gate_failures`'s review-gate reason must name the permanent
+        fact, not "retry once it recovers"."""
+        cfg = TestPassesMergeGates._config()
+        work = TestPassesMergeGates._work("w1", test_state="passed")
+        review = TestPassesMergeGates._review("w1", verdict="approve")
+        review.review_head_sha = "sha-any"
+        board = TestPassesMergeGates._board(completed=[work, review])
+
+        a = Assignment(
+            machine_name="m1", repo_name="api", issue_number=3261, issue_title="t",
+            assignment_id="w1", type="work", status="done",
+            branch="issue-3261-epic-deleted",
+        )
+        entry = mq.live_gate_entry(a, "acme/api", "main", _BranchGoneGh())
+
+        failures = mq.merge_gate_failures(entry, cfg, board)
+
+        review_failure = next(f for f in failures if f.gate == "review")
+        assert mq.is_branch_head_confirmed_gone_reason(review_failure.reason)
+        assert review_failure.reason.startswith(mq.UNKNOWN_BRANCH_HEAD_REASON)
+
+
+# ── #4330: branch-head probe can't tell 'branch deleted' from 'GitHub
+# unreachable' — a permanently-dead board row reads as transient and never
+# clears. `unknown_branch_head_reason`/`_gh_get_branch_sha`/`_entry_gate_
+# status` must all distinguish a CONFIRMED 404 from a merely-unreachable
+# probe, and `coord.drive` must escalate (not wait-and-reprobe forever) once
+# that confirmation is in hand.
+
+
+class _BranchGoneGh(FakeGh):
+    """A `gh_ops` whose `get_branch_sha` supports both #2704's
+    `raise_on_transient` and #4330's `raise_on_confirmed_absent` (like the
+    real `coord.github_ops.get_branch_sha`), and raises
+    `GhBranchNotFoundError` for a CONFIRMED-gone branch — simulating the
+    #4330 incident: a stale queue row whose branch was deleted long ago."""
+
+    def get_branch_sha(
+        self,
+        repo: str,
+        branch: str,
+        *,
+        raise_on_transient: bool = False,
+        raise_on_confirmed_absent: bool = False,
+    ) -> str | None:
+        if raise_on_confirmed_absent:
+            from coord.github_ops import GhBranchNotFoundError
+            raise GhBranchNotFoundError(
+                f"gh api repos/{repo}/branches/{branch} failed: HTTP 404: "
+                "Not Found"
+            )
+        return None
+
+
+class TestUnknownBranchHeadReasonConfirmedGone:
+    def test_confirmed_gone_names_the_permanent_fact_not_retry_wording(self) -> None:
+        from coord.github_ops import GhBranchNotFoundError
+
+        exc = GhBranchNotFoundError("gh api ... failed: HTTP 404: Not Found")
+        reason = mq.unknown_branch_head_reason(exc)
+        # Prefix unchanged — `_merge_gate_kind` substring-matches it.
+        assert reason.startswith(mq.UNKNOWN_BRANCH_HEAD_REASON)
+        assert mq.is_branch_head_confirmed_gone_reason(reason)
+        assert "stale row" in reason
+        assert "do not retry" in reason
+
+    def test_transient_error_is_not_confirmed_gone(self) -> None:
+        from coord.github_ops import GhTransientError
+
+        reason = mq.unknown_branch_head_reason(GhTransientError("HTTP 401: Bad credentials"))
+        assert not mq.is_branch_head_confirmed_gone_reason(reason)
+
+    def test_bare_constant_is_not_confirmed_gone(self) -> None:
+        assert not mq.is_branch_head_confirmed_gone_reason(mq.UNKNOWN_BRANCH_HEAD_REASON)
+
+    def test_none_reason_is_not_confirmed_gone(self) -> None:
+        assert not mq.is_branch_head_confirmed_gone_reason(None)
+
+
+class _BranchGoneOnCreatePrGh(FakeGh):
+    """A `gh_ops` whose `create_pr` fails with the #4330 incident's own
+    GraphQL validation wording — the exact shape GitHub reports when
+    `create_pr` tries to resolve a head ref that no longer exists at all."""
+
+    def create_pr(self, repo: str, *, base: str, head: str, title: str, body: str) -> dict:
+        raise RuntimeError(
+            f"gh api graphql failed: Head sha can't be blank, Base sha "
+            f"can't be blank, No commits between {base} and {head}, Head "
+            "ref must be a branch"
+        )
+
+
+class TestCreatePrConfirmedBranchGone:
+    """#4330: a `create_pr` failure confirmed permanent (the branch is
+    gone, not merely unreachable) must escalate once — never sit PENDING
+    retrying `create_pr` against the identical dead branch every tick."""
+
+    def test_confirmed_gone_escalates_to_human_required(self) -> None:
+        cfg = TestPassesMergeGates._config()
+        board = TestPassesMergeGates._board(completed=[
+            TestPassesMergeGates._work("w1"),
+            TestPassesMergeGates._review("w1", verdict="approve"),
+        ])
+        items = [_q("w1", size=10)]
+        gh = _BranchGoneOnCreatePrGh()
+
+        events = process(items, gh, config=cfg, board=board)
+
+        assert any(e.kind == "branch_gone" for e in events)
+        assert items[0].state == mq.HUMAN_REQUIRED
+        assert "stale row, branch gone" in items[0].error
+        assert "never recover on retry" in items[0].error
+
+    def test_unclassifiable_create_pr_failure_is_unaffected(self) -> None:
+        """A `create_pr` failure that is NOT the confirmed-gone shape must
+        keep the pre-#4330 behaviour exactly — a generic "error" event,
+        entry left PENDING for the next tick to retry."""
+        class _OtherFailureGh(FakeGh):
+            def create_pr(self, repo, *, base, head, title, body) -> dict:
+                raise RuntimeError("gh api ... failed: weird unexpected error")
+
+        cfg = TestPassesMergeGates._config()
+        board = TestPassesMergeGates._board(completed=[
+            TestPassesMergeGates._work("w1"),
+            TestPassesMergeGates._review("w1", verdict="approve"),
+        ])
+        items = [_q("w1", size=10)]
+        events = process(items, _OtherFailureGh(), config=cfg, board=board)
+
+        assert any(e.kind == "error" for e in events)
+        assert not any(e.kind == "branch_gone" for e in events)
+        assert items[0].state == PENDING
 
 
 class TestLiveAnchorEntry:
@@ -10311,6 +10493,29 @@ class TestPlan:
 
         assert plan[0].status == mq.PLAN_BLOCKED
         assert plan[0].reason == mq.UNKNOWN_BRANCH_HEAD_REASON
+
+    def test_blocked_review_unconfirmable_names_confirmed_branch_gone(
+        self, coord_db,
+    ) -> None:
+        """#4330: the #2704 sibling just above, but with a live `gh_ops`
+        that CONFIRMS the branch no longer exists on GitHub (a 404) rather
+        than merely failing to answer. `coord merge --plan` — this exact
+        call — must report the permanent fact, never the generic "retry
+        once it recovers" wording a genuinely-dead row (claude-coordinator
+        #3261/#3226's own shape) can never satisfy."""
+        items = [_q("w1", size=50, branch="issue-3261-epic-deleted")]
+        save_queue(items)
+        work = self._work("w1", test_state="passed")
+        review = self._review("w1", verdict="approve")
+        review.review_head_sha = "sha-any"
+        board = self._board(completed=[work, review])
+        cfg = self._config()
+
+        plan = mq.plan(board, cfg, gh_ops=_BranchGoneGh())
+
+        assert plan[0].status == mq.PLAN_BLOCKED
+        assert mq.is_branch_head_confirmed_gone_reason(plan[0].reason)
+        assert plan[0].reason.startswith(mq.UNKNOWN_BRANCH_HEAD_REASON)
 
     def test_blocked_test_verdict_missing(self, coord_db) -> None:
         """Entry with no test verdict appears as BLOCKED with reason."""

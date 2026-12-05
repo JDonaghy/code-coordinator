@@ -5972,6 +5972,48 @@ def test_merge_gate_kind_recognises_unknown_branch_head_as_its_own_kind():
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+# #4330: a CONFIRMED-permanent branch absence (GitHub's own 404, not a
+# transient read failure) must escalate on first encounter — the #3479
+# wait/re-probe arm just above exists specifically for a probe that CAN
+# still recover, and re-probing a dead branch forever would just keep
+# reporting the identical confirmation every tick, which is exactly the
+# claude-coordinator#3261/#3226 incident this closes.
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def test_confirmed_branch_gone_escalates_instead_of_waiting():
+    from coord.merge_queue import unknown_branch_head_reason
+    from coord.github_ops import GhBranchNotFoundError
+
+    gate_reason = unknown_branch_head_reason(
+        GhBranchNotFoundError("gh api ... failed: HTTP 404: Not Found")
+    )
+    action = step(
+        approved_work(merge_status="BLOCKED", merge_reason=gate_reason),
+        verifier=FakeVerifier(github_backoff=True),  # must not matter either way
+    )
+    assert action.is_exit
+    assert action.exit_code == EXIT_ESCALATED
+    assert "branch_confirmed_gone" in action.message
+    assert "--drop" in action.message
+
+
+def test_confirmed_branch_gone_escalates_even_with_backoff_clear():
+    from coord.merge_queue import unknown_branch_head_reason
+    from coord.github_ops import GhBranchNotFoundError
+
+    gate_reason = unknown_branch_head_reason(
+        GhBranchNotFoundError("gh api ... failed: HTTP 404: Not Found")
+    )
+    action = step(
+        approved_work(merge_status="BLOCKED", merge_reason=gate_reason),
+        verifier=FakeVerifier(github_backoff=False),
+    )
+    assert action.is_exit
+    assert action.exit_code == EXIT_ESCALATED
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 # #3479: the re-probe itself — the #2704 wait arm must re-evaluate the gate
 # once GitHub's shared backoff is no longer active, rather than latch onto
 # the stale reason forever (quadraui#1083).

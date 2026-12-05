@@ -185,6 +185,7 @@ from coord.merge_queue import (
     STALE_SMOKE_MARKERS as _mq_stale_smoke_markers,
     UNKNOWN_BRANCH_HEAD_REASON as _mq_unknown_branch_head_reason,
     conflict_fix_actually_gave_up,
+    is_branch_head_confirmed_gone_reason as _mq_is_branch_head_confirmed_gone_reason,
     is_ci_absent_reason,
     is_ci_flaky_reason,
     is_ci_infra_reason,
@@ -6159,6 +6160,15 @@ def _escalate_merge(
             "either redirect the work by hand or accept the delivered "
             "behaviour"
         )
+    elif gate_kind == "branch_gone":
+        # #4330: a CONFIRMED-permanent fact (the branch no longer exists on
+        # GitHub) — no number of retries, re-reviews, or re-tests changes
+        # it. The only correct action is to stop asking GitHub about a
+        # branch it will never find and drop the stale queue row. `aid` is
+        # computed again below (unchanged) for every other branch; inlined
+        # here since this branch runs before that point.
+        _aid = state.merge_aid or state.work_aid
+        proposed = f"coord merge --drop {_aid}   # branch confirmed gone — reconcile the stale row"
     elif pr_number is not None:
         proposed = f"gh pr merge {pr_number} --rebase && coord reconcile-merges"
     else:
@@ -6178,6 +6188,14 @@ def _escalate_merge(
             f"{state.work_uat_actor or 'operator'!r}) — this reads as a "
             "design disagreement, not a bug a fix round can close; a human "
             "must decide"
+        )
+    elif gate_kind == "branch_gone":
+        reported = state.merge_reason if gate_reason is None else gate_reason
+        reason = (
+            f"branch_confirmed_gone — coord merge's own gate reports "
+            f"{reported!r}: GitHub confirmed (not merely failed to "
+            "answer) that this branch no longer exists — no retry, "
+            "re-review, or re-test will ever change that answer (#4330)"
         )
     elif gate_kind is not None:
         driver_view = (
@@ -6432,6 +6450,22 @@ def _decide_merge(
     # GitHub during a backoff window only prolongs it, so no probe (real or
     # otherwise) is issued while one is in force.
     if _merge_gate_kind(gate_reason) == "unknown_head":
+        # #4330: a CONFIRMED-permanent branch absence (the
+        # `BRANCH_HEAD_CONFIRMED_GONE_MARKER`-tagged suffix
+        # `unknown_branch_head_reason` appends for a `GhBranchNotFoundError`
+        # probe) is NOT the condition the wait/re-probe arm below exists
+        # for — that arm is specifically for a probe that CAN still recover
+        # (GitHub unreachable, unauthenticated, rate-limited). Re-probing a
+        # confirmed-gone branch forever would just keep reporting the
+        # identical 404 every tick, reading as a permanently "transient"
+        # row that never clears (the #4330 incident this guards). Escalate
+        # once instead, on first encounter, same as every other gate this
+        # driver cannot retry its way past.
+        if _mq_is_branch_head_confirmed_gone_reason(gate_reason):
+            return _escalate_merge(
+                state, state.merge_status, gate_kind="branch_gone",
+                gate_reason=gate_reason, fix_rounds=counters.fix_rounds,
+            )
         if verifier.github_backoff_active():
             return _wait(
                 label=(
