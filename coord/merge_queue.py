@@ -5570,9 +5570,13 @@ class QueuedMerge:
     # fine" as well as "probed and gh_ops doesn't support raise_on_transient
     # at all" — every one of those degrades to the pre-#2809 generic
     # `UNKNOWN_BRANCH_HEAD_REASON` string, never a fabricated cause.
+    # #4330: also holds a `GhBranchNotFoundError` — a CONFIRMED-permanent
+    # 404, not a transient one — when the probe opted into
+    # `raise_on_confirmed_absent` and got one; `unknown_branch_head_reason`
+    # tells the two apart via `isinstance`, never by re-deriving the error.
     # Transient like branch_head_sha/branch_patch_id/target_branch_head_sha
     # above — recomputed every tick, never persisted to the queue DB.
-    branch_head_probe_error: "GhTransientError | None" = None
+    branch_head_probe_error: "GhTransientError | GhBranchNotFoundError | None" = None
     # #1077: the originating assignment's `type` (e.g. "work", "mock-author"),
     # captured at enqueue time. Drives both the PR-body "Closes #N" vs
     # "Refs #N" keyword (`_briefing_body`) and whether `process()` closes
@@ -10785,10 +10789,11 @@ def process(
                     if is_confirmed_branch_gone_error(e):
                         entry.state = HUMAN_REQUIRED
                         entry.error = (
-                            f"stale row, branch gone — {entry.branch} no "
-                            f"longer exists on GitHub (confirmed via PR "
-                            f"create failure): {e}; this will never recover "
-                            "on retry — reconcile or drop this queue entry"
+                            "stale row, branch gone or has no commits over "
+                            f"{entry.target_branch} — {entry.branch} "
+                            f"(confirmed via PR create failure): {e}; this "
+                            "will never recover on retry — reconcile or "
+                            "drop this queue entry"
                         )
                         events.append(MergeEvent(entry, "branch_gone", entry.error))
                         continue

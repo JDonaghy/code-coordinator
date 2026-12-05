@@ -2099,6 +2099,50 @@ class TestIsConfirmedBranchGoneError:
             RuntimeError("gh api ... failed: weird unexpected error")
         )
 
+    # #4330 review: the classifier used to scan the WHOLE `str(exc)` —
+    # including the echoed-back `gh` command line, which carries
+    # caller-supplied argv (a branch name, a PR title/body) verbatim — so any
+    # of these three shapes used to misfire as "confirmed gone" even though
+    # GitHub never said any such thing. Each must now resolve to `False`:
+    # `_gh_failure_detail` strips the command line before either keyword
+    # scan runs, and the keyword list itself no longer contains bare
+    # "404"/"not found".
+    def test_false_for_non_transient_failure_on_branch_name_containing_404(self) -> None:
+        """An HTTP 502 (not transient, not confirmed-gone) on a branch whose
+        NAME happens to contain the digits "404" must never read as gone —
+        the digits live in the echoed command line, not in GitHub's answer."""
+        assert not github_ops.is_confirmed_branch_gone_error(
+            RuntimeError(
+                "gh api -i repos/acme/api/branches/issue-4041-x "
+                "failed: HTTP 502: Bad Gateway"
+            )
+        )
+
+    def test_false_for_create_pr_failure_whose_body_contains_404(self) -> None:
+        """A `create_pr` failure (echoing `--title`/`--body` verbatim in the
+        command line) whose issue body quotes "404"/"not found" text, but
+        whose actual `gh` stderr is an ordinary non-transient failure, must
+        never read as gone."""
+        assert not github_ops.is_confirmed_branch_gone_error(
+            RuntimeError(
+                "gh pr create --repo acme/api --base main --head issue-9-x "
+                "--title #9: fix thing --body 404 Branch not found, see "
+                "repro steps failed: 422 Validation Failed: a different "
+                "unrelated field was invalid"
+            )
+        )
+
+    def test_false_for_missing_gh_binary(self) -> None:
+        """`_gh`'s `FileNotFoundError` branch bakes the literal words "gh
+        not found" into the stderr-equivalent part of its own message —
+        this must never be confused with a confirmed-gone branch."""
+        assert not github_ops.is_confirmed_branch_gone_error(
+            RuntimeError(
+                "gh api -i repos/acme/api/branches/main failed: gh not "
+                "found: [Errno 2] No such file or directory: 'gh'"
+            )
+        )
+
 
 class TestGetDefaultBranchHead:
     def test_calls_gh_with_include_flag(self) -> None:
