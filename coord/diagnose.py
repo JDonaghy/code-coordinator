@@ -3782,6 +3782,27 @@ def _prune_orphaned_worktrees(
     skipped: list[Path] = []
     for wt in orphans:
         if not wt.exists():
+            # #4334: the directory is already gone, but git's admin registry
+            # can still hold a LOCKED entry for it (a dead leg that died
+            # before it ever unlocked its own worktree). The unconditional
+            # `git worktree prune` below skips locked entries BY DESIGN —
+            # git protecting a genuinely in-progress worktree from a
+            # concurrent prune — so a stale locked entry would otherwise
+            # survive this sweep and collide identically on the next
+            # `git worktree add` for this exact path. Clear it now with
+            # git's own documented lock override (`-f -f`); nothing is at
+            # risk since there is no directory left to lose. Best-effort —
+            # *wt* is reported "removed" either way since the directory
+            # itself was already gone regardless of this call's outcome.
+            try:
+                subprocess.run(
+                    ["git", "worktree", "remove", str(wt), "--force", "--force"],
+                    cwd=str(repo_path),
+                    capture_output=True,
+                    timeout=15.0,
+                )
+            except (subprocess.SubprocessError, OSError):
+                pass
             removed.append(wt)
             continue
         if not force:
