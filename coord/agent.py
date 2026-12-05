@@ -3245,6 +3245,33 @@ def _safe_remove_worktree(
                     f"# worktree-remove: {str(target)!r} could not be removed "
                     f"by git or by rmtree — leaving it on disk."
                 )
+    elif kind == _WT_KIND_LINKED and repo_path is not None:
+        # #4334: the directory is already gone, but git's own admin registry
+        # can still carry a LOCKED entry for it — a leg that died (crashed,
+        # was killed) before it ever got to unlock its own worktree, e.g. the
+        # `initializing` lock a fresh `_setup_worktree` holds while cloning.
+        # A plain `git worktree remove --force` refuses a locked entry
+        # outright ("cannot remove a locked working tree"), and the plain
+        # `git worktree prune` below skips locked entries BY DESIGN — git
+        # protecting a genuinely in-progress worktree from a concurrent
+        # prune. Without clearing it here, the stale entry survives both,
+        # so the next `git worktree add` for this exact path collides
+        # identically forever, until a human unlocks and removes it by
+        # hand. Nothing is at risk doing so automatically: the directory
+        # is already gone, so there is no work left to lose — `-f -f`
+        # (force twice) is git's own documented override for exactly this
+        # ("use 'remove -f -f' to override or unlock first").
+        try:
+            _git(repo_path, "worktree", "remove", str(target), "--force", "--force")
+            _log(
+                f"# worktree-remove: {str(target)!r} was registered as a "
+                f"LOCKED worktree whose directory no longer existed (#4334) "
+                f"— cleared the stale lock with git's own `-f -f` override. "
+                f"Nothing was deleted (the directory was already gone)."
+            )
+        except (_GitError, OSError, subprocess.SubprocessError):
+            pass  # not actually locked (or some other refusal) — the
+            # trailing `prune` below is still attempted as a fallback.
 
     if prune and repo_path is not None:
         try:
@@ -3423,6 +3450,33 @@ def _free_branch_in_worktrees(
             _git(repo_path, "worktree", "remove", wt_path, "--force")
             removed += 1
         except _GitError as exc:
+            # #4334: a LOCKED entry whose directory is already gone (a dead
+            # leg that died before it ever got to unlock its own worktree,
+            # e.g. the `initializing` lock a fresh `_setup_worktree` holds
+            # while cloning) is safe to clear with git's own documented
+            # lock override (`-f -f`) — nothing is at risk, since there is
+            # no directory left to lose. This is still not the #1659
+            # `rmtree` fallback this function deliberately omits: it only
+            # ever asks git to drop its own bookkeeping for a path that no
+            # longer exists on disk, never touches the filesystem itself.
+            cleared = False
+            if not Path(wt_path).exists():
+                try:
+                    _git(repo_path, "worktree", "remove", wt_path, "--force", "--force")
+                    removed += 1
+                    cleared = True
+                except _GitError:
+                    cleared = False
+            if cleared:
+                if log_path:
+                    _append_log_line(
+                        log_path,
+                        f"# worktree-free: {wt_path!r} was locked but its "
+                        f"directory no longer existed (#4334) — cleared the "
+                        f"stale admin entry with git's own `-f -f` lock "
+                        f"override; nothing was deleted.\n",
+                    )
+                continue
             # #1659: NO rmtree fallback.  Report and move on.
             if log_path:
                 _append_log_line(

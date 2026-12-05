@@ -362,6 +362,47 @@ def test_free_branch_removes_stale_worktree(tmp_path: Path) -> None:
     assert "issue-7-unrelated" in branches
 
 
+def test_free_branch_clears_stale_lock_with_missing_directory(tmp_path: Path) -> None:
+    """#4334: a LOCKED worktree whose directory is already gone is cleared.
+
+    A dead leg that died before it unlocked its own worktree (the
+    `initializing` lock `_setup_worktree` holds while cloning) leaves a
+    registered, LOCKED admin entry pointing at a directory that no longer
+    exists. The plain `git worktree remove --force` this function tries
+    first refuses a locked entry outright ("cannot remove a locked working
+    tree") — before this fix that failure was simply logged and left alone
+    (#1659's no-rmtree-fallback policy), so the stale entry survived and the
+    `worktree add` below collided identically on every retry.
+    """
+    repo = _init_local_repo(tmp_path / "repo")
+    stale = tmp_path / "stale"
+    subprocess.run(
+        ["git", "worktree", "add", "-b", "issue-4334-fix", str(stale), "HEAD"],
+        cwd=str(repo), check=True, capture_output=True,
+    )
+    subprocess.run(
+        ["git", "worktree", "lock", str(stale), "--reason", "initializing"],
+        cwd=str(repo), check=True, capture_output=True,
+    )
+    # The leg died before it got to unlock — only the directory is gone.
+    import shutil as _shutil
+    _shutil.rmtree(stale)
+    assert not stale.exists()
+
+    new_wt = str(tmp_path / "new")
+    _free_branch_in_worktrees(repo, "issue-4334-fix", new_wt)
+
+    out = subprocess.run(
+        ["git", "worktree", "list", "--porcelain"],
+        cwd=str(repo), capture_output=True, text=True, check=True,
+    ).stdout
+    entries = _parse_worktree_porcelain(out)
+    branches = {e.get("branch") for e in entries}
+    assert "issue-4334-fix" not in branches, (
+        f"stale locked entry survived _free_branch_in_worktrees: {entries}"
+    )
+
+
 def test_setup_worktree_frees_stale_branch(tmp_path: Path) -> None:
     """#460 Part 1: a second assignment on the same branch succeeds even when
     the first assignment's worktree is still registered (simulating a crash

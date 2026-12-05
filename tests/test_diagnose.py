@@ -2525,6 +2525,35 @@ def test_prune_orphaned_worktrees_nonexistent_counted_as_removed(tmp_path, monke
     assert skipped == []
 
 
+def test_prune_orphaned_worktrees_nonexistent_clears_stale_lock(
+    tmp_path, monkeypatch
+) -> None:
+    """#4334: a missing-directory orphan still gets a `remove -f -f` attempt.
+
+    Before this, a vanished directory was counted as "removed" without ever
+    asking git to drop its own admin entry. A LOCKED entry survives the
+    unconditional plain `git worktree prune` elsewhere (git skips locked
+    entries by design), so the stale lock would block every subsequent
+    `git worktree add` for that path identically. This asserts the
+    lock-clearing command is actually issued, not just that the return value
+    looks right.
+    """
+    import subprocess
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return type("R", (), {"returncode": 0})()
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    gone = tmp_path / "gone-wt"
+    removed, skipped = diagnose._prune_orphaned_worktrees(tmp_path, [gone])
+    assert removed == [gone]
+    assert skipped == []
+    assert ["git", "worktree", "remove", str(gone), "--force", "--force"] in calls, calls
+
+
 # ── #618: launch-failed branch in _recover_work_like ────────────────────────
 
 

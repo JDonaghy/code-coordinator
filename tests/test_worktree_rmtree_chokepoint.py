@@ -213,6 +213,53 @@ def test_safe_remove_worktree_removes_sandboxed_orphan(tmp_path: Path) -> None:
     assert not orphan.exists()
 
 
+def test_safe_remove_worktree_clears_stale_lock_with_missing_directory(
+    tmp_path: Path,
+) -> None:
+    """#4334: a LOCKED entry whose directory is already gone gets cleared.
+
+    A dead leg that died before it unlocked its own worktree (the
+    `initializing` lock `_setup_worktree` holds while cloning) leaves a
+    registered, LOCKED `git worktree` admin entry pointing at a directory
+    that no longer exists. A plain `git worktree remove --force` refuses a
+    locked entry outright, and the trailing plain `git worktree prune` this
+    function always runs skips locked entries by design — so without the
+    fix, the stale entry survives both and the next `git worktree add` for
+    this exact path collides identically, forever.
+    """
+    repo = _init_local_repo(tmp_path / "repo")
+    wt = tmp_path / "wt"
+    subprocess.run(
+        ["git", "worktree", "add", "-b", "issue-4334-locked", str(wt), "HEAD"],
+        cwd=str(repo), check=True, capture_output=True,
+    )
+    subprocess.run(
+        ["git", "worktree", "lock", str(wt), "--reason", "initializing"],
+        cwd=str(repo), check=True, capture_output=True,
+    )
+    # The leg died before it got to unlock — only the directory is gone,
+    # the admin entry (and its lock) survive on their own.
+    shutil_rmtree = __import__("shutil").rmtree
+    shutil_rmtree(wt)
+    assert not wt.exists()
+
+    out_before = subprocess.run(
+        ["git", "worktree", "list", "--porcelain"],
+        cwd=str(repo), capture_output=True, text=True, check=True,
+    ).stdout
+    assert "issue-4334-locked" in out_before, "fixture didn't leave a locked entry"
+
+    assert _safe_remove_worktree(repo, wt) is True
+
+    out_after = subprocess.run(
+        ["git", "worktree", "list", "--porcelain"],
+        cwd=str(repo), capture_output=True, text=True, check=True,
+    ).stdout
+    assert "issue-4334-locked" not in out_after, (
+        f"stale locked entry survived: {out_after}"
+    )
+
+
 def test_safe_remove_worktree_refuses_symlink_escaping_the_sandbox(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
