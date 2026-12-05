@@ -3274,7 +3274,11 @@ class TestOnlyLiveAnchorsBeforeReportingGateFailures:
         return result, merge_fn
 
     @staticmethod
-    def _rate_limited_get_branch_sha(repo, branch, *, raise_on_transient=False):
+    def _rate_limited_get_branch_sha(
+        repo, branch, *, raise_on_transient=False, raise_on_confirmed_absent=False
+    ):
+        # Mirrors the real `get_branch_sha` signature: `autospec=True` makes
+        # `_gh_get_branch_sha` see (and pass) every opt-in kwarg it declares.
         if raise_on_transient:
             from coord import github_ops
             raise github_ops.GhRateLimitError(
