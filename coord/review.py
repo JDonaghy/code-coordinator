@@ -66,7 +66,7 @@ if TYPE_CHECKING:
     from coord.models import TrancheRow
 
 from coord import github_ops
-from coord.claim import review_covers
+from coord.claim import review_covers, review_covers_head
 # #4179: the single spelling of a sealed-amendment-apply commit's subject —
 # `acceptance_apply_amendment` is the only writer of a commit starting with
 # this; this module only ever reads it (see the SEALED_PATH_AUTHOR_TYPES
@@ -7091,6 +7091,16 @@ def superseded_review_gap(
     every reader that looked at "the latest review" (``coord diagnose
     --stage review``) saw a perfectly healthy terminal review and stopped
     there. A review of a superseded leg says nothing about the newest head.
+
+    #4328: "covers" here is :func:`coord.claim.review_covers_head`, not the
+    bare identity-only :func:`coord.claim.review_covers` — a leg dispatched
+    to address a Test failure that needed no code change at all (a flaky
+    retry) shares its predecessor's exact commit under a different
+    assignment id, and `coord.merge_queue.head_already_approved` (the
+    dispatch gate's own #4002 check) already treats that commit as
+    approved. Using the narrower identity check here would recommend
+    `coord review <newest>` for a head #4002 is guaranteed to refuse —
+    exactly the permanently-wedged disagreement #4328 reported.
     """
     newest = newest_done_work_leg(board, repo_name, issue_number)
     if newest is None or not newest.assignment_id:
@@ -7104,7 +7114,7 @@ def superseded_review_gap(
     ]
     if not reviews:
         return None
-    if any(review_covers(r, newest.assignment_id, board=board) for r in reviews):
+    if any(review_covers_head(r, newest, board=board) for r in reviews):
         return None
     latest = max(reviews, key=lambda a: (a.dispatched_at or 0.0, a.assignment_id or ""))
     # A review dispatched after the newest leg finished already saw its head
@@ -7456,6 +7466,14 @@ def dispatch_pending_reviews(board, config, *, test_gate_active: bool = False, n
     # re-deriving a verdict that already exists — log loudly (a guard that
     # trips silently teaches nobody) and self-heal the row instead of
     # leaving it to trip this same guard every pass.
+    #
+    # #4328: `review_covers_head` (identity OR exact-commit match via
+    # `test_head_sha`), not the bare identity-only `review_covers` — a row
+    # that reached `review_state="pending"` under a different assignment id
+    # than the one a prior review named, but shares its predecessor's exact
+    # commit (a Test-failure retry that needed no code change), must heal
+    # here too or it stays eligible forever while #4002's own dispatch gate
+    # refuses every attempt to actually review it.
     for c in board.completed:
         if (
             c.review_state not in (None, "pending")
@@ -7467,7 +7485,7 @@ def dispatch_pending_reviews(board, config, *, test_gate_active: bool = False, n
             (
                 r.review_verdict
                 for r in board.active + board.completed
-                if review_covers(r, c.assignment_id, board=board)
+                if review_covers_head(r, c, board=board)
                 and r.review_verdict is not None
             ),
             None,

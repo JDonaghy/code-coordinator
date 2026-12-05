@@ -10708,6 +10708,60 @@ def test_redispatch_guard_self_heals_a_regressed_pending_review_state(
     assert work.review_verdict == "approve"
 
 
+def test_redispatch_guard_self_heals_a_different_leg_sharing_the_approved_commit(
+    fake_dispatch,
+) -> None:
+    """#4328: a FIX leg (a different assignment id than the one the
+    approving review named) shares its predecessor's exact head — e.g. a
+    Test-failure retry that needed no code change at all. The #1565
+    backstop must self-heal it to 'done' the same as an exact-identity
+    match, or it stays eligible forever while #4002's own dispatch gate
+    (`coord.merge_queue.head_already_approved`) refuses every attempt to
+    actually review it — the permanently-wedged disagreement #4328
+    reported."""
+    original = _pending_work(1)[0]
+    original.assignment_id = "leg-a"
+    original.status = "done"
+    review = Assignment(
+        machine_name="server",
+        repo_name=original.repo_name,
+        issue_number=original.issue_number,
+        issue_title="[review] work",
+        assignment_id="rev-leg-a",
+        status="done",
+        type="review",
+        review_of_assignment_id="leg-a",
+        review_verdict="approve",
+        review_head_sha="deadbeef",
+        dispatched_at=0.0,
+        finished_at=1.0,
+    )
+    fix_leg = Assignment(
+        machine_name="server",
+        repo_name=original.repo_name,
+        issue_number=original.issue_number,
+        issue_title=original.issue_title,
+        assignment_id="leg-b",
+        status="done",
+        type="work",
+        branch=original.branch,
+        review_state="pending",
+        test_state="passed",
+        test_head_sha="deadbeef",
+        dispatched_at=10.0,
+        finished_at=20.0,
+    )
+    board = Board(completed=[original, review, fix_leg])
+    cfg = _flood_config(max_auto_dispatch_per_pass=5, flood_threshold=12)
+
+    out = dispatch_pending_reviews(board, cfg)
+
+    assert out == []
+    assert fake_dispatch == []
+    assert fix_leg.review_state == "done"
+    assert fix_leg.review_verdict == "approve"
+
+
 def test_dispatch_pending_reviews_includes_mock_author(fake_dispatch) -> None:
     """#930 fix: the bulk/auto dispatch path (`coord notify`, `reconcile()`)
     must pick up a completed `type="mock-author"` (Gate A) row the same as
