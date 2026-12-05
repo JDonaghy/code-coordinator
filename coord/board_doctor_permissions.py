@@ -4513,6 +4513,17 @@ def investigator_merge(
     identical ``"merge"`` :data:`SAFE_TIER_ACTIONS` name, with no
     :data:`_INVESTIGATOR_ACTION_ALIAS` indirection needed.
 
+    #4332: a `MERGING` entry — not just `PENDING` — is also accepted, so
+    a confirmed-stale `CAUSE_MERGE_PENDING_STUCK` candidate on that state
+    (`coord.board_doctor.merge_queue_rows`'s own #4332 widening) is not a
+    permanent no-op here. A live `gh_ops.pr_is_merged` check decides which
+    of the two ways a stuck `MERGING` row can arise: the PR already landed
+    (the process that set this state crashed between a successful
+    `merge_pr` and persisting `MERGED` — left to
+    :func:`coord.merge_queue.prune_stale_queue_entries`, never re-merged),
+    or it never actually landed (crashed mid-`merge_pr`) — reset to
+    `PENDING` and handed to the ordinary flow below.
+
     *allow_fix_dispatch* gates the post-``process()`` fan-out below
     (a fresh conflict or CI failure dispatching a conflict-fix/ci-fix
     worker leg, and the sibling-conflict sweep's own leg dispatch) —
@@ -4583,6 +4594,7 @@ def investigator_merge(
     )
     from coord.merge_queue import (  # noqa: PLC0415
         MERGE_LANDED_KINDS,
+        MERGING,
         PENDING,
         has_approved_review,
         load_queue,
@@ -4605,7 +4617,39 @@ def investigator_merge(
             detail=f"{repo_name}#{issue_number} has no merge-queue entry",
             actor=actor,
         )
-    if entry.state != PENDING:
+    if entry.state == MERGING:
+        # #4332: `coord.board_doctor.CAUSE_MERGE_PENDING_STUCK` now also
+        # fires on a stale `MERGING` row (`merge_queue_rows`'s own #4332
+        # paragraph) — `process()` sets `entry.state = MERGING` in memory
+        # immediately before its one `gh_ops.merge_pr` call and only saves
+        # after that call returns, so a row still reading `MERGING` on disk
+        # past the staleness floor means the process that set it never got
+        # back around to saving: either the `merge_pr` call is genuinely
+        # still in flight on another worker (rare, since this actor only
+        # runs after `_confirm_merge_pending_stuck` re-derives the gate
+        # live) or it crashed mid-call. Ask GitHub directly which: a PR that
+        # already merged must never be re-attempted (`gh pr merge` on an
+        # already-merged PR errors, it is not a harmless no-op) — leave
+        # that case to `coord.merge_queue.prune_stale_queue_entries`, which
+        # already deletes exactly this shape (non-`MERGED` entry, PR
+        # merged) on its own sweep. Otherwise the attempt never completed;
+        # reset to `PENDING` so the ordinary flow below gets a fresh try.
+        if entry.branch and gh_ops.pr_is_merged(entry.repo_github, entry.branch):
+            return _investigator_result(
+                "merge",
+                repo_name,
+                issue_number,
+                acted=False,
+                reason=reason,
+                detail=(
+                    f"{repo_name}#{issue_number} merge-queue entry reads "
+                    "'merging' but its PR is already merged on GitHub — "
+                    "leaving the stale row for `prune_stale_queue_entries`"
+                ),
+                actor=actor,
+            )
+        entry.state = PENDING
+    elif entry.state != PENDING:
         return _investigator_result(
             "merge",
             repo_name,

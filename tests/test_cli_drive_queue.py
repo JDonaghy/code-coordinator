@@ -6667,6 +6667,112 @@ def test_fetch_live_running_merge_gate_confirms_still_blocked(monkeypatch, coord
     assert reasons == {key: "review not approved"}
 
 
+def test_fetch_live_running_merge_gate_confirms_plan_ready_for_a_deadline_exit(
+    monkeypatch, coord_db,
+):
+    """#4332: a `running` entry's own exit THIS tick named #4120's
+    deadline-exit shape (own deadline exceeded, review approved, Test
+    passed) — NOT a `_is_merge_gate_block_reason` shape — must still be a
+    target: before this test's fix, only the merge-gate-block shapes made
+    it into `targets`, so this exact death got no live probe at all and
+    `_reconcile_running`'s #4332 exemption had nothing fresh to confirm
+    `PLAN_READY` with. `overrides[key]` must read `False`, the same
+    confirmation the merge-gate-block shape already gets."""
+    import types
+
+    import coord.board_service as board_service
+    import coord.ci_store as ci_store_mod
+    import coord.commands._common as common
+    import coord.merge_queue as mq
+    import coord.state as state_mod
+    from coord.commands.drive_queue import _fetch_live_running_merge_gate
+    from coord.drive_queue import STATE_RUNNING, QueueEntry, entry_key
+
+    entry = QueueEntry(repo=REPO, issue=4120, position=1, state=STATE_RUNNING)
+    key = entry_key(REPO, 4120)
+    exit_reasons = {
+        key: f"drive exited for {key} (exit_code=3): deadline of 240m "
+        "exceeded — review approved and Test passed; the only gate still "
+        "open is merge/CI (#4120): no work/fix leg is owed here, this is "
+        "a merge-only wait, not a fix-round ceiling"
+    }
+    row = types.SimpleNamespace(repo_name=REPO, issue_number=4120, pr_number=4120)
+
+    def fake_entry_gate_status(q, board, cfg, ci_store, gh_ops):
+        assert q is row
+        return mq.PLAN_READY, None
+
+    monkeypatch.setattr(mq, "load_queue", lambda: [row])
+    monkeypatch.setattr(mq, "entry_gate_status", fake_entry_gate_status)
+    monkeypatch.setattr(board_service, "resolve", lambda: None)
+    monkeypatch.setattr(common, "_load_config", lambda path: _fake_cfg())
+    monkeypatch.setattr(state_mod, "load_board", lambda: object())
+    monkeypatch.setattr(ci_store_mod, "build_ci_store", lambda *a, **k: object())
+
+    overrides, reasons = _fetch_live_running_merge_gate([entry], exit_reasons, None)
+
+    assert overrides == {key: False}
+    assert reasons == {}
+
+
+def test_fetch_live_running_merge_gate_self_heals_a_target_with_no_queue_row_yet(
+    monkeypatch, coord_db,
+):
+    """#4332: a deadline-exit target, unlike a merge-gate-block one, carries
+    no guarantee `enqueue_approved_work` has ever run against it (nothing
+    about dying on its own wall-clock deadline implies `coord merge` ever
+    tried and failed). A missing queue row triggers the SAME bounded
+    self-heal `_fetch_live_blocked_gate` already pays for (#2806) rather
+    than silently dropping the entry."""
+    import types
+
+    import coord.board_service as board_service
+    import coord.ci_store as ci_store_mod
+    import coord.commands._common as common
+    import coord.merge_queue as mq
+    import coord.state as state_mod
+    from coord.commands.drive_queue import _fetch_live_running_merge_gate
+    from coord.drive_queue import STATE_RUNNING, QueueEntry, entry_key
+
+    entry = QueueEntry(repo=REPO, issue=4121, position=1, state=STATE_RUNNING)
+    key = entry_key(REPO, 4121)
+    exit_reasons = {
+        key: f"drive exited for {key} (exit_code=3): deadline of 240m "
+        "exceeded — review approved and Test passed; the only gate still "
+        "open is merge/CI (#4120): no work/fix leg is owed here, this is "
+        "a merge-only wait, not a fix-round ceiling"
+    }
+    row = types.SimpleNamespace(repo_name=REPO, issue_number=4121, pr_number=4121)
+    # Empty before the self-heal, populated after — asserts the self-heal
+    # actually ran rather than the row having been there all along.
+    queues = {"calls": 0}
+
+    def fake_load_queue():
+        queues["calls"] += 1
+        return [row] if queues["calls"] > 1 else []
+
+    def fake_enqueue_approved_work(cfg, board):
+        return [entry_key(REPO, 4121)]
+
+    def fake_entry_gate_status(q, board, cfg, ci_store, gh_ops):
+        assert q is row
+        return mq.PLAN_READY, None
+
+    monkeypatch.setattr(mq, "load_queue", fake_load_queue)
+    monkeypatch.setattr(mq, "enqueue_approved_work", fake_enqueue_approved_work)
+    monkeypatch.setattr(mq, "entry_gate_status", fake_entry_gate_status)
+    monkeypatch.setattr(board_service, "resolve", lambda: None)
+    monkeypatch.setattr(common, "_load_config", lambda path: _fake_cfg())
+    monkeypatch.setattr(state_mod, "load_board", lambda: object())
+    monkeypatch.setattr(ci_store_mod, "build_ci_store", lambda *a, **k: object())
+
+    overrides, reasons = _fetch_live_running_merge_gate([entry], exit_reasons, None)
+
+    assert queues["calls"] == 2
+    assert overrides == {key: False}
+    assert reasons == {}
+
+
 def test_fetch_live_running_merge_gate_skips_entries_without_a_merge_gate_exit(
     monkeypatch, coord_db,
 ):

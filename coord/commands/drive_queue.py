@@ -102,6 +102,7 @@ from coord.drive_queue import (
     is_dispatch_failure_reason,
     is_fix_round_ceiling_blocked,
     is_merge_gate_block_reason,
+    is_merge_stage_death_reason,
     is_permanent_block_reason,
     is_policy_refusal_reason,
     is_pre_dispatch_block_reason,
@@ -7680,7 +7681,8 @@ def _fetch_live_running_merge_gate(
 ) -> tuple[dict[str, bool], dict[str, str]]:
     """``({entry_key: still_blocked}, {entry_key: gate_reason})`` for every
     ``running`` entry whose OWN exit reason THIS tick already names a
-    merge-gate block (#3577) — the third sibling of ``_fetch_live_ci_gate``/
+    merge-stage death (:func:`coord.drive_queue.is_merge_stage_death_reason`,
+    #3577/#4332) — the third sibling of ``_fetch_live_ci_gate``/
     ``_fetch_live_blocked_gate``: same bounded, single-entry
     :func:`coord.merge_queue.entry_gate_status` re-derivation, taken live,
     this tick, against the SAME live backend those two already pay for —
@@ -7688,34 +7690,54 @@ def _fetch_live_running_merge_gate(
 
     THE GAP THIS CLOSES. ``_reconcile_running``'s #2972 fix-round ceiling is
     a WORK budget; #3577 added an exemption for a death whose own evidence
-    already shows no further work/fix leg is even on the table — a
-    merge-stage death ("merge attempted N times without landing") with
-    Review approved and Test passed/skipped already on the latest leg's SHA
-    (``facts.merge_gate_status == coord.merge_queue.PLAN_READY``). But
-    ``facts.merge_gate_status`` comes from the board's ``merge_plan``
-    section (``build_board_view``), and on the daemon host — the only
-    machine ``coord drive-queue tick`` ever runs on — ``BoardFetcher.
-    _fetch_local()`` never populates that section at all (see its own
-    docstring: "Deliberately NOT ... backfilled here"). Exactly the gap
-    #2182/#2230 already closed for ``parked``/``blocked`` via
-    ``_fetch_live_ci_gate``/``_fetch_live_blocked_gate`` — without THIS
-    fetch, ``_reconcile_running``'s #3577 exemption has no evidence on the
-    one lane it exists for, and the vimcode#1703/PR#1714 incident it was
-    written to close recurs unchanged.
+    already shows no further work/fix leg is even on the table. But
+    ``facts.merge_gate_status`` (the board's cached reading) comes from the
+    board's ``merge_plan`` section, which the daemon host — the only
+    machine ``coord drive-queue tick`` ever runs on — never populates (see
+    ``BoardFetcher._fetch_local()``'s own docstring: "Deliberately NOT ...
+    backfilled here"). Exactly the gap #2182/#2230 already closed for
+    ``parked``/``blocked`` via ``_fetch_live_ci_gate``/
+    ``_fetch_live_blocked_gate`` — without THIS fetch, ``_reconcile_running``'s
+    exemption has no evidence on the one lane it exists for, and the
+    vimcode#1703/PR#1714 incident it was written to close recurs unchanged.
+
+    #4332: the target filter below uses :func:`coord.drive_queue.
+    is_merge_stage_death_reason` — the SAME predicate `_reconcile_running`
+    gates its exemption on — rather than
+    :func:`coord.drive_queue.is_merge_gate_block_reason` alone. Before this,
+    a death named only by #4120's deadline-exit shape (own deadline
+    exceeded, review approved, Test passed) never made it into *targets* at
+    all: no live probe ever ran for it, ``_reconcile_running``'s exemption
+    had nothing but the dying drive's own stale text to go on, and the row
+    landed ``blocked (#2972)`` every time — the exact claude-coordinator#4332
+    incident. Using the shared predicate here means the two call sites can
+    no longer drift back out of sync on which shapes count.
 
     Scoped to the bounded few ``running`` entries whose exit THIS tick
-    already named a merge-gate block (typically 0-1, never the whole
+    already named one of these shapes (typically 0-1, never the whole
     queue) — the same "small and predictable" per-tick cost its two
     siblings already pay, not unbounded polling.
 
     Fails OPEN per entry and CLOSED overall, identically to
     ``_fetch_live_ci_gate``: a key ABSENT from the first dict (an unreadable
     config, a ``ci_store`` that failed to build, no merge-queue row for this
-    entry yet, a missing PR number, or any other exception) leaves that
-    entry to ``_reconcile_running``'s own ``facts.merge_gate_status``
-    fallback — "no live evidence this tick, fall back to the board's cached
-    reading" — exactly #3577's original (daemon-host-inert, thin-client-live)
+    entry even after the #4332 self-heal enqueue attempt below, a missing PR
+    number, or any other exception) leaves that entry to
+    ``_reconcile_running``'s own ``facts.merge_gate_status`` fallback — "no
+    live evidence this tick, fall back to the board's cached reading" —
+    exactly #3577's original (daemon-host-inert, thin-client-live)
     behaviour, never a wedge and never a wrongly-forced exemption.
+
+    #4332: a deadline-exit death can be the FIRST tick this row is ever
+    probed with a live backend — unlike the merge-gate-block shapes above
+    (which only ever fire after `coord merge` has already tried and failed
+    against a queue row that must therefore already exist), nothing
+    guarantees `enqueue_approved_work` has run against this entry yet. One
+    bounded self-heal call, same mechanism and same "at most once per tick"
+    cost ``_fetch_live_blocked_gate``'s own #2806 self-heal already pays,
+    covers that: a target still missing a row after it is left to the
+    fallback above, honestly, rather than silently skipped as if it had
+    never been a target at all.
 
     Gated on ``resolve_board_service() is None`` for the same reason as its
     two siblings: a thin client's live ``/board`` already carries a
@@ -7725,7 +7747,7 @@ def _fetch_live_running_merge_gate(
     targets = [
         e for e in entries
         if e.state == STATE_RUNNING
-        and is_merge_gate_block_reason(exit_reasons.get(e.key))
+        and is_merge_stage_death_reason(exit_reasons.get(e.key))
     ]
     if not targets:
         return {}, {}
@@ -7750,6 +7772,20 @@ def _fetch_live_running_merge_gate(
         queue_by_key = _index_merge_queue_by_key(_mq.load_queue(), board)
     except Exception:  # noqa: BLE001 — see the fail-soft note above
         return {}, {}
+
+    # #4332 self-heal, mirroring `_fetch_live_blocked_gate`'s own #2806
+    # one: a target with no queue row yet may simply not have been
+    # enqueued by `enqueue_approved_work` (the daemon's passive tick, or an
+    # operator's own `coord merge`) since its board row turned gate-clear —
+    # most likely for a deadline-exit target, which (unlike a merge-gate-
+    # block target) carries no guarantee a queue row already exists. One
+    # bounded call, never more than once per tick.
+    if any(queue_by_key.get(e.key) is None for e in targets):
+        try:
+            _mq.enqueue_approved_work(cfg, board)
+            queue_by_key = _index_merge_queue_by_key(_mq.load_queue(), board)
+        except Exception:  # noqa: BLE001 — self-heal is best-effort
+            pass
 
     overrides: dict[str, bool] = {}
     reasons: dict[str, str] = {}
