@@ -416,6 +416,45 @@ class TestSaveBoardValidatesGenuinelyNewRows:
         ).fetchone()
         assert row["status"] == "done"
 
+    def test_unrelated_bad_new_row_does_not_discard_other_rows_in_the_same_call(
+        self, monkeypatch, coord_db,
+    ) -> None:
+        """A `save_board()` call carries the WHOLE board snapshot, not just
+        the row a caller cares about — e.g. `coord review` posting one
+        issue's verdict shares the call with every other in-flight
+        assignment on the system. One unrelated bad new row anywhere in
+        that snapshot must not cost every OTHER row its write: the bad row
+        is skipped (never persisted, same as the single-row case above) but
+        a good row in the SAME call still commits, and the caller still
+        sees the refusal raised."""
+        _enable_validation(monkeypatch, FLEET_CONFIG)
+        from coord.models import Board
+        from coord.state import save_board
+
+        good = Assignment(
+            machine_name="precision", repo_name="widgets", issue_number=42,
+            issue_title="good work", assignment_id="good-row-1",
+            type="review", status="done", review_verdict="approve",
+        )
+        bad = Assignment(
+            machine_name="laptop", repo_name="api", issue_number=9999,
+            issue_title="unrelated bad row", assignment_id="bad-row-1",
+            type="work", status="running",
+        )
+        with pytest.raises(UnknownDispatchTargetError):
+            save_board(Board(active=[bad], completed=[good]))
+
+        good_row = coord_db.execute(
+            "SELECT review_verdict FROM assignments WHERE assignment_id='good-row-1'"
+        ).fetchone()
+        assert good_row is not None
+        assert good_row["review_verdict"] == "approve"
+
+        bad_row = coord_db.execute(
+            "SELECT * FROM assignments WHERE assignment_id='bad-row-1'"
+        ).fetchone()
+        assert bad_row is None
+
 
 # ── post_board: the daemon's generic thin-client whole-board endpoint ──────
 #

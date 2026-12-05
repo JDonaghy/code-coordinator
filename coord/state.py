@@ -8809,6 +8809,22 @@ def save_board(board: Board, *, config=None) -> Path:
     OTHER columns (status, pr_url, …) after its repo/machine was legitimately
     dispatched earlier and has since been trimmed from `coordinator.yml`.
 
+    A *board* passed in here routinely carries many rows at once (a whole
+    snapshot from `read_board()`), almost all of them pre-existing updates —
+    only a handful of callers ever introduce a genuinely new one. A single
+    bad new row must not cost every OTHER row in the same call its write: a
+    `coord review` posting a real, valid verdict for one issue shares this
+    same whole-board snapshot with every other in-flight assignment on the
+    system, so one unrelated bad new row anywhere on the board used to raise
+    mid-loop, inside the one shared `with conn:` transaction, rolling back
+    every valid row's write (including the verdict this very call was made
+    to persist) along with it — silently discarding real work while
+    reporting only the unrelated failure. Bad new rows are now skipped
+    (never written, matching the existing contract) while every other row
+    in the same call still commits; the error is still raised, just after
+    the valid rows are safely persisted, so a caller that reacts to it
+    (logging, a 400 response) still gets exactly that reaction.
+
     ``config``: optional already-loaded :class:`~coord.config.Config` to
     validate against instead of an independent reload — see
     :func:`_validate_dispatch_target`'s docstring. The daemon's `/board`
@@ -8816,6 +8832,7 @@ def save_board(board: Board, *, config=None) -> Path:
     """
     _thin_client_local_board_guard("save_board")
     conn = get_connection()
+    bad_targets: list[UnknownDispatchTargetError] = []
     with conn:
         existing_ids = {
             row[0] for row in sql.execute(conn, "SELECT assignment_id FROM assignments")
@@ -8829,12 +8846,18 @@ def save_board(board: Board, *, config=None) -> Path:
                 )
             if a.assignment_id not in existing_ids:
                 # #2087: refuse before any side effect — a genuinely new row,
-                # same gate as the dispatch-time INSERT writers.
-                _validate_dispatch_target(
-                    repo_name=a.repo_name,
-                    machine_name=a.machine_name,
-                    config=config,
-                )
+                # same gate as the dispatch-time INSERT writers. Skip only
+                # THIS row on failure — every other row in the same call
+                # must still get written (see the docstring above).
+                try:
+                    _validate_dispatch_target(
+                        repo_name=a.repo_name,
+                        machine_name=a.machine_name,
+                        config=config,
+                    )
+                except UnknownDispatchTargetError as exc:
+                    bad_targets.append(exc)
+                    continue
             sql.execute(conn, _UPSERT_SQL, _assignment_upsert_params(a))
         # NOTE: we intentionally never DELETE here.  The assignments table is
         # append-only ground truth.  A partial board snapshot (e.g. from
@@ -8863,6 +8886,13 @@ def save_board(board: Board, *, config=None) -> Path:
             ("board_initialized", "1"),
             conflict_columns=["key"],
         )
+    if bad_targets:
+        # Raised AFTER the `with conn:` block above has already committed —
+        # every valid row in this call is safely persisted by this point
+        # (see the docstring's #2087 note); this still signals the refusal
+        # to any caller that reacts to it (logging, a 400 response), it
+        # just no longer costs the rest of the batch to do so.
+        raise bad_targets[0]
     return sys.modules[__name__].BOARD_FILE  # Legacy return value
 
 
