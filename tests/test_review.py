@@ -5445,6 +5445,123 @@ def test_dispatch_review_two_sequential_dispatchers_both_denied_for_already_revi
     assert "#3670" in (completed_for_dispatcher_2.review_dispatch_reason or "")
 
 
+# ── #4344: a genuine content change voids #3670's "no second review" ───────
+
+
+def test_dispatch_review_allows_fresh_dispatch_after_approve_voided_by_content_change(
+    two_machine_config: Config,
+) -> None:
+    """#4344: a conflict-fix (or any other push) that changes the branch's
+    REAL content after an approve must not be permanently blocked by
+    #3670's "one review per leg" guard. The same `head_already_approved`
+    question the merge gate and the #4002 per-item gate already answer
+    from confirms the recorded approval no longer covers the live head —
+    so this call must dispatch a fresh review of it, not refuse."""
+    completed = replace(_completed_assignment(), review_verdict="approve")
+    prior_approval = Assignment(
+        machine_name="laptop", repo_name="api", issue_number=1,
+        issue_title="[review] t", assignment_id="rev-approved", type="review",
+        status="done", review_of_assignment_id=completed.assignment_id,
+        review_verdict="approve", review_head_sha="oldsha1234",
+        dispatched_at=5.0,
+    )
+    board = Board(completed=[prior_approval])
+
+    client = _FakeHTTPClient({"id": "fresh-after-conflict-fix"})
+    result = dispatch_review(
+        completed, board, two_machine_config,
+        http_client=client,
+        pr_lookup=lambda repo_github, **kw: {"number": 1, "url": "u", "existed": True},
+        claude_md_reader=lambda p: None,
+        issue_body_fetcher=lambda repo, num: "",
+        branch_sha_fetcher=lambda repo, branch: "newcontentsha",  # the conflict-fix's real commit
+    )
+
+    assert result is not None, completed.review_dispatch_reason
+    assert client.calls != []
+
+
+def test_dispatch_review_still_refused_when_approve_still_covers_current_head(
+    two_machine_config: Config,
+) -> None:
+    """#4344 does not weaken #3670 for the literal duplicate case: when the
+    branch's live head is still the EXACT commit the recorded approve
+    covers, a second dispatch must still refuse."""
+    completed = replace(_completed_assignment(), review_verdict="approve")
+    prior_approval = Assignment(
+        machine_name="laptop", repo_name="api", issue_number=1,
+        issue_title="[review] t", assignment_id="rev-approved", type="review",
+        status="done", review_of_assignment_id=completed.assignment_id,
+        review_verdict="approve", review_head_sha="samesha1234",
+        dispatched_at=5.0,
+    )
+    board = Board(completed=[prior_approval])
+
+    client = _FakeHTTPClient({"id": "should-not-be-used"})
+    result = dispatch_review(
+        completed, board, two_machine_config,
+        http_client=client,
+        pr_lookup=lambda repo_github, **kw: {"number": 1, "url": "u", "existed": True},
+        claude_md_reader=lambda p: None,
+        issue_body_fetcher=lambda repo, num: "",
+        branch_sha_fetcher=lambda repo, branch: "samesha1234",  # unchanged
+    )
+
+    assert result is None
+    assert "#3670" in (completed.review_dispatch_reason or "")
+    assert client.calls == []
+
+
+def test_dispatch_review_still_refused_when_current_head_unconfirmed(
+    two_machine_config: Config,
+) -> None:
+    """#4344's void check must fail CLOSED, not open, when the live head
+    can't be confirmed at all (a transient SHA-fetch failure) — an
+    unconfirmed head is never grounds to let a second review through."""
+    completed = replace(_completed_assignment(), review_verdict="approve")
+    board = Board()
+
+    client = _FakeHTTPClient({"id": "should-not-be-used"})
+    result = dispatch_review(
+        completed, board, two_machine_config,
+        http_client=client,
+        pr_lookup=lambda repo_github, **kw: {"number": 1, "url": "u", "existed": True},
+        claude_md_reader=lambda p: None,
+        issue_body_fetcher=lambda repo, num: "",
+        branch_sha_fetcher=lambda repo, branch: None,  # gh probe failed
+    )
+
+    assert result is None
+    assert "#3670" in (completed.review_dispatch_reason or "")
+    assert client.calls == []
+
+
+def test_dispatch_review_request_changes_verdict_has_no_void_path(
+    two_machine_config: Config,
+) -> None:
+    """#4344's void check only ever applies to an `approve` verdict — a
+    `request-changes` verdict still refuses unconditionally, regardless of
+    what the live head reports. #3670's normal remedy for request-changes
+    is a NEW fix leg getting its own review, never a second review of this
+    same one."""
+    completed = replace(_completed_assignment(), review_verdict="request-changes")
+    board = Board()
+
+    client = _FakeHTTPClient({"id": "should-not-be-used"})
+    result = dispatch_review(
+        completed, board, two_machine_config,
+        http_client=client,
+        pr_lookup=lambda repo_github, **kw: {"number": 1, "url": "u", "existed": True},
+        claude_md_reader=lambda p: None,
+        issue_body_fetcher=lambda repo, num: "",
+        branch_sha_fetcher=lambda repo, branch: "anynewsha",
+    )
+
+    assert result is None
+    assert "#3670" in (completed.review_dispatch_reason or "")
+    assert client.calls == []
+
+
 # ── #4153: surface-only ratchet-lowering delta → auto-reaffirm ─────────────
 
 

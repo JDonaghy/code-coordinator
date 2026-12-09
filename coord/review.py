@@ -5530,6 +5530,53 @@ def recorded_review_for_work(board: Board, work_assignment_id: str) -> Assignmen
     return None
 
 
+def _approve_still_covers_current_head(
+    completed: Assignment,
+    board: Board,
+    config: Config,
+    *,
+    branch_sha_fetcher=None,
+) -> bool | None:
+    """Does *completed*'s recorded ``approve`` verdict still cover its
+    branch's CURRENT head? (#4344)
+
+    Reuses :func:`coord.merge_queue.head_already_approved` — the SAME
+    question the #4002 per-item dispatch gate and the merge gate itself
+    both answer from (#2096: one question, one answer) — rather than a
+    second, independent judgement of "has this content really changed"
+    that could disagree with them.
+
+    Returns ``True`` when the approval still covers the live head (a
+    literal duplicate re-review), ``False`` when a LIVE probe confirms it
+    does not (a genuine content change since the approval — e.g. a
+    conflict-fix pushing a real fix, not a mechanical rebase/reword, #3917),
+    and ``None`` when the current head can't be confirmed at all (no repo
+    config, or the SHA fetch failed) — callers must treat ``None`` the same
+    as ``True`` (fail closed): an unconfirmed head is never grounds to let
+    a second review through.
+    """
+    if not completed.branch:
+        return None
+    repo = config.repo(completed.repo_name)
+    if repo is None:
+        return None
+    _get_sha = branch_sha_fetcher or github_ops.get_branch_sha
+    try:
+        current_head_sha = _get_sha(repo.github, completed.branch)
+    except Exception:  # noqa: BLE001 — fail-safe: an unresolved head never voids
+        current_head_sha = None
+    if not current_head_sha:
+        return None
+    from coord import merge_queue as mq  # noqa: PLC0415
+
+    return mq.head_already_approved(
+        board,
+        assignment_id=completed.assignment_id,
+        branch=completed.branch,
+        branch_head_sha=current_head_sha,
+    )
+
+
 def dispatch_review(
     completed: Assignment,
     board: Board,
@@ -5791,21 +5838,44 @@ def dispatch_review(
     # top of an already-recorded scoped approval, so the condition these
     # checks refuse is exactly the one it means to produce.
     if not require_full_review_for_out_of_delta_gate:
-        if completed.review_verdict is not None:
+        # #4344: an `approve` verdict only means "refuse a second review"
+        # while it still covers the branch's CURRENT content. #3917
+        # already taught the merge gate to recognize that a real content
+        # change since the approval (a conflict-fix pushing an actual fix,
+        # not a mechanical rebase/reword) voids its standing; this
+        # dispatch-side guard must agree rather than contradict it, or a
+        # leg #3917 already flags as needing a fresh review can never get
+        # one. A LIVE probe (`_approve_still_covers_current_head`) must
+        # confirm that void — anything short of it (a `request-changes`
+        # verdict, which has no analogous void path, or an unconfirmed
+        # current head) still refuses exactly as before. Gates BOTH the
+        # in-memory check right below and the DB read after it — the DB
+        # row records the identical `approve` verdict the in-memory field
+        # already carries, so leaving it ungated would silently reinstate
+        # the refusal this probe just lifted.
+        _approve_voided = (
+            completed.review_verdict == "approve"
+            and _approve_still_covers_current_head(
+                completed, board, config, branch_sha_fetcher=branch_sha_fetcher,
+            ) is False
+        )
+
+        if completed.review_verdict is not None and not _approve_voided:
             return _deny(
                 f"assignment {completed.assignment_id} already has a recorded "
                 f"review verdict {completed.review_verdict!r} — refusing a "
                 "second review (#3670)"
             )
 
-        from coord.state import has_recorded_review_verdict  # noqa: PLC0415
+        if not _approve_voided:
+            from coord.state import has_recorded_review_verdict  # noqa: PLC0415
 
-        if has_recorded_review_verdict(completed.assignment_id):
-            return _deny(
-                f"assignment {completed.assignment_id} already has a recorded "
-                "review verdict in the database — refusing a second review "
-                "(#3670, stale board snapshot)"
-            )
+            if has_recorded_review_verdict(completed.assignment_id):
+                return _deny(
+                    f"assignment {completed.assignment_id} already has a "
+                    "recorded review verdict in the database — refusing a "
+                    "second review (#3670, stale board snapshot)"
+                )
 
         # A scoped re-review that covered this leg carries the leg only in
         # `review_scoped_work_id` until `propagate_review_verdict` re-points
