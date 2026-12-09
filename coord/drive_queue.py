@@ -5046,21 +5046,66 @@ def is_merged_partial_remainder_upstream_parked(dep_repo: str, dep_issue: int) -
     return entry_key(dep_repo, dep_issue) in upstream_parked_keys(decisions)
 
 
-def is_release_gated_upstream_gap(entry_repo: str, entry_issue: int, dep: str) -> bool:
-    """Real seam for #4346: is *dep* an upstream issue that *entry_repo*#
-    *entry_issue*'s ``after=`` edge names ONLY because a worker's
-    ``BLOCKED_ON_UPSTREAM`` marker auto-filed it
-    (:func:`coord.upstream_gaps.is_upstream_gap_prereq`)?
+_RELEASE_DEPS_CACHE: dict[tuple[str, int], dict[str, frozenset[str]]] = {}
 
-    That marker's whole premise (#3676) is "*entry_repo* consumes *dep*'s
-    repo as a package" — *dep*'s own issue closing is GitHub's witness that
-    a PR merged, never that anything was actually released. quadraui-style
-    repos close the linked issue the moment a PR merges to ``develop``;
-    PyPI/crates.io/npm stays on whatever was last tagged. The incident this
-    closes: quadraui#3295 closed, quadraui's own PyPI release stayed 9
-    commits behind ``develop``, and `_resolve_prereqs`'s `facts.landed`
-    read alone resumed a dependent straight into a wasted re-dispatch that
-    only re-confirmed the same still-missing release.
+
+def _release_dependencies(repo_name: str) -> frozenset[str]:
+    """The repo names *repo_name* declares in ``coordinator.yml`` as
+    ``release_dependencies`` — repos it consumes only as a published
+    package release (:attr:`coord.models.Repo.release_dependencies`).
+
+    Cached on the resolved config file's path and mtime, so the per-tick,
+    per-dep callers in `_resolve_prereqs` re-parse the YAML only when the
+    file actually changes. An unloadable config reads as "nothing
+    declared": every other drive-queue config read fails the same way, and
+    the per-issue ledger check in :func:`is_release_gated_upstream_gap`
+    still applies regardless.
+    """
+    from coord.config import load as _load_config  # noqa: PLC0415
+    from coord.config import resolve_config_path  # noqa: PLC0415
+
+    try:
+        path = resolve_config_path().expanduser()
+        cache_key = (str(path), path.stat().st_mtime_ns)
+    except Exception:  # noqa: BLE001 — no readable config: nothing declared
+        return frozenset()
+    by_repo = _RELEASE_DEPS_CACHE.get(cache_key)
+    if by_repo is None:
+        try:
+            config = _load_config(path)
+        except Exception:  # noqa: BLE001 — invalid config: nothing declared
+            return frozenset()
+        by_repo = {r.name: frozenset(r.release_dependencies) for r in config.repos}
+        _RELEASE_DEPS_CACHE.clear()
+        _RELEASE_DEPS_CACHE[cache_key] = by_repo
+    return by_repo.get(repo_name, frozenset())
+
+
+def is_release_gated_upstream_gap(entry_repo: str, entry_issue: int, dep: str) -> bool:
+    """Real seam for #4346: does *dep* closing/merging fail to satisfy
+    *entry_repo*#*entry_issue*'s ``after=`` edge to it, because what the
+    dependent actually needs is a published release of *dep*'s repo?
+
+    True when EITHER:
+
+    * *dep*'s repo is one of *entry_repo*'s configured
+      ``release_dependencies`` (:func:`_release_dependencies`) — the
+      dependency relationship itself, so this holds for ANY edge into that
+      repo however it was added: chained by hand with
+      ``coord drive-queue add --after``, by an epic, or copied from another
+      downstream's auto-filed gap; or
+    * *dep* is the upstream issue *entry_repo*#*entry_issue*'s own
+      ``BLOCKED_ON_UPSTREAM`` marker auto-filed
+      (:func:`coord.upstream_gaps.is_upstream_gap_prereq`) — that marker's
+      premise (#3676) is already "this repo consumes *dep*'s repo as a
+      package", so it needs no config declaration.
+
+    Either way *dep*'s own issue closing is GitHub's witness that a PR
+    merged, never that anything was released: quadraui-style repos close
+    the linked issue the moment a PR merges to ``develop`` while
+    PyPI/crates.io/npm stays on whatever was last tagged, and resuming the
+    dependent then only burns a leg re-confirming the still-missing
+    release.
 
     `_resolve_prereqs` below uses this to keep a landed-but-unreleased dep
     from satisfying the edge it names. It deliberately does NOT attempt the
@@ -5076,6 +5121,14 @@ def is_release_gated_upstream_gap(entry_repo: str, entry_issue: int, dep: str) -
     `coord drive-queue list`/`status` rendering — must get the identical
     answer, not re-derive its own.
     """
+    parsed = parse_key(dep)
+    if (
+        parsed is not None
+        and parsed[0] != entry_repo
+        and parsed[0] in _release_dependencies(entry_repo)
+    ):
+        return True
+
     from coord.upstream_gaps import is_upstream_gap_prereq  # noqa: PLC0415
 
     return is_upstream_gap_prereq(entry_repo, entry_issue, dep)
@@ -5094,8 +5147,9 @@ def _release_gate_verdict(entry: "QueueEntry", dep: str) -> "_Verdict | None":
     return _Verdict(
         False,
         True,
-        f"{dep} is closed/merged, but this after= edge was auto-filed from "
-        "a BLOCKED_ON_UPSTREAM marker (#4346) — a closed upstream issue "
+        f"{dep} is closed/merged, but this after= edge is release-gated "
+        "(#4346: a configured release_dependencies repo, or an auto-filed "
+        "BLOCKED_ON_UPSTREAM gap) — a closed upstream issue "
         "only proves a PR merged, not that a release was published. "
         f"Confirm {dep}'s repo actually shipped a new release (not just "
         "source landing on its default branch) before clearing this — "

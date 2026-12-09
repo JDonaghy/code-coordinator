@@ -87,7 +87,9 @@ for ANY ``after=`` edge, which is exactly as wrong here as a pre-filing
 (below) tells :func:`coord.drive_queue.is_release_gated_upstream_gap` that
 this particular edge is a package dependency, not an ordinary same-fleet
 one, so ``_resolve_prereqs`` blocks instead of resuming the dependent the
-moment *dep* would otherwise read as landed. Same coord#3927 gap as item 1
+moment *dep* would otherwise read as landed. An edge added any other way
+(chained by hand, or by an epic) is gated through the downstream repo's
+configured ``release_dependencies`` instead. Same coord#3927 gap as item 1
 above — there is still no automatic "did a release actually ship" check —
 so a human confirms the release and clears the block by hand, same as any
 other terminal ``after=`` cause: ``coord drive-queue remove`` + ``add``

@@ -4266,6 +4266,7 @@ _KNOWN_REPO_KEYS = frozenset(
         "housekeeping",
         "coordinator_only_files",
         "reference_repos",
+        "release_dependencies",
         "new_issue_guidance",
         "artifact_paths",
         "ancillary_files",
@@ -4528,6 +4529,14 @@ def _parse_repos(raw: Any) -> tuple[list[Repo], list[str]]:
         if not isinstance(reference_repos, list) or not all(isinstance(r, str) for r in reference_repos):
             raise ConfigError(f"repos[{i}].reference_repos must be a list of repo names")
 
+        # #4346: release_dependencies — repos consumed only as a published
+        # package release, so an `after=` edge into them is release-gated.
+        release_dependencies = entry.get("release_dependencies", []) or []
+        if not isinstance(release_dependencies, list) or not all(
+            isinstance(r, str) for r in release_dependencies
+        ):
+            raise ConfigError(f"repos[{i}].release_dependencies must be a list of repo names")
+
         # #316: new_issue_guidance — inline markdown or repo-relative file path.
         new_issue_guidance = entry.get("new_issue_guidance")
         if new_issue_guidance is not None and not isinstance(new_issue_guidance, str):
@@ -4671,6 +4680,7 @@ def _parse_repos(raw: Any) -> tuple[list[Repo], list[str]]:
                 housekeeping=housekeeping,
                 coordinator_only_files=coordinator_only_files,
                 reference_repos=reference_repos,
+                release_dependencies=release_dependencies,
                 new_issue_guidance=new_issue_guidance,
                 artifact_paths=artifact_paths,
                 ancillary_files=ancillary_files,
@@ -7715,6 +7725,18 @@ def _validate_dependencies(repos: list[Repo]) -> None:
         if r.name in r.reference_repos:
             raise ConfigError(
                 f"repo {r.name!r} cannot reference itself"
+            )
+
+        # #4346: release_dependencies resolve names the same way, and stay
+        # out of the cycle detector for the same reason as reference_repos.
+        unknown_rel = [r2 for r2 in r.release_dependencies if r2 not in repo_names]
+        if unknown_rel:
+            raise ConfigError(
+                f"repo {r.name!r} release_dependencies unknown repos: {unknown_rel}"
+            )
+        if r.name in r.release_dependencies:
+            raise ConfigError(
+                f"repo {r.name!r} cannot be its own release dependency"
             )
 
     cycles = detect_cycles(repos)
