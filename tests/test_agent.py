@@ -1551,6 +1551,87 @@ def test_free_branch_in_worktrees_still_evicts_a_genuinely_stale_worktree(
     assert not stale_wt.exists()
 
 
+# ── #3654: two independent dispatchers racing `assign()` for the SAME row ───
+
+
+def test_assign_never_evicts_a_concurrent_sibling_still_mid_setup(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """coord#3654: two independent dispatchers (a short-lived drive-queue
+    tick and a long-running coord-serve/notify daemon) fired `assign()` for
+    the SAME row's stage leg ~4s apart. The first dispatch's assignment was
+    only inserted into `self._assignments` AFTER `_setup_worktree` returned
+    — so while it was still mid-setup (worktree created, worker not yet
+    spawned: status still PENDING, no tmux session either), the SECOND
+    dispatch's proactive eviction (`_free_branch_in_worktrees`) saw nothing
+    live there at all and force-removed the first worker's worktree out
+    from under it. `assign()` now registers (PENDING) before
+    `_setup_worktree` runs, so a sibling dispatch for the same branch must
+    see it as live throughout — exactly one of the two concurrent
+    dispatchers ends up with a surviving leg; the newcomer fails cleanly on
+    the collision instead of deleting the incumbent."""
+    import threading
+
+    repo = _init_repo(tmp_path / "repo")
+    server = _server(tmp_path, repo_path=repo)
+
+    first_setup_done = threading.Event()
+    release_first = threading.Event()
+    paused_once = threading.Event()
+    orig_setup = AgentServer._setup_worktree
+
+    def paused_setup(self, assignment, repo_path):
+        worktree_path = orig_setup(self, assignment, repo_path)
+        if not paused_once.is_set():
+            paused_once.set()
+            first_setup_done.set()
+            release_first.wait(timeout=5)
+        return worktree_path
+
+    monkeypatch.setattr(AgentServer, "_setup_worktree", paused_setup)
+
+    spec = _spec(repo, issue_number=42, issue_title="shared row")
+    outcome: dict[str, AgentAssignment] = {}
+
+    def dispatch_first() -> None:
+        outcome["a"] = server.assign(spec)
+
+    thread = threading.Thread(target=dispatch_first)
+    thread.start()
+    assert first_setup_done.wait(timeout=5), (
+        "first dispatch never finished _setup_worktree"
+    )
+
+    # The first dispatch's own worktree already exists on disk, but its
+    # `assign()` call has not resumed past `_setup_worktree` yet — status
+    # is still PENDING, exactly the window this fix closes.
+    with server._lock:
+        statuses = {
+            a.spec.issue_number: a.status for a in server._assignments.values()
+        }
+    assert statuses.get(42) == PENDING
+
+    # Second dispatcher fires for the SAME row while the first is still
+    # paused mid-setup.
+    b = server.assign(spec)
+
+    release_first.set()
+    thread.join(timeout=10)
+    a = outcome["a"]
+
+    # Check right away — the incumbent's worktree must have survived the
+    # race itself. (A successful run's own worktree is cleaned up once it
+    # finishes, via the ordinary post-completion teardown below; that is
+    # unrelated to this fix and must not be mistaken for the eviction bug.)
+    assert a.worktree_path is not None
+    assert Path(a.worktree_path).exists()
+    assert b.status == FAILED
+    assert "still live" in (b.error or "")
+
+    server.wait_for(a.id)
+    server.shutdown()
+
+
 # ── #3912: _git_worktree_add's own collision-retry must never evict a LIVE
 #    sibling either ─────────────────────────────────────────────────────────
 

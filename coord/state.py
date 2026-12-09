@@ -12112,11 +12112,25 @@ def enqueue_drive_queue(
 # other signal the board has of a session never starting, before excluding
 # the row — any one of them being non-empty means a session ran and the row
 # counts:
-#   - `failure_reason` empty: all seven reasons `coord.reconcile` stamps
+#   - `failure_reason` empty, OR carrying nothing but an agent-authored
+#     pre-spawn setup signature (#3654/#4018 — `coord.failure_class.
+#     KIND_SETUP`: `AgentServer.assign`'s worktree checkout, or
+#     `_pull_then_spawn`'s dependency pull, failing before any worker
+#     started). All seven OTHER reasons `coord.reconcile` stamps
 #     (usage-limit, API-error, push-failure, spend-ceiling, truncation,
 #     runtime-ceiling, host-sleep) imply a reaped transcript, i.e. a session
 #     that started. A pre-session 403 (quadraui#2347) or the #3912
-#     worktree-setup refusal stamp none of these.
+#     worktree-setup refusal stamp none of these. #4018 made
+#     `coord.reconcile` ALSO fall back to `AgentAssignment.error` (the
+#     agent's own "worktree setup failed: ..." text) when none of the seven
+#     fired — a real diagnostic improvement for `coord status`/`coord log`,
+#     but it means a pre-spawn failure's `failure_reason` is no longer
+#     empty, so the plain "empty" check alone would now wrongly count it:
+#     exactly the coord#3654 shape where two dispatchers racing the same
+#     row's worktree burned a real `fix_rounds` unit on a leg that never
+#     started a worker at all. The `KIND_SETUP` carve-out keeps this
+#     predicate's answer unchanged for that text specifically, while any
+#     OTHER non-empty `failure_reason` still counts as a positive witness.
 #   - `unreachable_count` zero/NULL: this is the direct witness against the
 #     reconcile-sweep path above — a leg terminated for host unreachability
 #     has this at or above `stale_threshold`, never zero.
@@ -12132,17 +12146,15 @@ def enqueue_drive_queue(
 # currently-running leg and a pre-#315 row predating the
 # `claude_session_id` column are both never miscounted.
 #
-# Expressed once here as a SQL fragment (reused verbatim by
-# `_work_leg_count_for_issue_local`'s aggregate `COUNT(*)`) and mirrored by
-# :func:`_is_infra_failed_launch` for `_leg_counts_local`, which needs the
-# same decision per already-fetched row rather than as a SQL predicate.
-_NOT_INFRA_FAILED_LAUNCH_SQL = (
-    "NOT (COALESCE(status, '') = 'failed' "
-    "AND COALESCE(claude_session_id, '') = '' "
-    "AND COALESCE(failure_reason, '') = '' "
-    "AND COALESCE(unreachable_count, 0) = 0 "
-    "AND cost_usd IS NULL)"
-)
+# The `KIND_SETUP` carve-out needs `coord.failure_class.classify_failure` —
+# a Python call, not expressible as a plain SQL predicate — so there is no
+# SQL-fragment twin of this check any more (#3654 review: the earlier plain
+# SQL fragment and this Python predicate were "two independent
+# implementations of the same question", the #2096/#2085 split-brain this
+# repo's own rules warn about; #4018 silently broke only the SQL copy's
+# underlying assumption since nothing exercised them against the same
+# fixture). `_work_leg_count_for_issue_local` now reads the same raw
+# columns from SQL and calls this ONE function per row instead.
 
 
 def _is_infra_failed_launch(
@@ -12153,22 +12165,25 @@ def _is_infra_failed_launch(
     cost_usd: float | None,
 ) -> bool:
     """True iff an assignment row ended WITHOUT a worker session ever
-    starting (#3998) — see :data:`_NOT_INFRA_FAILED_LAUNCH_SQL`'s comment
-    for the exact reasoning this mirrors in SQL form, including why a NULL
+    starting (#3998, carved out further by #3654/#4018 for an agent-
+    authored pre-spawn setup failure) — see the comment above this
+    function for the full reasoning, including why a NULL
     ``claude_session_id`` alone is not sufficient."""
-    return (
-        (status or "") == "failed"
-        and not (claude_session_id or "")
-        and not (failure_reason or "")
-        and not (unreachable_count or 0)
-        and cost_usd is None
-    )
+    if (status or "") != "failed":
+        return False
+    if claude_session_id or unreachable_count or cost_usd is not None:
+        return False
+    if not failure_reason:
+        return True
+    from coord.failure_class import KIND_SETUP, classify_failure  # noqa: PLC0415
+
+    return classify_failure(failure_reason=failure_reason).kind == KIND_SETUP
 
 
 def _work_leg_count_for_issue_local(conn, repo_name: str, issue_number: int) -> int:
     """All-time WORK_LIKE assignment count for ONE issue, right now (#3463),
-    EXCLUDING a leg that never started a worker session (#3998 —
-    :data:`_NOT_INFRA_FAILED_LAUNCH_SQL`).
+    EXCLUDING a leg that never started a worker session (#3998, refined by
+    #3654 — :func:`_is_infra_failed_launch`).
 
     Same scope as :func:`_leg_counts_local` (both ``assignments`` and
     ``assignments_archive``, so a long-lived issue's early legs don't drop
@@ -12189,17 +12204,22 @@ def _work_leg_count_for_issue_local(conn, repo_name: str, issue_number: int) -> 
     exact same over-count :attr:`coord.drive_queue.IssueFacts.
     work_leg_count` must also exclude, via ``_leg_counts_local`` below,
     for ``remaining_fix_rounds`` to read the identical figure at both ends.
+    #3654: the exclusion decision now needs a Python call
+    (:func:`_is_infra_failed_launch`, via ``coord.failure_class.
+    classify_failure``) rather than a plain SQL predicate, so this fetches
+    the raw columns per row instead of a SQL-side ``COUNT(*)`` — the same
+    "one question, one answer" shape :func:`_leg_counts_local` already uses.
     """
     placeholders = ",".join("?" for _ in WORK_LIKE_TYPES)
     total = 0
     for table in ("assignments", "assignments_archive"):
         try:
-            row = sql.execute(conn,
-                f"SELECT COUNT(*) AS n FROM {table} WHERE repo_name = ? "  # noqa: S608 — constant
-                f"AND issue_number = ? AND (type IS NULL OR type IN ({placeholders})) "
-                f"AND {_NOT_INFRA_FAILED_LAUNCH_SQL}",
+            rows = sql.execute(conn,
+                f"SELECT status, claude_session_id, failure_reason, "  # noqa: S608 — constant
+                f"unreachable_count, cost_usd FROM {table} WHERE repo_name = ? "
+                f"AND issue_number = ? AND (type IS NULL OR type IN ({placeholders}))",
                 (repo_name, issue_number, *WORK_LIKE_TYPES),
-            ).fetchone()
+            ).fetchall()
         except sql.driver_errors() as exc:  # #2784: was sqlite3.OperationalError only
             # Mirrors `_leg_counts_local`: `continue` on the SAME connection
             # so a missing `assignments_archive` (housekeeping never ran)
@@ -12207,7 +12227,9 @@ def _work_leg_count_for_issue_local(conn, repo_name: str, issue_number: int) -> 
             # inside of (#2983).
             rollback_after_driver_error(conn, exc)
             continue
-        total += int(row["n"]) if row is not None else 0
+        for r in rows:
+            if not _is_infra_failed_launch(r[0], r[1], r[2], r[3], r[4]):
+                total += 1
     return total
 
 
