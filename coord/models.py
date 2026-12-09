@@ -394,6 +394,15 @@ class Repo:
     # validator.  Reference entries do NOT walk transitively — they're
     # a flat list.
     reference_repos: list[str] = field(default_factory=list)
+    # #4346: repos this repo consumes ONLY as a published package release
+    # (an exact PyPI/crates.io/npm pin), never as source. An upstream issue
+    # in one of these repos closing proves only that its PR merged, not that
+    # a release shipped, so a drive-queue `after=` edge from this repo to it
+    # never resolves on the close alone — see
+    # `coord.drive_queue.is_release_gated_upstream_gap`. A flat list of repo
+    # names, validated like `reference_repos` and likewise kept out of the
+    # cycle detector.
+    release_dependencies: list[str] = field(default_factory=list)
     # #316: per-repo guidance for drafting new GitHub issues. Accepts either
     # an inline markdown string OR a file path relative to the repo root
     # (e.g. `docs/ISSUE_GUIDANCE.md`). See `resolve_new_issue_guidance`.

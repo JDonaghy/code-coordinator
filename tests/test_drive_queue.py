@@ -2968,6 +2968,110 @@ class TestReleaseGatedUpstreamGap:
         assert diagnosis.unsatisfiable is True
 
 
+# Captured at collection time, before conftest's autouse
+# `_no_real_release_dependencies` stubs the module attribute out per test.
+from coord.drive_queue import _release_dependencies as _real_release_dependencies  # noqa: E402
+
+_RELEASE_DEPS_CONFIG = """\
+repos:
+  - name: quadrafiles
+    github: acme/quadrafiles
+    release_dependencies: [quadraui]
+  - name: quadraui
+    github: acme/quadraui
+  - name: vimcode
+    github: acme/vimcode
+    depends_on: [quadraui]
+
+machines:
+  - name: laptop
+    host: laptop.tailnet
+    capabilities: [python]
+    repos: [quadrafiles, quadraui, vimcode]
+"""
+
+
+class TestConfiguredReleaseDependencies:
+    """#4346: a repo's configured `release_dependencies` gates EVERY
+    `after=` edge into those repos, however the edge was added — the
+    incident's own quadrafiles#149 after=quadraui#3295 edge was chained by
+    hand, so the auto-filed-gap ledger check alone never saw it. Runs the
+    real config path end to end: nothing in this class stubs
+    `is_release_gated_upstream_gap`."""
+
+    @pytest.fixture(autouse=True)
+    def _real_config(self, monkeypatch, tmp_path):
+        import coord.drive_queue as dq  # noqa: PLC0415
+
+        path = tmp_path / "coordinator.yml"
+        path.write_text(_RELEASE_DEPS_CONFIG)
+        monkeypatch.setenv("COORD_CONFIG", str(path))
+        monkeypatch.setattr(dq, "_release_dependencies", _real_release_dependencies)
+        monkeypatch.setattr(dq, "_RELEASE_DEPS_CACHE", {})
+        # No auto-filed gap anywhere: only the config relationship can gate.
+        monkeypatch.setattr(
+            "coord.upstream_gaps.is_upstream_gap_prereq", lambda *a, **k: False,
+        )
+
+    @staticmethod
+    def _closed(key: str) -> BoardView:
+        return BoardView(issues={key: IssueFacts(known=True, issue_state="closed")})
+
+    def test_a_hand_chained_edge_into_a_release_dependency_blocks_on_close(self) -> None:
+        dep_key = "quadraui#3295"
+        plan = plan_tick(
+            [QueueEntry(repo="quadrafiles", issue=149, position=0, after=(dep_key,))],
+            self._closed(dep_key),
+            capacity=1,
+        )
+        assert plan.launch is None
+        assert [b.key for b in plan.blocked] == ["quadrafiles#149"]
+        assert "release_dependencies" in plan.blocked[0].reason
+        assert dep_key in plan.blocked[0].reason
+
+    def test_a_live_terminal_recheck_into_a_release_dependency_still_blocks(self) -> None:
+        dep_key = "quadraui#3295"
+        plan = plan_tick(
+            [QueueEntry(repo="quadrafiles", issue=149, position=0, after=(dep_key,))],
+            BoardView(),
+            capacity=1,
+            live_prereq_terminal={dep_key: True},
+        )
+        assert plan.launch is None
+        assert [b.key for b in plan.blocked] == ["quadrafiles#149"]
+
+    def test_a_source_dependency_still_resumes_on_close(self) -> None:
+        """`depends_on` (a source/git-rev consumer, e.g. vimcode) is NOT a
+        release dependency: its edge resumes on close exactly as before."""
+        dep_key = "quadraui#3295"
+        plan = plan_tick(
+            [QueueEntry(repo="vimcode", issue=7, position=0, after=(dep_key,))],
+            self._closed(dep_key),
+            capacity=1,
+        )
+        assert plan.launch is not None and plan.launch.issue == 7
+
+    def test_a_same_repo_edge_is_never_release_gated(self) -> None:
+        dep_key = "quadrafiles#148"
+        plan = plan_tick(
+            [QueueEntry(repo="quadrafiles", issue=149, position=0, after=(dep_key,))],
+            self._closed(dep_key),
+            capacity=1,
+        )
+        assert plan.launch is not None and plan.launch.issue == 149
+
+    def test_seam_answers_from_config(self) -> None:
+        from coord.drive_queue import is_release_gated_upstream_gap  # noqa: PLC0415
+
+        assert is_release_gated_upstream_gap("quadrafiles", 149, "quadraui#3295") is True
+        assert is_release_gated_upstream_gap("vimcode", 7, "quadraui#3295") is False
+        assert is_release_gated_upstream_gap("quadrafiles", 149, "vimcode#1") is False
+
+    def test_an_unloadable_config_declares_nothing(self, monkeypatch, tmp_path) -> None:
+        monkeypatch.setenv("COORD_CONFIG", str(tmp_path / "missing.yml"))
+        assert _real_release_dependencies("quadrafiles") == frozenset()
+
+
 def test_an_unknown_prereq_is_unsatisfiable_and_does_not_consume_an_attempt():
     entries = [entry(1654, after=("ghost#99",))]
     plan = plan_tick(entries, board(), capacity=1)

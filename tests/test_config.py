@@ -401,6 +401,43 @@ def test_unknown_dependency(tmp_path: Path) -> None:
         load(p)
 
 
+def test_release_dependencies_parse_and_default_empty(tmp_path: Path) -> None:
+    """#4346: a repo's `release_dependencies` loads as a list of repo names
+    and defaults to empty, without tripping the unknown-key warning."""
+    p = tmp_path / "coordinator.yml"
+    p.write_text(
+        "repos:\n"
+        "  - name: files\n    github: a/files\n    release_dependencies: [ui]\n"
+        "  - name: ui\n    github: a/ui\n"
+        "machines:\n"
+        "  - name: m\n    host: h\n    repos: [files, ui]\n"
+    )
+    cfg = load(p)
+    assert cfg.repo("files").release_dependencies == ["ui"]
+    assert cfg.repo("ui").release_dependencies == []
+
+
+@pytest.mark.parametrize(
+    ("value", "match"),
+    [
+        ("[ghost]", "release_dependencies unknown repos"),
+        ("[files]", "cannot be its own release dependency"),
+        ("ui", "release_dependencies must be a list"),
+    ],
+)
+def test_release_dependencies_validation(tmp_path: Path, value: str, match: str) -> None:
+    p = tmp_path / "coordinator.yml"
+    p.write_text(
+        "repos:\n"
+        f"  - name: files\n    github: a/files\n    release_dependencies: {value}\n"
+        "  - name: ui\n    github: a/ui\n"
+        "machines:\n"
+        "  - name: m\n    host: h\n    repos: [files, ui]\n"
+    )
+    with pytest.raises(ConfigError, match=match):
+        load(p)
+
+
 def test_self_dependency(tmp_path: Path) -> None:
     p = tmp_path / "coordinator.yml"
     p.write_text(

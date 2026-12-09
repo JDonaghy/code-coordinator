@@ -1294,6 +1294,19 @@ def _no_dispatch_target_validation(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_real_release_dependencies(monkeypatch):
+    """#4346: default `coord.drive_queue._release_dependencies` (a repo's
+    configured ``release_dependencies``) to "none declared", so every
+    `plan_tick` test is independent of whatever real `coordinator.yml`
+    exists on the machine running pytest — the same non-hermetic coupling
+    `_no_dispatch_target_validation` above prevents. Tests of the config
+    path itself monkeypatch the real function back in."""
+    monkeypatch.setattr(
+        "coord.drive_queue._release_dependencies", lambda repo_name: frozenset()
+    )
+
+
+@pytest.fixture(autouse=True)
 def coord_db():
     """Isolated database on the active backend, active for every test automatically.
 
