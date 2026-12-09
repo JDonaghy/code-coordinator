@@ -296,6 +296,30 @@ _NETWORK_RE = re.compile(
 #     "could not execute process" phrase so a genuine test asserting
 #     subprocess-spawn behaviour (which could print either phrase alone)
 #     is not misread as a toolchain outage.
+#
+# #3949: a Test-stage run that fails preparing its OWN environment — before
+# a single test executes — is this same shape one rung earlier: no suite
+# ever ran, so no verdict about the branch may be inferred from it either.
+# ``scripts/coord-test-runner.sh``'s ``run_python`` prints ``FAIL(python):
+# could not install .[dev] into <venv> ...`` when the branch's own venv
+# bootstrap (`pip install -e .[dev]`) fails — previously left as a plain,
+# branch-attributable FAIL specifically because that one step CAN fail on
+# the branch's own packaging. The claude-coordinator#3917 incident (#3920)
+# showed the cost of treating it that way regardless: a run that died in
+# setup at 40s recorded `test_state="failed"` and blocked a second run's
+# genuine, later PASS from ever landing (`coord.notify._record_smoke_
+# verdict`'s own "a terminal verdict already on the row" precedence, #2217).
+# Matching it here instead means it rides the SAME bounded
+# clear-and-retry-then-park path every other infra-flavoured Test-stage
+# death already uses (`coord.state._reclassify_infra_test_failure`'s
+# `ENVIRONMENTAL_SMOKE_RETRY_BUDGET`): a genuinely broken branch packaging
+# still surfaces, as `TEST_STATE_BLOCKED` once that budget is exhausted,
+# never silently merged — it just never spends a real "failed" verdict (or
+# the #3714 one-shot retry / a `coord fix` round) on code no suite ever
+# actually ran against. Anchored on the runner's own literal prefix
+# (``could not install .[dev] into``) rather than the bare word "install",
+# which a genuine test asserting packaging/install behaviour could contain
+# on its own.
 _INFRA_RE = re.compile(
     r"("
     r"worktree\s+\S+\s+was\s+deleted\s+out\s+from\s+under"
@@ -306,6 +330,7 @@ _INFRA_RE = re.compile(
     r"|infra\s+issue,?\s+not\s+a\s+test\s+result"
     r"|could\s+not\s+(?:parse|generate)(?:/\w+)?\s+dep\s+info\b"
     r"|could\s+not\s+execute\s+process\b[^\n]*\(os\s+error\s+2\)"
+    r"|could\s+not\s+install\s+\S*\[dev\]\S*\s+into\b"
     r")",
     re.IGNORECASE,
 )
@@ -480,7 +505,9 @@ def classify_failure(
        docstring).
     5. An anchored infra-outage signature (#3670: a Test-stage worktree
        deleted mid-run, a runner killed before it could report, no exit
-       status produced) in ``failure_reason`` / ``terminal_reason`` — same
+       status produced; #3949: the Test-stage command's own setup phase —
+       e.g. ``pip install -e .[dev]`` — failing before a single test ran)
+       in ``failure_reason`` / ``terminal_reason`` — same
        "coordinator-authored, always scanned" treatment as the wire tokens
        above, via :func:`_environmental_infra`.
     6. An anchored pre-spawn setup-failure signature (#4018: ``AgentServer
