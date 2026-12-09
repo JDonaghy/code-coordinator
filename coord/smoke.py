@@ -6053,6 +6053,78 @@ def _promote_advisory_row_if_commits_present(
     return True
 
 
+#: #3949: how long a work row may sit `status="done"` with NO completion
+#: record (`coord.state.load_notified`'s ledger — written by `coord.notify.
+#: post_transition`'s own `EVENT_COMPLETION`/`EVENT_ADVISORY`/... handling,
+#: the step that posts the completion comment and runs the #1076/#1152
+#: test-gate backfill) before :func:`dispatch_pending_smoke` dispatches the
+#: Test stage for it anyway. Bounded, not unconditional: a `coord serve`
+#: daemon tick runs `coord.reconcile.reconcile_completed_assignments` (the
+#: `passive_reconcile` sweep that flips `running`→`done` from the agent's
+#: own bare status poll) and `coord.notify.run_drain` (where the completion
+#: record above actually lands) as TWO SEPARATE steps of the SAME tick —
+#: Test dispatch is a documented "head start" that runs BEFORE `run_drain`'s
+#: own transition detection (#2975) — so waiting for the completion record
+#: unconditionally would strand a row forever if that record is ever lost
+#: (a crashed drain pass, `coord-notify.timer` disabled fleet-wide). A few
+#: drain cycles (`COORD_NOTIFY_DRAIN_INTERVAL`, default 60s) is ample time
+#: for the ordinary case to resolve on its own.
+TEST_DISPATCH_COMPLETION_WAIT_SECONDS = 180.0
+
+
+def _work_completion_outstanding(
+    completed: Assignment,
+    notified_ledger: dict,
+    *,
+    now: float,
+) -> str | None:
+    """#3949: why *completed* — a work(-like) row already flipped
+    ``status="done"`` — must NOT get its first Test-stage dispatch just
+    yet, or ``None`` when it may proceed.
+
+    claude-coordinator#3917 (#3920): both incidents' Test leg was dispatched
+    while the work worker's own completion was still being processed —
+    `coord.reconcile.reconcile_completed_assignments` (`passive_reconcile`)
+    had flipped the row to `done` from a bare agent-status poll, but
+    nothing had yet run the SLOWER completion path (`coord.notify.
+    post_transition`'s `EVENT_COMPLETION` handling) that posts the
+    completion comment, backfills the test gate, and — not incidentally —
+    is what finishes the agent's own bookkeeping for the machine the
+    worker just ran on. Dispatching Test into that window, often onto the
+    SAME machine (`pick_smoke_machine`'s `prefer_worker` default, #1402,
+    "its build cache is warm"), raced the agent's own teardown there and
+    produced exactly the kind of environment-setup failure #3949's sibling
+    fix (`_setup_failure_reason`) now also stops from being misrecorded as
+    a genuine test result.
+
+    Returns a short, log-ready reason naming the gap when *completed*'s own
+    assignment id is absent from *notified_ledger* AND the bounded wait
+    (:data:`TEST_DISPATCH_COMPLETION_WAIT_SECONDS`) since it went terminal
+    has not yet elapsed — the caller should defer this row to a later tick.
+    Once EITHER condition flips (the notification lands, or the wait
+    expires), this returns ``None`` so a lost notification can never
+    strand the row: the acceptance bar is "dispatch once the completion
+    arrives, or once the bounded wait expires", never "wait forever".
+    """
+    if completed.assignment_id in notified_ledger:
+        return None
+    anchor = completed.finished_at
+    if anchor is None:
+        # No timestamp to bound the wait against at all — never block
+        # dispatch on a measurement this function cannot make; the
+        # #1426 auto-queue behaviour predating this gate already covered
+        # this shape.
+        return None
+    elapsed = now - anchor
+    if elapsed >= TEST_DISPATCH_COMPLETION_WAIT_SECONDS:
+        return None
+    return (
+        f"the work worker's own completion record hasn't landed yet "
+        f"({elapsed:.0f}s of the {TEST_DISPATCH_COMPLETION_WAIT_SECONDS:.0f}s "
+        "bounded wait elapsed, #3949)"
+    )
+
+
 def dispatch_pending_smoke(
     board: Board,
     config: Config,
@@ -6065,6 +6137,12 @@ def dispatch_pending_smoke(
 ) -> list[Assignment]:
     """Bulk Test-stage dispatch — the smoke analogue of
     :func:`coord.review.dispatch_pending_reviews`.
+
+    #3949: a row's very FIRST Test dispatch is additionally held while the
+    work worker's own completion is outstanding — see
+    :func:`_work_completion_outstanding` for the incident and the bound.
+    A re-dispatch (a #3309-stale verdict, a #4098 precheck resolving) never
+    waits: that work completion was notified ticks or days ago.
 
     Scans the FULL completed backlog on `board` (not just rows that just
     transitioned this pass) for work-like completions with no FRESH test
@@ -6136,7 +6214,14 @@ def dispatch_pending_smoke(
     if smoke_cfg is None or not smoke_cfg.auto_queue:
         return []
 
-    from coord.state import get_issue_test_mode, load_assignment_test_state
+    from coord.state import get_issue_test_mode, load_assignment_test_state, load_notified
+
+    # #3949: loaded ONCE for the whole scan (mirrors every other per-tick
+    # lookup in this function, e.g. `get_issue_test_mode`) — the completion
+    # ledger a row's assignment id lands in once `coord.notify.
+    # post_transition` has processed its own completion, never per-row.
+    notified_ledger = load_notified()
+    effective_now = now if now is not None else time.time()
 
     dispatched: list[Assignment] = []
     for completed in board.completed:
@@ -6204,6 +6289,15 @@ def dispatch_pending_smoke(
                 fresh_test_state = load_assignment_test_state(completed.assignment_id)
                 if fresh_test_state is not None:
                     completed.test_state = fresh_test_state
+
+            # #3949: captured BEFORE the #4098 precheck / #3309 staleness
+            # handling below can reset `completed.test_state` back to
+            # `None` for a RE-dispatch — this must stay `True` only for a
+            # row that has never carried any Test-stage verdict at all, the
+            # one shape the #3949 completion-outstanding gate just below
+            # applies to (a re-dispatch's own work completion landed, and
+            # was notified, long ago).
+            never_dispatched = completed.test_state is None
 
             # #4098: a "running" row might be an in-flight pre-Test
             # cross-platform precheck round rather than an ordinary Test
@@ -6433,6 +6527,24 @@ def dispatch_pending_smoke(
                         "row %s — %s",
                         completed.repo_name, completed.issue_number,
                         completed.assignment_id, refusal.reason,
+                    )
+                    continue
+
+            if never_dispatched and completed.assignment_id is not None:
+                # #3949: the ONE check scoped to a row's FIRST-ever Test
+                # dispatch — a re-dispatch (the #3309 staleness clear two
+                # blocks up, or the #4098 precheck resolving) is for a work
+                # completion that was notified long ago, so this is always
+                # a no-op for those; it only ever defers a row this scan
+                # would otherwise dispatch for the very first time.
+                outstanding = _work_completion_outstanding(
+                    completed, notified_ledger, now=effective_now,
+                )
+                if outstanding is not None:
+                    logger.info(
+                        "dispatch_pending_smoke: deferring %s#%s row %s — %s.",
+                        completed.repo_name, completed.issue_number,
+                        completed.assignment_id, outstanding,
                     )
                     continue
 

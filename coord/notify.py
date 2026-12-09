@@ -3579,6 +3579,49 @@ _HARNESS_CRASH_REASON = (
 )
 
 
+def _setup_failure_reason(context: str) -> str | None:
+    """#3949: whether *context* — the smoke command's captured output
+    preceding a ``SMOKE: fail`` marker (`SmokeVerdict.context`) — shows the
+    Test-stage command's OWN setup phase failing before a single test ran
+    (``scripts/coord-test-runner.sh``'s ``FAIL(python): could not install
+    .[dev] into <venv> ...``), and if so, the ``test_reason`` to record for
+    it.
+
+    Returns ``None`` when *context* carries no such signal (including the
+    ordinary case: a real test actually ran and failed) — that case falls
+    through to the generic ``headless smoke: {verdict.reason}`` handling
+    unchanged.
+
+    Routes through :func:`coord.failure_class.classify_failure` — the same
+    classifier every other environmental-vs-work call in this codebase
+    uses (#2096 "one question, one answer") — rather than a second,
+    independently-tuned text scan here. The returned reason carries the
+    classifier's own matched ``signal`` text verbatim, so
+    `coord.state`'s `_reclassify_infra_test_failure` choke point
+    re-classifies it as :data:`coord.failure_class.KIND_INFRA` identically
+    on its own, separate re-scan of this ``test_reason`` — the SAME
+    bounded clear-and-retry-then-park path (`ENVIRONMENTAL_SMOKE_RETRY_
+    BUDGET`) every other infra-flavoured Test-stage death already uses, so
+    this never lands as a genuine `"failed"` verdict and never spends the
+    #3714 one-shot retry or a `coord fix` round on code no suite actually
+    ran against.
+
+    ``context`` is raw worker-/runner-authored output, not a coordinator
+    summary, so it is passed as ``result_text`` with ``is_error=True`` —
+    `classify_failure`'s documented channel for exactly that kind of text
+    — never as ``failure_reason``/``terminal_reason`` (those are scanned
+    unconditionally and are meant for coordinator-authored strings only).
+    """
+    if not context:
+        return None
+    from coord.failure_class import KIND_INFRA, classify_failure  # noqa: PLC0415
+
+    classification = classify_failure(result_text=context, is_error=True)
+    if classification.kind != KIND_INFRA or not classification.signal:
+        return None
+    return f"headless smoke: {classification.signal}"
+
+
 def _release_smoke_dispatch_claim_for_leg(leg_assignment_id: str) -> None:
     """Release the ``smoke_claims`` row a terminal Test-stage leg took when
     it was dispatched, keyed on the LEG's own assignment id.
@@ -3804,7 +3847,7 @@ def _record_smoke_verdict(
         #
         # That text is raw worker-/suite-authored prose, so it goes to the
         # dedicated `test_output` file (`coord.confirm_test.
-        # write_test_output_file`), never into `test_reason` itself —
+        # write_test_output_file`), never VERBATIM into `test_reason` —
         # `test_reason` is scanned unanchored by several readers
         # (`coord.state.classify_failure` on every failed write,
         # `coord.smoke`'s budget tallies) that must only ever see the
@@ -3812,10 +3855,19 @@ def _record_smoke_verdict(
         # could coincidentally contain one of their matched phrases.
         # `plan_followup.fix()` already prefers this file over `test_reason`
         # when composing the briefing.
+        #
+        # #3949: the ONE exception is `_setup_failure_reason`, which runs
+        # `verdict.context` through `coord.failure_class.classify_failure`
+        # (the same anchored classifier, not a loose scan) and, only when
+        # it reports the Test-stage command's OWN setup phase failed before
+        # any test ran, hands back a short, classifier-matched signal —
+        # never the raw context — to use as `test_reason` instead of the
+        # generic headline below.
         from coord.confirm_test import write_test_output_file  # noqa: PLC0415
 
         write_test_output_file(parent_id, verdict.context)
-        headline = (
+        setup_reason = _setup_failure_reason(verdict.context)
+        headline = setup_reason or (
             f"headless smoke: {verdict.reason}"
             if verdict.reason
             else "headless smoke reported SMOKE: fail"
@@ -4072,7 +4124,10 @@ def _record_standalone_smoke_leg_verdict(transition: Transition, entry: dict) ->
 
     if verdict is not None and verdict.kind == "fail":
         write_test_output_file(assignment_id, verdict.context)
-        headline = (
+        # #3949: see `_setup_failure_reason`'s docstring — same precedence
+        # as `_record_smoke_verdict`'s identical branch.
+        setup_reason = _setup_failure_reason(verdict.context)
+        headline = setup_reason or (
             f"headless smoke: {verdict.reason}"
             if verdict.reason else "headless smoke reported SMOKE: fail"
         )

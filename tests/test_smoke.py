@@ -22,6 +22,7 @@ from coord.smoke import (
     MUTE_SMOKE_LEG_BUDGET,
     NO_SMOKE_VERDICT_MARKER,
     SMOKE_SYSTEM_PROMPT,
+    TEST_DISPATCH_COMPLETION_WAIT_SECONDS,
     SmokeCommand,
     SmokePartition,
     UnroutableCapability,
@@ -4927,6 +4928,86 @@ def test_dispatch_pending_smoke_off_when_auto_queue_disabled(
     assert dispatch_pending_smoke(board, cfg) == []
 
 
+# ── #3949: don't dispatch Test off passive_reconcile alone while the work
+# worker's own completion is outstanding ────────────────────────────────────
+
+
+def test_dispatch_pending_smoke_holds_first_dispatch_while_completion_outstanding(
+    gtk_and_server_config: Config, monkeypatch,
+) -> None:
+    """claude-coordinator#3917 (#3920) incident shape: `passive_reconcile`
+    (`coord.reconcile.reconcile_completed_assignments`) flips a work row's
+    `status` to `done` from a bare agent-status poll; the SLOWER completion
+    record (`coord.notify.post_transition`'s `EVENT_COMPLETION` handling,
+    tracked in the `coord.state.load_notified` ledger) hasn't landed yet.
+    The row's first-ever Test dispatch must wait, not fire off that bare
+    status flip alone."""
+    from unittest.mock import patch as _patch
+
+    monkeypatch.setattr("coord.state.get_issue_test_mode", lambda *a, **k: None)
+    monkeypatch.setattr("coord.state.load_notified", lambda: {})
+
+    row = replace(_completed(), test_state=None, finished_at=1000.0)
+    board = Board(completed=[row])
+    with _patch("coord.smoke._dispatch_smoke_legs") as mock_dispatch:
+        result = dispatch_pending_smoke(board, gtk_and_server_config, now=1010.0)
+
+    assert result == []
+    assert not mock_dispatch.called, (
+        "the work worker's completion hadn't been recorded yet and the "
+        "bounded wait hasn't elapsed — Test must not dispatch"
+    )
+
+
+def test_dispatch_pending_smoke_dispatches_once_the_completion_arrives(
+    gtk_and_server_config: Config, monkeypatch,
+) -> None:
+    """Sibling of the test above: the SAME row, moments later, once
+    `coord.notify.post_transition` has recorded the work worker's
+    completion — Test dispatches right away, well inside the bounded
+    wait."""
+    from unittest.mock import patch as _patch
+
+    monkeypatch.setattr("coord.state.get_issue_test_mode", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "coord.state.load_notified",
+        lambda: {"abc123": {"event": "completion", "posted_at": 1005.0}},
+    )
+
+    row = replace(_completed(), test_state=None, finished_at=1000.0)
+    board = Board(completed=[row])
+    with _patch("coord.smoke._dispatch_smoke_legs", return_value=[]) as mock_dispatch:
+        dispatch_pending_smoke(board, gtk_and_server_config, now=1010.0)
+
+    assert mock_dispatch.called, (
+        "the work worker's completion landed — Test must dispatch "
+        "without waiting out the rest of the bounded wait"
+    )
+
+
+def test_dispatch_pending_smoke_dispatches_after_the_bounded_wait_even_if_completion_never_arrives(
+    gtk_and_server_config: Config, monkeypatch,
+) -> None:
+    """A completion record that never arrives (a lost notify-drain pass,
+    `coord-notify.timer` disabled fleet-wide) must not strand the row
+    forever — once the bounded wait elapses, Test dispatches anyway."""
+    from unittest.mock import patch as _patch
+
+    monkeypatch.setattr("coord.state.get_issue_test_mode", lambda *a, **k: None)
+    monkeypatch.setattr("coord.state.load_notified", lambda: {})
+
+    row = replace(_completed(), test_state=None, finished_at=1000.0)
+    board = Board(completed=[row])
+    now = 1000.0 + TEST_DISPATCH_COMPLETION_WAIT_SECONDS + 1.0
+    with _patch("coord.smoke._dispatch_smoke_legs", return_value=[]) as mock_dispatch:
+        dispatch_pending_smoke(board, gtk_and_server_config, now=now)
+
+    assert mock_dispatch.called, (
+        "the bounded wait elapsed with no completion record — Test must "
+        "dispatch anyway rather than strand the row"
+    )
+
+
 def test_dispatch_pending_smoke_skips_rows_with_a_test_state(
     gtk_and_server_config: Config, monkeypatch,
 ) -> None:
@@ -5772,6 +5853,112 @@ def test_dispatch_pending_smoke_redispatch_round_trip_records_new_verdict_not_st
     assert "self-recorded" not in reason, (
         "a freshly-observed failure must not carry the self-recorded-pass "
         f"audit trail meant for a different case: {reason!r}"
+    )
+
+
+def _audit_event_types(coord_db, assignment_id: str) -> set[str]:
+    return {
+        row["event_type"]
+        for row in coord_db.execute(
+            "SELECT event_type FROM audit_log WHERE assignment_id=?",
+            (assignment_id,),
+        ).fetchall()
+    }
+
+
+def test_setup_failure_before_any_test_ran_is_infra_not_failed_and_a_later_pass_wins(
+    tmp_path: Path, coord_db,
+) -> None:
+    """#3949 (claude-coordinator#3917 incident shape, from #3920): run A's
+    Test-stage leg dies inside ``scripts/coord-test-runner.sh``'s own
+    venv-install step ~40s in, before a single test executes; run B, on the
+    SAME head, actually runs the suite moments later and passes.
+
+    Expectation 1: a setup failure is not a test verdict. Run A's death
+    must never land as a genuine ``test_state="failed"`` (no ``test_failed``
+    audit event) — it is infra, so it clears for re-dispatch instead of
+    spending the #3714 one-shot retry or a ``coord fix`` round on code that
+    was never actually tested.
+
+    Expectation 2: a later genuine result replaces an earlier infra-class
+    terminal state. Run B's real, observed pass must be what the row ends
+    up recording — nothing run A left behind may linger and block it.
+    """
+    from coord.notify import EVENT_COMPLETION, Transition, _record_smoke_verdict
+    from coord.state import (
+        _record_dispatched_assignment_local,
+        load_assignment_test_state,
+    )
+
+    parent = Assignment(
+        assignment_id="work-1", machine_name="server", repo_name="api",
+        issue_number=287, issue_title="GTK key routing fix", type="work",
+        status="done", branch="issue-1-fix",
+    )
+    _record_dispatched_assignment_local(assignment=parent, repo_github="acme/api")
+
+    # Run A: the exact #3917 shape — scripts/coord-test-runner.sh's own
+    # `run_python` dies installing `.[dev]` into the fresh venv, well
+    # before `pytest` is ever invoked.
+    log_a = tmp_path / "smoke-a.log"
+    log_a.write_text(
+        "    [test] creating venv + installing .[dev] (~12s)\n"
+        "FAIL(python): could not install .[dev] into /tmp/wt-a/.venv — "
+        "either this machine's environment or this branch's own packaging "
+        "(pyproject.toml, a dependency pin); the pip output below says "
+        "which\n"
+        "      ERROR: Could not find a version that satisfies the "
+        "requirement some-pkg==9.9.9\n"
+        "RESULT: FAIL (python)\n"
+        "SMOKE: fail exit=1\n",
+        encoding="utf-8",
+    )
+    transition_a = Transition(
+        assignment_id="smoke-a", machine_name="server", repo_name="api",
+        issue_number=287, event=EVENT_COMPLETION, exit_code=0,
+    )
+    entry_a = {
+        "started_at": 1000.0, "finished_at": 1040.0,
+        "branch": "issue-1-fix", "log_path": str(log_a),
+        # #3673: every Test-stage dispatch is a plain-runner leg today —
+        # the exact shape the real incident ran under.
+        "spec": {"plain_runner": True},
+    }
+
+    _record_smoke_verdict(transition_a, entry_a, "work-1")
+
+    state_after_a = load_assignment_test_state("work-1")
+    assert state_after_a != "failed", (
+        "a setup failure before any test ran must never record as a "
+        f"genuine test failure, got {state_after_a!r}"
+    )
+    assert "test_failed" not in _audit_event_types(coord_db, "work-1"), (
+        "run A's setup failure must never emit a test_failed audit event"
+    )
+
+    # Run B: a fresh leg on the SAME head actually runs the suite and
+    # passes for real.
+    log_b = tmp_path / "smoke-b.log"
+    log_b.write_text("SMOKE: pass\n", encoding="utf-8")
+    transition_b = Transition(
+        assignment_id="smoke-b", machine_name="server", repo_name="api",
+        issue_number=287, event=EVENT_COMPLETION, exit_code=0,
+    )
+    entry_b = {
+        "started_at": 2000.0, "finished_at": 2300.0,
+        "branch": "issue-1-fix", "log_path": str(log_b),
+        "spec": {"plain_runner": True},
+    }
+
+    _record_smoke_verdict(transition_b, entry_b, "work-1")
+
+    assert load_assignment_test_state("work-1") == "passed", (
+        "B's genuine, observed pass must win over whatever A's infra "
+        f"death left behind, got {load_assignment_test_state('work-1')!r}"
+    )
+    assert "test_failed" not in _audit_event_types(coord_db, "work-1"), (
+        "the recorded verdict is B's pass — no test_failed may ever have "
+        "landed for this row"
     )
 
 
