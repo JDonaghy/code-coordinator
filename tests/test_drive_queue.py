@@ -1964,6 +1964,31 @@ def test_leg_counts_local_excludes_a_never_started_launch(coord_db):
     assert by_type[INFRA_FAILED_LAUNCH_KEY] == 2
 
 
+def test_leg_counts_local_excludes_a_pre_spawn_setup_failure_with_text(coord_db):
+    """coord#3654/#4018: `coord.reconcile` now falls back to
+    `AgentAssignment.error` (the agent's own "worktree setup failed: ..."
+    text) when stamping `failure_reason` for a pre-spawn failure, so the
+    row's `failure_reason` is no longer empty the way the plain #3998
+    exclusion assumed. A leg whose ONLY non-empty signal is that
+    agent-authored setup-failure text must still exclude as a never-
+    started launch — never-started two dispatchers racing the same
+    branch's worktree (#3654) must not burn a real `fix_rounds` unit just
+    because the resulting failure now carries a diagnostic string."""
+    from coord.state import _leg_counts_local
+
+    _insert_assignment_leg(
+        coord_db, assignment_id="setup-failed-with-text", status="failed",
+        claude_session_id=None,
+        failure_reason="worktree setup failed: branch already checked out",
+    )
+    _insert_assignment_leg(coord_db, assignment_id="fbc1554e1abd", status="done")
+
+    counts = _leg_counts_local()
+    by_type = counts[entry_key(REPO, 1650)]
+    assert by_type["work"] == 1
+    assert by_type[INFRA_FAILED_LAUNCH_KEY] == 1
+
+
 def test_leg_counts_local_counts_a_failed_leg_with_a_session_as_real(coord_db):
     """A `failed` leg that DID capture a session id (the worker started,
     then crashed) is a real attempt and must count as a normal `work` leg,
@@ -2032,15 +2057,36 @@ def test_work_leg_count_for_issue_local_excludes_infra_failed_launches(coord_db)
     assert _work_leg_count_for_issue_local(conn, REPO, 1650) == 1
 
 
+def test_work_leg_count_for_issue_local_excludes_a_pre_spawn_setup_failure_with_text(
+    coord_db,
+):
+    """Same #3654/#4018 shape as `test_leg_counts_local_excludes_a_pre_
+    spawn_setup_failure_with_text`, pinned against the `legs_at_enqueue`
+    baseline path instead — a freshly re-added row must not start its
+    budget already down one unit for a leg that never spawned a worker."""
+    from coord.db import get_connection
+    from coord.state import _work_leg_count_for_issue_local
+
+    _insert_assignment_leg(
+        coord_db, assignment_id="setup-failed-with-text", status="failed",
+        claude_session_id=None,
+        failure_reason="worktree setup failed: branch already checked out",
+    )
+    _insert_assignment_leg(coord_db, assignment_id="fbc1554e1abd", status="done")
+
+    conn = get_connection()
+    assert _work_leg_count_for_issue_local(conn, REPO, 1650) == 1
+
+
 def test_work_leg_count_for_issue_local_counts_a_failed_leg_with_run_evidence(
     coord_db,
 ):
     """Same inverse shape as `test_leg_counts_local_counts_a_failed_leg_
-    with_run_evidence_as_real`, pinned against the SQL-predicate path
-    (`_NOT_INFRA_FAILED_LAUNCH_SQL`) rather than the Python mirror
-    (`_is_infra_failed_launch`) — a `failed` leg with no `claude_session_id`
-    but a nonzero `unreachable_count` (the stale-host reconcile sweep)
-    still counts toward the budget baseline."""
+    with_run_evidence_as_real`, pinned against `_work_leg_count_for_issue_
+    local` directly (#3654: it now shares `_is_infra_failed_launch` with
+    `_leg_counts_local` rather than its own SQL predicate) — a `failed` leg
+    with no `claude_session_id` but a nonzero `unreachable_count` (the
+    stale-host reconcile sweep) still counts toward the budget baseline."""
     from coord.db import get_connection
     from coord.state import _work_leg_count_for_issue_local
 

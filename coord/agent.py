@@ -10582,6 +10582,30 @@ class AgentServer:
                 self._spawn(assignment, repo_path)
             return assignment
 
+        # #3654: register the assignment (status PENDING) BEFORE
+        # `_setup_worktree` runs. `_setup_worktree`'s own proactive evict
+        # (`_free_branch_in_worktrees`) snapshots `self._assignments` to
+        # decide whether a conflicting worktree on the SAME branch is still
+        # live (`_worktree_assignment_is_live`, #3670) — but before this,
+        # that insert happened only AFTER `_setup_worktree` returned, so a
+        # CONCURRENT `assign()` call for the same branch (two independent
+        # dispatchers racing a few seconds apart) could snapshot
+        # `self._assignments` while THIS call was still mid-clone/fetch —
+        # not yet in the dict, no tmux session yet either — and read as a
+        # plain stale worktree. That's `clean_worktrees`'s own documented
+        # blind spot for the identical window (see its "closes the race
+        # window between `_setup_worktree`... and the... insert" comment,
+        # which only band-aids it with a recent-mtime skip); for the
+        # eviction path there was no such fallback, so the newcomer force-
+        # removed the incumbent's worktree out from under its still-running
+        # setup. `assignment` is the SAME object mutated in place below
+        # (`worktree_path`, `status`, ...), so every later `self.
+        # _assignments[assignment.id] = assignment` + `_persist()` is just
+        # re-saving it, never a first write.
+        with self._lock:
+            self._assignments[assignment.id] = assignment
+        self._persist()
+
         # Create worktree for isolation
         try:
             worktree_path = self._setup_worktree(assignment, repo_path)
