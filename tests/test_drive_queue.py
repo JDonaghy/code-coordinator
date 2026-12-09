@@ -2870,6 +2870,54 @@ class TestReleaseGatedUpstreamGap:
         assert plan.launch is None
         assert [b.key for b in plan.blocked] == [entry_key(REPO, 1654)]
 
+    def test_a_release_gated_dep_blocks_even_via_a_live_terminal_recheck(
+        self, monkeypatch,
+    ) -> None:
+        """Same gate, reached via #2602's `live_prereq_terminal` recovery
+        signal instead of the cached board — the exact race this gate must
+        survive: the dep has JUST closed/merged and the board cache has not
+        caught up, which is precisely when an un-gated live recheck would
+        otherwise resume the dependent before an operator ever sees the
+        release question."""
+        monkeypatch.setattr(
+            "coord.drive_queue.is_release_gated_upstream_gap",
+            lambda entry_repo, entry_issue, dep: True,
+        )
+        dep_key = entry_key(REPO, 1650)
+        entries = [entry(1654, after=(dep_key,))]
+        plan = plan_tick(
+            entries, board(), capacity=1, live_prereq_terminal={dep_key: True},
+        )
+        assert plan.launch is None
+        assert [b.key for b in plan.blocked] == [entry_key(REPO, 1654)]
+        assert "BLOCKED_ON_UPSTREAM" in plan.blocked[0].reason
+
+    def test_a_release_gated_dep_blocks_even_with_a_mark_done_live_truth(
+        self, monkeypatch,
+    ) -> None:
+        """Same gate, reached via a `MARK_DONE` live `EntryTruth` — a richer
+        live read than `facts.landed`/`STATE_DONE_LIKE`, but still only a
+        close/merge witness for a release-gated dep, never a release one."""
+        monkeypatch.setattr(
+            "coord.drive_queue.is_release_gated_upstream_gap",
+            lambda entry_repo, entry_issue, dep: True,
+        )
+        dep_key = entry_key(REPO, 1650)
+        entries = [entry(1654, after=(dep_key,))]
+        plan = plan_tick(
+            entries, board(), capacity=1,
+            prereq_truth={
+                dep_key: EntryTruth(
+                    repo_name=REPO,
+                    issue_number=1650,
+                    next_action=NEXT_ACTION_MARK_DONE,
+                ),
+            },
+        )
+        assert plan.launch is None
+        assert [b.key for b in plan.blocked] == [entry_key(REPO, 1654)]
+        assert "BLOCKED_ON_UPSTREAM" in plan.blocked[0].reason
+
     def test_a_non_gated_dep_is_unaffected(self, monkeypatch) -> None:
         """The overwhelming common case — a plain operator/epic `after=`
         edge — must launch exactly as before: the gate is a no-op unless
@@ -2896,6 +2944,25 @@ class TestReleaseGatedUpstreamGap:
         dep_key = entry_key(REPO, 1650)
         diagnosis = diagnose_blocked_after(
             entry(1654, after=(dep_key,)), board(closed=(1650,)), {}, {},
+        )
+        assert dep_key in diagnosis.unsatisfied
+        assert diagnosis.unsatisfiable is True
+
+    def test_diagnose_blocked_after_keeps_a_release_gated_dep_unsatisfied_via_live_terminal(
+        self, monkeypatch,
+    ) -> None:
+        """Same #2183 rendering agreement, but via the `live_prereq_terminal`
+        signal instead of `facts.landed` — `_dep_landed` must gate on every
+        signal that would otherwise read the dep as satisfied, not just the
+        board-cache ones."""
+        monkeypatch.setattr(
+            "coord.drive_queue.is_release_gated_upstream_gap",
+            lambda entry_repo, entry_issue, dep: True,
+        )
+        dep_key = entry_key(REPO, 1650)
+        diagnosis = diagnose_blocked_after(
+            entry(1654, after=(dep_key,)), board(), {}, {},
+            live_prereq_terminal={dep_key: True},
         )
         assert dep_key in diagnosis.unsatisfied
         assert diagnosis.unsatisfiable is True
@@ -8116,6 +8183,24 @@ def test_summarize_drive_queue_eligible_count_follows_live_truth_not_dep_state()
         },
     )
     assert with_truth.eligible == 1
+
+
+def test_summarize_drive_queue_eligible_count_respects_the_release_gate(monkeypatch):
+    """#4346: `_after_satisfied` (and therefore `DriveQueueSummary.eligible`)
+    must agree with `_resolve_prereqs`'s own verdict on a release-gated dep
+    — a `done` pre-req must not count as eligible here while the next tick
+    still blocks the dependent on it (#2096, one question one answer)."""
+    monkeypatch.setattr(
+        "coord.drive_queue.is_release_gated_upstream_gap",
+        lambda entry_repo, entry_issue, dep: True,
+    )
+    dep_key = entry_key(REPO, 1650)
+    entries = [
+        entry(1650, position=0, state=STATE_DONE),
+        entry(1654, position=1, after=(dep_key,), state=STATE_WAITING),
+    ]
+    summary = summarize_drive_queue(entries)
+    assert summary.eligible == 0
 
 
 def test_summarize_drive_queue_ride_along_deferral_is_not_a_stall():

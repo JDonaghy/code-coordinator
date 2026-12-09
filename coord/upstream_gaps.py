@@ -703,10 +703,16 @@ def is_upstream_gap_prereq(repo_name: str, issue_number: int, dep: str) -> bool:
     re-deriving (and risking disagreeing with) it from the raw ledger text
     a second time (#2096, "one question, one answer").
 
-    Pure local-ledger read (:func:`coord.state.list_issue_context`) — no
-    ``gh`` call, no network — cheap enough to run on every tick for every
-    named ``after=`` dep, unlike a release-publication check itself (see
-    this module's docstring note on coord#3927).
+    Reads the ledger through :func:`coord.state.list_issue_context` — never
+    a ``gh`` call — which is a local DB read ONLY on the daemon host itself;
+    with a ``board_service`` configured (a thin client) it is a network call
+    to that daemon (:func:`coord.client.fetch_issue_context`), and returns
+    ``[]`` on ANY failure there, which this function then reads as "no gap
+    recorded" (fail-open, #4346): an unreachable daemon lets a release-gated
+    dep silently resume instead of blocking. Still cheap enough to run on
+    every tick for every named ``after=`` dep, unlike a release-publication
+    check itself (see this module's docstring note on coord#3927) — the
+    failure mode above is a correctness gap, not a cost one.
     """
     from coord.state import list_issue_context  # noqa: PLC0415
 
@@ -883,9 +889,14 @@ def _block_queue_row(downstream_repo: str, issue_number: int, upstream_key: str)
       kills the live ``coord drive --tmux`` session on the daemon host, the
       one place a drive session can be reached from — and re-added at the
       SAME queue position as a fresh ``waiting`` row carrying the edge. The
-      tick then defers it "waiting on <upstream> (open, not queued)" and
-      relaunches it when the upstream issue lands, attempts reset (being
-      blocked upstream is not this issue's failed attempt).
+      tick then defers it "waiting on <upstream> (open, not queued)",
+      attempts reset (being blocked upstream is not this issue's failed
+      attempt) — and relaunches it once the upstream issue lands, UNLESS
+      :func:`coord.drive_queue.is_release_gated_upstream_gap` says this
+      very edge is one such a landing never satisfies on its own (#4346):
+      the upstream issue closing only proves its PR merged, not that a
+      release was actually published, so the row instead blocks until an
+      operator confirms the release and clears the edge by hand.
     * ``done``/``merged-partial`` — already landed; there is nothing left to
       hold, so nothing is written.
 
