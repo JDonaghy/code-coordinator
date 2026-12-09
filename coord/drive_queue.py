@@ -3232,6 +3232,16 @@ def _after_satisfied(
     :data:`STATE_DONE_LIKE`: a `"done"` member's anchor has landed, so the
     edge is satisfied rather than deferred (see that function's own
     docstring).
+
+    #4346: every path below that would otherwise call *key* satisfied — a
+    `MARK_DONE` *prereq_truth*, a row reaching `STATE_DONE_LIKE`, or *key*
+    being absent from *all_entries* altogether (the "may have landed long
+    ago" reading above) — first checks :func:`is_release_gated_upstream_gap`
+    and reads as unsatisfied instead when it says so. Without this,
+    `DriveQueueSummary.eligible` (built from this function) and
+    `_resolve_prereqs`'s own verdict could disagree on the identical
+    release-gated row (#2096) — the summary would count it eligible while
+    the next tick still blocks it.
     """
     for key in entry.after:
         if (tranche_members or {}).get(key) is not None:
@@ -3248,6 +3258,8 @@ def _after_satisfied(
         truth = (prereq_truth or {}).get(key)
         if truth is not None and truth.next_action != NEXT_ACTION_UNKNOWN:
             if truth.next_action == NEXT_ACTION_MARK_DONE:
+                if is_release_gated_upstream_gap(entry.repo, entry.issue, key):
+                    return False
                 continue
             if not (
                 truth.next_action == NEXT_ACTION_ESCALATE
@@ -3261,6 +3273,8 @@ def _after_satisfied(
             for other in all_entries
         )
         if unsatisfied:
+            return False
+        if is_release_gated_upstream_gap(entry.repo, entry.issue, key):
             return False
     return True
 
@@ -5069,9 +5083,12 @@ def is_release_gated_upstream_gap(entry_repo: str, entry_issue: int, dep: str) -
 
 def _release_gate_verdict(entry: "QueueEntry", dep: str) -> "_Verdict | None":
     """``None`` unless *dep* is release-gated (see
-    :func:`is_release_gated_upstream_gap`) — the shared check
-    `_resolve_prereqs`'s two "dep already landed" branches both consult
-    before treating that landing as satisfying the edge (#4346)."""
+    :func:`is_release_gated_upstream_gap`) — the shared check every
+    `_resolve_prereqs` branch that would otherwise treat *dep* as landed
+    consults before treating that landing as satisfying the edge (#4346):
+    `facts.landed`/`already_done`, `dep_state in STATE_DONE_LIKE`, a
+    `MARK_DONE` *prereq_truth*, and both `live_prereq_terminal` branches
+    (#2850 in-queue, #2602 not-queued)."""
     if not is_release_gated_upstream_gap(entry.repo, entry.issue, dep):
         return None
     return _Verdict(
@@ -5256,17 +5273,25 @@ def _resolve_prereqs(
     still open) — unlike the common-case checks this function runs for
     every ``waiting`` entry on every tick.
 
-    #4346: both places above that treat *dep* as landed purely off a
-    close/merge witness — the `facts.landed`/`already_done` branch and the
-    `dep_state in STATE_DONE_LIKE` branch — first consult
-    :func:`_release_gate_verdict`. A *dep* :func:`is_release_gated_
+    #4346: EVERY place below that would otherwise treat *dep* as landed
+    purely off a close/merge witness — never an actual-release one — first
+    consults :func:`_release_gate_verdict`: the `facts.landed`/
+    `already_done` branch, the `dep_state in STATE_DONE_LIKE` branch, the
+    `dep_truth.satisfied` (`NEXT_ACTION_MARK_DONE`) branch, and BOTH
+    `live_prereq_terminal` branches (the #2850 in-queue recheck and the
+    #2602 not-queued recovery recheck) — deliberately, since
+    *live_prereq_terminal* exists to fire in exactly the window a release
+    gate must survive: the dep has just closed/merged and the board cache
+    has not caught up, which is precisely when an un-gated recheck would
+    otherwise race the gate and win. A *dep* :func:`is_release_gated_
     upstream_gap` returns `True` for is an auto-filed `BLOCKED_ON_UPSTREAM`
     package dependency, for which a closed/merged issue is not the same
     fact as a published release; such a dep blocks the dependent instead of
-    satisfying it, however it reads as landed. Every OTHER dep — the
-    overwhelming majority, any plain operator/epic `after=` edge — is
-    unaffected: :func:`is_release_gated_upstream_gap` returns `False` for
-    it and this check is a no-op.
+    satisfying it, however it reads as landed, through whichever of these
+    signals. Every OTHER dep — the overwhelming majority, any plain
+    operator/epic `after=` edge — is unaffected: :func:`is_release_gated_
+    upstream_gap` returns `False` for it and every one of these checks is a
+    no-op.
     """
     if entry.key in cycle_keys:
         return _Verdict(False, True, cycle_keys[entry.key])
@@ -5437,6 +5462,13 @@ def _resolve_prereqs(
             truth_verdict = _prereq_truth_verdict(dep, dep_truth)
             if truth_verdict is not None:
                 if truth_verdict.satisfied:
+                    # #4346: a live EntryTruth MARK_DONE is still only a
+                    # close/merge witness for a release-gated dep — the
+                    # SAME gate as every other "treat *dep* as landed"
+                    # branch in this function.
+                    gate = _release_gate_verdict(entry, dep)
+                    if gate is not None:
+                        return gate
                     continue
                 return truth_verdict
         if dep_state is not None:
@@ -5453,6 +5485,15 @@ def _resolve_prereqs(
                 # recovery check meant to catch exactly this. A dependent
                 # must never be blocked by a pre-req that demonstrably
                 # landed, whatever its queue row claims.
+                #
+                # #4346: UNLESS *dep* is release-gated — a live terminal
+                # re-check is still only a close/merge witness, the exact
+                # window this gate exists to catch (the board cache has
+                # not caught up to the close yet, but the release gate
+                # still applies once it does).
+                gate = _release_gate_verdict(entry, dep)
+                if gate is not None:
+                    return gate
                 continue
             if dep_state in (STATE_BLOCKED, STATE_FAILED):
                 dep_reason = (dep_reasons or {}).get(dep)
@@ -5536,6 +5577,13 @@ def _resolve_prereqs(
             # not blocked. An `--after` naming a pre-req that has already
             # left the queue must never wait on `/board`'s own refresh
             # cadence to catch up; see the docstring above.
+            #
+            # #4346: UNLESS *dep* is release-gated — same gate, same reason
+            # as the #2850 in-queue branch above: a live terminal re-check
+            # only proves close/merge, never a published release.
+            gate = _release_gate_verdict(entry, dep)
+            if gate is not None:
+                return gate
             continue
         return _Verdict(
             False,
@@ -5665,15 +5713,16 @@ def diagnose_blocked_after(
     named pre-req riding (or anchoring) an in-flight ride-along bundle
     instead of a tranche row.
 
-    #4346: a dep that reads landed ONLY via `facts.landed`/`already_done`
-    or its own queue row reaching `STATE_DONE_LIKE` — never via
-    *live_prereq_terminal*/*prereq_truth*, which this function does not
-    release-gate either, for the same reason `_resolve_prereqs` doesn't —
-    stays in ``unsatisfied`` when :func:`is_release_gated_upstream_gap`
-    says so: a release-gated dep that merely closed/merged is not actually
-    satisfied, and showing it as dropped out of the caption while
-    ``dependency_reason`` below (via `_resolve_prereqs`) still names it as
-    the block would disagree with itself.
+    #4346: a dep that reads landed via ANY of these signals — `facts.landed`/
+    `already_done`, its own queue row reaching `STATE_DONE_LIKE`,
+    *live_prereq_terminal*, or a `MARK_DONE` *prereq_truth* — stays in
+    ``unsatisfied`` when :func:`is_release_gated_upstream_gap` says so: a
+    release-gated dep that merely closed/merged is not actually satisfied,
+    whichever of these signals is the one that fired, and showing it as
+    dropped out of the caption while ``dependency_reason`` below (via
+    `_resolve_prereqs`, which applies the identical gate to every one of
+    its own matching branches) still names it as the block would disagree
+    with itself.
     """
     live_terminal = live_prereq_terminal or {}
     truth_map = prereq_truth or {}
@@ -5682,16 +5731,17 @@ def diagnose_blocked_after(
         facts = board.facts(dep)
         landed_witness = facts.landed or (facts.already_done and not facts.reopened)
         state_done = states.get(dep) in STATE_DONE_LIKE
-        if (landed_witness or state_done) and is_release_gated_upstream_gap(
+        satisfying = (
+            landed_witness
+            or state_done
+            or bool(live_terminal.get(dep))
+            or _truth_is_done(truth_map.get(dep))
+        )
+        if satisfying and is_release_gated_upstream_gap(
             entry.repo, entry.issue, dep
         ):
             return False
-        return (
-            landed_witness
-            or bool(live_terminal.get(dep))
-            or _truth_is_done(truth_map.get(dep))
-            or state_done
-        )
+        return satisfying
 
     unsatisfied = tuple(dep for dep in entry.after if not _dep_landed(dep))
     if not entry.after:

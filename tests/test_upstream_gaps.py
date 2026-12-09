@@ -244,6 +244,41 @@ class TestProcessUpstreamGaps:
         # Not fooled by a different downstream issue naming the same upstream.
         assert is_upstream_gap_prereq("vimcode", 43, "quadraui#501") is False
 
+        # #4346 end-to-end: feed the REAL ledger entry this filing just
+        # wrote into `plan_tick` — `is_release_gated_upstream_gap` is not
+        # stubbed anywhere in this test, so this is the one place a future
+        # change to the ledger text or key (`_block_queue_row`'s "Blocked
+        # on upstream {dep}:" needle) would actually be caught, unlike
+        # every `test_drive_queue.py` release-gate test, which stubs the
+        # seam and so can't see a format drift between the two sides of it.
+        from coord.drive_queue import (  # noqa: PLC0415
+            BoardView,
+            IssueFacts,
+            QueueEntry,
+            entry_key,
+            plan_tick,
+        )
+
+        entries = [
+            QueueEntry.from_row(r) for r in state.list_drive_queue("vimcode")
+        ]
+        board = BoardView(
+            issues={
+                # The pre-existing, ordinary operator edge — already landed,
+                # so the walk reaches the release-gated one next.
+                entry_key("vimcode", 40): IssueFacts(
+                    known=True, issue_state="closed", merged=True,
+                ),
+                entry_key("quadraui", 501): IssueFacts(
+                    known=True, issue_state="closed", merged=True,
+                ),
+            },
+        )
+        plan = plan_tick(entries, board, capacity=1)
+        assert plan.launch is None
+        assert [b.key for b in plan.blocked] == [entry_key("vimcode", 42)]
+        assert "BLOCKED_ON_UPSTREAM" in plan.blocked[0].reason
+
     def test_rereading_the_same_message_files_nothing_new(self, tracker, config) -> None:
         state.enqueue_drive_queue("vimcode", 42)
         first = process_upstream_gaps(FINAL_MESSAGE, config=config,
