@@ -77,6 +77,22 @@ for work already on quadraui's ``develop``, unreleased:
    its title) and blocks on it if still open, or parks for a coordinator if
    it closed within :data:`_DEDUP_RECENT_CLOSE_DAYS`.
 
+#4346 covers the mirror case, AFTER filing: the auto-filed upstream issue
+itself gets worked and closes (its PR merged) without a release ever
+shipping — quadraui closes an issue the moment its PR merges to ``develop``,
+long before the next tagged release. The queue's own ``facts.landed``
+auto-resume (#2362) reads that close alone as "the dependency is satisfied"
+for ANY ``after=`` edge, which is exactly as wrong here as a pre-filing
+"already on default_branch" reading would be. :func:`is_upstream_gap_prereq`
+(below) tells :func:`coord.drive_queue.is_release_gated_upstream_gap` that
+this particular edge is a package dependency, not an ordinary same-fleet
+one, so ``_resolve_prereqs`` blocks instead of resuming the dependent the
+moment *dep* would otherwise read as landed. Same coord#3927 gap as item 1
+above — there is still no automatic "did a release actually ship" check —
+so a human confirms the release and clears the block by hand, same as any
+other terminal ``after=`` cause: ``coord drive-queue remove`` + ``add``
+without the stale edge.
+
 An unverified filing (no checkable symbols, or the check couldn't run) is
 filed and still blocks the downstream row (the dependency is real either
 way, confirmed or not) but is never auto-queued as a drive-queue root — the
@@ -115,6 +131,7 @@ __all__ = [
     "UpstreamGapOutcome",
     "final_message_from_log_text",
     "gap_key",
+    "is_upstream_gap_prereq",
     "parse_upstream_markers",
     "process_upstream_gaps",
     "queue_prereq",
@@ -669,6 +686,39 @@ def _already_filed(repo_name: str, issue_number: int, key: str) -> dict | None:
                 and _DEDUP_OPEN_MARK not in body):
             return entry
     return None
+
+
+def is_upstream_gap_prereq(repo_name: str, issue_number: int, dep: str) -> bool:
+    """True iff *dep* (an ``after=`` key, ``"repo#N"``) is the upstream
+    issue that *repo_name*#*issue_number*'s own ``BLOCKED_ON_UPSTREAM``
+    marker auto-filed (:func:`_file_one`'s ledger write, below) — i.e. this
+    ``after=`` edge exists SOLELY because *repo_name*#*issue_number*
+    consumes *dep*'s repo as a package (#3676), never because an operator
+    or epic chained an ordinary same-fleet dependency.
+
+    :func:`coord.drive_queue.is_release_gated_upstream_gap` reads this to
+    decide whether *dep* closing is the same fact as a release — it isn't
+    (claude-coordinator#4346) — so this is public, not ``_``-prefixed: that
+    caller needs the identical answer this module already has, rather than
+    re-deriving (and risking disagreeing with) it from the raw ledger text
+    a second time (#2096, "one question, one answer").
+
+    Pure local-ledger read (:func:`coord.state.list_issue_context`) — no
+    ``gh`` call, no network — cheap enough to run on every tick for every
+    named ``after=`` dep, unlike a release-publication check itself (see
+    this module's docstring note on coord#3927).
+    """
+    from coord.state import list_issue_context  # noqa: PLC0415
+
+    # The exact prefix `_file_one` writes at filing time (and ONLY there —
+    # the dedup/park replay paths record a differently-worded entry, but
+    # the original filing's own entry is never removed, so it is always
+    # still present on the ledger for this to find).
+    needle = f"Blocked on upstream {dep}:"
+    for entry in list_issue_context(repo_name, issue_number):
+        if entry.get("source") == UPSTREAM_GAP_SOURCE and needle in (entry.get("body") or ""):
+            return True
+    return False
 
 
 def _upstream_issue_body(

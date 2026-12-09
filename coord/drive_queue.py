@@ -5032,6 +5032,61 @@ def is_merged_partial_remainder_upstream_parked(dep_repo: str, dep_issue: int) -
     return entry_key(dep_repo, dep_issue) in upstream_parked_keys(decisions)
 
 
+def is_release_gated_upstream_gap(entry_repo: str, entry_issue: int, dep: str) -> bool:
+    """Real seam for #4346: is *dep* an upstream issue that *entry_repo*#
+    *entry_issue*'s ``after=`` edge names ONLY because a worker's
+    ``BLOCKED_ON_UPSTREAM`` marker auto-filed it
+    (:func:`coord.upstream_gaps.is_upstream_gap_prereq`)?
+
+    That marker's whole premise (#3676) is "*entry_repo* consumes *dep*'s
+    repo as a package" — *dep*'s own issue closing is GitHub's witness that
+    a PR merged, never that anything was actually released. quadraui-style
+    repos close the linked issue the moment a PR merges to ``develop``;
+    PyPI/crates.io/npm stays on whatever was last tagged. The incident this
+    closes: quadraui#3295 closed, quadraui's own PyPI release stayed 9
+    commits behind ``develop``, and `_resolve_prereqs`'s `facts.landed`
+    read alone resumed a dependent straight into a wasted re-dispatch that
+    only re-confirmed the same still-missing release.
+
+    `_resolve_prereqs` below uses this to keep a landed-but-unreleased dep
+    from satisfying the edge it names. It deliberately does NOT attempt the
+    harder half — auto-detecting that a release actually shipped (a PyPI/
+    crates.io/npm poll) is coord#3927, still unbuilt — so a dep this
+    returns `True` for blocks the dependent until a human confirms the
+    release and clears it by hand, `coord drive-queue remove` + `add`
+    without the stale edge, same as any other terminal `after=` cause.
+
+    Public (not ``_``-prefixed) for the same #2096 reason as
+    :func:`is_ordering_only_after_edge`: a caller computing this fact
+    outside `_resolve_prereqs` — `coord.upstream_gaps` itself, or a future
+    `coord drive-queue list`/`status` rendering — must get the identical
+    answer, not re-derive its own.
+    """
+    from coord.upstream_gaps import is_upstream_gap_prereq  # noqa: PLC0415
+
+    return is_upstream_gap_prereq(entry_repo, entry_issue, dep)
+
+
+def _release_gate_verdict(entry: "QueueEntry", dep: str) -> "_Verdict | None":
+    """``None`` unless *dep* is release-gated (see
+    :func:`is_release_gated_upstream_gap`) — the shared check
+    `_resolve_prereqs`'s two "dep already landed" branches both consult
+    before treating that landing as satisfying the edge (#4346)."""
+    if not is_release_gated_upstream_gap(entry.repo, entry.issue, dep):
+        return None
+    return _Verdict(
+        False,
+        True,
+        f"{dep} is closed/merged, but this after= edge was auto-filed from "
+        "a BLOCKED_ON_UPSTREAM marker (#4346) — a closed upstream issue "
+        "only proves a PR merged, not that a release was published. "
+        f"Confirm {dep}'s repo actually shipped a new release (not just "
+        "source landing on its default branch) before clearing this — "
+        "`coord drive-queue remove` + `add` without the stale edge; "
+        "nothing here auto-resumes on the issue close alone.",
+    )
+
+
 def _resolve_prereqs(
     entry: QueueEntry,
     board: BoardView,
@@ -5200,6 +5255,18 @@ def _resolve_prereqs(
     branch they guard is rare (only a dep that is BOTH merged-partial AND
     still open) — unlike the common-case checks this function runs for
     every ``waiting`` entry on every tick.
+
+    #4346: both places above that treat *dep* as landed purely off a
+    close/merge witness — the `facts.landed`/`already_done` branch and the
+    `dep_state in STATE_DONE_LIKE` branch — first consult
+    :func:`_release_gate_verdict`. A *dep* :func:`is_release_gated_
+    upstream_gap` returns `True` for is an auto-filed `BLOCKED_ON_UPSTREAM`
+    package dependency, for which a closed/merged issue is not the same
+    fact as a published release; such a dep blocks the dependent instead of
+    satisfying it, however it reads as landed. Every OTHER dep — the
+    overwhelming majority, any plain operator/epic `after=` edge — is
+    unaffected: :func:`is_release_gated_upstream_gap` returns `False` for
+    it and this check is a no-op.
     """
     if entry.key in cycle_keys:
         return _Verdict(False, True, cycle_keys[entry.key])
@@ -5279,6 +5346,14 @@ def _resolve_prereqs(
             # finding did not actually finish the work — must stop this
             # edge from releasing, the same claude-coordinator#3380 shape
             # `landed` already guards against.
+            #
+            # #4346: UNLESS *dep* is release-gated — an auto-filed
+            # `BLOCKED_ON_UPSTREAM` dependency, where `landed`/`already_done`
+            # read a closed/merged issue, never a published release. See
+            # `_release_gate_verdict`'s own docstring.
+            gate = _release_gate_verdict(entry, dep)
+            if gate is not None:
+                return gate
             continue
         dep_state = states.get(dep)
         if dep_state == STATE_MERGED_PARTIAL and facts.open:
@@ -5328,6 +5403,14 @@ def _resolve_prereqs(
             # check just above already returned for the still-open case, so
             # a `STATE_MERGED_PARTIAL` dep that reaches here is one whose
             # issue is already closed.)
+            #
+            # #4346: the SAME release gate as the `facts.landed` branch
+            # above — the queue's own row reaching `done` is still only a
+            # merge/close witness, not a release one, for a dep this is
+            # release-gated on.
+            gate = _release_gate_verdict(entry, dep)
+            if gate is not None:
+                return gate
             continue
         tranche_master = (tranche_members or {}).get(dep)
         if tranche_master is not None and not (live_prereq_terminal or {}).get(dep):
@@ -5581,18 +5664,36 @@ def diagnose_blocked_after(
     *ride_along_members* (#4243 part 7) is the identical pass-through for a
     named pre-req riding (or anchoring) an in-flight ride-along bundle
     instead of a tranche row.
+
+    #4346: a dep that reads landed ONLY via `facts.landed`/`already_done`
+    or its own queue row reaching `STATE_DONE_LIKE` — never via
+    *live_prereq_terminal*/*prereq_truth*, which this function does not
+    release-gate either, for the same reason `_resolve_prereqs` doesn't —
+    stays in ``unsatisfied`` when :func:`is_release_gated_upstream_gap`
+    says so: a release-gated dep that merely closed/merged is not actually
+    satisfied, and showing it as dropped out of the caption while
+    ``dependency_reason`` below (via `_resolve_prereqs`) still names it as
+    the block would disagree with itself.
     """
     live_terminal = live_prereq_terminal or {}
     truth_map = prereq_truth or {}
 
-    unsatisfied = tuple(
-        dep for dep in entry.after
-        if not board.facts(dep).landed
-        and not (board.facts(dep).already_done and not board.facts(dep).reopened)
-        and not live_terminal.get(dep)
-        and not _truth_is_done(truth_map.get(dep))
-        and states.get(dep) not in STATE_DONE_LIKE
-    )
+    def _dep_landed(dep: str) -> bool:
+        facts = board.facts(dep)
+        landed_witness = facts.landed or (facts.already_done and not facts.reopened)
+        state_done = states.get(dep) in STATE_DONE_LIKE
+        if (landed_witness or state_done) and is_release_gated_upstream_gap(
+            entry.repo, entry.issue, dep
+        ):
+            return False
+        return (
+            landed_witness
+            or bool(live_terminal.get(dep))
+            or _truth_is_done(truth_map.get(dep))
+            or state_done
+        )
+
+    unsatisfied = tuple(dep for dep in entry.after if not _dep_landed(dep))
     if not entry.after:
         return BlockedAfterDiagnosis(unsatisfied)
     verdict = _resolve_prereqs(

@@ -58,6 +58,7 @@ from coord.drive_queue import (
     conventional_branch_patterns,
     describe_unreachable_wait,
     detect_unreachable_waits,
+    diagnose_blocked_after,
     is_benign_queue_alert_command,
     is_unreachable_wait_shape,
     compute_leg_counts,
@@ -2825,6 +2826,79 @@ def test_a_merged_prereq_satisfies_and_so_does_a_closed_issue():
     )
     assert merged_dep.launch is not None
     assert closed_dep.launch is not None
+
+
+class TestReleaseGatedUpstreamGap:
+    """#4346: an `after=` edge auto-filed from a `BLOCKED_ON_UPSTREAM`
+    marker must not read a closed/merged dep as satisfying it — the
+    quadrafiles#149 incident, where quadraui#3295 closed the moment its PR
+    merged to `develop`, 9 commits ahead of quadraui's last PyPI release,
+    and the generic `facts.landed` auto-resume (#2362) re-dispatched the
+    dependent anyway."""
+
+    def test_a_release_gated_dep_blocks_even_when_closed(self, monkeypatch) -> None:
+        monkeypatch.setattr(
+            "coord.drive_queue.is_release_gated_upstream_gap",
+            lambda entry_repo, entry_issue, dep: True,
+        )
+        plan = plan_tick(
+            [entry(1654, after=(entry_key(REPO, 1650),))], board(closed=(1650,)), capacity=1,
+        )
+        assert plan.launch is None
+        assert [b.key for b in plan.blocked] == [entry_key(REPO, 1654)]
+        assert "BLOCKED_ON_UPSTREAM" in plan.blocked[0].reason
+        assert "release" in plan.blocked[0].reason
+
+    def test_a_release_gated_dep_blocks_even_when_its_own_queue_row_reads_done(
+        self, monkeypatch,
+    ) -> None:
+        """Same gate, reached via the #2715 `dep_state in STATE_DONE_LIKE`
+        branch instead of the `facts.landed` one — the dep's OWN row landed
+        through this SAME coordinator's merge queue (quadraui is a managed
+        repo), which is exactly as much a close/merge witness as the board
+        cache, never a release one."""
+        monkeypatch.setattr(
+            "coord.drive_queue.is_release_gated_upstream_gap",
+            lambda entry_repo, entry_issue, dep: True,
+        )
+        dep_key = entry_key(REPO, 1650)
+        entries = [
+            entry(1650, position=0, state=STATE_DONE),
+            entry(1654, position=1, after=(dep_key,), state=STATE_WAITING),
+        ]
+        plan = plan_tick(entries, board(), capacity=2)
+        assert plan.launch is None
+        assert [b.key for b in plan.blocked] == [entry_key(REPO, 1654)]
+
+    def test_a_non_gated_dep_is_unaffected(self, monkeypatch) -> None:
+        """The overwhelming common case — a plain operator/epic `after=`
+        edge — must launch exactly as before: the gate is a no-op unless
+        `is_release_gated_upstream_gap` says otherwise."""
+        monkeypatch.setattr(
+            "coord.drive_queue.is_release_gated_upstream_gap",
+            lambda entry_repo, entry_issue, dep: False,
+        )
+        plan = plan_tick(
+            [entry(1654, after=(entry_key(REPO, 1650),))], board(closed=(1650,)), capacity=1,
+        )
+        assert plan.launch is not None and plan.launch.issue == 1654
+
+    def test_diagnose_blocked_after_keeps_a_release_gated_dep_unsatisfied(
+        self, monkeypatch,
+    ) -> None:
+        """#2183 rendering must agree with the live verdict: a release-gated
+        dep that merely closed stays in `unsatisfied`, it does not silently
+        drop out just because `facts.landed` reads true."""
+        monkeypatch.setattr(
+            "coord.drive_queue.is_release_gated_upstream_gap",
+            lambda entry_repo, entry_issue, dep: True,
+        )
+        dep_key = entry_key(REPO, 1650)
+        diagnosis = diagnose_blocked_after(
+            entry(1654, after=(dep_key,)), board(closed=(1650,)), {}, {},
+        )
+        assert dep_key in diagnosis.unsatisfied
+        assert diagnosis.unsatisfiable is True
 
 
 def test_an_unknown_prereq_is_unsatisfiable_and_does_not_consume_an_attempt():

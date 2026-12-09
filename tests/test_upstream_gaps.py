@@ -25,6 +25,7 @@ from coord.upstream_gaps import (
     _verify_symbols,
     final_message_from_log_text,
     gap_key,
+    is_upstream_gap_prereq,
     parse_upstream_markers,
     process_upstream_gaps,
 )
@@ -231,6 +232,17 @@ class TestProcessUpstreamGaps:
         # The upstream issue lands in the cache as open, which is what makes
         # the drive queue read the new edge as "waiting on quadraui#501".
         assert state.get_cached_issue_state("quadraui", 501) == "open"
+
+        # #4346: the edge this filing just added is now identifiable as an
+        # auto-filed upstream-gap dependency — the fact `_resolve_prereqs`'s
+        # release gate needs — while the OTHER, pre-existing edge on the
+        # same row (an ordinary operator `--after`) is not.
+        assert is_upstream_gap_prereq("vimcode", 42, "quadraui#501") is True
+        assert is_upstream_gap_prereq("vimcode", 42, "vimcode#40") is False
+        # Not fooled by a dep that merely shares a repo name with a real one.
+        assert is_upstream_gap_prereq("vimcode", 42, "quadraui#999") is False
+        # Not fooled by a different downstream issue naming the same upstream.
+        assert is_upstream_gap_prereq("vimcode", 43, "quadraui#501") is False
 
     def test_rereading_the_same_message_files_nothing_new(self, tracker, config) -> None:
         state.enqueue_drive_queue("vimcode", 42)
