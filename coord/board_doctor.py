@@ -877,7 +877,8 @@ def next_action_unperformed_rows(
 # exactly this state for an unknown period, noticed only because an operator
 # happened to run `coord gates` directly.
 
-#: #4351: the one cause :func:`escalate_pr_closed_rows` ever mints.
+#: The one cause :func:`escalate_pr_closed_rows` and
+#: :func:`_reclassify_pr_closed_rows` ever mint.
 CAUSE_PR_CLOSED_WITHOUT_MERGING = "pr-closed-without-merging"
 
 
@@ -889,8 +890,8 @@ def escalate_pr_closed_rows(
 ) -> list[StuckRow]:
     """One :class:`StuckRow` per row whose live gates confirm review, test,
     and every other registry gate already satisfied, yet the branch's own
-    PR was positively confirmed CLOSED without merging (#4351) — the
-    "approved + tested, no open PR" shape `coord gates` already names as
+    PR was positively confirmed CLOSED without merging — the "approved +
+    tested, no open PR" shape `coord gates` already names as
     `next_action=escalate ("PR closed without merging")` but nothing else
     surfaced on its own.
 
@@ -899,13 +900,21 @@ def escalate_pr_closed_rows(
     live THIS tick (via its own *truth_cache* parameter) — never calls
     `coord.queue_diagnose.live_entry_truth` itself, so this adds zero
     additional `gh` probes beyond what that pass already spent (one live
-    `reconcile_entry` read per row per tick, #2096). A row
+    `reconcile_entry` read per row per tick). A row
     :func:`next_action_unperformed_rows` did not get around to probing this
-    tick (its own age-threshold/probe-cap eligibility) is simply absent
-    from *truth_cache* and skipped here too; the next tick picks it up once
-    that pass probes it — the same cadence every other no-progress shape in
-    this module already tolerates, never a new, unthrottled probe path of
-    its own.
+    tick is simply absent from *truth_cache* and skipped here too — for two
+    different reasons that resolve differently. Outside that pass's own
+    age-threshold/probe-cap eligibility (it walks `entries` in a fixed
+    order with a fixed cap and no rotation) is genuinely "not yet" and
+    narrows on a later tick only if this sweep's row count drops enough to
+    clear the cap before that row's turn. Already present in that pass's
+    `covered_keys` — an earlier pass in `_collect_rows_with_board` claimed
+    the row first, typically `no_progress_rows` once the row ages past
+    `board_doctor.no_progress_minutes` — is permanent: this classifier
+    never sees that key again on any later tick. That second case is what
+    :func:`_reclassify_pr_closed_rows` exists to recover, by re-probing a
+    row directly off its ALREADY-assigned `queue_diagnose.CAUSE_PR_CLOSED`
+    cause instead of *truth_cache*.
 
     Checks :attr:`~coord.entry_truth.EntryTruth.pr_state` directly
     (``"closed"``) together with ``next_action == NEXT_ACTION_ESCALATE``,
@@ -943,6 +952,106 @@ def escalate_pr_closed_rows(
             )
         )
     return rows
+
+
+#: Live `coord.entry_truth.reconcile_entry` probes :func:`_reclassify_pr_
+#: closed_rows` may spend per sweep tick, re-probing only rows ALREADY
+#: wearing `queue_diagnose.CAUSE_PR_CLOSED` — the same cost-containment
+#: posture :data:`_NEXT_ACTION_UNPERFORMED_PROBE_CAP` applies to its own
+#: walk, even though in practice this subset is tiny: a `pr-closed` row is
+#: already a rare, single-incident shape.
+_PR_CLOSED_REFRESH_PROBE_CAP = 25
+
+
+def _reclassify_pr_closed_rows(
+    rows: list[StuckRow],
+    entries_by_key: Mapping[str, Any],
+    *,
+    truth_of: Callable[[Any], "EntryTruth | None"],
+    probe_cap: int = _PR_CLOSED_REFRESH_PROBE_CAP,
+) -> list[StuckRow]:
+    """Upgrade an already-covered `queue_diagnose.CAUSE_PR_CLOSED` row to
+    the sharper :data:`CAUSE_PR_CLOSED_WITHOUT_MERGING` once its live
+    `EntryTruth` confirms every other gate already passed.
+
+    :func:`escalate_pr_closed_rows` only ever sees a row
+    :func:`next_action_unperformed_rows` probed and cached THIS SAME
+    tick — which only happens for a row not already in that pass's own
+    `covered_keys`. A `running` row whose leg has already finished, or a
+    `blocked` row with an open `block_log` episode, that is sitting past
+    :attr:`coord.config.BoardDoctorConfig.no_progress_minutes` has
+    typically already been claimed by an EARLIER pass in
+    :func:`_collect_rows_with_board` — the episode walk,
+    :func:`merge_queue_rows`, or :func:`no_progress_rows` — and labelled
+    the coarser `queue_diagnose.CAUSE_PR_CLOSED` by the time
+    `next_action_unperformed_rows` would otherwise reach it, so that row
+    never enters `truth_cache` and :func:`escalate_pr_closed_rows` never
+    sees it either. Without this reclassifier, the sharper cause (and the
+    `coord status` block that filters on it) only ever appears in the
+    narrow window before `no_progress_minutes` claims the row, then
+    silently reverts to the generic `pr-closed` label for as long as the
+    row stays stuck.
+
+    Runs over the FULL row list, strictly AFTER every claiming pass above
+    it, and re-probes ONLY the narrow subset of rows already wearing
+    `queue_diagnose.CAUSE_PR_CLOSED` — never the whole queue, and never a
+    row any other cause already explains. *probe_cap* bounds how many of
+    those get a fresh live read in one sweep tick, the same
+    cost-containment posture every other probe-spending pass in this
+    module takes; a row past the cap, or whose probe fails or does not
+    confirm every other gate passed, keeps its existing `pr-closed` row
+    unchanged (eligible for another look next tick).
+
+    A row this upgrades is marked :attr:`StuckRow.fresh` (this sweep just
+    confirmed it live) and keeps its `queue`/`key`/`state` untouched — only
+    `cause`/`confidence`/`evidence`/`fresh` change, via
+    `dataclasses.replace`.
+    """
+    from coord.entry_truth import NEXT_ACTION_ESCALATE  # noqa: PLC0415
+
+    out: list[StuckRow] = []
+    probes_spent = 0
+    for row in rows:
+        if row.cause != queue_diagnose.CAUSE_PR_CLOSED:
+            out.append(row)
+            continue
+        entry = entries_by_key.get(row.key)
+        if entry is None or probes_spent >= probe_cap:
+            out.append(row)
+            continue
+        probes_spent += 1
+        try:
+            truth = truth_of(entry)
+        except Exception:  # noqa: BLE001 — a refresh must never crash the sweep
+            _log.debug(
+                "board-doctor: pr-closed-without-merging refresh probe "
+                "failed for %s", row.key, exc_info=True,
+            )
+            out.append(row)
+            continue
+        if (
+            truth is None
+            or truth.next_action != NEXT_ACTION_ESCALATE
+            or truth.pr_state != "closed"
+        ):
+            out.append(row)
+            continue
+        out.append(
+            replace(
+                row,
+                cause=CAUSE_PR_CLOSED_WITHOUT_MERGING,
+                confidence=queue_diagnose.CONFIDENCE_HIGH,
+                evidence=(
+                    "coord.entry_truth: live gates read review+test+other "
+                    "gates satisfied, but the branch's own PR was "
+                    f"confirmed CLOSED without merging ({truth.next_action_reason}) "
+                    "— approved + tested work with no open PR, invisible "
+                    "until an operator ran `coord gates` directly",
+                ),
+                fresh=True,
+            )
+        )
+    return out
 
 
 # ── Merged-partial follow-through (#3945) ───────────────────────────────────
@@ -7489,6 +7598,18 @@ def _collect_rows_with_board(
             entries, covered_keys=covered_keys, truth_cache=_escalate_truth_cache,
         )
     )
+
+    # A row an EARLIER pass (the episode walk, `merge_queue_rows`, or
+    # `no_progress_rows`) already claimed and labelled the coarser
+    # `queue_diagnose.CAUSE_PR_CLOSED` before `next_action_unperformed_
+    # rows`/`escalate_pr_closed_rows` above ever got a look at it still
+    # deserves the sharper cause once its live gates confirm it. Runs
+    # over the FULL row list built so far (not gated by `covered_keys` —
+    # it only ever touches a row already wearing `CAUSE_PR_CLOSED`, so it
+    # can never double-classify anything new) and spends its own small,
+    # capped set of live probes, since `_escalate_truth_cache` was never
+    # populated for this row shape.
+    rows = _reclassify_pr_closed_rows(rows, entries_by_key, truth_of=_next_action_truth_of)
 
     # #3944: a `waiting` row stranded on an open, unqueued `after=` pre-req
     # carries neither a `block_log` episode nor merge-queue evidence, so

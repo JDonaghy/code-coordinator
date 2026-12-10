@@ -1217,7 +1217,7 @@ def status(config_path: Path, machine_filter: str | None, no_reconcile: bool, ti
         if pr_closed_keys:
             click.echo("")
             click.echo(
-                "⚠ Approved + tested, PR closed without merging (#4351) — "
+                "⚠ Approved + tested, PR closed without merging — "
                 "needs an operator decision:"
             )
             for key in pr_closed_keys:
