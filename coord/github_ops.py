@@ -951,6 +951,44 @@ def get_issue_parent(repo: str, issue_number: int) -> dict | None:
     return _json_loads_or(stripped, default=None)
 
 
+def get_issue_parent_live(repo: str, issue_number: int) -> dict | None:
+    """*issue_number*'s parent via a direct GraphQL ``issue(number) {
+    parent { number } }`` read, rather than the REST ``.parent`` field
+    :func:`get_issue_parent` reads.
+
+    #4378: a live incident showed the two disagreeing for an
+    already-linked sub-issue — :func:`get_issue_parent` read back
+    ``None``/wrong-parent for a link a direct GraphQL query (the exact
+    shape used to confirm it by hand) resolved correctly. This is the
+    fallback :class:`coord.board_doctor_followthrough.
+    GitHubFollowThroughWriter.add_child` reaches for before concluding an
+    ``add_sub_issue`` 422 ("duplicate sub-issue") describes a real failure
+    rather than an already-correct link the REST field just hasn't
+    surfaced. Returns ``None`` on any failure (bad *repo*, a ``gh`` error,
+    an unresolvable issue, or no parent) — same fail-closed-to-"no answer"
+    contract as the REST read, so callers can treat it identically.
+    """
+    try:
+        owner, name = repo.split("/", 1)
+    except ValueError:
+        return None
+    query = (
+        f"query {{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{\n"
+        f"  issue(number: {issue_number}) {{ parent {{ number }} }}\n"
+        f"}} }}"
+    )
+    try:
+        data = _gh_json("api", "graphql", "-f", f"query={query}", default={},
+            caller="github_ops.get_issue_parent_live")
+    except RuntimeError:
+        return None
+    data_field = data.get("data") if isinstance(data, dict) else None
+    repo_data = data_field.get("repository") if isinstance(data_field, dict) else None
+    issue_data = repo_data.get("issue") if isinstance(repo_data, dict) else None
+    parent = issue_data.get("parent") if isinstance(issue_data, dict) else None
+    return parent if isinstance(parent, dict) else None
+
+
 def _resolve_issue_id(repo: str, issue_number: int) -> int:
     """Issue `number` -> internal database `id` (#1195's write-path gotcha:
     the sub-issues POST/DELETE endpoints want the latter, not the former)."""
