@@ -1809,6 +1809,14 @@ class TestBuildSizeTriageBriefing:
         assert "After: Child 1" in briefing
         assert "consumes a type, API, or other seam" in briefing
         assert "no unfilled placeholder" in briefing
+        # #4363: the briefing must also teach the escape hatch for a child
+        # that names an earlier one purely for context — otherwise the
+        # verifier's acceptance of the marker never gets exercised because
+        # no agent ever writes it.
+        from coord.preflight_size import NO_SEQUENCING_DEPENDENCY_MARKER
+
+        assert NO_SEQUENCING_DEPENDENCY_MARKER in briefing
+        assert "can land independently" in briefing
 
     def test_includes_size_signals_when_given(self):
         briefing = decomposition_chat.build_size_triage_briefing(
@@ -2050,6 +2058,49 @@ END_SIZE_TRIAGE
         assert verification.ok is True
         assert verification.work_order is not None
         assert verification.work_order.nodes[1].after == (1,)
+
+    def test_no_sequencing_dependency_marker_survives_parse_and_verify(self):
+        """#4363 end-to-end acceptance: a real `SIZE_TRIAGE_VERDICT: split`
+        response whose child names an earlier child in prose purely for
+        context, backed by the `No sequencing dependency.` marker line
+        instead of an `After:` line, parses into `chunk.scope` intact and
+        is then ACCEPTED by `verify_split_proposal` — the actual
+        quadraui#3253/#3318 shape, as opposed to a hand-built `SplitChunk`
+        that never exercises this module's own parser at all."""
+        from coord.preflight_size import verify_split_proposal
+
+        response = """SIZE_TRIAGE_VERDICT: split
+## Child 1: Core type
+Adds the shared type.
+
+## Files
+- coord/core.py
+
+## Child 2: Ribbon composite
+Depends on Child 1 only for visual completeness, not for compiling — can land independently.
+No sequencing dependency.
+
+## Files
+- coord/ribbon.py
+
+END_SIZE_TRIAGE
+"""
+        proposal = decomposition_chat.parse_size_triage_response(
+            response,
+            repo_name="code-coordinator",
+            issue_number=4363,
+            issue_title="Context-only mention split",
+        )
+        assert proposal is not None
+        # The marker line is prose, not a structured field like `After:` —
+        # it stays in `scope` and is read from there by the verifier.
+        assert "No sequencing dependency." in proposal.chunks[1].scope
+        assert proposal.chunks[1].after == ()
+
+        verification = verify_split_proposal(proposal)
+        assert verification.ok is True
+        assert verification.work_order is not None
+        assert verification.work_order.nodes[1].after == ()
 
     def test_child_with_no_declared_files_raises(self):
         """A `## Child N:` section with a `## Files` heading but no file
