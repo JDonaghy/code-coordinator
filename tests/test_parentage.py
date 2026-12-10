@@ -262,13 +262,18 @@ class TestGitHubParentageChildren:
 
 class TestGitHubParentageParent:
     def test_returns_parent_ref(self) -> None:
+        # #4378: the underlying get_issue_parent read is GraphQL
+        # (`issue(number) { parent { number } }`), which doesn't request
+        # the parent's state — ParentRef defaults it to "open".
         store = GitHubParentage()
-        with patch("coord.github_ops._gh", return_value=json.dumps({"number": 500, "state": "open"})):
+        payload = json.dumps({"data": {"repository": {"issue": {"parent": {"number": 500}}}}})
+        with patch("coord.github_ops._gh", return_value=payload):
             assert store.parent("acme/api", 101) == ParentRef(number=500, state="open")
 
     def test_null_parent_returns_none(self) -> None:
         store = GitHubParentage()
-        with patch("coord.github_ops._gh", return_value="null"):
+        payload = json.dumps({"data": {"repository": {"issue": {"parent": None}}}})
+        with patch("coord.github_ops._gh", return_value=payload):
             assert store.parent("acme/api", 500) is None
 
 
@@ -325,7 +330,10 @@ class TestGithubOpsSubIssues:
             assert github_ops.get_sub_issues("acme/api", 1041) == [{"number": 1, "state": "open"}]
 
     def test_get_issue_parent_none_on_null(self) -> None:
-        with patch("coord.github_ops._gh", return_value="null"):
+        # #4378: get_issue_parent reads GraphQL's `parent` field, not
+        # REST's `.parent` (which GitHub never actually populates).
+        payload = json.dumps({"data": {"repository": {"issue": {"parent": None}}}})
+        with patch("coord.github_ops._gh", return_value=payload):
             assert github_ops.get_issue_parent("acme/api", 1041) is None
 
     def test_get_issue_parent_none_on_empty(self) -> None:
@@ -333,8 +341,9 @@ class TestGithubOpsSubIssues:
             assert github_ops.get_issue_parent("acme/api", 1041) is None
 
     def test_get_issue_parent_returns_dict(self) -> None:
-        with patch("coord.github_ops._gh", return_value=json.dumps({"number": 500, "state": "open"})):
-            assert github_ops.get_issue_parent("acme/api", 1041) == {"number": 500, "state": "open"}
+        payload = json.dumps({"data": {"repository": {"issue": {"parent": {"number": 500}}}}})
+        with patch("coord.github_ops._gh", return_value=payload):
+            assert github_ops.get_issue_parent("acme/api", 1041) == {"number": 500}
 
     def test_resolve_issue_id(self) -> None:
         with patch("coord.github_ops._gh", return_value="4856912446"):

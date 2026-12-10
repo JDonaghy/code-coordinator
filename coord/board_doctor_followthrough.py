@@ -508,14 +508,13 @@ class GitHubFollowThroughWriter:
     *sleep*/*readback_attempts*/*final_confirm_delay_seconds* are
     injectable for tests.
 
-    #4378: the duplicate-link ("already a sub-issue of this parent")
-    recovery below ``add_sub_issue``'s 422 reads back via GraphQL
-    (:func:`coord.github_ops.get_issue_parent_live`) when the REST
-    ``.parent`` field (:func:`coord.github_ops.get_issue_parent`) doesn't
-    already confirm it — a live incident showed the two disagreeing for a
-    link that had landed well before this attempt, so the read-after-write
-    retry loop above doesn't apply; GraphQL was the source that read
-    correctly by hand.
+    #4378: every parent read here, including the duplicate-link ("already
+    a sub-issue of this parent") recovery below ``add_sub_issue``'s 422,
+    goes through :func:`coord.github_ops.get_issue_parent`, which reads
+    GitHub's GraphQL ``parent`` field rather than REST (REST's
+    ``GET /issues/{n}`` never actually carries a ``parent`` field, so an
+    earlier version of this check read ``None`` for every issue,
+    including ones linked well before the attempt that hit the 422).
     """
 
     sleep: Callable[[float], None] = _time.sleep
@@ -550,17 +549,7 @@ class GitHubFollowThroughWriter:
             # link back directly before treating that as a real failure: if
             # it already names the right epic, the API's complaint
             # describes a done link, not a broken one.
-            #
-            # #4378: that REST read-back isn't itself trustworthy for a
-            # link that landed well before this attempt (not the #4215
-            # read-after-write lag the retry loop below guards) — a live
-            # incident showed it disagreeing with a direct GraphQL read
-            # (the same shape used to confirm the link by hand) for an
-            # already-correct parent. Fall back to the GraphQL read before
-            # concluding the 422 describes a real failure.
             parent = github_ops.get_issue_parent(repo_name, child)
-            if not (parent and parent.get("number") == epic):
-                parent = github_ops.get_issue_parent_live(repo_name, child)
             if parent and parent.get("number") == epic:
                 return
             raise
