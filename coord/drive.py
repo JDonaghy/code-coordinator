@@ -95,6 +95,7 @@ decision half, which is why that half is where the tests are.
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
@@ -1047,6 +1048,19 @@ def _refused_policy_staleness(state: IssueState) -> RefusedPolicyStaleness:
     tells the operator "retarget the issue" is actively wrong when the code
     could not even check, e.g. because the daemon-host board payload dropped
     ``title`` again.
+
+    #4376: a THIRD uncertain case, for the same reason. ``branch_name``
+    builds the branch from ``_slugify(title)``, which truncates to a fixed
+    length — two titles that differ only after that point (e.g. a retarget
+    that keeps the first ~40 slug characters and only rewords the tail)
+    produce the IDENTICAL branch name. Comparing branch strings alone would
+    then read a genuine retarget as a confident "unchanged" and let the old
+    refusal keep vetoing dispatch forever. Detect that by re-deriving the
+    CURRENT title's slug without truncation: if it's longer than the
+    truncation point the stored branch was cut to, a match on the truncated
+    prefix is not proof of "unchanged" — it is exactly as likely to be two
+    different titles that happen to share a prefix — so this reports
+    ``uncertain`` instead of a false-confident ``is_stale=False``.
     """
     if not state.work_branch:
         return RefusedPolicyStaleness(
@@ -1070,10 +1084,28 @@ def _refused_policy_staleness(state: IssueState) -> RefusedPolicyStaleness:
         )
     from coord.agent import _slugify  # noqa: PLC0415
 
+    slug_max_len = inspect.signature(_slugify).parameters["max_len"].default
     expected_branch = f"issue-{state.issue}-{_slugify(state.issue_title)}"
     if state.work_branch != expected_branch:
         return RefusedPolicyStaleness(
             is_stale=True, uncertain=False, detail="retargeted since this row finished",
+        )
+    # #4376: the truncated slugs match, but could that be a coincidence
+    # hiding a real retarget? Re-derive the current title's slug with no
+    # truncation at all — if it's longer than `slug_max_len`, the match
+    # above only proves the first `slug_max_len` characters agree, not the
+    # whole title.
+    untruncated_slug = _slugify(state.issue_title, max_len=len(state.issue_title) + 1)
+    if len(untruncated_slug) > slug_max_len:
+        return RefusedPolicyStaleness(
+            is_stale=False,
+            uncertain=True,
+            detail=(
+                "the issue's current title slug matches this row's branch "
+                f"only up to the {slug_max_len}-character branch-name "
+                "truncation (coord.agent._slugify), so whether the title "
+                "was retargeted beyond that point could not be checked"
+            ),
         )
     return RefusedPolicyStaleness(
         is_stale=False,
@@ -8503,10 +8535,10 @@ class Driver:
                             mark_premise_rechecked(stale_aid, summary)
                         except Exception as exc:  # noqa: BLE001 — advisory
                             # A failed write here must not kill the drive —
-                            # the dispatch this poll already made is the
-                            # real progress; worst case a later poll falls
-                            # back to the live staleness comparison alone,
-                            # unaided by a durable marker.
+                            # the RUN action this poll already returned is
+                            # unaffected either way; worst case a later poll
+                            # falls back to the live staleness comparison
+                            # alone, unaided by a durable marker.
                             self.warn(
                                 f"could not persist the {event_type} "
                                 f"recheck for {stale_aid}: {exc}"

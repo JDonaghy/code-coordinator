@@ -2192,7 +2192,10 @@ def test_refused_policy_is_not_bypassed_when_the_title_is_unchanged():
     correctly refused."""
     from coord.agent import _slugify  # noqa: PLC0415
 
-    title = "Exactly the title this branch was named from"
+    # #4376: short enough that its slug is well under the 40-char
+    # truncation point — a CONFIDENT "unchanged" fixture, not an
+    # ambiguous one.
+    title = "Exactly the same title as before"
     s = state(
         work_aid="w1",
         work_status="refused_policy",
@@ -2216,7 +2219,10 @@ def test_refused_policy_is_bypassed_when_already_durably_rechecked():
     assignment must not be able to re-block on an assignment that was
     already cleared. Mirrors the identical `work_premise_rechecked_at`
     fallback `needs_decomposition` already has below."""
-    title = "Exactly the title this branch was named from"
+    # #4376: short enough that its slug is well under the 40-char
+    # truncation point — a CONFIDENT "unchanged" fixture, not an
+    # ambiguous one.
+    title = "Exactly the same title as before"
     from coord.agent import _slugify  # noqa: PLC0415
 
     s = state(
@@ -2266,7 +2272,10 @@ def test_refused_policy_still_blocking_distinguishes_uncertain_from_confident():
 
     from coord.agent import _slugify  # noqa: PLC0415
 
-    title = "Exactly the title this branch was named from"
+    # #4376: short enough that its slug is well under the 40-char
+    # truncation point — a CONFIDENT "unchanged" fixture, not an
+    # ambiguous one.
+    title = "Exactly the same title as before"
     confident = step(
         state(
             work_aid="w1",
@@ -2279,6 +2288,47 @@ def test_refused_policy_still_blocking_distinguishes_uncertain_from_confident():
     assert confident.is_exit
     assert "could not confirm" not in confident.message.lower()
     assert "the next `coord drive` detects the retarget" in confident.message
+
+
+def test_refused_policy_retarget_hidden_by_40_char_slug_truncation_is_uncertain():
+    """#4376: `_slugify` truncates to 40 characters, so a retarget that only
+    rewords a title's TAIL — keeping its first ~40 slug characters intact —
+    produces the IDENTICAL branch name as the pre-retarget title. Comparing
+    branch strings alone (the original #2871 check) would then read this as
+    a confidently-unchanged title and let the stale refusal keep vetoing
+    dispatch forever, which is exactly the quadrafiles#52 incident this
+    issue reports. It must land in the `uncertain` bucket instead — safe
+    (still blocking) but honest that the live check could not actually
+    confirm "unchanged" — rather than a false-confident `is_stale=False`."""
+    from coord.agent import _slugify  # noqa: PLC0415
+
+    pre_retarget_title = (
+        "Port the file browser preview pane to the new quadraui widget "
+        "(blocked on quadraui#2871)"
+    )
+    retargeted_title = (
+        "Port the file browser preview pane to the new quadraui widget "
+        "(quadraui#2871 shipped)"
+    )
+    # Both titles collapse to the identical 40-char slug prefix.
+    assert _slugify(pre_retarget_title) == _slugify(retargeted_title)
+
+    action = step(
+        state(
+            work_aid="w1",
+            work_status="refused_policy",
+            work_branch=f"issue-{ISSUE}-{_slugify(pre_retarget_title)}",
+            issue_title=retargeted_title,
+            work_finished_at=1000.0,
+        )
+    )
+    assert action.is_exit, (
+        "uncertain must still block — the automatic bypass only fires on a "
+        "CONFIDENT retarget detection, never on an ambiguous one"
+    )
+    assert action.audit_event is None
+    assert "could not confirm" in action.message.lower()
+    assert "the next `coord drive` detects the retarget" not in action.message
 
 
 # ── refused_premise: #3164's distinct terminal shape ────────────────────────
@@ -2441,7 +2491,10 @@ def test_needs_decomposition_remedy_names_both_retarget_and_clear_refusal():
     (manual), alongside the original "decompose" instruction."""
     from coord.agent import _slugify  # noqa: PLC0415
 
-    title = "Exactly the title this branch was named from"
+    # #4376: short enough that its slug is well under the 40-char
+    # truncation point — a CONFIDENT "unchanged" fixture, not an
+    # ambiguous one.
+    title = "Exactly the same title as before"
     action = step(
         state(
             work_aid="w1",
@@ -2492,7 +2545,10 @@ def test_needs_decomposition_is_not_bypassed_when_the_title_is_unchanged():
     split proposal the worker already reported (#3922's incident)."""
     from coord.agent import _slugify  # noqa: PLC0415
 
-    title = "Exactly the title this branch was named from"
+    # #4376: short enough that its slug is well under the 40-char
+    # truncation point — a CONFIDENT "unchanged" fixture, not an
+    # ambiguous one.
+    title = "Exactly the same title as before"
     s = state(
         work_aid="w1",
         work_status="needs_decomposition",
@@ -2523,7 +2579,10 @@ def test_needs_decomposition_still_blocking_distinguishes_uncertain_from_confide
 
     from coord.agent import _slugify  # noqa: PLC0415
 
-    title = "Exactly the title this branch was named from"
+    # #4376: short enough that its slug is well under the 40-char
+    # truncation point — a CONFIDENT "unchanged" fixture, not an
+    # ambiguous one.
+    title = "Exactly the same title as before"
     confident = step(
         state(
             work_aid="w1",
