@@ -39,12 +39,19 @@ DETERMINISTIC TIERS FIRST. :func:`triage_failure` tries, in order:
    all, so it is ``infra`` too, by the same reasoning as tier 1 — just a
    signature :mod:`coord.failure_class` doesn't carry, matched directly
    against *failure_reason*/*terminal_reason* here instead.
-3. **Mechanical** — a ``compile_error``, ``ratchet``, ``lint``, or
+3. **Recipe cache** (#4356, :func:`_recipe_verdict`) — a known test-name/
+   error signature already diagnosed once, persisted in
+   :mod:`coord.failure_recipes`'s markdown cache. A match is MORE
+   authoritative than tier 4's pattern-based guess (it is a curated,
+   exact signature, not an inference), so it is checked first and
+   short-circuits straight to ``mechanical`` with the cached diagnosis and
+   fix template, spending no classification call at all.
+4. **Mechanical** — a ``compile_error``, ``ratchet``, ``lint``, or
    ``generated_stale`` signal (:class:`coord.failure_evidence.FailureSignals`)
    with a SMALL number of error sites, each one confined to a file of the
    same kind the branch diff (or the issue's own ``## Files``) already
    touches. A rote, well-scoped fix needs no model judgement to recognise.
-4. Otherwise, **one cheap ``claude -p`` call** (haiku by default, configurable
+5. Otherwise, **one cheap ``claude -p`` call** (haiku by default, configurable
    — see :func:`triage_failure`'s ``model=``). It sees the already-extracted
    evidence record and the diff stat, NEVER the raw log, and must reply with
    exactly one JSON object matching the verdict schema. A malformed reply, an
@@ -68,6 +75,7 @@ import os
 import re
 import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Mapping, Sequence
 
 from coord.failure_class import classify_failure as _classify_environmental
@@ -559,6 +567,66 @@ _MECHANICAL_FIX_HINTS: dict[str, str] = {
 }
 
 
+# ── tier 1c: persisted failure-recipe cache (#4356) ──────────────────────
+
+
+def _recipe_verdict(
+    evidence: FailureEvidence,
+    *,
+    failure_reason: str | None = None,
+    terminal_reason: str | None = None,
+    recipes_path: Path | str | None = None,
+) -> TriageVerdict | None:
+    """A known signature in `coord.failure_recipes`'s persisted cache,
+    checked ahead of both the generic pattern-based mechanical rule and the
+    model tier — an exact, human-curated signature match is more
+    authoritative than either.
+
+    Matches :data:`coord.failure_recipes.FailureRecipe.signature_token`
+    against *evidence*'s own extracted error text first, then
+    *failure_reason*/*terminal_reason* (the same two coordinator-authored
+    channels :func:`_infra_verdict`/:func:`_timeout_verdict` already scan)
+    so a signature that landed in the short failure-reason text rather than
+    the fuller error excerpt is still recognised. *recipes_path* is test-only
+    (default ``None`` uses `coord.failure_recipes.DEFAULT_RECIPES_PATH`).
+
+    Returns ``None`` — "no cached recipe matches" — when the cache is empty,
+    unreadable, or nothing matches; the caller falls through to the next
+    tier exactly as if this function did not exist. Never raises.
+    """
+    from coord.failure_recipes import load_recipes, match_recipe  # noqa: PLC0415
+
+    try:
+        recipes = load_recipes(recipes_path)
+    except Exception:  # noqa: BLE001 — a bad cache file must never block triage
+        return None
+    if not recipes:
+        return None
+    match = None
+    for candidate_text in (evidence.errors, failure_reason, terminal_reason):
+        match = match_recipe(candidate_text, recipes)
+        if match is not None:
+            break
+    if match is None:
+        return None
+    diagnosis = (
+        f"Deterministic recipe-cache classification (#4356): matched the "
+        f"known signature {match.signature_token!r}, first seen at "
+        f"{match.first_seen or 'an earlier occurrence'}. No model call was "
+        f"needed. {match.diagnosis} Fix template: {match.fix_template}"
+    )
+    if match.verify:
+        diagnosis += f" Verify: {match.verify}"
+    return TriageVerdict(
+        bucket=BUCKET_MECHANICAL,
+        diagnosis=diagnosis,
+        repro_capability=None,
+        proposed_scope=ProposedScope(),
+        confidence=1.0,
+        via=f"deterministic:recipe:{match.signature_token}",
+    )
+
+
 def _mechanical_verdict(
     evidence: FailureEvidence,
     diff_stat: DiffStat,
@@ -926,6 +994,7 @@ def triage_failure(
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     max_thinking_tokens: int | None = DEFAULT_MAX_THINKING_TOKENS,
     min_confidence: float = DEFAULT_MIN_CONFIDENCE,
+    recipes_path: Path | str | None = None,
 ) -> TriageVerdict:
     """Decide WHY a Test-stage failure happened.
 
@@ -934,13 +1003,18 @@ def triage_failure(
     channels — *failure_reason*/*terminal_reason*/*usage_limit_reason*/
     *api_error_status*/*network_error_state*/*is_error*/*result_text*, all
     optional and independent, same contract as that function); the
+    timeout-under-load rule; the persisted failure-recipe cache
+    (:func:`_recipe_verdict`, #4356 — a known signature from
+    `coord.failure_recipes` short-circuits straight to ``mechanical`` with
+    no model call, same as the rule below); the generic pattern-based
     mechanical rule (*evidence*, *diff_stat*, *declared_files*,
     *machine_capabilities*); and finally one cheap model call (*model*
     default :data:`DEFAULT_MODEL`, haiku — pass ``"sonnet"`` or any other
     resolvable name/alias for a stronger tier). *sha_changed* — whether the
     commit SHA differs from the last passing run — is handed to the model
     tier as context (strong flaky evidence when False) but is not consulted
-    by either deterministic rule.
+    by any deterministic rule. *recipes_path* is test-only (default
+    ``None`` uses `coord.failure_recipes.DEFAULT_RECIPES_PATH`).
 
     Never raises: a missing/misbehaving ``claude`` binary degrades the model
     tier to :data:`BUCKET_SUBSTANTIVE`, the same as every other model-tier
@@ -963,6 +1037,15 @@ def triage_failure(
     timeout_infra = _timeout_verdict(failure_reason, terminal_reason)
     if timeout_infra is not None:
         return timeout_infra
+
+    recipe = _recipe_verdict(
+        evidence,
+        failure_reason=failure_reason,
+        terminal_reason=terminal_reason,
+        recipes_path=recipes_path,
+    )
+    if recipe is not None:
+        return recipe
 
     mechanical = _mechanical_verdict(evidence, diff_stat, declared_files, machine_capabilities)
     if mechanical is not None:

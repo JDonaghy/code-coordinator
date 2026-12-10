@@ -457,6 +457,116 @@ class TestRatchetAndGeneratedStaleMechanicalFixtures:
         assert verdict.bucket == BUCKET_SUBSTANTIVE
 
 
+# ── tier 1c: persisted failure-recipe cache (#4356) ─────────────────────────
+
+
+class TestRecipeCacheRule:
+    def _write_recipes(self, tmp_path, text: str):
+        path = tmp_path / "recipes.md"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_matching_signature_is_mechanical_no_model_call(self, tmp_path) -> None:
+        recipes_path = self._write_recipes(
+            tmp_path,
+            "## `my_known_test_failure`\n"
+            "**Signature:** s.\n"
+            "**Diagnosis:** a known rote omission.\n"
+            "**Fix template:** add the missing registration.\n"
+            "**Verify:** `cargo test -p crate --test it`\n"
+            "**First seen:** repo#1, 2026-01-01.\n",
+        )
+        evidence = FailureEvidence(errors="test it::my_known_test_failure ... FAILED\n")
+        with patch("subprocess.run") as mock_run:
+            verdict = triage_failure(
+                evidence=evidence, recipes_path=recipes_path,
+            )
+        mock_run.assert_not_called()
+        assert verdict.bucket == BUCKET_MECHANICAL
+        assert verdict.confidence == 1.0
+        assert verdict.via == "deterministic:recipe:my_known_test_failure"
+        assert "add the missing registration" in verdict.diagnosis
+
+    def test_no_matching_signature_falls_through_to_model(self, tmp_path) -> None:
+        recipes_path = self._write_recipes(
+            tmp_path,
+            "## `some_unrelated_signature`\n"
+            "**Signature:** s.\n"
+            "**Diagnosis:** unrelated.\n"
+            "**Fix template:** unrelated fix.\n"
+            "**First seen:** repo#1, 2026-01-01.\n",
+        )
+        log = "E       assert 80 == 100\n"
+        evidence = extract_failure_evidence(log)
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value = subprocess.CompletedProcess(
+                args=["claude"], returncode=1, stdout="", stderr="boom",
+            )
+            verdict = triage_failure(
+                evidence=evidence, diff_stat=DiffStat(files=("a.py",)), recipes_path=recipes_path,
+            )
+        mock_run.assert_called_once()
+        assert verdict.bucket == BUCKET_SUBSTANTIVE
+
+    def test_missing_recipes_file_falls_through_without_raising(self, tmp_path) -> None:
+        log = "E       assert 80 == 100\n"
+        evidence = extract_failure_evidence(log)
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value = subprocess.CompletedProcess(
+                args=["claude"], returncode=1, stdout="", stderr="boom",
+            )
+            verdict = triage_failure(
+                evidence=evidence,
+                diff_stat=DiffStat(files=("a.py",)),
+                recipes_path=tmp_path / "does_not_exist.md",
+            )
+        mock_run.assert_called_once()
+        assert verdict.bucket == BUCKET_SUBSTANTIVE
+
+    def test_recipe_match_wins_over_generic_mechanical_pattern_rule(self, tmp_path) -> None:
+        """A recipe match must short-circuit even when the generic
+        pattern-based mechanical rule (tier 4) would ALSO have fired —
+        the curated signature is checked first and wins."""
+        recipes_path = self._write_recipes(
+            tmp_path,
+            "## `readme_truth.rs`\n"
+            "**Signature:** s.\n"
+            "**Diagnosis:** cached ratchet diagnosis.\n"
+            "**Fix template:** cached ratchet fix.\n"
+            "**First seen:** repo#1, 2026-01-01.\n",
+        )
+        log = (
+            "thread 'readme_matches_source' panicked at tests/readme_truth.rs:12:5:\n"
+            'README.md doesn\'t contain "60 primitive"\n'
+        )
+        evidence = extract_failure_evidence(log)
+        assert evidence.signals.ratchet is True
+        with patch("subprocess.run") as mock_run:
+            verdict = triage_failure(evidence=evidence, recipes_path=recipes_path)
+        mock_run.assert_not_called()
+        assert verdict.via == "deterministic:recipe:readme_truth.rs"
+        assert "cached ratchet fix" in verdict.diagnosis
+
+    def test_matches_against_failure_reason_when_errors_text_is_empty(self, tmp_path) -> None:
+        recipes_path = self._write_recipes(
+            tmp_path,
+            "## `timeout_signature_in_reason`\n"
+            "**Signature:** s.\n"
+            "**Diagnosis:** known from failure_reason text.\n"
+            "**Fix template:** do the fix.\n"
+            "**First seen:** repo#1, 2026-01-01.\n",
+        )
+        with patch("subprocess.run") as mock_run:
+            verdict = triage_failure(
+                evidence=_evidence(),
+                failure_reason="saw timeout_signature_in_reason in the logs",
+                recipes_path=recipes_path,
+            )
+        mock_run.assert_not_called()
+        assert verdict.bucket == BUCKET_MECHANICAL
+        assert verdict.via == "deterministic:recipe:timeout_signature_in_reason"
+
+
 # ── model tier ───────────────────────────────────────────────────────────────
 
 
