@@ -1463,8 +1463,19 @@ def _git(cwd: Path, *args: str, timeout: float = 15.0) -> str:
         # exactly as transient as a non-zero exit, so it raises the same
         # type rather than a bare `subprocess.TimeoutExpired` that would
         # skip every `except _GitError` call site.
+        #
+        # #4354: fold in this host's load at the moment of the kill, via
+        # the SAME `_current_load_snapshot`/`format_timeout_load_note` pair
+        # #4130 already uses for a plain-runner smoke timeout — one
+        # question ("was this host just starved, or is git itself broken?"),
+        # one rendering. A human staring at "worktree setup failed: ...
+        # timed out after 15.0s" has no way to tell a scheduling delay from
+        # a genuinely hung git process; the load note makes that visible
+        # without re-probing a host that may no longer be under the same
+        # load by the time anyone looks.
         raise _GitError(
-            f"git {' '.join(args)} timed out after {timeout}s: {exc}"
+            f"git {' '.join(args)} timed out after {timeout}s"
+            f"{format_timeout_load_note(_current_load_snapshot())}: {exc}"
         ) from exc
     if result.returncode != 0:
         raise _GitError(f"git {' '.join(args)} failed: {result.stderr.strip()}")
@@ -3736,6 +3747,56 @@ def _restore_base_checkout_branch(
     return default_branch
 
 
+#: #4354: `_git`'s generic 15s default is fine for a `git status`/`branch`/
+#: `checkout` — those are expected to be fast even under load.  `git
+#: worktree add` is different: it is the one git invocation `_setup_worktree`
+#: runs synchronously on EVERY Work/Test dispatch, and dell64 (16 cores) was
+#: observed timing it out at a load average of 31.70 with **zero** `claude
+#: -p` agent sessions running — the entire load was a single Test leg's own
+#: cargo/rustc fan-out (33 concurrent rustc processes). That is this host's
+#: normal operating condition during any quadraui Test leg, not a rare
+#: spike, so a fixed 15s budget fails routinely on exactly the hosts whose
+#: build matrices saturate their own core count by design.
+_WORKTREE_ADD_BASE_TIMEOUT_S = 15.0
+#: Ceiling on the scaled-up budget below — bounds how long a genuinely
+#: broken git state (not just a busy host) is allowed to hang a dispatch
+#: before still failing.
+_WORKTREE_ADD_MAX_TIMEOUT_S = 120.0
+#: Extra seconds of budget per core of load-per-core over 1.0 — i.e. per
+#: "one more core's worth" of oversubscription past fully busy.
+_WORKTREE_ADD_LOAD_FACTOR_S = 5.0
+
+
+def _worktree_add_timeout() -> float:
+    """#4354: the timeout `_git_worktree_add` gives its own ``git worktree
+    add`` calls, scaled up when THIS host is already running hot.
+
+    A quiet host (1-minute load at or below one per core) gets the plain
+    :data:`_WORKTREE_ADD_BASE_TIMEOUT_S` budget — nothing new there, a
+    `git worktree add` that cannot finish in 15s on an otherwise-idle host
+    is exactly the "genuinely broken git state" #4354 wants to keep failing
+    fast. A host already oversubscribed past its own core count (quadraui's
+    own build matrices routinely drive dell64 to load 30+ with zero agent
+    sessions running, per #4354) gets extra budget proportional to how far
+    over 1-per-core the load reads, capped at
+    :data:`_WORKTREE_ADD_MAX_TIMEOUT_S` so a never-coming-back git state
+    still fails in bounded time rather than hanging the dispatch forever.
+
+    `_current_load_snapshot` returning `None` (no POSIX `os.getloadavg()`,
+    e.g. Windows) falls back to the plain base timeout — unmeasurable load
+    is treated as "can't tell", never as "assume it's busy".
+    """
+    snapshot = _current_load_snapshot()
+    if snapshot is None:
+        return _WORKTREE_ADD_BASE_TIMEOUT_S
+    cpu_count = snapshot["cpu_count"] or 1
+    per_core_load = snapshot["load1"] / cpu_count
+    if per_core_load <= 1.0:
+        return _WORKTREE_ADD_BASE_TIMEOUT_S
+    extra = (per_core_load - 1.0) * cpu_count * _WORKTREE_ADD_LOAD_FACTOR_S
+    return min(_WORKTREE_ADD_BASE_TIMEOUT_S + extra, _WORKTREE_ADD_MAX_TIMEOUT_S)
+
+
 def _git_worktree_add(
     repo_path: Path,
     add_args: list[str],
@@ -3839,7 +3900,7 @@ def _git_worktree_add(
             pass
 
     try:
-        _git(repo_path, "worktree", "add", *add_args)
+        _git(repo_path, "worktree", "add", *add_args, timeout=_worktree_add_timeout())
         return
     except _GitError as exc:
         m = _WT_COLLISION_RE.search(str(exc))
@@ -3872,7 +3933,7 @@ def _git_worktree_add(
                         f"be deleted ({delete_exc})"
                     ) from exc
                 # One retry only — raises if it fails again.
-                _git(repo_path, "worktree", "add", *add_args)
+                _git(repo_path, "worktree", "add", *add_args, timeout=_worktree_add_timeout())
                 return
             # Checked out somewhere — fall into the main-checkout-restore /
             # linked-worktree-evict logic below, which clears the *checkout*.
@@ -3919,7 +3980,7 @@ def _git_worktree_add(
                     # nothing has it checked out.
                     _delete_pending_branch()
                     # One retry only — raises if it fails again.
-                    _git(repo_path, "worktree", "add", *add_args)
+                    _git(repo_path, "worktree", "add", *add_args, timeout=_worktree_add_timeout())
                     return
 
         if log_path:
@@ -3991,7 +4052,7 @@ def _git_worktree_add(
     # deletion before the retry can succeed.
     _delete_pending_branch()
     # One retry only — raises if it fails again.
-    _git(repo_path, "worktree", "add", *add_args)
+    _git(repo_path, "worktree", "add", *add_args, timeout=_worktree_add_timeout())
 
 
 def _branch_from_add_args(add_args: list[str]) -> str:
