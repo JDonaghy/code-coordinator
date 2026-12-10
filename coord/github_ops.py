@@ -2635,9 +2635,9 @@ def ensure_live_pr_for_branch(
     repo: str,
     branch: str,
     *,
-    base: str,
-    title: str,
-    body: str,
+    base: str | None = None,
+    title: str | None = None,
+    body: str | None = None,
 ) -> dict | None:
     """Make sure *branch* has a LIVE (open) PR before a leg's result lands
     on it — the #4350 self-heal.
@@ -2651,6 +2651,18 @@ def ensure_live_pr_for_branch(
     it, and nothing ever reopened or recreated one (vimcode#1810: an
     operator had to run ``gh pr reopen`` by hand).
 
+    *base*/*title*/*body* are all optional so this can be called exactly
+    as ``ensure_live_pr_for_branch(repo, branch)`` — the two-positional-arg
+    shape `coord.dispatch.dispatch`'s *pr_liveness_ensurer* hook uses. When
+    omitted: *base* is read live via :func:`get_repo_default_branch`
+    (falling back to ``"main"`` only if that read itself fails — a closed
+    PR needing a fallback base is already a degraded path, so a hard
+    failure here would make the self-heal worse than doing nothing);
+    *title*/*body* are a generic, self-describing message. A caller that
+    already knows the right base/title/body (e.g. because it is also the
+    one that originally created the PR) may still pass them explicitly to
+    skip the extra read and get its own wording.
+
     Three cases, checked in order:
 
     1. An OPEN PR already exists (:func:`find_pr_for_branch`) — return it
@@ -2658,9 +2670,13 @@ def ensure_live_pr_for_branch(
        common case; costs one read.
     2. The branch's most recent PR (any state, :func:`find_latest_pr_for_branch`)
        is CLOSED — try :func:`reopen_pr` first, so the original discussion
-       and review history survive, returning ``{"number", "url",
-       "reopened": True}``. If ``gh`` itself refuses (the PR merged in the
-       meantime, its base branch is gone, it's locked, ...), fall back to
+       and review history survive. ``gh pr reopen`` exiting 0 is a request,
+       not an observation, so the result is re-confirmed with a fresh
+       :func:`find_pr_for_branch` call before reporting success —
+       ``{"number", "url", "reopened": True}`` only once that confirms the
+       PR is actually OPEN. If ``gh`` itself refuses the reopen (the PR
+       merged in the meantime, its base branch is gone, it's locked, ...),
+       or the post-reopen confirmation still finds no OPEN PR, fall back to
        opening a brand-new PR via :func:`create_pr`.
     3. No PR was ever opened for *branch*, or ``gh`` could not resolve one
        — call :func:`create_pr`, the same thing every never-had-a-PR branch
@@ -2688,9 +2704,37 @@ def ensure_live_pr_for_branch(
         if number is not None:
             try:
                 reopen_pr(repo, int(number))
-                return {"number": number, "url": latest.get("url"), "reopened": True}
             except RuntimeError:
                 pass  # fall through — open a fresh PR instead
+            else:
+                # Confirm the reopen actually landed before reporting
+                # success — see docstring.
+                try:
+                    confirmed = find_pr_for_branch(repo, branch)
+                except RuntimeError:
+                    confirmed = None
+                if confirmed is not None:
+                    return {
+                        "number": confirmed["number"],
+                        "url": confirmed.get("url"),
+                        "reopened": True,
+                    }
+                # `gh pr reopen` exited 0 but the PR still isn't OPEN
+                # (re-closed by automation, a branch protection hook,
+                # ...) — fall through to a fresh PR below.
+
+    if base is None:
+        try:
+            base = get_repo_default_branch(repo)
+        except RuntimeError:
+            base = "main"
+    if title is None:
+        title = f"Resume work on {branch}"
+    if body is None:
+        body = (
+            f"Opened automatically because `{branch}` had no live PR "
+            "before new work landed on it."
+        )
 
     try:
         return create_pr(repo, base=base, head=branch, title=title, body=body)

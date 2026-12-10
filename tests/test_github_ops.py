@@ -921,9 +921,20 @@ class TestEnsureLivePrForBranch:
         assert result == {"number": 10, "url": "u10", "existed": True}
 
     def test_reopens_a_closed_pr_instead_of_opening_a_fresh_one(self) -> None:
+        """A reopen must be re-confirmed with a fresh `find_pr_for_branch`
+        read before being reported as live (#4350 review: an unconfirmed
+        `gh pr reopen` exit code is a request, not an observation)."""
         reopened: list[int] = []
+        find_calls = {"n": 0}
+
+        def _find_pr_for_branch(repo, branch):
+            find_calls["n"] += 1
+            if find_calls["n"] == 1:
+                return None  # initial check: no OPEN PR yet
+            return {"number": 2090, "url": "u2090"}  # post-reopen confirmation
+
         with (
-            patch.object(github_ops, "find_pr_for_branch", lambda repo, branch: None),
+            patch.object(github_ops, "find_pr_for_branch", _find_pr_for_branch),
             patch.object(
                 github_ops, "find_latest_pr_for_branch",
                 lambda repo, branch: {"number": 2090, "url": "u2090", "state": "CLOSED"},
@@ -942,6 +953,32 @@ class TestEnsureLivePrForBranch:
             )
         assert reopened == [2090]
         assert result == {"number": 2090, "url": "u2090", "reopened": True}
+
+    def test_falls_back_to_a_fresh_pr_when_reopen_reports_ok_but_pr_still_not_open(
+        self,
+    ) -> None:
+        """`gh pr reopen` can exit 0 without the PR actually ending up OPEN
+        (re-closed by automation, a branch-protection hook, ...). Without
+        a post-reopen confirmation this would be reported as a successful
+        self-heal while `coord merge` still can't see the branch."""
+        with (
+            patch.object(github_ops, "find_pr_for_branch", lambda repo, branch: None),
+            patch.object(
+                github_ops, "find_latest_pr_for_branch",
+                lambda repo, branch: {"number": 2090, "url": "u2090", "state": "CLOSED"},
+            ),
+            patch.object(github_ops, "reopen_pr", lambda repo, number, comment=None: None),
+            patch.object(
+                github_ops, "create_pr",
+                lambda repo, *, base, head, title, body: {
+                    "number": 2200, "url": "u2200", "existed": False,
+                },
+            ),
+        ):
+            result = github_ops.ensure_live_pr_for_branch(
+                "acme/api", "issue-9-fix", base="main", title="t", body="b",
+            )
+        assert result == {"number": 2200, "url": "u2200", "existed": False}
 
     def test_falls_back_to_a_fresh_pr_when_reopen_itself_fails(self) -> None:
         """A PR that merged in the meantime, or whose base branch is gone,
@@ -1001,6 +1038,53 @@ class TestEnsureLivePrForBranch:
                 "acme/api", "issue-9-fix", base="main", title="t", body="b",
             )
         assert result is None
+
+    def test_callable_with_only_repo_and_branch_derives_base_title_body(self) -> None:
+        """#4350 review: `coord.dispatch.dispatch`'s `pr_liveness_ensurer`
+        hook calls this as `ensurer(repo_github, branch)` — no `base`/
+        `title`/`body` at all. That two-positional-arg shape must work on
+        its own, deriving `base` from the repo's real default branch."""
+        captured: dict = {}
+
+        def _create_pr(repo, *, base, head, title, body):
+            captured.update(base=base, head=head, title=title, body=body)
+            return {"number": 11, "url": "u11", "existed": False}
+
+        with (
+            patch.object(github_ops, "find_pr_for_branch", lambda repo, branch: None),
+            patch.object(github_ops, "find_latest_pr_for_branch", lambda repo, branch: None),
+            patch.object(github_ops, "get_repo_default_branch", lambda repo: "develop"),
+            patch.object(github_ops, "create_pr", _create_pr),
+        ):
+            result = github_ops.ensure_live_pr_for_branch("acme/api", "issue-9-fix")
+        assert result == {"number": 11, "url": "u11", "existed": False}
+        assert captured["base"] == "develop"
+        assert captured["head"] == "issue-9-fix"
+        assert captured["title"] and captured["body"]
+
+    def test_callable_with_only_repo_and_branch_falls_back_to_main_on_read_failure(
+        self,
+    ) -> None:
+        """When even the default-branch read fails, fall back to `"main"`
+        rather than raising — a closed PR already needing a self-heal must
+        not also be blocked by a second, unrelated `gh` failure."""
+        captured: dict = {}
+
+        def _create_pr(repo, *, base, head, title, body):
+            captured.update(base=base)
+            return {"number": 11, "url": "u11", "existed": False}
+
+        with (
+            patch.object(github_ops, "find_pr_for_branch", lambda repo, branch: None),
+            patch.object(github_ops, "find_latest_pr_for_branch", lambda repo, branch: None),
+            patch.object(
+                github_ops, "get_repo_default_branch",
+                side_effect=RuntimeError("gh: unreachable"),
+            ),
+            patch.object(github_ops, "create_pr", _create_pr),
+        ):
+            github_ops.ensure_live_pr_for_branch("acme/api", "issue-9-fix")
+        assert captured["base"] == "main"
 
 
 class TestPrBodyWrappers:
