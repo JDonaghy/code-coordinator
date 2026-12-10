@@ -1241,7 +1241,7 @@ def dispatch(
     credential_timeout_fetcher=None,
     issue_liveness_fetcher=None,
     board: "Board | None" = None,
-    pr_liveness_ensurer=None,
+    pr_liveness_ensurer: "Callable[[str, str], dict | None] | None" = None,
 ) -> dict:
     """POST an assignment to the agent server on the target machine.
 
@@ -1303,14 +1303,21 @@ def dispatch(
     open/queued, so the drive queue correctly keeps dispatching real work
     onto that branch, but with no open PR left for `coord merge` to see,
     and nothing reopened or recreated one. `coord.github_ops.
-    ensure_live_pr_for_branch` is the real implementation — see its
-    docstring for the reopen-first, create-as-fallback resolution. `None`
-    (the default) performs no check at all, the SAME opt-in-by-None shape
-    as *status_fetcher* / *credential_fetcher* / *issue_liveness_fetcher*
-    above — every existing caller of `dispatch()`/`dispatch_with_retry()`
-    is unaffected until a caller wires a real one in. Any exception it
-    raises is caught and logged, never re-raised — this is best-effort
-    self-healing, not a precondition a dispatch can fail on.
+    ensure_live_pr_for_branch` is the real implementation, and can be
+    passed straight through as this two-positional-arg callable — its
+    `base`/`title`/`body` keyword-only arguments are all optional and
+    self-derive (the repo's real default branch, a generic title/body)
+    when omitted, so `pr_liveness_ensurer(repo.github, branch)` below is a
+    complete, valid call on its own; see its docstring for the reopen-
+    first, create-as-fallback resolution and the confirm-before-reporting-
+    success check it runs after a reopen. `None` (the default) performs no
+    check at all, the SAME opt-in-by-None shape as *status_fetcher* /
+    *credential_fetcher* / *issue_liveness_fetcher* above — every existing
+    caller of `dispatch()`/`dispatch_with_retry()` is unaffected until a
+    caller wires a real one in. A `None` return (every attempt to produce a
+    live PR failed) is logged as a warning, never raised. Any exception it
+    raises is also caught and logged, never re-raised — this is best-
+    effort self-healing, not a precondition a dispatch can fail on.
     """
     machine = next(
         (m for m in config.machines if m.name == proposal.machine_name), None
@@ -1720,7 +1727,7 @@ def dispatch(
     # valid dispatch, so any exception is caught and logged, not re-raised.
     if pr_liveness_ensurer is not None and proposal.target_branch and repo is not None:
         try:
-            pr_liveness_ensurer(repo.github, proposal.target_branch)
+            pr_liveness_result = pr_liveness_ensurer(repo.github, proposal.target_branch)
         except Exception:  # noqa: BLE001 — advisory self-heal, never blocking
             _log.warning(
                 "dispatch: pr_liveness_ensurer raised for %s#%s branch %r — "
@@ -1728,6 +1735,14 @@ def dispatch(
                 proposal.repo_name, proposal.issue_number, proposal.target_branch,
                 exc_info=True,
             )
+        else:
+            if pr_liveness_result is None:
+                _log.warning(
+                    "dispatch: pr_liveness_ensurer could not produce a live PR "
+                    "for %s#%s branch %r — it may still have no open PR for "
+                    "coord merge to see",
+                    proposal.repo_name, proposal.issue_number, proposal.target_branch,
+                )
 
     deny_commands: list[str] = []
     if repo is not None and repo.worker_permissions is not None:
@@ -2363,7 +2378,7 @@ def dispatch_with_retry(
     credential_timeout_fetcher=None,
     issue_liveness_fetcher=None,
     board: "Board | None" = None,
-    pr_liveness_ensurer=None,
+    pr_liveness_ensurer: "Callable[[str, str], dict | None] | None" = None,
 ) -> dict:
     """Dispatch with exponential backoff on transient failures.
 

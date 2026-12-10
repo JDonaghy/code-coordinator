@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import replace as dataclasses_replace
 from unittest.mock import patch, MagicMock
 
 import pytest
+
+from coord import github_ops
 
 from coord.config import (
     AcceptanceConfig,
@@ -461,6 +464,56 @@ class TestDispatch:
         result = dispatch(p, config, pr_liveness_ensurer=_ensurer)
         assert result["ok"] is True
         mock_post.assert_called_once()
+
+    @patch("coord.dispatch.httpx.post")
+    def test_pr_liveness_ensurer_wired_to_the_real_implementation(
+        self, mock_post: MagicMock, config: Config,
+    ) -> None:
+        """#4350 review (blocking #1): the docstring says
+        `coord.github_ops.ensure_live_pr_for_branch` IS the real
+        implementation for *pr_liveness_ensurer*, and is callable exactly
+        as `dispatch()` calls it — `(repo.github, branch)`, no `base`/
+        `title`/`body`. Wire the real function through, with only `gh`
+        mocked, and confirm it actually reopens a closed PR end to end."""
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {"ok": True}
+        mock_post.return_value = mock_resp
+
+        open_pr_reads = {"n": 0}
+
+        def _fake_gh(*args: str, **_kwargs) -> str:
+            if args[:2] == ("pr", "list"):
+                state_idx = args.index("--state") + 1
+                if args[state_idx] == "open":
+                    open_pr_reads["n"] += 1
+                    if open_pr_reads["n"] == 1:
+                        return "[]"  # no OPEN PR yet
+                    return json.dumps([{"number": 2090, "url": "https://x/pull/2090"}])
+                return json.dumps(  # --state all, for find_latest_pr_for_branch
+                    [{"number": 2090, "url": "https://x/pull/2090", "state": "CLOSED"}]
+                )
+            raise AssertionError(f"unexpected gh args: {args}")
+
+        def _fake_run(cmd, **_kwargs):
+            assert cmd[:3] == ["gh", "pr", "reopen"]
+            return MagicMock(returncode=0, stderr="")
+
+        p = Proposal(
+            id=1, machine_name="laptop", repo_name="api",
+            issue_number=206, issue_title="[fix-3] follow-up",
+            rationale="follow-up",
+            target_branch="issue-206-existing-branch",
+        )
+        with patch("coord.github_ops._gh", side_effect=_fake_gh), \
+             patch("coord.github_ops.subprocess.run", side_effect=_fake_run):
+            result = dispatch(
+                p, config, pr_liveness_ensurer=github_ops.ensure_live_pr_for_branch,
+            )
+        assert result["ok"] is True
+        mock_post.assert_called_once()
+        # The initial check found nothing OPEN, then the post-reopen
+        # confirmation found it OPEN — exactly two `--state open` reads.
+        assert open_pr_reads["n"] == 2
 
     @patch("coord.dispatch.httpx.post")
     def test_payload_carries_issue_labels_when_set(
