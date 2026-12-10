@@ -498,6 +498,26 @@ def drive_queue_add(
         validate_enqueue(existing_entries, repo, issue, after)
     except QueueError as exc:
         raise click.ClickException(str(exc)) from None
+    # #4365: force a live re-read of THIS issue's own state/stateReason
+    # before the row below is written, but ONLY when the board's CURRENT
+    # cache already has something stale to correct — a merged work-like row
+    # or a cached `issues` row reading closed for this exact key. An issue
+    # that has never merged/closed has nothing #4365's gap can bite, so
+    # gating on this keeps the overwhelmingly common "fresh issue" `add`
+    # exactly as cheap as before (no GitHub round trip) — the same trade
+    # `_issue_body`'s own docstring makes for the unrelated #2601 body-
+    # staleness case. `enqueue_drive_queue`'s write below is a pure
+    # metadata upsert — it does not touch the SEPARATE `issues` cache row
+    # `IssueFacts.landed`/`.reopened` reads off, which otherwise only
+    # refreshes on `coord.serve_app`'s own periodic issues-sync cadence.
+    # `coord drive-queue remove` + `add` on a reopened issue (the documented
+    # requeue remedy) was confirmed live still reading a `merged` cache row
+    # from before the reopen for ~50 minutes, because nothing had told that
+    # cache a reopen happened (coord-tui#134) — this closes that gap at the
+    # one place it matters: the add that is about to make the tick trust
+    # this issue's facts again.
+    if _cached_facts_may_be_stale_merged_or_closed(repo, issue):
+        _force_live_issue_sync(cfg, repo, issue)
     # #4263: `--order-only` names a PROPERTY of this add's own `--after`
     # edges, not a standalone action — with nothing to mark, it is a
     # usage error, the same posture `validate_hold_flags` takes for
@@ -1086,6 +1106,104 @@ def _candidate_body(
     if fresh != cached:
         _mirror_issue_body(repo_name, issue_number, fresh)
     return fresh, ""
+
+
+def _cached_facts_may_be_stale_merged_or_closed(repo: str, issue: int) -> bool:
+    """True when the board's CURRENT cache already thinks *repo*#*issue* is
+    done (#4365) — a merged work-like row, or a cached ``issues`` row
+    reading ``closed`` — for this exact key.
+
+    This is the gate `_force_live_issue_sync` checks before spending a live
+    `gh issue view` round trip: an issue that has never merged or closed has
+    nothing #4365's stale-reopen gap can bite (there is no stale `merged`/
+    `closed` witness to correct), so skipping the live read for it keeps
+    the ordinary `add` path exactly as cheap as it was before this existed.
+
+    Fail-CLOSED (``False``) on an unreachable board — same read, same
+    fallback :func:`_latest_work_assignment` already uses elsewhere in this
+    module: a board this function cannot see has nothing it can confirm is
+    stale either, so the live read is skipped, not forced.
+    """
+    try:
+        from coord.drive_state import BoardFetcher  # noqa: PLC0415
+
+        payload = BoardFetcher().fetch()
+    except Exception:  # noqa: BLE001 — see docstring
+        return False
+    for row in payload.get("assignments") or []:
+        if (
+            row.get("repo_name") == repo
+            and row.get("issue_number") == issue
+            and (row.get("type") or "") in WORK_LIKE
+            and row.get("status") == "merged"
+        ):
+            return True
+    for row in payload.get("issues") or []:
+        if row.get("repo_name") == repo and row.get("number") == issue and (
+            str(row.get("state") or "").lower() == "closed"
+        ):
+            return True
+    return False
+
+
+def _force_live_issue_sync(cfg: Config | None, repo: str, issue: int) -> None:
+    """Live-refresh *repo*#*issue*'s own row in the ``issues`` cache (#4365).
+
+    `drive_queue_add` is the one place an operator can state "trust this
+    issue's facts again, right now" — a `remove` + `add` requeue is the
+    documented remedy after a reopen, but neither write touches the
+    `issues` cache row `coord.drive_queue.IssueFacts.landed`/`.reopened`
+    read off; that only refreshes on `coord.serve_app`'s own periodic
+    issues-sync tick. A requeue landing between ticks reads whatever that
+    tick last cached — confirmed live (coord-tui#134) as a `merged` row
+    surviving a reopen for ~50 minutes, re-latching the freshly re-queued
+    entry straight to `done`.
+
+    Mirrors the same `state.upsert_issue` write path the TUI's own single-
+    issue refresh uses (#2895) — one function answers "what does the cache
+    say about this issue", never a second, divergent writer. Best-effort
+    and fail-OPEN at every step, same posture as `_live_issue_body`/
+    `_existing_pr_match` elsewhere in this module: an unresolvable repo, an
+    offline `gh`, or a write failure just leaves the existing (possibly
+    stale) cache row in place — never blocks the `add` itself.
+    """
+    repo_cfg = cfg.repo(repo) if cfg is not None else None
+    repo_github = str(getattr(repo_cfg, "github", "") or "") if repo_cfg is not None else ""
+    if not repo_github:
+        return
+    try:
+        from coord import github_ops  # noqa: PLC0415
+
+        data = github_ops.get_issue(repo_github, int(issue))
+    except Exception:  # noqa: BLE001 — see docstring
+        return
+    if not data:
+        return
+    try:
+        from coord import state  # noqa: PLC0415
+
+        # `state._upsert_issue_local` reads milestone as the FLAT
+        # `milestone_number`/`milestone_title` fields (what the TUI
+        # sends) — unlike `github_ops.get_open_issues`'s nested
+        # `{"milestone": {...}}` shape, `get_issue`'s own `milestone`
+        # field must be flattened here, or this write would silently
+        # clobber an existing cached milestone to ``None``.
+        milestone = data.get("milestone") or {}
+        state.upsert_issue(
+            repo,
+            {
+                "number": int(issue),
+                "title": data.get("title", ""),
+                "body": data.get("body", ""),
+                "state": data.get("state", "") or "open",
+                "labels": data.get("labels") or [],
+                "milestone_number": milestone.get("number"),
+                "milestone_title": milestone.get("title"),
+                "stateReason": data.get("stateReason"),
+            },
+        )
+    except Exception:  # noqa: BLE001 — the cache mirror is advisory
+        pass
 
 
 def _repo_coordinates(config_path: Path, repo: str) -> tuple[str, str] | None:
