@@ -1184,6 +1184,53 @@ def status(config_path: Path, machine_filter: str | None, no_reconcile: bool, ti
     except Exception:  # noqa: BLE001 — never let this break `coord status`
         pass
 
+    # #4351: "approved + tested work, no open PR" — the one `next_action=
+    # escalate (PR closed without merging)` shape `coord gates <repo>
+    # <issue>` already derives (`coord.entry_truth.reconcile_entry`), but
+    # that only tells the one issue an operator already thought to ask
+    # about. `coord.board_doctor.escalate_pr_closed_rows` classifies it
+    # fleet-wide on each periodic `coord drive-queue diagnose` sweep and
+    # persists the verdict — this reads that persisted cause (local DB
+    # only, no live `gh` probe of its own, same best-effort "never break
+    # coord status" posture as the invariant-alarms block above) so an
+    # operator sees it here without first knowing to run `coord gates`
+    # directly (the vimcode#1810 gap this closes). Thin-client skip
+    # mirrors `notified` above: `board_doctor_tracked_rows`/
+    # `board_doctor_row_state` are local-DB-only reads, meaningless unless
+    # this process IS the daemon host holding the canonical board.
+    try:
+        from coord.board_doctor import CAUSE_PR_CLOSED_WITHOUT_MERGING
+        from coord.drive_queue import parse_key
+        from coord.state import board_doctor_row_state, board_doctor_tracked_rows
+
+        pr_closed_keys = (
+            []
+            if svc
+            else sorted(
+                key
+                for queue, key in board_doctor_tracked_rows()
+                if queue == "drive-queue"
+                and board_doctor_row_state(queue, key).get("cause")
+                == CAUSE_PR_CLOSED_WITHOUT_MERGING
+            )
+        )
+        if pr_closed_keys:
+            click.echo("")
+            click.echo(
+                "⚠ Approved + tested, PR closed without merging (#4351) — "
+                "needs an operator decision:"
+            )
+            for key in pr_closed_keys:
+                parsed = parse_key(key)
+                command = (
+                    f"coord gates {parsed[0]} {parsed[1]}"
+                    if parsed is not None
+                    else "coord gates <repo> <issue>"
+                )
+                click.echo(f"  {key}  — re-derive the live gates with: `{command}`")
+    except Exception:  # noqa: BLE001 — never let this break `coord status`
+        pass
+
     # #3661: the latest nightly real-platform smoke verdict per repo —
     # repo-level (like the dependency graph above), not per-machine, so
     # skipped under `--machine` for the same reason that graph is. Renders
