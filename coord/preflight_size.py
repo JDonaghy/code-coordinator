@@ -85,6 +85,7 @@ __all__ = [
     "verify_split_proposal",
     "AUDIT_CATEGORY",
     "EVENT_SPLIT_REJECTED",
+    "NO_SEQUENCING_DEPENDENCY_MARKER",
     "NO_BACKEND_SPLIT_MARKER",
     "detect_cross_backend_scope",
     "build_cross_backend_split_proposal",
@@ -544,6 +545,28 @@ _PROSE_DEPENDENCY_RE = re.compile(
     re.IGNORECASE,
 )
 
+#: #4363: a child can mention an earlier child BY NAME purely for context —
+#: "Depends on Child 1/2 only for visual completeness, not for compiling —
+#: can land independently" (the quadraui#3253/#3318 incidents) — without
+#: that mention being a real sequencing dependency at all. #4064's own
+#: `_PROSE_DEPENDENCY_RE` above has no way to tell that apart from a
+#: genuinely forgotten `After:` line, so it rejects both alike — correct
+#: for the forgotten case, but a false positive for the "no dependency"
+#: case that then had to be hand-resolved by a human reading the prose,
+#: agreeing with it, and rewording it to drop the trigger phrase. This
+#: marker is the structured, machine-checkable way for a child to say "I
+#: know I named an earlier child above, but there genuinely is no
+#: sequencing edge" — mirroring how `After: Child N` is itself a structured
+#: marker rather than relying on `_PROSE_DEPENDENCY_RE`'s own prose-sentiment
+#: guess. Matched as a whole line (like `After:`), case-insensitively, with
+#: or without the trailing period, singular or plural ("dependency" /
+#: "dependencies").
+NO_SEQUENCING_DEPENDENCY_MARKER = "No sequencing dependency."
+_NO_SEQUENCING_DEPENDENCY_RE = re.compile(
+    r"^\s*no\s+sequencing\s+dependenc(?:y|ies)\.?\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
 
 def _prose_dependency_positions(scope_text: str) -> tuple[int, ...]:
     """Child positions *scope_text* names as a dependency in prose, deduped
@@ -786,6 +809,18 @@ def verify_split_proposal(
        sibling could launch beside it). A prose-only dependency is rejected
        here, before any epic body is even built — same posture as check 4
        below rejecting a declared edge to a nonexistent/later child.
+
+       EXCEPT (#4363, the quadraui#3253/#3318 incidents) when the chunk's
+       own scope also carries the literal :data:`NO_SEQUENCING_DEPENDENCY_MARKER`
+       line — a child naming an earlier one purely for context ("Depends
+       on Child 1/2 only for visual completeness, not for compiling — can
+       land independently") is not the same shape as one that forgot the
+       `After:` line, and this marker is the structured way to say so. The
+       marker resolves EVERY prose-named dependency in that child's own
+       scope, not just one of several — a child either has no real
+       sequencing edge at all (one marker line covers it) or it has at
+       least one real edge, in which case it must declare `After:` instead
+       of this marker.
     4. No chunk ``consumes`` a symbol an EARLIER chunk ``introduces``
        without ALSO declaring an `After:` edge to that earlier chunk
        (#4175) — a symbol dependency ("Consumes: Foo.bar" matching an
@@ -884,7 +919,15 @@ def verify_split_proposal(
             for p in _prose_dependency_positions(chunk.scope)
             if p not in declared_after and 1 <= p < i
         )
-        if prose_only:
+        # #4363: a chunk that explicitly disclaims any sequencing edge
+        # (see :data:`NO_SEQUENCING_DEPENDENCY_MARKER`'s docstring above)
+        # resolves every prose-named dependency found in its OWN scope —
+        # the structured escape hatch for a child that names an earlier
+        # one purely for context, not as a real dependency.
+        no_dependency_declared = bool(
+            _NO_SEQUENCING_DEPENDENCY_RE.search(chunk.scope or "")
+        )
+        if prose_only and not no_dependency_declared:
             return _reject(
                 proposal,
                 f"child {i} ({chunk.title!r}) names a dependency on "
@@ -892,9 +935,9 @@ def verify_split_proposal(
                 f"{', '.join(str(p) for p in prose_only)} in its own "
                 "scope prose, but declares no matching 'After: Child "
                 f"{prose_only[0]}' line — a prose-only dependency is a "
-                "verification failure; declare the 'After:' line (or "
-                "drop the prose reference if there is in fact no such "
-                "dependency)",
+                "verification failure; declare the 'After:' line, or add "
+                f"a {NO_SEQUENCING_DEPENDENCY_MARKER!r} line if there is "
+                "in fact no such dependency",
             )
 
         # #4175: a `Consumes:` symbol matching an earlier chunk's

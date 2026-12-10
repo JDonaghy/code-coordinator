@@ -574,6 +574,129 @@ class TestVerifySplitProposalRejectsProseOnlyDependency:
         assert verification.ok is True
 
 
+class TestVerifySplitProposalNoSequencingDependencyMarker:
+    """#4363: a child can name an earlier one in prose PURELY for context —
+    "Depends on Child 1/2 only for visual completeness, not for compiling —
+    can land independently" (the quadraui#3253/#3318 incidents) — without
+    that being a real sequencing dependency at all. The structured
+    `NO_SEQUENCING_DEPENDENCY_MARKER` line is how a child says so without
+    the gate having to guess from prose sentiment."""
+
+    def test_marker_resolves_a_prose_only_dependency(self) -> None:
+        proposal = _proposal(
+            [
+                SplitChunk(title="a", scope="scope a", files_likely=["coord/a.py"]),
+                SplitChunk(
+                    title="b",
+                    scope=(
+                        "Depends on Child 1 only for visual completeness, "
+                        "not for compiling — can land independently.\n"
+                        "No sequencing dependency."
+                    ),
+                    files_likely=["coord/unrelated.py"],
+                ),
+            ]
+        )
+        verification = verify_split_proposal(proposal)
+        assert verification.ok is True
+
+    def test_marker_resolves_multiple_prose_mentions_in_one_child(self) -> None:
+        proposal = _proposal(
+            [
+                SplitChunk(title="a", scope="scope a", files_likely=["coord/a.py"]),
+                SplitChunk(title="b", scope="scope b", files_likely=["coord/b.py"]),
+                SplitChunk(
+                    title="c",
+                    scope=(
+                        "Depends on Children 1-2 for full semantics but the "
+                        "plumbing itself is self-contained.\n"
+                        "No sequencing dependency."
+                    ),
+                    files_likely=["coord/unrelated.py"],
+                ),
+            ]
+        )
+        verification = verify_split_proposal(proposal)
+        assert verification.ok is True
+
+    def test_marker_is_case_insensitive_and_tolerates_missing_period(self) -> None:
+        proposal = _proposal(
+            [
+                SplitChunk(title="a", scope="scope a", files_likely=["coord/a.py"]),
+                SplitChunk(
+                    title="b",
+                    scope=(
+                        "Depends on Child 1 for context only.\n"
+                        "NO SEQUENCING DEPENDENCY"
+                    ),
+                    files_likely=["coord/unrelated.py"],
+                ),
+            ]
+        )
+        verification = verify_split_proposal(proposal)
+        assert verification.ok is True
+
+    def test_marker_accepts_plural_dependencies_wording(self) -> None:
+        proposal = _proposal(
+            [
+                SplitChunk(title="a", scope="scope a", files_likely=["coord/a.py"]),
+                SplitChunk(
+                    title="b",
+                    scope=(
+                        "Depends on Child 1 for context only.\n"
+                        "No sequencing dependencies."
+                    ),
+                    files_likely=["coord/unrelated.py"],
+                ),
+            ]
+        )
+        verification = verify_split_proposal(proposal)
+        assert verification.ok is True
+
+    def test_marker_absent_still_rejects_exactly_as_before(self) -> None:
+        """The marker is opt-in — a child with no marker line behaves
+        exactly like #4064's own pre-existing rejection, proving this gate
+        can still fail."""
+        proposal = _proposal(
+            [
+                SplitChunk(title="a", scope="scope a", files_likely=["coord/a.py"]),
+                SplitChunk(
+                    title="b",
+                    scope="Depends on Child 1 only for visual completeness.",
+                    files_likely=["coord/unrelated.py"],
+                ),
+            ]
+        )
+        verification = verify_split_proposal(proposal)
+        assert verification.ok is False
+        assert verification.reason is not None
+        assert "No sequencing dependency" in verification.reason
+
+    def test_marker_on_a_different_child_does_not_leak_across(self) -> None:
+        """The marker only resolves prose dependencies found in ITS OWN
+        chunk's scope — a sibling's marker must never suppress a real
+        rejection for a different, unmarked child."""
+        proposal = _proposal(
+            [
+                SplitChunk(title="a", scope="scope a", files_likely=["coord/a.py"]),
+                SplitChunk(
+                    title="b",
+                    scope="No sequencing dependency.",
+                    files_likely=["coord/b.py"],
+                ),
+                SplitChunk(
+                    title="c",
+                    scope="Depends on Child 1 for its schema.",
+                    files_likely=["coord/unrelated.py"],
+                ),
+            ]
+        )
+        verification = verify_split_proposal(proposal)
+        assert verification.ok is False
+        assert verification.reason is not None
+        assert "child 3" in verification.reason
+
+
 class TestVerifySplitProposalRejectsUnedgedSymbolConsumption:
     """#4175: a child whose `consumes` names a symbol an EARLIER child's
     `introduces` already declared, with no matching `after:` edge, is
