@@ -3386,6 +3386,43 @@ def decide(
                     },
                 ),
             )
+        # A durable recheck already recorded against THIS exact assignment
+        # id — either `Driver._loop` persisting the automatic staleness
+        # bypass just above (see its own comment), or a human's explicit
+        # `clear-refusal` — takes precedence over re-deriving staleness from
+        # the board's title/branch fields, mirroring the `needs_
+        # decomposition` branch's identical fallback below. The live
+        # branch-vs-title comparison only ever answers for the single poll
+        # it runs on; this durable column is what keeps that answer from
+        # having to be re-earned on every later poll of the same row. Once
+        # recorded against an assignment id it is permanent for THAT id
+        # only: a fresh dispatch that refuses again produces a brand new id
+        # with this column unset.
+        if state.work_premise_rechecked_at:
+            recheck_age_seconds = time.time() - state.work_premise_rechecked_at
+            recheck_age = _format_age(recheck_age_seconds)
+            bypass_summary = (
+                f"pre-dispatch: bypassing refused_policy assignment "
+                f"{state.work_aid} ({age} old) on issue {state.repo}#{state.issue} "
+                f"— retarget already confirmed {recheck_age} ago "
+                f"({state.work_premise_rechecked_reason!r}); dispatching "
+                "fresh work (#4376)"
+            )
+            dispatch = _dispatch_work_stage(
+                state, opts, counters, machine, oracle, gate_checker, verifier
+            )
+            return replace(
+                dispatch,
+                audit_event=(
+                    "refused_policy_rechecked",
+                    bypass_summary,
+                    {
+                        "stale_assignment_id": state.work_aid,
+                        "age_seconds": age_seconds,
+                        "premise_rechecked_reason": state.work_premise_rechecked_reason,
+                    },
+                ),
+            )
         # Still genuinely blocking: `_die()` exactly like every other
         # terminal branch here, but the message now says explicitly that
         # THIS run refused pre-dispatch on an OLD row (naming it and its
@@ -8440,6 +8477,40 @@ class Driver:
             if action.audit_event is not None:
                 event_type, summary, details = action.audit_event
                 self._record_drive_audit(event_type, summary, details=details)
+                # The automatic retarget bypass (`refused_policy_stale`/
+                # `needs_decomposition_stale`, from `_refused_policy_
+                # staleness` recognising a title rewrite) is a live
+                # comparison, re-derived fresh on every poll against
+                # whatever the board's title/branch fields say THAT poll —
+                # it is not itself durable. Persisting the SAME `premise_
+                # rechecked_at`/`_reason` columns `coord drive-queue
+                # clear-refusal` writes makes this bypass permanent for the
+                # exact assignment id it just fired on: a later poll that
+                # still reads this same fossil row as the latest work-like
+                # assignment (because nothing newer has superseded it yet)
+                # finds `work_premise_rechecked_at` already set and
+                # bypasses on that durable fact via `decide()`'s fallback,
+                # rather than re-deriving the live comparison from scratch
+                # every single time.
+                if event_type in (
+                    "refused_policy_stale", "needs_decomposition_stale",
+                ):
+                    from coord.state import mark_premise_rechecked  # noqa: PLC0415
+
+                    stale_aid = details.get("stale_assignment_id")
+                    if stale_aid:
+                        try:
+                            mark_premise_rechecked(stale_aid, summary)
+                        except Exception as exc:  # noqa: BLE001 — advisory
+                            # A failed write here must not kill the drive —
+                            # the dispatch this poll already made is the
+                            # real progress; worst case a later poll falls
+                            # back to the live staleness comparison alone,
+                            # unaided by a durable marker.
+                            self.warn(
+                                f"could not persist the {event_type} "
+                                f"recheck for {stale_aid}: {exc}"
+                            )
 
             # #2443: self-heal — see `_self_heal_drift_message`. Tracked off
             # the Action's own `label`, NOT `fingerprint` above: a WAIT can
