@@ -4508,13 +4508,13 @@ class TestDispatchConflictFixesMechanicalTriage:
         conflict_dispatch.assert_called_once()
         assert entry.state == mq.CONFLICT
 
-    def test_triage_off_by_default_never_classifies(
+    def test_triage_opted_out_never_classifies(
         self, coord_dir: Path,
     ) -> None:
-        """#4100: a repo that opted into `mechanic` but NOT `triage` (the
-        default for a brand-new repo) must never reach the classifier at
-        all — a mechanical-looking error still routes through the
-        unchanged conflict-fix worker, exactly as before #4097."""
+        """#4100/#4357: a repo that opted into `mechanic` but explicitly
+        opted OUT of `triage` must never reach the classifier at all — a
+        mechanical-looking error still routes through the unchanged
+        conflict-fix worker, exactly as before #4097."""
         from coord.commands import merge as merge_cmd
         from coord.config import Config
         from coord.models import Board, BoardDoctorRepoConfig, IssueResolution, Repo
@@ -4538,7 +4538,7 @@ class TestDispatchConflictFixesMechanicalTriage:
         config = Config(
             repos=[Repo(
                 name="api", github="acme/api",
-                board_doctor=BoardDoctorRepoConfig(mechanic=True),
+                board_doctor=BoardDoctorRepoConfig(mechanic=True, triage=False),
             )],
             machines=[],
         )

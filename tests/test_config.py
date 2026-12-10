@@ -4308,8 +4308,9 @@ def test_repo_board_doctor_mechanic_rejects_non_bool() -> None:
 
 def test_board_doctor_triage_defaults_to_true() -> None:
     """Absent `board_doctor:` -> the fleet-wide switch stays at its
-    default (`True`) — the per-repo opt-in (default `False`) is the
-    actual safety gate, same posture as `auto_refile`/`auto_split`/
+    default (`True`), and so does the per-repo switch below (#4357) — the
+    triage-first system now ships ON everywhere a repo has not explicitly
+    opted out, same posture as `auto_refile`/`auto_split`/
     `config_drift_autofix`."""
     cfg = _parse_board_doctor(None)
     assert cfg.triage is True
@@ -4325,11 +4326,12 @@ def test_board_doctor_triage_rejects_non_bool() -> None:
         _parse_board_doctor({"triage": "true"})
 
 
-def test_repo_board_doctor_triage_defaults_to_false() -> None:
-    """#4100: the triage-first system ships OFF everywhere until a repo
-    explicitly opts in — same safety-by-default posture as `mechanic`."""
+def test_repo_board_doctor_triage_defaults_to_true() -> None:
+    """#4357: mirroring `stale_race`, the triage-first system has a proven
+    fleet-wide track record, so it now ships ON everywhere until a repo
+    explicitly opts out."""
     cfg = _parse_board_doctor_repo_config(None, 0)
-    assert cfg.triage is False
+    assert cfg.triage is True
 
 
 def test_repo_board_doctor_triage_parses_bool() -> None:

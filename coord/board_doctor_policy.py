@@ -2267,15 +2267,16 @@ def _investigate_tier_enabled(repo_name: str, config: "Config") -> bool:
        (:func:`_investigate` reloads config fresh each time), so flipping
        it takes effect on the very next sweep with no daemon restart.
     3. ``repos[].board_doctor.investigate`` — the per-repo opt-in. Even
-       with the fleet-wide switch on, a repo that has not explicitly opted
-       in stays on the mechanical/alert tiers only.
+       with the fleet-wide switch on, a repo that has explicitly opted out
+       (set to ``false``) stays on the mechanical/alert tiers only.
 
     The investigate tier is strictly more powerful than the mechanical
     (C2/C3 allowlist) tier — it dispatches a fix-it leg rather than just
-    running a pre-approved action — so it defaults to off at both the
-    fleet level (``board_doctor.investigate`` defaults ``True`` fleet-wide
-    but each repo defaults ``False``) and must be explicitly opted into
-    per repo.
+    running a pre-approved action — but it now has a proven fleet-wide
+    track record, so it defaults to on at both the fleet level and the
+    per-repo level (``board_doctor.investigate`` and
+    ``repos[].board_doctor.investigate`` both default ``True``); a repo
+    opts out explicitly rather than opting in.
     """
     if os.environ.get(NO_INVESTIGATE_ENV_VAR):
         return False
@@ -3155,13 +3156,15 @@ NO_CONFIG_DRIFT_AUTOFIX_ENV_VAR = "COORD_BOARD_DOCTOR_NO_CONFIG_DRIFT_AUTOFIX"
 def _config_drift_autofix_enabled(repo_name: str, config: "Config") -> bool:
     """Whether *repo_name* has opted in to the #4035 config-drift autofix
     disposition — same three-gate shape as
-    :func:`_stale_race_tier_enabled`, but the per-repo polarity of
-    ``auto_refile``/``auto_split``.
+    :func:`_stale_race_tier_enabled`, including the per-repo
+    participate-by-default polarity of ``auto_refile``/``auto_split``.
 
     1. :data:`NO_CONFIG_DRIFT_AUTOFIX_ENV_VAR` — a process-wide kill switch.
     2. ``board_doctor.config_drift_autofix`` — the fleet-wide config switch.
-    3. ``repos[].board_doctor.config_drift_autofix`` — the per-repo opt-in,
-       default ``False`` (:class:`~coord.models.BoardDoctorRepoConfig`).
+    3. ``repos[].board_doctor.config_drift_autofix`` — the per-repo
+       switch, default ``True``
+       (:class:`~coord.models.BoardDoctorRepoConfig`); a repo opts out by
+       setting it to ``false``.
 
     Feeds :func:`plan_config_drift_fix`'s ``ConfigDriftFix.enabled``/
     ``patched_command`` fields and the wording of its ``alert_message``.
@@ -3423,10 +3426,10 @@ def _triage_tier_enabled(repo_name: str, config: "Config | None") -> bool:
        takes effect on the very next tick/poll with no daemon or
        ``coord drive`` restart.
     3. ``repos[].board_doctor.triage`` (`coord.models.
-       BoardDoctorRepoConfig.triage`, default `False`) — the per-repo
-       opt-in. A repo that has not opted in (or either switch above is
-       off) gets EXACTLY the pre-#4093 behaviour on every edge: the
-       Test-stage edge's #3714 one-shot retry fires unconditionally
+       BoardDoctorRepoConfig.triage`, default `True`) — the per-repo
+       switch. A repo that has explicitly opted out (or either switch
+       above is off) gets EXACTLY the pre-#4093 behaviour on every edge:
+       the Test-stage edge's #3714 one-shot retry fires unconditionally
        (never consulting a bucket), the CI-red edge dispatches its worker
        unconditionally, and the merge-failure edge's conflict-fix worker
        dispatches unconditionally.

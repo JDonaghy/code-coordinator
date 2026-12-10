@@ -631,8 +631,8 @@ def test_config_parses_followthrough_switches() -> None:
         _parse_board_doctor({"followthrough_cap": 0})
     with pytest.raises(ConfigError):
         _parse_board_doctor({"followthrough": "yes"})
-    assert _parse_board_doctor_repo_config(None, 0).followthrough is False
-    assert _parse_board_doctor_repo_config({"followthrough": True}, 0).followthrough is True
+    assert _parse_board_doctor_repo_config(None, 0).followthrough is True
+    assert _parse_board_doctor_repo_config({"followthrough": False}, 0).followthrough is False
     with pytest.raises(ConfigError):
         _parse_board_doctor_repo_config({"followthrough": 1}, 0)
 

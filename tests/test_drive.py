@@ -3943,8 +3943,8 @@ def test_git_merge_verifier_triage_test_failure_no_config_is_none(tmp_path, monk
 def test_git_merge_verifier_triage_test_failure_repo_not_opted_in_is_none(
     tmp_path, monkeypatch
 ):
-    """#4100: a config IS present and the fleet switch is armed, but THIS
-    repo's own `board_doctor.triage` opt-in is still `False` (the default)
+    """#4100/#4357: a config IS present and the fleet switch is armed, but
+    THIS repo's own `board_doctor.triage` has been explicitly opted OUT
     — must behave exactly like "no config at all": the classifier never
     runs."""
     import coord.failure_triage as failure_triage
@@ -3965,6 +3965,7 @@ def test_git_merge_verifier_triage_test_failure_repo_not_opted_in_is_none(
     monkeypatch.setattr(failure_triage, "triage_failure", must_not_be_called)
     verifier = GitMergeVerifier(repo_path=str(tmp_path))
     cfg = make_config()
+    cfg.repo(REPO).board_doctor.triage = False
     assert cfg.repo(REPO).board_doctor.triage is False
     verifier.set_config(cfg)
     s = state(work_test_reason="3 failed")

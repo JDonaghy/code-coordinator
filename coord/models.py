@@ -79,11 +79,13 @@ class BoardDoctorRepoConfig:
     ``investigate`` is this repo's opt-in to the board-doctor investigate
     tier (C1): dispatching a fix-it leg for a stuck drive-queue/merge-queue
     row whose cause needs an agent to look at it, rather than a mechanical
-    allowlisted action (C2/C3) or a human-paged alert (C4). `False` (the
-    default) means a stuck row on this repo falls through to the alert tier
-    exactly as it did before the investigate tier existed — opting in is a
-    deliberate, per-repo decision, since the investigate tier is strictly
-    more powerful (it dispatches a worker) than the mechanical tier.
+    allowlisted action (C2/C3) or a human-paged alert (C4). The tier has a
+    proven fleet-wide track record (every actively-driven repo already
+    opts in), so it defaults to `True`: every repo participates unless it
+    (or the fleet-wide switch) explicitly opts out. Set this to `False` to
+    opt a specific repo out while leaving the rest of the fleet on; such a
+    repo's stuck rows fall through to the alert tier exactly as they did
+    before the investigate tier existed.
     `coord.board_doctor_policy._investigate_tier_enabled` is the single
     function that reads this alongside the fleet-wide kill switch
     (`Config.board_doctor.investigate`) and the `--no-investigate` CLI
@@ -125,7 +127,11 @@ class BoardDoctorRepoConfig:
     follow-through disposition (`coord.board_doctor_followthrough`): a
     read-only plan leg verifies what a ``merged-partial`` issue still lacks,
     then the sweep files linked follow-up issues and closes the original.
-    `False` (the default) leaves a ``merged-partial`` row untouched.
+    Like ``investigate``, this has a proven fleet-wide track record, so it
+    defaults to `True`: every repo participates unless it (or the
+    fleet-wide switch) explicitly opts out. Set this to `False` to opt a
+    specific repo out, leaving a ``merged-partial`` row untouched exactly
+    as before the disposition existed.
     `coord.board_doctor_followthrough.followthrough_enabled` is the single
     function that reads this alongside the fleet-wide kill switch
     (`Config.board_doctor.followthrough`) and its
@@ -142,8 +148,11 @@ class BoardDoctorRepoConfig:
     ``issue-{N}-*`` branches already merged (`coord.dispatch_liveness.
     is_branch_merged_guard_refusal_reason`) — a shape no retry can ever
     clear, since the guard refuses the SAME dispatch again every time.
-    `False` (the default) leaves such a row exactly as before: the doctor
-    alerts but never writes. `coord.board_doctor_followthrough.
+    This has a proven fleet-wide track record, so it defaults to `True`:
+    every repo participates unless it (or the fleet-wide switch)
+    explicitly opts out. Set this to `False` to opt a specific repo out,
+    leaving such a row exactly as before: the doctor alerts but never
+    writes. `coord.board_doctor_followthrough.
     auto_refile_enabled` is the single function that reads this alongside
     the fleet-wide kill switch (`Config.board_doctor.auto_refile`) and its
     `COORD_BOARD_DOCTOR_NO_AUTO_REFILE` env-var override.
@@ -153,8 +162,11 @@ class BoardDoctorRepoConfig:
     ceiling whose latest review's remaining blocking finding(s) all
     describe scope that was never built (not a defect in what landed) —
     the shape quadraui#2531/#2599 needed an operator to split by hand.
-    `False` (the default) leaves such a row exactly as before: the doctor
-    alerts but never writes. `coord.board_doctor_followthrough.
+    This has a proven fleet-wide track record, so it defaults to `True`:
+    every repo participates unless it (or the fleet-wide switch)
+    explicitly opts out. Set this to `False` to opt a specific repo out,
+    leaving such a row exactly as before: the doctor alerts but never
+    writes. `coord.board_doctor_followthrough.
     auto_split_enabled` is the single function that reads this alongside
     the fleet-wide kill switch (`Config.board_doctor.auto_split`) and its
     `COORD_BOARD_DOCTOR_NO_AUTO_SPLIT` env-var override.
@@ -168,8 +180,10 @@ class BoardDoctorRepoConfig:
     commits the patch in ``coord-settings`` — so the sole observable
     difference is the alert's wording: `True` computes the exact one-line
     patch alongside the alert (see `coord.board_doctor_policy.
-    plan_config_drift_fix`); `False` (the default) only alerts, naming
-    the same patch for a human to apply by hand.
+    plan_config_drift_fix`); `False` only alerts, naming the same patch
+    for a human to apply by hand. This has a proven fleet-wide track
+    record, so it defaults to `True`: every repo participates unless it
+    (or the fleet-wide switch) explicitly opts out.
     `coord.board_doctor_policy._config_drift_autofix_enabled` is the
     single function that reads this alongside the fleet-wide kill switch
     (`Config.board_doctor.config_drift_autofix`).
@@ -195,14 +209,17 @@ class BoardDoctorRepoConfig:
     routing ACROSS every edge it reaches — the Test-stage retry/route
     table (`coord.drive.MergeVerifier.triage_test_failure`), the CI-red
     merge-gate route (`coord.ci_fix.triage_ci_failure`) and the
-    merge-conflict route (`coord.ci_fix.triage_conflict_failure`). `False`
-    (the default) means NONE of those call sites ever invoke
-    `coord.failure_triage.triage_failure` for this repo — every edge
-    behaves exactly as it did before #4093 existed, including #3714's
-    Test-stage retry firing unconditionally rather than consulting a
-    bucket. `coord.board_doctor_policy._triage_tier_enabled` is the single
-    function every one of those call sites reads this alongside the
-    fleet-wide kill switch (`Config.board_doctor.triage`) and its
+    merge-conflict route (`coord.ci_fix.triage_conflict_failure`). This
+    has a proven fleet-wide track record, so it defaults to `True`: every
+    repo participates unless it (or the fleet-wide switch) explicitly
+    opts out. Set this to `False` to opt a specific repo out — NONE of
+    those call sites then invoke `coord.failure_triage.triage_failure`
+    for this repo, and every edge behaves exactly as it did before #4093
+    existed, including #3714's Test-stage retry firing unconditionally
+    rather than consulting a bucket. `coord.board_doctor_policy.
+    _triage_tier_enabled` is the single function every one of those call
+    sites reads this alongside the fleet-wide kill switch
+    (`Config.board_doctor.triage`) and its
     `COORD_BOARD_DOCTOR_NO_TRIAGE` env-var override through — never a
     second, independently-gated copy of the same decision (#2096).
 
@@ -235,17 +252,17 @@ class BoardDoctorRepoConfig:
     already-done work, is never eligible here regardless of this flag.
     """
 
-    investigate: bool = False
+    investigate: bool = True
     finish: bool = False
     stale_race: bool = True
-    followthrough: bool = False
+    followthrough: bool = True
     followthrough_auto_queue: bool = False
-    auto_refile: bool = False
-    auto_split: bool = False
-    config_drift_autofix: bool = False
+    auto_refile: bool = True
+    auto_split: bool = True
+    config_drift_autofix: bool = True
     auto_close_already_done: bool = False
     mechanic: bool = False
-    triage: bool = False
+    triage: bool = True
     mechanic_leg_cap: int = 1
 
 
