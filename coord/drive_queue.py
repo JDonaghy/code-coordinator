@@ -93,6 +93,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence, TypedDict
 
 from coord.decomposition_chat import is_size_triage_pending_reason
+from coord.dispatch import is_test_reservation_refusal_reason
 from coord.dispatch_liveness import is_credential_probe_refusal_reason
 from coord.drive_state import TERMINAL_STATUSES, WORK_LIKE
 from coord.entry_truth import (
@@ -8302,6 +8303,46 @@ def _reconcile_running(
             None,
         )
 
+    # #4353: the SAME "fleet-wide, self-clearing, this entry had nothing to
+    # do with it" shape as the #2977 throttle-skip park just above, for
+    # `coord.dispatch.route_work_by_test_reservation`'s refusal (#4130):
+    # every candidate machine was reserved for the ONE sole-capability Test
+    # leg it exists to protect, which clears the instant that leg finishes —
+    # typically minutes, not an operator-fixable condition at all. Before
+    # this, the refusal reached here as a bare non-zero exit indistinguishable
+    # from a genuine dispatch-layer crash, so it fell through to the generic
+    # `_dispatch_produced_nothing` accounting below and spent an attempt —
+    # two independent rows (quadraui#1943, quadraui#3253) each burned their
+    # whole 2-attempt budget on it within minutes and parked `NEEDS OPERATOR`
+    # for a condition that had already cleared by the time anyone looked.
+    # Parks WITHOUT spending an attempt; `plan_tick`'s parked-entry sweep
+    # resumes it on its own once `DISPATCH_FAILURE_MIN_BACKOFF_SECONDS` has
+    # passed (see that check, just below the #2977 one it sits next to) —
+    # no live re-check needed, unlike #4004's `credential_blocked`, because
+    # the reservation is re-evaluated for free the next time `coord drive`
+    # actually tries to dispatch.
+    if own_reason and is_test_reservation_refusal_reason(own_reason):
+        reason = (
+            f"{own_reason} — parking without spending an attempt; the "
+            "reservation is expected to clear on its own once the Test leg "
+            "it protects finishes, so the queue retries after a backoff "
+            "with no operator needed (#4353)"
+        )
+        return (
+            Reconcile(
+                entry.key,
+                "parked",
+                reason,
+                occupies=False,
+                updates={
+                    "state": STATE_PARKED,
+                    "last_reason": reason,
+                    "session_name": None,
+                },
+            ),
+            None,
+        )
+
     # #4004 rides the SAME `exit_refused` evidence as the generic `permanent`
     # branch immediately below, but reaches the OPPOSITE conclusion for ONE
     # specific `(#1844)`-shaped refusal: `check_dispatch_liveness`'s
@@ -12021,6 +12062,53 @@ def plan_tick(
                     "expiry left to trust — resuming rather than parking "
                     "indefinitely (#2977)"
                 )
+            )
+            reconciles.append(
+                Reconcile(
+                    entry.key,
+                    "resumed",
+                    reason,
+                    occupies=False,
+                    updates={
+                        "state": STATE_WAITING,
+                        "attempts": 0,
+                        "last_reason": reason,
+                    },
+                )
+            )
+            states[entry.key] = STATE_WAITING
+            effective_attempts[entry.key] = 0
+            continue
+        # #4353: the test-reservation park (`coord.dispatch.
+        # is_test_reservation_refusal_reason`) has NO wall-clock expiry to
+        # read the way the throttle-skip park just above does — the
+        # reservation lifts whenever the Test leg it protects happens to
+        # finish, which nothing here can predict in advance. Unlike the
+        # CI-pending default below (which needs a live gate re-check because
+        # it cannot know when checks will report either), relaunching
+        # `coord drive` IS itself the re-check here: `route_work_by_test_
+        # reservation` re-reads the board fresh on every dispatch attempt,
+        # so simply waiting out a fixed backoff and resuming is sufficient —
+        # a still-reserved host just re-parks here again next tick, still
+        # without spending an attempt. `DISPATCH_FAILURE_MIN_BACKOFF_SECONDS`
+        # is reused rather than a new constant: it already encodes "give a
+        # transient, code-independent dispatch condition real time to clear
+        # before trying again" for the generic dispatch-failure path, and
+        # the reservation (minutes, bounded by one Test leg's run time) is
+        # comfortably inside the window that constant already waits out.
+        # `now is None` degrades to "never resume this tick", same posture
+        # the throttle-skip check just above uses for the same input.
+        if is_test_reservation_refusal_reason(entry.last_reason):
+            if now is None:
+                continue
+            age = now - entry.reason_at if entry.reason_at is not None else None
+            if age is None or age < DISPATCH_FAILURE_MIN_BACKOFF_SECONDS:
+                continue
+            reason = (
+                f"the sole-capability Test-host reservation that parked "
+                f"{entry.key} has had {DISPATCH_FAILURE_MIN_BACKOFF_SECONDS / 60:.0f}m+ "
+                "to clear on its own — resuming without spending an attempt "
+                "(#4353)"
             )
             reconciles.append(
                 Reconcile(

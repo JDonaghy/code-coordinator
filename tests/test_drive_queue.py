@@ -6574,6 +6574,127 @@ def test_a_throttle_skip_still_reconciles_to_done_if_it_lands_by_hand():
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+# #4353: a Work dispatch refused because every candidate machine is reserved
+# for a sole-capability Test leg (#4130) is transient and entirely self-
+# clearing — the reservation lifts the instant that Test leg finishes — so
+# it must not be charged like a real dispatch failure either. Before this,
+# the refusal reached here as an ordinary non-zero exit and fell through to
+# the generic `_dispatch_produced_nothing` accounting, spending an attempt;
+# two independent rows (quadraui#1943, quadraui#3253) each burned their
+# whole 2-attempt budget on it within minutes of each other and parked
+# `NEEDS OPERATOR` for a condition that had already cleared by the time
+# anyone looked.
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def _test_reservation_refusal_reason(*, issue: int = 161) -> str:
+    """A realistic `own_reason` string for a `running` entry whose launch
+    died on `coord.dispatch.route_work_by_test_reservation`'s refusal — i.e.
+    what `coord/commands/drive_queue.py`'s `_fetch_exit_reasons` would read
+    back from the `drive_exited` audit row once `coord.drive.Driver._spawn`
+    folds the child's stderr (`coord/commands/dispatch_workers.py`'s
+    `click.echo(f"  dispatch failed: {e}", err=True)` for the plain
+    `ValueError` `dispatch()` raises) into the summary — mirrors
+    `_throttle_skip_reason`'s shape above for the #2977 park it tests.
+    """
+    detail = (
+        "macmini (reserved for a sole-capability Test leg (#4130)); "
+        "dell64 (reserved for a sole-capability Test leg (#4130))"
+    )
+    refusal = (
+        f"no machine can take this {REPO!r} dispatch right now — every "
+        f"candidate is reserved for a sole-capability Test leg: {detail} — "
+        "nothing dispatched (#4130)"
+    )
+    return (
+        f"drive exited for {REPO}#{issue} (exit_code=1): coord assign "
+        f"macmini {REPO} {issue} --driven-by drive:{REPO}#{issue} exited 1\n"
+        f"   output: dispatch failed: {refusal}"
+    )
+
+
+def test_a_test_reservation_refusal_parks_without_spending_an_attempt():
+    reason = _test_reservation_refusal_reason()
+    entries = [entry(161, position=3, state=STATE_RUNNING, attempts=0)]
+    plan = plan_tick(
+        entries, board(), capacity=1, now=NOW,
+        exit_reasons={entry_key(REPO, 161): reason},
+    )
+    reconcile = plan.reconciles[0]
+    assert reconcile.outcome == "parked"
+    assert reconcile.updates["state"] == STATE_PARKED
+    assert "attempts" not in reconcile.updates
+    assert plan.blocked == ()  # NOT terminal `blocked`
+    assert plan.launch is None
+
+
+def test_a_test_reservation_refusal_deep_into_the_attempt_budget_still_spends_none():
+    reason = _test_reservation_refusal_reason()
+    entries = [entry(161, state=STATE_RUNNING, attempts=DEFAULT_MAX_ATTEMPTS - 1)]
+    plan = plan_tick(
+        entries, board(), capacity=1, now=NOW,
+        exit_reasons={entry_key(REPO, 161): reason},
+    )
+    assert plan.reconciles[0].outcome == "parked"  # not "exhausted"
+    assert plan.blocked == ()
+
+
+def test_a_parked_test_reservation_stays_parked_before_the_backoff_clears():
+    reason = _test_reservation_refusal_reason()
+    entries = [
+        entry(161, position=3, state="parked", attempts=0,
+              last_reason=reason, reason_at=NOW)
+    ]
+    plan = plan_tick(
+        entries, board(), capacity=1,
+        now=NOW + DISPATCH_FAILURE_MIN_BACKOFF_SECONDS - 1.0,
+    )
+    assert plan.reconciles == ()  # still parked — backoff has not cleared yet
+    assert plan.launch is None
+
+
+def test_a_parked_test_reservation_resumes_once_the_backoff_passes():
+    """The acceptance criterion (#4353): no operator action, no `remove` +
+    `add` — the row requeues itself once the reservation has had real time
+    to clear, with its attempt budget intact."""
+    reason = _test_reservation_refusal_reason()
+    entries = [
+        entry(161, position=3, state="parked", attempts=1,
+              last_reason=reason, reason_at=NOW)
+    ]
+    plan = plan_tick(
+        entries, board(), capacity=1,
+        now=NOW + DISPATCH_FAILURE_MIN_BACKOFF_SECONDS + 1.0,
+    )
+    reconcile = plan.reconciles[0]
+    assert reconcile.outcome == "resumed"
+    assert reconcile.updates["state"] == STATE_WAITING
+    assert reconcile.updates["attempts"] == 0
+
+
+def test_a_parked_test_reservation_with_no_clock_never_resumes():
+    """`now=None` (a pure-logic caller) must never guess a resume — same
+    fail-closed posture #1794's grace window and the #2977 throttle-skip
+    park use for the same input."""
+    reason = _test_reservation_refusal_reason()
+    entries = [
+        entry(161, position=3, state="parked", attempts=0, last_reason=reason)
+    ]
+    plan = plan_tick(entries, board(), capacity=1)
+    assert plan.reconciles == ()
+
+
+def test_a_test_reservation_refusal_still_reconciles_to_done_if_it_lands_by_hand():
+    reason = _test_reservation_refusal_reason()
+    entries = [entry(161, position=3, state="parked", attempts=0,
+                      last_reason=reason)]
+    plan = plan_tick(entries, board(merged=(161,)), capacity=1)
+    reconcile = plan.reconciles[0]
+    assert reconcile.outcome == "done"
+    assert reconcile.updates["state"] == STATE_DONE
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 # #2850: a drive that exits 0 having MERGED must reconcile straight to
 # `done`, never `retry` — before this fix, `own_reason` carried the drive's
 # own "✓ MERGED — … has landed" text but `_reconcile_running` never read it
