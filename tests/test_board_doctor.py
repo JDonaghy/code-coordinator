@@ -34,6 +34,7 @@ from coord.board_doctor import (
     CAUSE_MERGE_PENDING_STUCK,
     CAUSE_MERGED_PARTIAL,
     CAUSE_NEXT_ACTION_UNPERFORMED,
+    CAUSE_PR_CLOSED_WITHOUT_MERGING,
     CAUSE_SMOKE_NO_VERDICT,
     CAUSE_STRANDED_PREREQ,
     CAUSE_STRANDED_PREREQ_BLOCKED,
@@ -74,6 +75,7 @@ from coord.board_doctor import (
     dispatch_plan_leg,
     drive_queue_rows,
     drop_stale_predicted_after_edges,
+    escalate_pr_closed_rows,
     idle_fleet_root_rows,
     merge_queue_rows,
     merged_partial_dependent_holds,
@@ -5592,6 +5594,141 @@ class TestNextActionUnperformedRows:
 
         assert len(calls) == 1
         assert len(rows) == 1
+
+    def test_truth_cache_is_populated_for_every_live_read(self) -> None:
+        # #4351: `escalate_pr_closed_rows` reuses this cache rather than
+        # probing the same row a second time — populated for EVERY row this
+        # call actually read live, whether or not its own `next_action`
+        # turned out dispatchable.
+        from coord.entry_truth import NEXT_ACTION_ESCALATE
+
+        entry = QueueEntry(repo="acme/widgets", issue=2753, state="running", launched_at=0.0)
+        truth_cache: dict = {}
+
+        rows = next_action_unperformed_rows(
+            [entry],
+            covered_keys=frozenset(),
+            truth_of=lambda e: self._truth(NEXT_ACTION_ESCALATE, "PR closed without merging"),
+            now=NEXT_ACTION_UNPERFORMED_STALE_AFTER_SECONDS + 1.0,
+            truth_cache=truth_cache,
+        )
+
+        assert rows == []  # escalate is never this cause's concern
+        assert truth_cache[entry.key].next_action == NEXT_ACTION_ESCALATE
+
+    def test_truth_cache_records_a_none_result_too(self) -> None:
+        entry = QueueEntry(repo="acme/widgets", issue=2754, state="running", launched_at=0.0)
+        truth_cache: dict = {}
+
+        next_action_unperformed_rows(
+            [entry],
+            covered_keys=frozenset(),
+            truth_of=lambda e: None,
+            now=NEXT_ACTION_UNPERFORMED_STALE_AFTER_SECONDS + 1.0,
+            truth_cache=truth_cache,
+        )
+
+        assert entry.key in truth_cache
+        assert truth_cache[entry.key] is None
+
+    def test_truth_cache_is_not_populated_on_a_probe_failure(self) -> None:
+        entry = QueueEntry(repo="acme/widgets", issue=2755, state="running", launched_at=0.0)
+        truth_cache: dict = {}
+
+        def _raise(e):
+            raise RuntimeError("gh unreachable")
+
+        next_action_unperformed_rows(
+            [entry],
+            covered_keys=frozenset(),
+            truth_of=_raise,
+            now=NEXT_ACTION_UNPERFORMED_STALE_AFTER_SECONDS + 1.0,
+            truth_cache=truth_cache,
+        )
+
+        assert entry.key not in truth_cache
+
+
+class TestEscalatePrClosedRows:
+    """#4351: name the "approved + tested, PR closed without merging" shape
+    `coord.entry_truth.reconcile_entry` already derives as
+    ``next_action=escalate`` — the gap that let vimcode#1810 sit unnoticed
+    until an operator happened to run ``coord gates`` directly.
+    """
+
+    @staticmethod
+    def _truth(next_action: str, pr_state: str, reason: str = "PR closed without merging"):
+        return SimpleNamespace(
+            next_action=next_action, next_action_reason=reason, pr_state=pr_state,
+        )
+
+    def test_escalate_with_pr_state_closed_is_classified(self) -> None:
+        from coord.entry_truth import NEXT_ACTION_ESCALATE
+
+        entry = QueueEntry(repo="acme/widgets", issue=1810, state="running", launched_at=0.0)
+        truth_cache = {entry.key: self._truth(NEXT_ACTION_ESCALATE, "closed")}
+
+        [row] = escalate_pr_closed_rows(
+            [entry], covered_keys=frozenset(), truth_cache=truth_cache,
+        )
+
+        assert row.key == entry.key
+        assert row.cause == CAUSE_PR_CLOSED_WITHOUT_MERGING
+        assert row.fresh is True
+        assert "closed" in row.evidence[-1].lower()
+
+    def test_escalate_for_a_different_reason_is_left_alone(self) -> None:
+        # Only the confirmed-closed-PR shape is this cause's concern — a
+        # refused-premise/needs-decomposition/latched-merge-gate escalate
+        # (pr_state != "closed") has its own existing causes elsewhere.
+        from coord.entry_truth import NEXT_ACTION_ESCALATE
+
+        entry = QueueEntry(repo="acme/widgets", issue=1811, state="running", launched_at=0.0)
+        truth_cache = {
+            entry.key: self._truth(NEXT_ACTION_ESCALATE, "none", "merge gate blocked"),
+        }
+
+        rows = escalate_pr_closed_rows(
+            [entry], covered_keys=frozenset(), truth_cache=truth_cache,
+        )
+
+        assert rows == []
+
+    def test_a_dispatchable_next_action_is_left_alone(self) -> None:
+        from coord.entry_truth import NEXT_ACTION_MERGE
+
+        entry = QueueEntry(repo="acme/widgets", issue=1812, state="running", launched_at=0.0)
+        truth_cache = {entry.key: self._truth(NEXT_ACTION_MERGE, "closed")}
+
+        rows = escalate_pr_closed_rows(
+            [entry], covered_keys=frozenset(), truth_cache=truth_cache,
+        )
+
+        assert rows == []
+
+    def test_a_row_absent_from_the_cache_is_skipped_not_probed(self) -> None:
+        # Never calls `coord.queue_diagnose.live_entry_truth` itself — a row
+        # `next_action_unperformed_rows` didn't get around to probing this
+        # tick is simply absent from the cache, picked up next tick instead.
+        entry = QueueEntry(repo="acme/widgets", issue=1813, state="running", launched_at=0.0)
+
+        rows = escalate_pr_closed_rows(
+            [entry], covered_keys=frozenset(), truth_cache={},
+        )
+
+        assert rows == []
+
+    def test_an_already_covered_key_is_skipped(self) -> None:
+        from coord.entry_truth import NEXT_ACTION_ESCALATE
+
+        entry = QueueEntry(repo="acme/widgets", issue=1814, state="running", launched_at=0.0)
+        truth_cache = {entry.key: self._truth(NEXT_ACTION_ESCALATE, "closed")}
+
+        rows = escalate_pr_closed_rows(
+            [entry], covered_keys=frozenset({entry.key}), truth_cache=truth_cache,
+        )
+
+        assert rows == []
 
 
 class TestNextActionUnperformedAllowlist:
