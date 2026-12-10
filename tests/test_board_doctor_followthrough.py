@@ -1421,9 +1421,10 @@ integer line index is public.
 
 
 def _fake_upstream_outcome(repo="quadraui", title="Expose per-pane scroll offsets",
-                            number=9001, status="filed", detail=""):
+                            number=9001, status="filed", detail="", parked=False):
     gap = SimpleNamespace(repo=repo, title=title)
-    return SimpleNamespace(gap=gap, status=status, number=number, detail=detail)
+    return SimpleNamespace(gap=gap, status=status, number=number, detail=detail,
+                            parked=parked)
 
 
 def test_upstream_blocked_partial_parks_without_closing() -> None:
@@ -1543,6 +1544,36 @@ def test_upstream_gap_not_a_gap_parked_counts_as_resolved() -> None:
     [(number, comment)] = writer.comments
     assert number == 101
     assert "not-a-gap" in comment
+
+
+def test_upstream_gap_not_a_gap_unparked_still_counts_as_resolved() -> None:
+    """quadrafiles#73 (#4367): a `"not-a-gap"` outcome whose SEPARATE
+    drive-queue park came back ``parked=False`` is still a legitimate
+    resolution, not a failure. ``parked`` reflects
+    `coord.upstream_gaps._park_queue_row`'s own no-op for a row that is
+    already `merged-partial` — the only shape `run_followthrough` ever
+    calls this for — not whether the gap was actually verified not real.
+    Requiring it here previously reported `ACTION_UPSTREAM_PARK_FAILED`
+    forever for a gap verified not-a-gap (already on quadraui@develop,
+    unreleased) with nothing left to file or link."""
+    outcome = _fake_upstream_outcome(status="not-a-gap", number=None,
+                                      detail="already on quadraui@develop, unreleased",
+                                      parked=False)
+
+    def fake_process(final_message, *, repo_name, issue_number):
+        return [outcome]
+
+    disp, writer, sinks = _run(
+        _partial(resolution_text=_UPSTREAM_RESOLUTION),
+        plan={},
+        process_upstream_gaps=fake_process,
+    )
+    assert disp.action == ft.ACTION_UPSTREAM_PARKED
+    assert writer.closed == []
+    [(number, comment)] = writer.comments
+    assert number == 101
+    assert "not-a-gap" in comment
+    assert sinks.records and sinks.records[0]["action"] == ft.ACTION_UPSTREAM_PARKED
 
 
 class TestUpstreamParkedKeys:
