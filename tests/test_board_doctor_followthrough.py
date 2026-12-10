@@ -1076,7 +1076,11 @@ class TestGitHubFollowThroughWriterReadBack:
         monkeypatch.setattr("coord.github_ops.add_sub_issue", fake.add_sub_issue)
         monkeypatch.setattr("coord.github_ops.get_issue_parent", lambda repo, number: None)
         sleeps: list[float] = []
-        writer = ft.GitHubFollowThroughWriter(sleep=sleeps.append)
+        # Final long-shot confirm disabled (#4368) — this test is about the
+        # fast loop's own exhaustion, covered separately below.
+        writer = ft.GitHubFollowThroughWriter(
+            sleep=sleeps.append, final_confirm_delay_seconds=0,
+        )
 
         # #4215: 5 attempts (was 3) — the live incident this guards against
         # still read unlinked after 3.
@@ -1084,6 +1088,52 @@ class TestGitHubFollowThroughWriterReadBack:
             writer.add_child("acme/api", epic=50, child=500, after=())
 
         assert sleeps == [1.0, 2.0, 3.0, 4.0]
+
+    def test_add_child_final_confirm_catches_a_slow_link_after_fast_loop_exhausts(
+        self, monkeypatch,
+    ) -> None:
+        """#4368 incident: the fast read-back loop (~10s) exhausts without
+        seeing the link, but the write genuinely succeeded — confirmed
+        correct minutes later. One more fresh read after a much longer
+        pause must catch it instead of reporting `write-failed`."""
+        fake = _FakeGithubOps()
+        monkeypatch.setattr("coord.github_ops.add_sub_issue", fake.add_sub_issue)
+        calls = {"n": 0}
+
+        def slow_get_parent(repo, number):
+            calls["n"] += 1
+            # Unlinked for every fast-loop attempt (5), confirmed only on
+            # the final long-shot read.
+            if calls["n"] <= 5:
+                return None
+            return fake.get_issue_parent(repo, number)
+
+        monkeypatch.setattr("coord.github_ops.get_issue_parent", slow_get_parent)
+        sleeps: list[float] = []
+        writer = ft.GitHubFollowThroughWriter(
+            sleep=sleeps.append, final_confirm_delay_seconds=120.0,
+        )
+
+        writer.add_child("acme/api", epic=50, child=500, after=())
+
+        assert fake.parents[500] == 50
+        assert sleeps == [1.0, 2.0, 3.0, 4.0, 120.0]
+
+    def test_add_child_final_confirm_also_exhausted_raises_with_detail(
+        self, monkeypatch,
+    ) -> None:
+        fake = _FakeGithubOps()
+        monkeypatch.setattr("coord.github_ops.add_sub_issue", fake.add_sub_issue)
+        monkeypatch.setattr("coord.github_ops.get_issue_parent", lambda repo, number: None)
+        sleeps: list[float] = []
+        writer = ft.GitHubFollowThroughWriter(
+            sleep=sleeps.append, final_confirm_delay_seconds=120.0,
+        )
+
+        with pytest.raises(RuntimeError, match=r"after 5 read-back attempts.*120s pause"):
+            writer.add_child("acme/api", epic=50, child=500, after=())
+
+        assert sleeps == [1.0, 2.0, 3.0, 4.0, 120.0]
 
     def test_add_child_duplicate_link_error_with_a_confirmed_link_is_success(
         self, monkeypatch,

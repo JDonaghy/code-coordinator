@@ -492,13 +492,27 @@ class GitHubFollowThroughWriter:
     own API than a real failure — before concluding the link truly did
     not take. #4215: 5 attempts (was 3) — the live incident this guards
     against still read unlinked after 3 (~3s of backoff) before GitHub's
-    own read-after-write finally caught up. *sleep*/*readback_attempts*
-    are injectable for tests.
+    own read-after-write finally caught up.
+
+    #4368: that fast loop still isn't enough — two live incidents now
+    (#4215's and a later one) both show the write landing well outside
+    its ~10s total window, one of them confirmed correct minutes later
+    via a direct API check after the sweep had already given up. Once
+    the fast loop exhausts, ``add_child`` takes one more, fully
+    independent fresh read after a much longer pause
+    (*final_confirm_delay_seconds*) before concluding the link truly
+    never landed — a single long-shot check, not another bounded retry
+    loop, so a write that is simply slow still reads as success instead
+    of paging a human over nothing. Set *final_confirm_delay_seconds* to
+    0 to disable it and fail as soon as the fast loop exhausts.
+    *sleep*/*readback_attempts*/*final_confirm_delay_seconds* are
+    injectable for tests.
     """
 
     sleep: Callable[[float], None] = _time.sleep
     readback_attempts: int = 5
     readback_backoff_seconds: float = 1.0
+    final_confirm_delay_seconds: float = 120.0
 
     def create_issue(
         self, repo_name: str, *, title: str, body: str, milestone: str | None,
@@ -540,11 +554,28 @@ class GitHubFollowThroughWriter:
                 return
             if attempt < attempts - 1:
                 self.sleep(self.readback_backoff_seconds * (attempt + 1))
+        # #4368: the fast loop above gives up after ~10s — too short for
+        # the propagation lag seen live (confirmed correct minutes later
+        # via a direct API check, well after a sweep had already paged
+        # over it). One more independent, fresh read after a much longer
+        # pause, before concluding the link truly never landed.
+        if self.final_confirm_delay_seconds > 0:
+            self.sleep(self.final_confirm_delay_seconds)
+            parent = github_ops.get_issue_parent(repo_name, child)
+            linked = parent.get("number") if parent else None
+            if linked == epic:
+                return
+        final_check = (
+            f" plus one final check after a {self.final_confirm_delay_seconds:g}s pause"
+            if self.final_confirm_delay_seconds > 0
+            else ""
+        )
         raise RuntimeError(
             f"add_sub_issue({repo_name}, parent={epic}, child={child}) "
             f"returned without error but {repo_name}#{child}'s parent "
             f"still reads {linked!r}, not {epic}, after "
             f"{attempts} read-back attempt{'s' if attempts != 1 else ''}"
+            f"{final_check}"
         )
 
     def get_issue_body(self, repo_name: str, number: int) -> str:
