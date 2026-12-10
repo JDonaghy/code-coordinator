@@ -2972,6 +2972,32 @@ class TestReservationRouting:
 _TEST_RESERVATION_REASON = "reserved for a sole-capability Test leg (#4130)"
 
 
+def is_test_reservation_refusal_reason(text: str | None) -> bool:
+    """Does *text* (a stored `last_reason`/exit message) name THIS gate's
+    refusal — every candidate machine reserved for a sole-capability Test
+    leg (#4130) — as opposed to any other dispatch failure?
+
+    Marker-based (:data:`_TEST_RESERVATION_REASON`, which the ``ValueError``
+    :func:`route_work_by_test_reservation`'s caller raises embeds verbatim
+    for every machine it tried), same "recognise this refusal by its own
+    text" posture as `coord.dispatch_liveness.is_credential_probe_refusal_
+    reason` and `coord.github_ops.is_throttle_skip_reason`.
+
+    This condition is TRANSIENT and entirely self-clearing (the reservation
+    lifts the instant the Test leg it protects finishes) — `coord.
+    drive_queue` uses this to route a dispatch that failed for exactly this
+    reason to a park that spends none of the row's attempt budget, instead
+    of the generic "no assignment was ever created for this run" accounting
+    every other dispatch-layer failure gets (#4353). A row that retried a
+    reservation this narrow with its ordinary 2-attempt budget would
+    exhaust it inside the few minutes any one Test leg takes to finish and
+    land in `NEEDS OPERATOR` for a condition no human action can speed up.
+    """
+    if not text:
+        return False
+    return _TEST_RESERVATION_REASON in text
+
+
 def route_work_by_test_reservation(
     *,
     proposed_machine_name: str,

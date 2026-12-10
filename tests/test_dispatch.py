@@ -5975,6 +5975,45 @@ class TestDispatchTestReservationRouting:
         mock_post.assert_not_called()
 
 
+class TestIsTestReservationRefusalReason:
+    """#4353: `coord.drive_queue` tells this ONE `dispatch()` refusal apart
+    from every other dispatch-layer failure by this marker, so the queue
+    can park it without spending an attempt (the reservation clears on its
+    own) instead of charging it like a real dispatch failure."""
+
+    def test_recognises_the_real_refusal_message(self) -> None:
+        from coord.dispatch import is_test_reservation_refusal_reason
+
+        cfg = Config(
+            repos=[Repo(name="quadraui", github="acme/quadraui", depends_on=[])],
+            machines=[_sole_cap_machines()[0]],
+        )
+        board = Board(
+            repos=cfg.repos, machines=cfg.machines, active=[_test_leg("macmini")],
+        )
+        p = Proposal(
+            id=1, machine_name="macmini", repo_name="quadraui", issue_number=42,
+            issue_title="Fix a bug", rationale="", type="work",
+        )
+        with pytest.raises(ValueError) as excinfo:
+            dispatch(p, cfg, board=board)
+        assert is_test_reservation_refusal_reason(str(excinfo.value))
+
+    def test_does_not_match_an_unrelated_dispatch_failure(self) -> None:
+        from coord.dispatch import is_test_reservation_refusal_reason
+
+        assert not is_test_reservation_refusal_reason(
+            "no machine can take this 'quadraui' dispatch right now — every "
+            "capable machine is unreachable (#3353)"
+        )
+
+    def test_none_and_empty_text_do_not_match(self) -> None:
+        from coord.dispatch import is_test_reservation_refusal_reason
+
+        assert not is_test_reservation_refusal_reason(None)
+        assert not is_test_reservation_refusal_reason("")
+
+
 class TestDispatchLivenessRouting:
     """#3353 end-to-end: `dispatch()` itself reroutes a `type="work"`
     dispatch around an unreachable proposed machine when a caller opts in
