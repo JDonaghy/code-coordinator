@@ -3232,6 +3232,76 @@ class TestGateBlockedRowEntersQueueBlocked:
         merge_fn.assert_called_once()
 
 
+class TestPlanNamesPrClosedWithoutMerging:
+    """#4349: `coord merge --plan` must distinguish a branch whose only PR
+    is CLOSED without merging from a genuinely unreachable/rate-limited
+    freshness probe — never the generic "GitHub unreachable, unauthenticated,
+    or rate-limited; retry once it recovers" wording for the former, which
+    an operator can never satisfy by waiting (the issue's own evidence:
+    `gh auth status`/`gh api rate_limit` both healthy, but `coord merge
+    --plan` reported exactly that generic wording)."""
+
+    def _run(self, config_file: Path, argv: list[str]):
+        """Invoke `coord merge` with GitHub mocked, returning the result."""
+        with patch("coord.github_ops.create_pr") as create, \
+             patch("coord.github_ops.merge_pr") as merge_fn, \
+             patch("coord.github_ops.get_pr_size", return_value=10), \
+             patch("coord.github_ops.get_branch_diff_size", return_value=10), \
+             patch("coord.github_ops.work_is_terminal", return_value=False), \
+             patch(
+                 "coord.github_ops.list_remote_branch_names",
+                 return_value={"main", "issue-4349-closed-pr"},
+             ):
+            create.return_value = {"number": 4349, "url": "u/4349", "existed": False}
+            merge_fn.return_value = (True, "ok")
+            return CliRunner().invoke(
+                main, ["merge", "--config", str(config_file), *argv]
+            )
+
+    def test_plan_names_pr_closed_distinctly(
+        self, config_file: Path, coord_dir: Path, coord_db
+    ) -> None:
+        from coord.models import Assignment, Board
+        from coord.state import save_board
+
+        config_file.write_text(REVIEWS_ON_CONFIG_YAML)
+        work = Assignment(
+            machine_name="laptop", repo_name="api", issue_number=4349,
+            issue_title="#4349", assignment_id="w4349", type="work",
+            status="done", branch="issue-4349-closed-pr", test_state="passed",
+        )
+        review = Assignment(
+            machine_name="other", repo_name="api", issue_number=4349,
+            issue_title="[review] #4349", assignment_id="rev-w4349",
+            type="review", status="done",
+            review_of_assignment_id="w4349", review_verdict="approve",
+            review_head_sha="sha-any",  # a SHA to compare, just unconfirmable here
+        )
+        save_board(Board(active=[], completed=[work, review]))
+        self._run(config_file, ["--dry-run"])  # run the scan so the entry exists
+
+        # The branch's live PR is CLOSED without merging — GitHub itself is
+        # fully reachable (no transient error anywhere here), there is just
+        # no live PR left for the freshness gate to read.
+        with patch("coord.github_ops.get_branch_sha", return_value=None), \
+             patch("coord.github_ops.find_pr_for_branch", return_value=None), \
+             patch("coord.github_ops.pr_is_merged", return_value=False), \
+             patch("coord.github_ops.get_pr_state_for_branch", return_value="CLOSED"):
+            plan_result = CliRunner().invoke(
+                main, ["merge", "--config", str(config_file), "--plan"]
+            )
+
+        assert plan_result.exit_code == 0, plan_result.output
+        assert "BLOCKED" in plan_result.output, plan_result.output
+        # #4330/#4349: the generic prefix is kept byte-for-byte (so
+        # `coord.drive._merge_gate_kind`'s substring match still classifies
+        # this as the same "unknown_head" gate kind) — the distinguishing
+        # detail is the appended bracket, which must name the permanent,
+        # never-retryable fact instead of leaving only the generic wording.
+        assert "closed without merging" in plan_result.output, plan_result.output
+        assert "do not retry" in plan_result.output, plan_result.output
+
+
 class TestOnlyLiveAnchorsBeforeReportingGateFailures:
     """#2809 review (non-blocking finding): `coord merge --only <aid>`
     resolves its entry straight off the queue DB (`resolve_entry_key`) —

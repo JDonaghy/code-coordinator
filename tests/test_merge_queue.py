@@ -6469,6 +6469,31 @@ class TestLiveGateEntryRateLimitPropagation:
         assert mq.is_branch_head_confirmed_gone_reason(review_failure.reason)
         assert review_failure.reason.startswith(mq.UNKNOWN_BRANCH_HEAD_REASON)
 
+    def test_merge_gate_failures_reports_pr_closed_without_merging(self) -> None:
+        """#4349: the end-to-end counterpart for a branch whose only PR is
+        CLOSED without merging — `merge_gate_failures`'s review-gate reason
+        must name that permanent fact, not the generic "GitHub unreachable,
+        unauthenticated, or rate-limited; retry once it recovers" wording a
+        healthy `gh auth status`/`gh api rate_limit` can never satisfy."""
+        cfg = TestPassesMergeGates._config()
+        work = TestPassesMergeGates._work("w1", test_state="passed")
+        review = TestPassesMergeGates._review("w1", verdict="approve")
+        review.review_head_sha = "sha-any"
+        board = TestPassesMergeGates._board(completed=[work, review])
+
+        a = Assignment(
+            machine_name="m1", repo_name="api", issue_number=2090, issue_title="t",
+            assignment_id="w1", type="work", status="done",
+            branch="issue-2090-closed-pr",
+        )
+        entry = mq.live_gate_entry(a, "acme/api", "main", _PrClosedGh())
+
+        failures = mq.merge_gate_failures(entry, cfg, board, gh_ops=_PrClosedGh())
+
+        review_failure = next(f for f in failures if f.gate == "review")
+        assert mq.is_branch_head_pr_closed_reason(review_failure.reason)
+        assert review_failure.reason.startswith(mq.UNKNOWN_BRANCH_HEAD_REASON)
+
 
 # ── #4330: branch-head probe can't tell 'branch deleted' from 'GitHub
 # unreachable' — a permanently-dead board row reads as transient and never
@@ -6525,6 +6550,64 @@ class TestUnknownBranchHeadReasonConfirmedGone:
 
     def test_none_reason_is_not_confirmed_gone(self) -> None:
         assert not mq.is_branch_head_confirmed_gone_reason(None)
+
+
+# ── #4349: a closed-without-merging PR is NOT the same cause as a
+# merely-unreachable probe — `unknown_branch_head_reason_for_entry` must name
+# it distinctly, never the generic "retry once it recovers" wording.
+
+
+class _PrClosedGh(FakeGh):
+    """A `gh_ops` whose only PR for the branch is CLOSED without merging —
+    simulates the #4349 incident: GitHub itself is fully reachable (`gh auth
+    status`/`gh api rate_limit` both healthy), but there is no live PR left
+    for the freshness/CI gates to read."""
+
+    def get_pr_state_for_branch(self, repo: str, branch: str) -> str | None:
+        return "CLOSED"
+
+
+class TestUnknownBranchHeadReasonForEntry:
+    def test_pr_closed_names_the_permanent_fact_not_retry_wording(self) -> None:
+        entry = _q("w1", branch="issue-2090-closed-pr")
+        reason = mq.unknown_branch_head_reason_for_entry(entry, _PrClosedGh())
+        # Prefix unchanged — `_merge_gate_kind` substring-matches it.
+        assert reason.startswith(mq.UNKNOWN_BRANCH_HEAD_REASON)
+        assert mq.is_branch_head_pr_closed_reason(reason)
+        assert not mq.is_branch_head_confirmed_gone_reason(reason)
+        assert "closed without merging" in reason
+        assert "do not retry" in reason
+
+    def test_confirmed_branch_gone_wins_over_a_pr_closed_check(self) -> None:
+        """A branch ref GitHub confirms is GONE is a more specific fact than
+        'its PR is closed' (closing a PR need not delete the branch) — the
+        #4330 reason must keep winning, and the PR-state lookup must not
+        even be attempted once that's already confirmed."""
+        from coord.github_ops import GhBranchNotFoundError
+
+        class _ExplodingPrState(_PrClosedGh):
+            def get_pr_state_for_branch(self, repo: str, branch: str) -> str | None:
+                raise AssertionError("must not be called once branch is confirmed gone")
+
+        entry = _q("w1", branch="issue-3261-epic-deleted")
+        entry.branch_head_probe_error = GhBranchNotFoundError(
+            "gh api ... failed: HTTP 404: Not Found"
+        )
+        reason = mq.unknown_branch_head_reason_for_entry(entry, _ExplodingPrState())
+        assert mq.is_branch_head_confirmed_gone_reason(reason)
+        assert not mq.is_branch_head_pr_closed_reason(reason)
+
+    def test_open_pr_falls_back_to_the_generic_reason(self) -> None:
+        entry = _q("w1", branch="issue-2090-open-pr")
+        reason = mq.unknown_branch_head_reason_for_entry(entry, FakeGh())
+        assert reason == mq.UNKNOWN_BRANCH_HEAD_REASON
+        assert not mq.is_branch_head_pr_closed_reason(reason)
+
+    def test_no_gh_ops_falls_back_to_the_bare_probe_based_reason(self) -> None:
+        entry = _q("w1", branch="issue-2090-closed-pr")
+        reason = mq.unknown_branch_head_reason_for_entry(entry, None)
+        assert reason == mq.UNKNOWN_BRANCH_HEAD_REASON
+        assert not mq.is_branch_head_pr_closed_reason(reason)
 
 
 class _BranchGoneOnCreatePrGh(FakeGh):
@@ -10515,6 +10598,28 @@ class TestPlan:
 
         assert plan[0].status == mq.PLAN_BLOCKED
         assert mq.is_branch_head_confirmed_gone_reason(plan[0].reason)
+        assert plan[0].reason.startswith(mq.UNKNOWN_BRANCH_HEAD_REASON)
+
+    def test_blocked_review_unconfirmable_names_pr_closed_without_merging(
+        self, coord_db,
+    ) -> None:
+        """#4349: the #2704/#4330 sibling just above, but for a branch whose
+        only PR GitHub confirms is CLOSED without merging — the real cause
+        the issue's evidence traced ``coord merge --plan`` misreporting as
+        "GitHub unreachable, unauthenticated, or rate-limited" while `gh
+        auth status`/`gh api rate_limit` were both healthy."""
+        items = [_q("w1", size=50, branch="issue-2090-closed-pr")]
+        save_queue(items)
+        work = self._work("w1", test_state="passed")
+        review = self._review("w1", verdict="approve")
+        review.review_head_sha = "sha-any"
+        board = self._board(completed=[work, review])
+        cfg = self._config()
+
+        plan = mq.plan(board, cfg, gh_ops=_PrClosedGh())
+
+        assert plan[0].status == mq.PLAN_BLOCKED
+        assert mq.is_branch_head_pr_closed_reason(plan[0].reason)
         assert plan[0].reason.startswith(mq.UNKNOWN_BRANCH_HEAD_REASON)
 
     def test_blocked_test_verdict_missing(self, coord_db) -> None:
