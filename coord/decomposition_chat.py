@@ -1178,6 +1178,8 @@ def build_size_triage_briefing(
     machine-readable block :func:`parse_size_triage_response` can file, not
     to re-discover from scratch that a split is warranted.
     """
+    from coord.preflight_size import NO_SEQUENCING_DEPENDENCY_MARKER  # noqa: PLC0415
+
     lines: list[str] = []
     lines.append(f"# Size triage: {repo_github}#{issue_number}")
     lines.append("")
@@ -1247,7 +1249,14 @@ def build_size_triage_briefing(
         "Child 2 merges\", \"after Child 1 lands\" — it MUST be backed by a "
         "matching `After:` line: a prose-only dependency with no `After:` "
         "line is a verification failure, and the whole split is rejected, "
-        "nothing filed."
+        "nothing filed. If you name an earlier child for context only — "
+        "e.g. \"Depends on Child 1 only for visual completeness, not for "
+        f"compiling — can land independently\" — add a {NO_SEQUENCING_DEPENDENCY_MARKER!r} "
+        "line (on its own line, verbatim) instead of an `After:` line: it "
+        "tells the verifier there is no real sequencing edge despite the "
+        "mention, so the split is accepted rather than rejected. Use one "
+        "or the other, never neither, whenever a child's prose names an "
+        "earlier child at all."
     )
     lines.append("")
     lines.append(
@@ -1291,6 +1300,17 @@ def build_size_triage_briefing(
     lines.append("")
     lines.append("## Files")
     lines.append("- path/c.py")
+    lines.append("")
+    lines.append("## Child 3: <title>")
+    lines.append(
+        "<one paragraph of rationale/scope, e.g. \"Depends on Child 1 "
+        "only for visual completeness, not for compiling — can land "
+        "independently\">"
+    )
+    lines.append(NO_SEQUENCING_DEPENDENCY_MARKER)
+    lines.append("")
+    lines.append("## Files")
+    lines.append("- path/d.py")
     lines.append("")
     lines.append("END_SIZE_TRIAGE")
     lines.append("")

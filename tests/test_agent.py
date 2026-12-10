@@ -2295,6 +2295,21 @@ def test_worker_system_prompt_does_not_offer_subagent_fan_out():
     assert "needs-decomposition" in WORKER_SYSTEM_PROMPT
 
 
+def test_worker_system_prompt_teaches_the_no_sequencing_dependency_marker():
+    """#4363: the `needs-decomposition` / `SIZE_TRIAGE_VERDICT: split`
+    guidance in the worker prompt is the path quadraui#3253/#3318 actually
+    went through, so it must teach the escape hatch for a child that names
+    an earlier one purely for context, not just the `After:` rule whose
+    violation produced those two incidents in the first place. Without
+    this, `coord.preflight_size.NO_SEQUENCING_DEPENDENCY_MARKER` is only
+    ever discovered by a worker after its split is already rejected."""
+    from coord.preflight_size import NO_SEQUENCING_DEPENDENCY_MARKER
+
+    assert NO_SEQUENCING_DEPENDENCY_MARKER in WORKER_SYSTEM_PROMPT
+    assert "can land independently" in WORKER_SYSTEM_PROMPT
+    assert "After:" in WORKER_SYSTEM_PROMPT
+
+
 def test_worker_system_prompt_fan_out_guidance_matches_tool_surface():
     """#3932: pin the prompt to the real tool surface rather than letting
     the two drift independently (#2096 — one question, one answer). `Task`

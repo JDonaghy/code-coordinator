@@ -44,6 +44,7 @@ from coord.models import (
     PHASE_TYPE_REVIEW,
 )
 from coord.platform_paths import default_coord_dir
+from coord.preflight_size import NO_SEQUENCING_DEPENDENCY_MARKER
 from coord.smoke_tags import smoke_leg_capabilities
 
 if TYPE_CHECKING:
@@ -4886,6 +4887,17 @@ issue automatically when it is well-formed:
   ## Child 2: <title>
   ...
   END_SIZE_TRIAGE
+
+Declare an `After: Child N` line in a child's scope ONLY when it depends \
+on another in a way file overlap can't see (it consumes a seam an earlier \
+child adds). If a child's prose names an earlier child at all — "Depends \
+on Child 1", "once Child 2 merges" — it MUST either carry a matching \
+`After:` line, or, if that mention is for context only and there is no \
+real sequencing edge (e.g. "Depends on Child 1 only for visual \
+completeness, not for compiling — can land independently"), a literal \
+`{NO_SEQUENCING_DEPENDENCY_MARKER}` line on its own. A prose mention \
+backed by neither is a verification failure and the whole split is \
+rejected, nothing filed.
 
 Progress reporting:
 - After each significant step (first build, test run, approach change), \
