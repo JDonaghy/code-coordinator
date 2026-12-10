@@ -62,6 +62,7 @@ from coord.board_doctor import (
     _reclassify_checks_stale_race,
     _reclassify_merge_gate_disagreement,
     _reclassify_merge_never_attempted,
+    _reclassify_pr_closed_rows,
     _refresh_ceiling_blocked_settled_rows,
     _resolve_test_failure_evidence,
     acceptance_test_targets,
@@ -5729,6 +5730,176 @@ class TestEscalatePrClosedRows:
         )
 
         assert rows == []
+
+
+class TestReclassifyPrClosedRows:
+    """A row an EARLIER pass (`no_progress_rows`, the episode walk, or
+    `merge_queue_rows`) already claimed and labelled the coarser
+    `queue_diagnose.CAUSE_PR_CLOSED` before `escalate_pr_closed_rows` ever
+    got a look at it still ends up wearing
+    `CAUSE_PR_CLOSED_WITHOUT_MERGING` once its live gates confirm every
+    other gate passed — so the sharper cause (and the `coord status` block
+    that filters on it) stays visible for as long as the row stays stuck,
+    not only in the narrow window before `no_progress_minutes` claims it.
+    """
+
+    @staticmethod
+    def _truth(next_action: str, pr_state: str, reason: str = "PR closed without merging"):
+        return SimpleNamespace(
+            next_action=next_action, next_action_reason=reason, pr_state=pr_state,
+        )
+
+    def test_upgrades_an_already_claimed_pr_closed_row(self) -> None:
+        from coord.entry_truth import NEXT_ACTION_ESCALATE
+
+        entry = QueueEntry(repo="acme/widgets", issue=1810, state="running", launched_at=0.0)
+        row = StuckRow(
+            queue="drive-queue",
+            key=entry.key,
+            state=entry.state,
+            cause=queue_diagnose.CAUSE_PR_CLOSED,
+            confidence=queue_diagnose.CONFIDENCE_HIGH,
+            evidence=("stale pr-closed evidence from an earlier pass",),
+        )
+
+        [out] = _reclassify_pr_closed_rows(
+            [row],
+            {entry.key: entry},
+            truth_of=lambda e: self._truth(NEXT_ACTION_ESCALATE, "closed"),
+        )
+
+        assert out.key == entry.key
+        assert out.cause == CAUSE_PR_CLOSED_WITHOUT_MERGING
+        assert out.fresh is True
+
+    def test_no_progress_rows_claim_gets_upgraded_too(self) -> None:
+        # Once a `running` row with a finished leg ages past
+        # `no_progress_minutes`, `no_progress_rows` — not
+        # `escalate_pr_closed_rows` — is the pass that claims it, and it
+        # only ever mints the coarser `queue_diagnose.CAUSE_PR_CLOSED`.
+        # Drives the REAL `no_progress_rows` classifier first, then
+        # confirms this reclassifier still upgrades its output — the
+        # wiring between the two passes, not just the leaf classifier in
+        # isolation.
+        from coord.entry_truth import NEXT_ACTION_ESCALATE
+
+        entry = QueueEntry(
+            repo="acme/widgets",
+            issue=1810,
+            state="running",
+            session_name="drive-acme-widgets-1810",
+            launched_at=0.0,
+        )
+        probe = _FakeProbe({"acme/widgets#1810": LiveState(pr_state="CLOSED")})
+
+        [claimed] = no_progress_rows(
+            [entry],
+            covered_keys=frozenset(),
+            live_sessions=frozenset(),
+            board_view=BoardView(),
+            probe=probe,
+            config=Config(repos=[Repo(name="acme/widgets", github="acme/widgets")], machines=[]),
+            now=100_000.0,
+        )
+        assert claimed.cause == queue_diagnose.CAUSE_PR_CLOSED
+
+        [out] = _reclassify_pr_closed_rows(
+            [claimed],
+            {entry.key: entry},
+            truth_of=lambda e: self._truth(NEXT_ACTION_ESCALATE, "closed"),
+        )
+
+        assert out.cause == CAUSE_PR_CLOSED_WITHOUT_MERGING
+        assert out.fresh is True
+
+    def test_other_causes_pass_through_unchanged(self) -> None:
+        entry = QueueEntry(repo="acme/widgets", issue=1815, state="running", launched_at=0.0)
+        row = StuckRow(
+            queue="drive-queue", key=entry.key, state=entry.state,
+            cause=queue_diagnose.CAUSE_PR_MERGED, confidence=queue_diagnose.CONFIDENCE_HIGH,
+        )
+
+        def _explode(e):
+            raise AssertionError("must never probe a row that is not pr-closed")
+
+        [out] = _reclassify_pr_closed_rows([row], {entry.key: entry}, truth_of=_explode)
+
+        assert out is row
+
+    def test_still_blocked_truth_leaves_the_row_at_pr_closed(self) -> None:
+        # Every other gate has NOT actually passed yet — must not upgrade.
+        from coord.entry_truth import NEXT_ACTION_DISPATCH_REVIEW
+
+        entry = QueueEntry(repo="acme/widgets", issue=1816, state="running", launched_at=0.0)
+        row = StuckRow(
+            queue="drive-queue", key=entry.key, state=entry.state,
+            cause=queue_diagnose.CAUSE_PR_CLOSED, confidence=queue_diagnose.CONFIDENCE_HIGH,
+        )
+
+        [out] = _reclassify_pr_closed_rows(
+            [row],
+            {entry.key: entry},
+            truth_of=lambda e: self._truth(NEXT_ACTION_DISPATCH_REVIEW, "closed"),
+        )
+
+        assert out is row
+
+    def test_a_probe_failure_leaves_the_row_at_pr_closed(self) -> None:
+        entry = QueueEntry(repo="acme/widgets", issue=1817, state="running", launched_at=0.0)
+        row = StuckRow(
+            queue="drive-queue", key=entry.key, state=entry.state,
+            cause=queue_diagnose.CAUSE_PR_CLOSED, confidence=queue_diagnose.CONFIDENCE_HIGH,
+        )
+
+        def _raise(e):
+            raise RuntimeError("gh unreachable")
+
+        [out] = _reclassify_pr_closed_rows([row], {entry.key: entry}, truth_of=_raise)
+
+        assert out is row
+
+    def test_an_unknown_entry_is_left_alone(self) -> None:
+        row = StuckRow(
+            queue="drive-queue", key="acme/widgets#1818", state="running",
+            cause=queue_diagnose.CAUSE_PR_CLOSED, confidence=queue_diagnose.CONFIDENCE_HIGH,
+        )
+
+        def _explode(e):
+            raise AssertionError("must never probe a row with no matching entry")
+
+        [out] = _reclassify_pr_closed_rows([row], {}, truth_of=_explode)
+
+        assert out is row
+
+    def test_probe_cap_limits_refreshes_per_tick(self) -> None:
+        from coord.entry_truth import NEXT_ACTION_ESCALATE
+
+        entries_by_key = {}
+        rows = []
+        for issue in (1820, 1821):
+            entry = QueueEntry(repo="acme/widgets", issue=issue, state="running", launched_at=0.0)
+            entries_by_key[entry.key] = entry
+            rows.append(
+                StuckRow(
+                    queue="drive-queue", key=entry.key, state=entry.state,
+                    cause=queue_diagnose.CAUSE_PR_CLOSED, confidence=queue_diagnose.CONFIDENCE_HIGH,
+                )
+            )
+        calls: list[str] = []
+
+        def _truth_of(e):
+            calls.append(e.key)
+            return self._truth(NEXT_ACTION_ESCALATE, "closed")
+
+        out = _reclassify_pr_closed_rows(
+            rows, entries_by_key, truth_of=_truth_of, probe_cap=1,
+        )
+
+        assert len(calls) == 1
+        upgraded = [r for r in out if r.cause == CAUSE_PR_CLOSED_WITHOUT_MERGING]
+        unchanged = [r for r in out if r.cause == queue_diagnose.CAUSE_PR_CLOSED]
+        assert len(upgraded) == 1
+        assert len(unchanged) == 1
 
 
 class TestNextActionUnperformedAllowlist:
