@@ -575,6 +575,14 @@ UNKNOWN_BRANCH_HEAD_REASON = (
 # exists specifically for the OTHER case (a probe that can still recover).
 BRANCH_HEAD_CONFIRMED_GONE_MARKER = "confirmed gone:"
 
+# The bracketed suffix `unknown_branch_head_reason_for_entry` appends when a
+# live read confirms the branch's only PR is closed without merging —
+# distinct from both the bare constant (no probe error to report) and
+# `BRANCH_HEAD_CONFIRMED_GONE_MARKER` (the branch ref itself is gone). A
+# closed PR with nothing left to merge is its own permanent cause, never the
+# "GitHub unreachable ... retry" wording — see that function's docstring.
+BRANCH_HEAD_PR_CLOSED_MARKER = "pr closed without merging:"
+
 
 def is_branch_head_confirmed_gone_reason(reason: str | None) -> bool:
     """True when *reason* (any :func:`unknown_branch_head_reason` result)
@@ -589,6 +597,23 @@ def is_branch_head_confirmed_gone_reason(reason: str | None) -> bool:
     for a probe that cannot recover — calls this too.
     """
     return bool(reason) and BRANCH_HEAD_CONFIRMED_GONE_MARKER in reason.lower()
+
+
+def is_branch_head_pr_closed_reason(reason: str | None) -> bool:
+    """True when *reason* (any :func:`unknown_branch_head_reason_for_entry`
+    result) names a CONFIRMED closed-without-merging PR rather than a
+    transient probe failure or a confirmed-gone branch — see
+    :data:`BRANCH_HEAD_PR_CLOSED_MARKER`.
+
+    Mirrors :func:`is_branch_head_confirmed_gone_reason` exactly — the
+    ``UNKNOWN_BRANCH_HEAD_REASON`` prefix is unchanged either way, so a
+    caller that only substring-matches the prefix (every existing
+    ``_merge_gate_kind`` call site) still recognizes this as the same gate
+    kind; a caller that needs to react differently to this specific cause —
+    e.g. escalate rather than wait for a probe that cannot recover — calls
+    this too.
+    """
+    return bool(reason) and BRANCH_HEAD_PR_CLOSED_MARKER in reason.lower()
 
 
 def unknown_branch_head_reason(
@@ -651,6 +676,60 @@ def unknown_branch_head_reason(
     if retry_after is not None and retry_after > 0:
         bits.append(f"retry after ~{retry_after:.0f}s")
     return f"{UNKNOWN_BRANCH_HEAD_REASON} [{', '.join(bits)}]"
+
+
+def unknown_branch_head_reason_for_entry(
+    entry: Any,
+    gh_ops: "GhOps | None" = None,
+) -> str:
+    """:func:`unknown_branch_head_reason`, refined by a live PR-state read
+    for one cause the probe-error-only version can never name: the branch's
+    only PR being CLOSED without merging.
+
+    A closed PR leaves no live PR for the freshness/CI gates to read — a
+    permanent fact an operator can act on, never a "retry once it recovers"
+    situation — so it gets its own distinct reason instead of collapsing
+    into the generic "GitHub unreachable, unauthenticated, or rate-limited"
+    wording.
+
+    Checked only when *gh_ops* is supplied and *entry*'s own
+    ``branch_head_probe_error`` isn't already a CONFIRMED-gone
+    :class:`~coord.github_ops.GhBranchNotFoundError` — that cause is more
+    specific than "its PR is closed" (the branch ref itself doesn't exist)
+    and must keep winning, exactly as :func:`unknown_branch_head_reason`
+    already prioritizes it over the generic transient read.
+
+    Reuses :func:`coord.entry_truth._live_pr_facts` — the one function that
+    already answers "what is this branch's live PR state", also used to
+    derive ``EntryTruth.pr_state`` — rather than re-deriving the OPEN/
+    MERGED/CLOSED/NONE priority order a second, independently-maintained
+    way. Imported locally to avoid a circular module-level dependency
+    between this module and ``coord.entry_truth``.
+
+    Every existing caller of the bare :func:`unknown_branch_head_reason`
+    wrapped by this one keeps working unchanged whenever the live PR-state
+    read can't confirm CLOSED — an open/merged/not-yet-opened PR, or a
+    *gh_ops* that can't answer the question at all (``_live_pr_facts``
+    fails closed to ``"unknown"``/``"none"`` for either), falls straight
+    through to that function's own probe-error-keyed reason.
+    """
+    probe_error = getattr(entry, "branch_head_probe_error", None)
+    if gh_ops is not None and not isinstance(probe_error, GhBranchNotFoundError):
+        from coord.entry_truth import _live_pr_facts  # noqa: PLC0415
+
+        pr_state, _pr_number, _pr_mergeable = _live_pr_facts(
+            gh_ops,
+            getattr(entry, "repo_github", None),
+            getattr(entry, "branch", None),
+        )
+        if pr_state == "closed":
+            return (
+                f"{UNKNOWN_BRANCH_HEAD_REASON} [{BRANCH_HEAD_PR_CLOSED_MARKER} "
+                "its only PR was closed without merging — no live PR left "
+                "for the freshness/CI gates to read; reconcile or escalate, "
+                "do not retry (#4349)]"
+            )
+    return unknown_branch_head_reason(probe_error)
 
 
 class ApprovalScan(NamedTuple):
@@ -2239,11 +2318,12 @@ def merge_gate_failures(
             failures.append(MergeGateFailure(
                 gate="review",
                 reason=(
-                    # #2809: `a` is the live-anchored entry `live_gate_entry`
-                    # built — carries the confirmed probe error, when there
-                    # was one, so this names the real cause instead of the
-                    # generic sentence.
-                    unknown_branch_head_reason(getattr(a, "branch_head_probe_error", None))
+                    # `a` is the live-anchored entry `live_gate_entry` built
+                    # — carries the confirmed probe error, when there was
+                    # one, so this names the real cause (including a
+                    # live-confirmed closed PR) instead of the generic
+                    # sentence.
+                    unknown_branch_head_reason_for_entry(a, gh_ops)
                     if review_scan.unknown_head
                     else "review required but not approved"
                 ),
@@ -7754,17 +7834,16 @@ def _entry_gate_status(
                     entry.branch_head_probe_error = _probe_error
             review_scan = scan_approved_reviews(entry, board, gh_ops, config=config)
             if not review_scan.approved:
-                # #2704/#4330: don't render "not approved" for a branch head
-                # this scan couldn't even read — see `ApprovalScan.
-                # unknown_head`. `unknown_branch_head_reason` distinguishes a
-                # CONFIRMED-permanent absence (`branch_head_probe_error` is a
-                # `GhBranchNotFoundError`) from a merely-unreachable probe,
-                # instead of the bare constant always implying "retry once
-                # it recovers" even when nothing ever will.
+                # Don't render "not approved" for a branch head this scan
+                # couldn't even read — see `ApprovalScan.unknown_head`.
+                # `unknown_branch_head_reason_for_entry` distinguishes a
+                # CONFIRMED-permanent absence (`branch_head_probe_error` is
+                # a `GhBranchNotFoundError`), a live-confirmed closed PR, and
+                # a merely-unreachable probe, instead of the bare constant
+                # always implying "retry once it recovers" even when
+                # nothing ever will.
                 return PLAN_BLOCKED, (
-                    unknown_branch_head_reason(
-                        getattr(entry, "branch_head_probe_error", None)
-                    )
+                    unknown_branch_head_reason_for_entry(entry, gh_ops)
                     if review_scan.unknown_head
                     else "review not approved"
                 )
@@ -10379,19 +10458,18 @@ def process(
                         else scan_approved_reviews(entry, board, gh_ops, config=config)
                     )
                     if board is None or not _review_scan.approved:
-                        # #2704/#4330: don't report a confirmed refusal ("not
-                        # approved") for a branch head this scan couldn't even
-                        # read — see `ApprovalScan.unknown_head`. Threading
-                        # the entry's own confirmed probe error distinguishes
-                        # a CONFIRMED-permanent branch absence from a merely
+                        # Don't report a confirmed refusal ("not approved")
+                        # for a branch head this scan couldn't even read —
+                        # see `ApprovalScan.unknown_head`.
+                        # `unknown_branch_head_reason_for_entry`
+                        # distinguishes a CONFIRMED-permanent branch
+                        # absence, a live-confirmed closed PR, and a merely
                         # unreachable probe.
                         _why = (
                             "board unavailable to confirm review approval"
                             if board is None
                             else (
-                                unknown_branch_head_reason(
-                                    getattr(entry, "branch_head_probe_error", None)
-                                )
+                                unknown_branch_head_reason_for_entry(entry, gh_ops)
                                 if _review_scan.unknown_head
                                 else "review required but not approved"
                             )
@@ -10918,19 +10996,18 @@ def process(
                     else scan_approved_reviews(entry, board, gh_ops, config=config)
                 )
                 if board is None or not _review_scan.approved:
-                    # #2704/#4330: don't report a confirmed refusal ("not
-                    # approved") for a branch head this scan couldn't even
-                    # read — see `ApprovalScan.unknown_head`. Threading the
-                    # entry's own confirmed probe error distinguishes a
-                    # CONFIRMED-permanent branch absence (never "retry once
-                    # it recovers") from a merely unreachable probe.
+                    # Don't report a confirmed refusal ("not approved") for
+                    # a branch head this scan couldn't even read — see
+                    # `ApprovalScan.unknown_head`.
+                    # `unknown_branch_head_reason_for_entry` distinguishes a
+                    # CONFIRMED-permanent branch absence, a live-confirmed
+                    # closed PR, and a merely unreachable probe — none of
+                    # which is "retry once it recovers".
                     msg = (
                         "review required but board unavailable to confirm approval"
                         if board is None
                         else (
-                            unknown_branch_head_reason(
-                                getattr(entry, "branch_head_probe_error", None)
-                            )
+                            unknown_branch_head_reason_for_entry(entry, gh_ops)
                             if _review_scan.unknown_head
                             else "review required but not approved"
                         )
