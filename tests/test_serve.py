@@ -9521,3 +9521,60 @@ def test_upsert_issue_local_accepts_github_and_plain_label_shapes(coord_db):
         for r in coord_db.execute("SELECT number, labels FROM issues").fetchall()
     }
     assert rows == {1: ["coord"], 2: ["coord"]}
+
+
+def test_upsert_issue_local_writes_a_supplied_state_reason(coord_db):
+    """#4365: a caller that DOES know GitHub's `stateReason` (a live
+    `gh issue view` re-read, not just the periodic issues-sync) can write
+    it through this same single-row path.
+    """
+    from coord import state
+
+    state._upsert_issue_local(
+        "api", {"number": 1, "state": "open", "stateReason": "REOPENED"}
+    )
+    row = coord_db.execute(
+        "SELECT state_reason FROM issues WHERE number = 1"
+    ).fetchone()
+    assert row["state_reason"] == "reopened"
+
+
+def test_upsert_issue_local_preserves_state_reason_when_caller_has_no_opinion(
+    coord_db,
+):
+    """#4365: a caller that never asked GitHub for `stateReason` (the TUI's
+    pre-#4365 single-issue refresh, which requests only `number,title,...`,
+    never `stateReason`) must not CLEAR an existing `reopened` witness back
+    to `""` just by touching this row for an unrelated field.
+    """
+    from coord import state
+
+    state._upsert_issue_local(
+        "api", {"number": 1, "state": "open", "stateReason": "reopened"}
+    )
+    # A later refresh that never mentions `stateReason` at all (the TUI's
+    # existing shape) must leave the cached "reopened" witness alone.
+    state._upsert_issue_local("api", {"number": 1, "title": "new title"})
+    row = coord_db.execute(
+        "SELECT state_reason, title FROM issues WHERE number = 1"
+    ).fetchone()
+    assert row["state_reason"] == "reopened"
+    assert row["title"] == "new title"
+
+
+def test_upsert_issue_local_can_explicitly_clear_a_stale_state_reason(coord_db):
+    """#4365: a caller that DOES have a fresh, empty reading (GitHub saying
+    this issue is no longer flagged `reopened`) must still be able to clear
+    a stale cached witness — the "preserve when absent" rule above is keyed
+    off `"stateReason" in issue`, not off its truthiness.
+    """
+    from coord import state
+
+    state._upsert_issue_local(
+        "api", {"number": 1, "state": "open", "stateReason": "reopened"}
+    )
+    state._upsert_issue_local("api", {"number": 1, "state": "open", "stateReason": ""})
+    row = coord_db.execute(
+        "SELECT state_reason FROM issues WHERE number = 1"
+    ).fetchone()
+    assert row["state_reason"] == ""

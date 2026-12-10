@@ -231,6 +231,26 @@ def _default_pipeline_labels(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _default_live_issue_sync(monkeypatch):
+    """#4365: `add` now ALSO forces a live `github_ops.get_issue` re-read
+    for an entry whose cache already shows a merged/closed witness (see
+    `_cached_facts_may_be_stale_merged_or_closed`) — default that to an
+    inert no-op for every test in this file that doesn't care about it,
+    for the exact same reason as `_default_pipeline_labels` right above:
+    a real `gh issue view` falling through to `github_ops._gh` lands in
+    the SAME `subprocess.run` capture the `launches` fixture uses for
+    `coord drive --tmux` argvs, and several `tick`/`reconcile` tests
+    `add` an already-merged/closed issue before asserting `launches == []`.
+
+    The two tests that actually exercise this refresh (see the #4365
+    section above) monkeypatch `coord.github_ops.get_issue` themselves,
+    which — same resolution-order note as `_default_pipeline_labels` —
+    simply overrides this default.
+    """
+    monkeypatch.setattr("coord.github_ops.get_issue", lambda *a, **k: {})
+
+
+@pytest.fixture(autouse=True)
 def tick_lock(monkeypatch, tmp_path) -> Path:
     """Give every test its own tick lock.
 
@@ -422,6 +442,75 @@ def test_add_refuses_a_malformed_after_entry(cli):
     assert result.exit_code != 0
     assert "malformed" in result.output
     assert state._list_drive_queue_local() == []
+
+
+# ── #4365: `add` forces a live re-read of a STALE merged/closed issue ───────
+#
+# `coord drive-queue remove` + `add` is the documented remedy for a reopened
+# issue, but neither write used to touch the SEPARATE `issues` cache row
+# `IssueFacts.landed`/`.reopened` reads off — only `coord serve`'s own
+# periodic issues-sync tick refreshed that, so a requeue landing between
+# ticks kept reading whatever that tick last cached (coord-tui#134: a
+# `merged` row surviving a reopen for ~50 minutes, re-latching the freshly
+# re-queued entry straight to `done`).
+
+
+def test_add_force_refreshes_a_stale_merged_issue_from_a_live_reopen(
+    cli, seed, monkeypatch, coord_db
+):
+    # The cache currently thinks 1753 is closed, off a merged work-like row
+    # — exactly the stale shape `remove` + `add` on a reopened issue hits.
+    seed(
+        issues={1753: "closed"},
+        assignments=[{"issue_number": 1753, "status": "merged"}],
+    )
+
+    calls: list[tuple[str, int]] = []
+
+    def _fake_get_issue(repo_github, issue_number):
+        calls.append((repo_github, issue_number))
+        return {
+            "number": issue_number,
+            "title": "t",
+            "body": "",
+            "state": "OPEN",
+            "milestone": None,
+            "labels": [],
+            "stateReason": "REOPENED",
+        }
+
+    monkeypatch.setattr("coord.github_ops.get_issue", _fake_get_issue)
+
+    result = cli("add", REPO, "1753")
+    assert result.exit_code == 0, result.output
+    # Resolved via `cfg`, not the bare coordinator.yml `name:` (#2839's same
+    # concern — `gh` needs `[HOST/]OWNER/REPO`).
+    assert calls == [("john/claude-coordinator", 1753)]
+
+    row = coord_db.execute(
+        "SELECT state, state_reason FROM issues WHERE repo_name = ? AND number = ?",
+        (REPO, 1753),
+    ).fetchone()
+    assert row["state"] == "open"
+    assert row["state_reason"] == "reopened"
+
+
+def test_add_does_not_force_a_live_read_for_an_issue_that_never_merged_or_closed(
+    cli, monkeypatch
+):
+    """The common path (a fresh issue, never done before) must stay exactly
+    as cheap as before #4365 — no GitHub round trip when the cache has
+    nothing stale to correct.
+    """
+    calls: list[Any] = []
+    monkeypatch.setattr(
+        "coord.github_ops.get_issue",
+        lambda *a, **k: calls.append(a) or {},
+    )
+
+    result = cli("add", REPO, "1650")
+    assert result.exit_code == 0, result.output
+    assert calls == []
 
 
 # ── #2839: enqueueing projects `coord` + `status:ready` onto the issue ───────

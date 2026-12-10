@@ -890,19 +890,23 @@ def get_closed_epics(repo: str, *, label: str = "epic") -> list[dict]:
 def get_issue(repo: str, issue_number: int) -> dict:
     """Fetch a single issue by number.
 
-    Returns ``{number, title, body, state, milestone, labels, ...}``.
-    ``milestone`` is ``None`` when the issue has none, else ``{"number":
-    ..., "title": ...}`` — used by ``coord milestone order`` (#768) to
-    resolve a tracking issue's milestone and validate node membership
-    without a second call. ``labels`` is a list of ``{"name": ..., ...}``
-    dicts — #1138's ``enforce_oracle_readiness`` reads issue labels (e.g.
-    ``oracle:exempt``) off this same call, so it must be requested here
-    too, not just on the list endpoints (``get_open_issues``,
-    ``get_closed_epics``).
+    Returns ``{number, title, body, state, milestone, labels, stateReason,
+    ...}``. ``milestone`` is ``None`` when the issue has none, else
+    ``{"number": ..., "title": ...}`` — used by ``coord milestone order``
+    (#768) to resolve a tracking issue's milestone and validate node
+    membership without a second call. ``labels`` is a list of ``{"name":
+    ..., ...}`` dicts — #1138's ``enforce_oracle_readiness`` reads issue
+    labels (e.g. ``oracle:exempt``) off this same call, so it must be
+    requested here too, not just on the list endpoints (``get_open_issues``,
+    ``get_closed_epics``). ``stateReason`` (#4365) is ``"reopened"`` when a
+    human explicitly reopened this issue, ``""``/``None`` otherwise — the
+    same field ``get_open_issues`` already requests, now also available for
+    a single-issue live read (``coord drive-queue add`` forcing a fresh
+    read of ONE issue, rather than waiting for the next periodic sync).
     """
     return _gh_json(
         "issue", "view", str(issue_number), "--repo", repo,
-        "--json", "number,title,body,state,milestone,labels",
+        "--json", "number,title,body,state,milestone,labels,stateReason",
         default={}, caller="github_ops.get_issue")
 
 

@@ -11003,15 +11003,47 @@ def upsert_issue(repo_name: str, issue: dict) -> None:
     Unlike :func:`upsert_open_issues` this does **not** mark the repo's other
     issues closed — it is a targeted refresh of one row, not a sync.
     ``issue`` needs ``number``; ``title``/``body``/``state``/``labels``/
-    ``milestone_number``/``milestone_title`` are optional.  ``labels`` accepts
-    either GitHub's ``[{"name": ...}]`` shape or a plain list of strings (what
-    the TUI sends).
+    ``milestone_number``/``milestone_title``/``stateReason`` are optional.
+    ``labels`` accepts either GitHub's ``[{"name": ...}]`` shape or a plain
+    list of strings (what the TUI sends). ``stateReason`` (#4365) is
+    GitHub's own ``stateReason`` (``"reopened"``/``""``) — a caller that
+    omits it (e.g. the TUI's pre-#4365 refresh) leaves the cached value
+    alone rather than clearing it; see
+    ``_resolve_single_issue_state_reason``.
     """
     svc = _board_service()
     resp = _route_write(svc, "/issue-upsert", {"repo_name": repo_name, "issue": issue})
     if resp is not None:
         return
     _upsert_issue_local(repo_name, issue)
+
+
+def _resolve_single_issue_state_reason(conn: Any, repo_name: str, issue: dict) -> str:
+    """The ``state_reason`` value :func:`_upsert_issue_local` should write.
+
+    #4365: ``upsert_issue``'s caller may or may not know GitHub's
+    ``stateReason`` — the TUI's own single-issue refresh never requested it
+    before this issue, and a caller that supplies no opinion must not
+    silently CLEAR an existing ``"reopened"`` witness back to ``""`` (that
+    would just trade one staleness bug for another, opposite one). Checked
+    via ``"stateReason" in issue`` rather than a truthy ``.get`` — a caller
+    that explicitly passed ``stateReason=""`` (GitHub's own "not reopened"
+    reading) must be able to clear a stale ``"reopened"`` row, which a bare
+    ``issue.get("stateReason")`` falsy-check would silently refuse to do.
+    """
+    if "stateReason" in issue:
+        return str(issue.get("stateReason") or "").lower()
+    try:
+        row = sql.execute(
+            conn,
+            "SELECT state_reason FROM issues WHERE repo_name = ? AND number = ?",
+            (repo_name, int(issue["number"])),
+        ).fetchone()
+    except Exception:  # noqa: BLE001 — an unreadable prior value is just unknown
+        return ""
+    if row is None or not row["state_reason"]:
+        return ""
+    return str(row["state_reason"])
 
 
 def _upsert_issue_local(repo_name: str, issue: dict) -> None:
@@ -11021,11 +11053,12 @@ def _upsert_issue_local(repo_name: str, issue: dict) -> None:
         [lbl["name"] if isinstance(lbl, dict) else str(lbl) for lbl in raw_labels]
     )
     conn = get_connection()
+    state_reason = _resolve_single_issue_state_reason(conn, repo_name, issue)
     sql.execute(conn,
         """
         INSERT INTO issues (repo_name, number, title, body, state, labels, synced_at,
-                            milestone_number, milestone_title)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            milestone_number, milestone_title, state_reason)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (repo_name, number) DO UPDATE SET
             title            = excluded.title,
             body             = excluded.body,
@@ -11033,7 +11066,8 @@ def _upsert_issue_local(repo_name: str, issue: dict) -> None:
             labels           = excluded.labels,
             synced_at        = excluded.synced_at,
             milestone_number = excluded.milestone_number,
-            milestone_title  = excluded.milestone_title
+            milestone_title  = excluded.milestone_title,
+            state_reason     = excluded.state_reason
         """,
         (
             repo_name,
@@ -11045,6 +11079,7 @@ def _upsert_issue_local(repo_name: str, issue: dict) -> None:
             time.time(),
             issue.get("milestone_number"),
             issue.get("milestone_title"),
+            state_reason,
         ),
     )
     conn.commit()
