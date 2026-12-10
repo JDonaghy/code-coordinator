@@ -1855,20 +1855,21 @@ class BoardDoctorConfig:
 
     This is a SIBLING top-level section to ``pipeline:``, not nested under
     it — unlike ``LivenessAuditorConfig``. The investigate tier's actual
-    on/off decision is two-part: a repo must opt in via its own
+    on/off decision is two-part: a repo's own
     ``repos[].board_doctor.investigate`` (``Repo.board_doctor``, default
-    ``False``) AND this fleet-wide switch must be armed. Either one being
-    ``False`` disarms the tier for that repo; a stuck row then falls
+    ``True``) AND this fleet-wide switch must both be armed. Either one
+    being ``False`` disarms the tier for that repo; a stuck row then falls
     through to the alert tier (C4) exactly as it did before the investigate
     tier existed.
 
-    ``investigate`` defaults to ``True`` at the fleet level — the per-repo
-    default of ``False`` is already the safety-by-default gate, so this
-    switch exists purely as an operator kill switch (e.g. during an
-    incident, or while the investigate tier's dispatch budget is being
-    tuned), not as a second "off by default" layer. ``coord drive-queue
-    sweep --no-investigate`` is the equivalent one-shot CLI override for a
-    single sweep, without editing ``coordinator.yml``.
+    ``investigate`` defaults to ``True`` at the fleet level, same as the
+    per-repo default — the tier has a proven fleet-wide track record, so
+    neither layer requires an explicit opt-in anymore. This switch exists
+    purely as an operator kill switch (e.g. during an incident, or while
+    the investigate tier's dispatch budget is being tuned), not as a
+    safety-by-default gate. ``coord drive-queue sweep --no-investigate``
+    is the equivalent one-shot CLI override for a single sweep, without
+    editing ``coordinator.yml``.
 
     `coord.board_doctor_policy._investigate_tier_enabled` is the single
     function that reads both this field and the per-repo opt-in — see its
@@ -1893,11 +1894,13 @@ class BoardDoctorConfig:
     field and the per-repo switch.
 
     ``followthrough`` is the fleet-wide switch for the merged-partial
-    follow-through disposition, mirroring ``stale_race`` exactly: a repo
-    must still opt in via ``repos[].board_doctor.followthrough``.
-    ``followthrough_cap`` is the per-issue budget — the most follow-up
-    issues one plan may file; a plan proposing more is rejected and
-    alerted instead of written.
+    follow-through disposition, mirroring ``stale_race`` exactly: a repo's
+    own ``repos[].board_doctor.followthrough`` (``BoardDoctorRepoConfig.
+    followthrough``) defaults ``True`` too, since the disposition has the
+    same proven fleet-wide track record — a repo opts OUT by setting its
+    own field to ``false``. ``followthrough_cap`` is the per-issue budget
+    — the most follow-up issues one plan may file; a plan proposing more
+    is rejected and alerted instead of written.
 
     ``no_progress_minutes`` (#3888) is the fleet-wide threshold the sweep
     uses to decide whether a queue row that is not already in its stuck set
@@ -1938,32 +1941,33 @@ class BoardDoctorConfig:
     on the same read failure as every other knob in this section.
 
     ``auto_refile`` (#4038) is the fleet-wide switch for the auto-refile
-    disposition, mirroring ``followthrough`` exactly: a repo must still opt
-    in via ``repos[].board_doctor.auto_refile``
-    (``BoardDoctorRepoConfig.auto_refile``, default ``False``).
+    disposition, mirroring ``followthrough`` exactly: a repo's own
+    ``repos[].board_doctor.auto_refile``
+    (``BoardDoctorRepoConfig.auto_refile``) defaults ``True`` too, so a
+    repo opts OUT by setting its own field to ``false``.
 
     ``auto_split`` (#4034) is the fleet-wide switch for the auto-split
-    disposition, mirroring ``auto_refile`` exactly: a repo must still opt
-    in via ``repos[].board_doctor.auto_split``
-    (``BoardDoctorRepoConfig.auto_split``, default ``False``).
+    disposition, mirroring ``auto_refile`` exactly: a repo's own
+    ``repos[].board_doctor.auto_split``
+    (``BoardDoctorRepoConfig.auto_split``) defaults ``True`` too.
 
     ``config_drift_autofix`` (#4035) is the fleet-wide switch for the
     config-drift autofix disposition, mirroring ``auto_split`` exactly: a
-    repo must still opt in via ``repos[].board_doctor.
-    config_drift_autofix`` (``BoardDoctorRepoConfig.config_drift_autofix``,
-    default ``False``).
+    repo's own ``repos[].board_doctor.
+    config_drift_autofix`` (``BoardDoctorRepoConfig.config_drift_autofix``)
+    defaults ``True`` too.
 
     ``triage`` (#4100) is the fleet-wide kill switch for #4093's
     triage-first routing — every edge it reaches (the Test-stage retry/
     route table, the CI-red merge-gate route, the merge-conflict route)
     — mirroring ``auto_refile``/``auto_split``/``config_drift_autofix``
-    exactly: a repo must still opt in via ``repos[].board_doctor.triage``
-    (``BoardDoctorRepoConfig.triage``, default ``False``), so the system
-    ships OFF everywhere until BOTH this fleet switch and a repo's own
-    opt-in are true. Read fresh on every call
-    (``coord.board_doctor_policy._triage_tier_enabled``, never cached), so
-    flipping it here takes effect on the very next tick/poll — no daemon
-    or ``coord drive`` restart needed.
+    exactly: a repo's own ``repos[].board_doctor.triage``
+    (``BoardDoctorRepoConfig.triage``) defaults ``True`` too, so the
+    system ships ON everywhere unless either this fleet switch or a
+    repo's own field is explicitly set to ``false``. Read fresh on every
+    call (``coord.board_doctor_policy._triage_tier_enabled``, never
+    cached), so flipping it here takes effect on the very next tick/poll
+    — no daemon or ``coord drive`` restart needed.
     """
 
     investigate: bool = True
@@ -3752,10 +3756,10 @@ class Config:
     notifications: NotificationsConfig = field(default_factory=NotificationsConfig)
     # #2179 — absent block == disabled == coord never talks to coord-portal.
     portal: PortalConfig = field(default_factory=PortalConfig)
-    # #3771 — absent block == investigate=True fleet-wide, but every repo's
-    # own board_doctor.investigate still defaults to False, so a repo that
-    # says nothing behaves exactly as it did before the investigate tier
-    # existed (stuck rows fall through to the alert tier).
+    # #3771/#4357 — absent block == investigate=True fleet-wide, and every
+    # repo's own board_doctor.investigate also defaults to True, so a repo
+    # that says nothing participates in the investigate tier; it must set
+    # the field to false to fall through to the alert tier instead.
     board_doctor: BoardDoctorConfig = field(default_factory=BoardDoctorConfig)
     # #3985 — absent block == auto_split.enabled=True fleet-wide (its own
     # switch, independent of preflight_guard.enabled).
@@ -4780,10 +4784,11 @@ def _parse_integration_surfaces(raw: Any, repo_index: int) -> list[IntegrationSu
 def _parse_board_doctor_repo_config(raw: Any, repo_index: int) -> BoardDoctorRepoConfig:
     """Parse the ``board_doctor`` block for a single repo.
 
-    When *raw* is ``None`` (key absent from YAML), ``investigate``/
-    ``finish``/``followthrough`` stay at their safety-by-default ``False``,
-    while ``stale_race`` stays at its participate-by-default ``True`` — see
-    :class:`BoardDoctorRepoConfig`.
+    When *raw* is ``None`` (key absent from YAML), ``finish`` stays at its
+    safety-by-default ``False``, while ``investigate``/``stale_race``/
+    ``followthrough``/``auto_refile``/``auto_split``/
+    ``config_drift_autofix``/``triage`` all stay at their
+    participate-by-default ``True`` — see :class:`BoardDoctorRepoConfig`.
     """
     if raw is None:
         return BoardDoctorRepoConfig()

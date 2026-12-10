@@ -10842,18 +10842,20 @@ class TestAutoRefileEnabled:
     #4038 opt-in gate: ``board_doctor.auto_refile: true`` fleet-wide AND
     the per-repo opt-in."""
 
-    def test_disabled_by_default(self) -> None:
+    def test_enabled_by_default(self) -> None:
+        """#4357: both the fleet-wide and per-repo switches default
+        `True` — a repo participates without an explicit opt-in."""
         repo = Repo(name="quadraui", github="acme/quadraui")
         config = Config(repos=[repo], machines=[])
-        assert ft.auto_refile_enabled("quadraui", config) is False
+        assert ft.auto_refile_enabled("quadraui", config) is True
 
-    def test_enabled_when_both_opt_in(self) -> None:
+    def test_disabled_when_repo_opts_out(self) -> None:
         repo = Repo(
             name="quadraui", github="acme/quadraui",
-            board_doctor=BoardDoctorRepoConfig(auto_refile=True),
+            board_doctor=BoardDoctorRepoConfig(auto_refile=False),
         )
         config = Config(repos=[repo], machines=[])
-        assert ft.auto_refile_enabled("quadraui", config) is True
+        assert ft.auto_refile_enabled("quadraui", config) is False
 
     def test_fleet_kill_switch_disarms_a_repo_that_opted_in(self) -> None:
         repo = Repo(
@@ -11016,18 +11018,20 @@ class TestAutoSplitEnabled:
     #4034 opt-in gate: ``board_doctor.auto_split: true`` fleet-wide AND the
     per-repo opt-in."""
 
-    def test_disabled_by_default(self) -> None:
+    def test_enabled_by_default(self) -> None:
+        """#4357: both the fleet-wide and per-repo switches default
+        `True` — a repo participates without an explicit opt-in."""
         repo = Repo(name="quadraui", github="acme/quadraui")
         config = Config(repos=[repo], machines=[])
-        assert ft.auto_split_enabled("quadraui", config) is False
+        assert ft.auto_split_enabled("quadraui", config) is True
 
-    def test_enabled_when_both_opt_in(self) -> None:
+    def test_disabled_when_repo_opts_out(self) -> None:
         repo = Repo(
             name="quadraui", github="acme/quadraui",
-            board_doctor=BoardDoctorRepoConfig(auto_split=True),
+            board_doctor=BoardDoctorRepoConfig(auto_split=False),
         )
         config = Config(repos=[repo], machines=[])
-        assert ft.auto_split_enabled("quadraui", config) is True
+        assert ft.auto_split_enabled("quadraui", config) is False
 
     def test_fleet_kill_switch_disarms_a_repo_that_opted_in(self) -> None:
         repo = Repo(

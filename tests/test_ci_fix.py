@@ -873,11 +873,10 @@ class TestDispatchCiFixTriageMechanical:
 
     @pytest.fixture(autouse=True)
     def _triage_enabled(self, two_machine_config: Config) -> None:
-        # #4100: this class exercises the triage-first CI-red route, so
-        # `api`'s own opt-in must be armed — `two_machine_config`'s `api`
-        # repo defaults to `board_doctor.triage=False`, same as every
-        # other repo, so a test exercising the classifier must opt in
-        # explicitly rather than rely on a fixture-wide default.
+        # #4100/#4357: this class exercises the triage-first CI-red
+        # route. `api`'s own `board_doctor.triage` now defaults `True`
+        # (same as every other repo), but this stays explicit so the
+        # class's intent reads on its own regardless of the default.
         two_machine_config.repo("api").board_doctor.triage = True
 
     def test_clippy_error_routes_to_mechanic_leg(
@@ -1261,12 +1260,16 @@ class TestDispatchCiFixTriageSubstantive:
 
 
 class TestDispatchCiFixTriageGating:
-    """#4100: `api`'s `board_doctor.triage` stays at its default `False` —
+    """#4100/#4357: `api` explicitly opts OUT of `board_doctor.triage` —
     unlike every class above, no `_triage_enabled` autouse fixture arms it
     — so the triage-first route must never fire at all, even for a log
     that would otherwise classify mechanical."""
 
-    def test_triage_off_by_default_falls_through_to_ordinary_worker(
+    @pytest.fixture(autouse=True)
+    def _triage_disabled(self, two_machine_config: Config) -> None:
+        two_machine_config.repo("api").board_doctor.triage = False
+
+    def test_triage_opted_out_falls_through_to_ordinary_worker(
         self, two_machine_config: Config, coord_db,
     ) -> None:
         assert two_machine_config.repo("api").board_doctor.triage is False

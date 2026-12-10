@@ -589,7 +589,8 @@ def followthrough_enabled(repo_name: str, config: Any) -> bool:
     Three independent gates, mirroring the other board-doctor tiers:
     :data:`NO_FOLLOWTHROUGH_ENV_VAR`, the fleet-wide
     ``board_doctor.followthrough`` switch, and the per-repo
-    ``repos[].board_doctor.followthrough`` opt-in (default off).
+    ``repos[].board_doctor.followthrough`` switch (default on; a repo
+    opts out by setting it to ``false``).
     """
     if os.environ.get(NO_FOLLOWTHROUGH_ENV_VAR):
         return False
@@ -2073,7 +2074,8 @@ def auto_refile_enabled(repo_name: str, config: Any) -> bool:
     Three independent gates, same shape as :func:`followthrough_enabled`:
     :data:`NO_AUTO_REFILE_ENV_VAR`, the fleet-wide ``board_doctor.
     auto_refile`` switch, and the per-repo ``repos[].board_doctor.
-    auto_refile`` opt-in (default off).
+    auto_refile`` switch (default on; a repo opts out by setting it to
+    ``false``).
     """
     if os.environ.get(NO_AUTO_REFILE_ENV_VAR):
         return False
@@ -2519,8 +2521,8 @@ def auto_split_enabled(repo_name: str, config: Any) -> bool:
 
     Three independent gates, same shape as :func:`auto_refile_enabled`:
     :data:`NO_AUTO_SPLIT_ENV_VAR`, the fleet-wide ``board_doctor.auto_split``
-    switch, and the per-repo ``repos[].board_doctor.auto_split`` opt-in
-    (default off).
+    switch, and the per-repo ``repos[].board_doctor.auto_split`` switch
+    (default on; a repo opts out by setting it to ``false``).
     """
     if os.environ.get(NO_AUTO_SPLIT_ENV_VAR):
         return False
