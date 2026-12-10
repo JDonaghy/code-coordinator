@@ -698,11 +698,13 @@ class TestGetOpenChildrenLiveState:
         assert {c["number"] for c in children} == {1039, 1040}
 
 
-class TestGetIssueParentLive:
-    """:func:`coord.github_ops.get_issue_parent_live` (#4378) — a direct
-    GraphQL ``issue(number) { parent { number } }`` read, the fallback
-    :class:`coord.board_doctor_followthrough.GitHubFollowThroughWriter`
-    reaches for when the REST ``.parent`` field disagrees."""
+class TestGetIssueParent:
+    """:func:`coord.github_ops.get_issue_parent` (#4378) — a direct GraphQL
+    ``issue(number) { parent { number } }`` read. #4378: REST's ``GET
+    /issues/{n}`` never actually carries a ``parent`` field (confirmed
+    live against a real sub-issue), so an earlier REST-based version of
+    this function always read back ``None`` — GraphQL is the one source
+    that resolves an already-linked parent correctly."""
 
     @staticmethod
     def _graphql_parent(number: int | None) -> str:
@@ -711,18 +713,18 @@ class TestGetIssueParentLive:
 
     def test_returns_parent_number(self) -> None:
         with patch("coord.github_ops._gh", return_value=self._graphql_parent(2530)):
-            assert github_ops.get_issue_parent_live("acme/api", 3102) == {"number": 2530}
+            assert github_ops.get_issue_parent("acme/api", 3102) == {"number": 2530}
 
     def test_no_parent_returns_none(self) -> None:
         with patch("coord.github_ops._gh", return_value=self._graphql_parent(None)):
-            assert github_ops.get_issue_parent_live("acme/api", 3102) is None
+            assert github_ops.get_issue_parent("acme/api", 3102) is None
 
     def test_gh_failure_returns_none(self) -> None:
         with patch("coord.github_ops._gh", side_effect=RuntimeError("gh boom")):
-            assert github_ops.get_issue_parent_live("acme/api", 3102) is None
+            assert github_ops.get_issue_parent("acme/api", 3102) is None
 
     def test_malformed_repo_returns_none(self) -> None:
-        assert github_ops.get_issue_parent_live("not-a-slug", 3102) is None
+        assert github_ops.get_issue_parent("not-a-slug", 3102) is None
 
     def test_unresolvable_issue_returns_none(self) -> None:
         # GitHub's response simply omits the `issue` field for a number it
@@ -732,7 +734,7 @@ class TestGetIssueParentLive:
             "coord.github_ops._gh",
             return_value=json.dumps({"data": {"repository": {}}}),
         ):
-            assert github_ops.get_issue_parent_live("acme/api", 3102) is None
+            assert github_ops.get_issue_parent("acme/api", 3102) is None
 
 
 class _FakeCompletedProcess:

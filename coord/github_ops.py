@@ -936,37 +936,22 @@ def get_sub_issues(repo: str, issue_number: int) -> list[dict]:
 
 
 def get_issue_parent(repo: str, issue_number: int) -> dict | None:
-    """The parent of *issue_number*, or ``None`` when it has none.
+    """*issue_number*'s parent, or ``None`` when it has none.
 
-    Reads the ``parent`` field GitHub already includes on ``GET
-    /issues/{n}`` (confirmed live while filing #1195 — no preview header
-    needed). ``None`` covers both "field absent" and the documented
-    ``parent: null`` shape.
-    """
-    raw = _gh("api", f"repos/{repo}/issues/{issue_number}", "--jq", ".parent",
-        caller="github_ops.get_issue_parent")
-    stripped = raw.strip()
-    if not stripped or stripped == "null":
-        return None
-    return _json_loads_or(stripped, default=None)
-
-
-def get_issue_parent_live(repo: str, issue_number: int) -> dict | None:
-    """*issue_number*'s parent via a direct GraphQL ``issue(number) {
-    parent { number } }`` read, rather than the REST ``.parent`` field
-    :func:`get_issue_parent` reads.
-
-    #4378: a live incident showed the two disagreeing for an
-    already-linked sub-issue — :func:`get_issue_parent` read back
-    ``None``/wrong-parent for a link a direct GraphQL query (the exact
-    shape used to confirm it by hand) resolved correctly. This is the
-    fallback :class:`coord.board_doctor_followthrough.
-    GitHubFollowThroughWriter.add_child` reaches for before concluding an
-    ``add_sub_issue`` 422 ("duplicate sub-issue") describes a real failure
-    rather than an already-correct link the REST field just hasn't
-    surfaced. Returns ``None`` on any failure (bad *repo*, a ``gh`` error,
-    an unresolvable issue, or no parent) — same fail-closed-to-"no answer"
-    contract as the REST read, so callers can treat it identically.
+    Reads a direct GraphQL ``issue(number) { parent { number } }`` query
+    — the same shape #1195 used to confirm a link by hand — rather than
+    REST's ``GET /issues/{n}``. #4378: that REST response never actually
+    carries a ``parent`` field (confirmed live against a real sub-issue:
+    it has ``parent_issue_url``/``sub_issues_summary`` instead), so an
+    earlier REST-based version of this function always read back
+    ``None``, making every caller that checks "is this already linked"
+    blind. GraphQL is the one source that resolves correctly; every
+    caller — including :class:`coord.board_doctor_followthrough.
+    GitHubFollowThroughWriter.add_child`'s pre-write check, its
+    post-``add_sub_issue`` read-back loop, and its 422 ("duplicate
+    sub-issue") recovery — now reads through this single function.
+    Returns ``None`` on any failure (bad *repo*, a ``gh`` error, an
+    unresolvable issue, or no parent).
     """
     try:
         owner, name = repo.split("/", 1)
@@ -979,7 +964,7 @@ def get_issue_parent_live(repo: str, issue_number: int) -> dict | None:
     )
     try:
         data = _gh_json("api", "graphql", "-f", f"query={query}", default={},
-            caller="github_ops.get_issue_parent_live")
+            caller="github_ops.get_issue_parent")
     except RuntimeError:
         return None
     data_field = data.get("data") if isinstance(data, dict) else None
