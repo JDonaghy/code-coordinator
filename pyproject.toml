@@ -287,6 +287,12 @@ coord = [
     # same "no source checkout on a worker machine" reasoning as `templates/*`
     # above.
     "tranche_template.js",
+    # #4356: the persisted failure-recipe cache `coord.failure_recipes.
+    # DEFAULT_RECIPES_PATH` reads relative to this installed module's own
+    # file — same "no source checkout on a worker machine" reasoning as
+    # `templates/*` above; the triage classifier runs wherever the Test
+    # stage's own Python process runs, not just from a repo checkout.
+    "docs/*.md",
 ]
 
 [tool.pytest.ini_options]
