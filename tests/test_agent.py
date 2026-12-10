@@ -8304,6 +8304,112 @@ def test_git_timeout_expired_raises_git_error() -> None:
         agent_module.subprocess.run = real_run
 
 
+# ── #4354: a `_git` timeout records this host's load at the moment of the
+#    kill, so a scheduling-starved host is distinguishable from a
+#    genuinely hung git process at a glance ──────────────────────────────────
+
+
+def test_git_timeout_records_host_load(monkeypatch) -> None:
+    """A `_git` timeout's `_GitError` message carries the SAME "(host load
+    at kill: ...)" note #4130 already folds into a plain-runner smoke
+    timeout (`coord.agent.format_timeout_load_note`) — one question ("was
+    the host starved?"), one rendering, not a second copy of the wording."""
+    monkeypatch.setattr(
+        agent, "_current_load_snapshot",
+        lambda: {"load1": 31.7, "load5": 17.77, "load15": 9.59, "cpu_count": 16},
+    )
+
+    def fake_run(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs.get("timeout"))
+
+    monkeypatch.setattr(agent.subprocess, "run", fake_run)
+
+    with pytest.raises(_GitError, match=r"host load at kill: 1m=31\.70, cores=16"):
+        agent._git(Path("/tmp"), "worktree", "add", "-B", "x", "/tmp/wt", timeout=15.0)
+
+
+def test_git_timeout_load_unknown_when_unmeasurable(monkeypatch) -> None:
+    """A host whose `os.getloadavg()` is unavailable (e.g. Windows) still
+    raises `_GitError` on a timeout — the load note just says "unknown"
+    rather than crashing or silently omitting that a reading was tried."""
+    monkeypatch.setattr(agent, "_current_load_snapshot", lambda: None)
+
+    def fake_run(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs.get("timeout"))
+
+    monkeypatch.setattr(agent.subprocess, "run", fake_run)
+
+    with pytest.raises(_GitError, match=r"host load at kill: unknown"):
+        agent._git(Path("/tmp"), "fetch", "origin", timeout=15.0)
+
+
+# ── #4354: `git worktree add`'s own timeout scales with observed host
+#    load instead of a fixed 15s budget ──────────────────────────────────────
+
+
+def test_worktree_add_timeout_is_base_on_a_quiet_host(monkeypatch) -> None:
+    """Load at/below one-per-core (quadraui's own build matrices aside, the
+    common case) gets the plain base budget — unchanged from before #4354
+    for a host that isn't actually busy."""
+    monkeypatch.setattr(
+        agent, "_current_load_snapshot",
+        lambda: {"load1": 2.0, "load5": 1.0, "load15": 0.5, "cpu_count": 8},
+    )
+    assert agent._worktree_add_timeout() == agent._WORKTREE_ADD_BASE_TIMEOUT_S
+
+
+def test_worktree_add_timeout_scales_up_under_load(monkeypatch) -> None:
+    """#4354: dell64's own incident numbers (load 31.70 across 16 cores,
+    zero agent sessions — the entire load was one Test leg's own cargo/
+    rustc fan-out) must land strictly above the old fixed 15s budget, and
+    at or below the configured ceiling."""
+    monkeypatch.setattr(
+        agent, "_current_load_snapshot",
+        lambda: {"load1": 31.70, "load5": 17.77, "load15": 9.59, "cpu_count": 16},
+    )
+    timeout = agent._worktree_add_timeout()
+    assert agent._WORKTREE_ADD_BASE_TIMEOUT_S < timeout <= agent._WORKTREE_ADD_MAX_TIMEOUT_S
+
+
+def test_worktree_add_timeout_capped_at_ceiling_under_extreme_load(monkeypatch) -> None:
+    """However saturated the host, the scaled timeout never exceeds
+    `_WORKTREE_ADD_MAX_TIMEOUT_S` — a genuinely broken git state still
+    fails in bounded time rather than hanging the dispatch forever."""
+    monkeypatch.setattr(
+        agent, "_current_load_snapshot",
+        lambda: {"load1": 500.0, "load5": 400.0, "load15": 300.0, "cpu_count": 16},
+    )
+    assert agent._worktree_add_timeout() == agent._WORKTREE_ADD_MAX_TIMEOUT_S
+
+
+def test_worktree_add_timeout_falls_back_to_base_when_unmeasurable(monkeypatch) -> None:
+    """A host whose `os.getloadavg()` is unavailable gets the plain base
+    budget, never a guess that it must be busy."""
+    monkeypatch.setattr(agent, "_current_load_snapshot", lambda: None)
+    assert agent._worktree_add_timeout() == agent._WORKTREE_ADD_BASE_TIMEOUT_S
+
+
+def test_git_worktree_add_uses_the_load_scaled_timeout(monkeypatch) -> None:
+    """`_git_worktree_add` passes its own `git worktree add` invocation
+    through `_worktree_add_timeout()` rather than `_git`'s generic 15s
+    default — confirmed by observing the `timeout` kwarg `_git` actually
+    receives."""
+    from coord.agent import _git_worktree_add
+
+    monkeypatch.setattr(agent, "_worktree_add_timeout", lambda: 73.0)
+    seen_timeouts: list[float] = []
+
+    def fake_git(cwd, *args, timeout=15.0, **kwargs):
+        seen_timeouts.append(timeout)
+        return ""
+
+    monkeypatch.setattr(agent, "_git", fake_git)
+
+    _git_worktree_add(Path("/tmp/repo"), ["-B", "x", "/tmp/wt"])
+
+    assert seen_timeouts == [73.0]
+
+
 class TestFetchTimeoutDuringWorktreeSetup:
     """`_setup_worktree`'s `git fetch origin --prune` is best-effort: a
     failure there is swallowed (`origin_has_branch` is cross-checked via
