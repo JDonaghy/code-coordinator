@@ -1241,6 +1241,7 @@ def dispatch(
     credential_timeout_fetcher=None,
     issue_liveness_fetcher=None,
     board: "Board | None" = None,
+    pr_liveness_ensurer=None,
 ) -> dict:
     """POST an assignment to the agent server on the target machine.
 
@@ -1291,6 +1292,25 @@ def dispatch(
     branch cut from the default branch never masquerades as "this issue's
     work already merged". See `coord.dispatch_liveness` for the single
     function all three predicates funnel through.
+
+    *pr_liveness_ensurer* (#4350) is `(repo_github: str, branch: str) ->
+    dict | None`. When given, and `proposal.target_branch` is set — a
+    follow-up/continuation dispatch landing on an EXISTING branch, per
+    that field's own docstring, never a brand-new one — it is called
+    right after the STRUCTURAL DISPATCH-LIVENESS GATE below to self-heal
+    the #4350 gap: an operator who closes a branch's only PR early (a
+    dead no-op fix-round, a believed-empty diff, ...) leaves the issue
+    open/queued, so the drive queue correctly keeps dispatching real work
+    onto that branch, but with no open PR left for `coord merge` to see,
+    and nothing reopened or recreated one. `coord.github_ops.
+    ensure_live_pr_for_branch` is the real implementation — see its
+    docstring for the reopen-first, create-as-fallback resolution. `None`
+    (the default) performs no check at all, the SAME opt-in-by-None shape
+    as *status_fetcher* / *credential_fetcher* / *issue_liveness_fetcher*
+    above — every existing caller of `dispatch()`/`dispatch_with_retry()`
+    is unaffected until a caller wires a real one in. Any exception it
+    raises is caught and logged, never re-raised — this is best-effort
+    self-healing, not a precondition a dispatch can fail on.
     """
     machine = next(
         (m for m in config.machines if m.name == proposal.machine_name), None
@@ -1690,6 +1710,24 @@ def dispatch(
             assignment_type=proposal.type,
         )
         raise DispatchRefused(refusal.reason)
+
+    # #4350: STRUCTURAL PR-LIVENESS GATE — opt-in (see *pr_liveness_ensurer*
+    # above). Only meaningful for a dispatch landing on an EXISTING branch
+    # (`proposal.target_branch` set) — a brand-new branch has never had a
+    # PR, so there is nothing to self-heal yet; that case is left to
+    # `coord.review.dispatch_pending_pr_opens` once the branch actually has
+    # commits. Best-effort: a failure here must never block an otherwise
+    # valid dispatch, so any exception is caught and logged, not re-raised.
+    if pr_liveness_ensurer is not None and proposal.target_branch and repo is not None:
+        try:
+            pr_liveness_ensurer(repo.github, proposal.target_branch)
+        except Exception:  # noqa: BLE001 — advisory self-heal, never blocking
+            _log.warning(
+                "dispatch: pr_liveness_ensurer raised for %s#%s branch %r — "
+                "continuing without self-healing a possibly-closed PR",
+                proposal.repo_name, proposal.issue_number, proposal.target_branch,
+                exc_info=True,
+            )
 
     deny_commands: list[str] = []
     if repo is not None and repo.worker_permissions is not None:
@@ -2325,6 +2363,7 @@ def dispatch_with_retry(
     credential_timeout_fetcher=None,
     issue_liveness_fetcher=None,
     board: "Board | None" = None,
+    pr_liveness_ensurer=None,
 ) -> dict:
     """Dispatch with exponential backoff on transient failures.
 
@@ -2347,6 +2386,9 @@ def dispatch_with_retry(
     `enforce_preflight_guard`'s docstring for the STRUCTURAL PREFLIGHT-
     SIZE GATE it opts into. Defaults to `None` for callers that don't
     have a board in scope, same fail-open posture as the gate itself.
+
+    *pr_liveness_ensurer* (#4350) is forwarded to `dispatch()` untouched —
+    see its docstring for the STRUCTURAL PR-LIVENESS GATE it opts into.
     """
     from coord.network import classify_error, is_retryable
 
@@ -2361,6 +2403,7 @@ def dispatch_with_retry(
                 credential_timeout_fetcher=credential_timeout_fetcher,
                 issue_liveness_fetcher=issue_liveness_fetcher,
                 board=board,
+                pr_liveness_ensurer=pr_liveness_ensurer,
             )
         except httpx.HTTPError as exc:
             state, reason = classify_error(exc)

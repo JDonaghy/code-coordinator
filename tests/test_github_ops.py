@@ -842,6 +842,167 @@ class TestReopenIssue:
             github_ops.reopen_issue("acme/api", 42)
 
 
+class TestReopenPr:
+    # `reopen_pr` (#4350) mirrors `TestReopenIssue` above exactly — the PR
+    # side of the same "shell out directly so the idempotency text can be
+    # inspected" contract.
+
+    def test_regular_pr_reopens(self) -> None:
+        with patch(
+            "coord.github_ops.subprocess.run",
+            return_value=_FakeCompletedProcess(),
+        ) as mock_run:
+            github_ops.reopen_pr("acme/api", 2090)
+        assert mock_run.call_args.args[0] == [
+            "gh", "pr", "reopen", "2090", "--repo", "acme/api",
+        ]
+
+    def test_still_idempotent_on_already_open(self) -> None:
+        with patch(
+            "coord.github_ops.subprocess.run",
+            return_value=_FakeCompletedProcess(1, "GraphQL: Pull request is already open"),
+        ):
+            github_ops.reopen_pr("acme/api", 2090)  # must not raise
+
+    def test_raises_on_other_gh_failure(self) -> None:
+        with patch(
+            "coord.github_ops.subprocess.run",
+            return_value=_FakeCompletedProcess(1, "GraphQL: Pull request is merged"),
+        ):
+            with pytest.raises(RuntimeError, match="Pull request is merged"):
+                github_ops.reopen_pr("acme/api", 2090)
+
+    def test_posts_comment_before_reopening(self) -> None:
+        calls: list = []
+        with patch(
+            "coord.github_ops.post_issue_comment",
+            lambda repo, number, comment: calls.append((repo, number, comment)),
+        ), patch(
+            "coord.github_ops.subprocess.run",
+            return_value=_FakeCompletedProcess(),
+        ) as mock_run:
+            github_ops.reopen_pr("acme/api", 2090, comment="reopening for #4350")
+        assert calls == [("acme/api", 2090, "reopening for #4350")]
+        mock_run.assert_called_once()
+
+
+class TestFindLatestPrForBranch:
+    def test_returns_closed_pr(self) -> None:
+        raw = json.dumps([{"number": 2090, "url": "https://x/pull/2090", "state": "CLOSED"}])
+        with patch("coord.github_ops._gh", return_value=raw):
+            found = github_ops.find_latest_pr_for_branch("acme/api", "issue-9-fix")
+        assert found == {"number": 2090, "url": "https://x/pull/2090", "state": "CLOSED"}
+
+    def test_none_when_never_opened(self) -> None:
+        with patch("coord.github_ops._gh", return_value="[]"):
+            assert github_ops.find_latest_pr_for_branch("acme/api", "issue-9-fix") is None
+
+
+class TestEnsureLivePrForBranch:
+    # `ensure_live_pr_for_branch` (#4350) is the self-heal: before a leg's
+    # result lands on a branch, make sure it still has a LIVE PR — reopen
+    # a closed one, falling back to a fresh PR only when `gh` itself
+    # refuses to reopen it.
+
+    def test_returns_existing_open_pr_unchanged(self) -> None:
+        with (
+            patch.object(
+                github_ops, "find_pr_for_branch",
+                lambda repo, branch: {"number": 10, "url": "u10"},
+            ),
+            patch.object(
+                github_ops, "find_latest_pr_for_branch",
+                side_effect=AssertionError("must not look further once OPEN is found"),
+            ),
+        ):
+            result = github_ops.ensure_live_pr_for_branch(
+                "acme/api", "issue-9-fix", base="main", title="t", body="b",
+            )
+        assert result == {"number": 10, "url": "u10", "existed": True}
+
+    def test_reopens_a_closed_pr_instead_of_opening_a_fresh_one(self) -> None:
+        reopened: list[int] = []
+        with (
+            patch.object(github_ops, "find_pr_for_branch", lambda repo, branch: None),
+            patch.object(
+                github_ops, "find_latest_pr_for_branch",
+                lambda repo, branch: {"number": 2090, "url": "u2090", "state": "CLOSED"},
+            ),
+            patch.object(
+                github_ops, "reopen_pr",
+                lambda repo, number, comment=None: reopened.append(number),
+            ),
+            patch.object(
+                github_ops, "create_pr",
+                side_effect=AssertionError("must reopen, not create a fresh PR"),
+            ),
+        ):
+            result = github_ops.ensure_live_pr_for_branch(
+                "acme/api", "issue-9-fix", base="main", title="t", body="b",
+            )
+        assert reopened == [2090]
+        assert result == {"number": 2090, "url": "u2090", "reopened": True}
+
+    def test_falls_back_to_a_fresh_pr_when_reopen_itself_fails(self) -> None:
+        """A PR that merged in the meantime, or whose base branch is gone,
+        makes `gh pr reopen` itself refuse — `ensure_live_pr_for_branch`
+        must still land a live PR rather than giving up (#4350)."""
+        with (
+            patch.object(github_ops, "find_pr_for_branch", lambda repo, branch: None),
+            patch.object(
+                github_ops, "find_latest_pr_for_branch",
+                lambda repo, branch: {"number": 2090, "url": "u2090", "state": "CLOSED"},
+            ),
+            patch.object(
+                github_ops, "reopen_pr",
+                side_effect=RuntimeError("gh pr reopen #2090 failed: already merged"),
+            ),
+            patch.object(
+                github_ops, "create_pr",
+                lambda repo, *, base, head, title, body: {
+                    "number": 2200, "url": "u2200", "existed": False,
+                },
+            ),
+        ):
+            result = github_ops.ensure_live_pr_for_branch(
+                "acme/api", "issue-9-fix", base="main", title="t", body="b",
+            )
+        assert result == {"number": 2200, "url": "u2200", "existed": False}
+
+    def test_creates_a_fresh_pr_when_branch_never_had_one(self) -> None:
+        with (
+            patch.object(github_ops, "find_pr_for_branch", lambda repo, branch: None),
+            patch.object(github_ops, "find_latest_pr_for_branch", lambda repo, branch: None),
+            patch.object(
+                github_ops, "reopen_pr",
+                side_effect=AssertionError("must not try to reopen — no PR ever existed"),
+            ),
+            patch.object(
+                github_ops, "create_pr",
+                lambda repo, *, base, head, title, body: {
+                    "number": 11, "url": "u11", "existed": False,
+                },
+            ),
+        ):
+            result = github_ops.ensure_live_pr_for_branch(
+                "acme/api", "issue-9-fix", base="main", title="t", body="b",
+            )
+        assert result == {"number": 11, "url": "u11", "existed": False}
+
+    def test_returns_none_when_every_attempt_fails(self) -> None:
+        with (
+            patch.object(github_ops, "find_pr_for_branch", lambda repo, branch: None),
+            patch.object(github_ops, "find_latest_pr_for_branch", lambda repo, branch: None),
+            patch.object(
+                github_ops, "create_pr", side_effect=RuntimeError("gh: unreachable"),
+            ),
+        ):
+            result = github_ops.ensure_live_pr_for_branch(
+                "acme/api", "issue-9-fix", base="main", title="t", body="b",
+            )
+        assert result is None
+
+
 class TestPrBodyWrappers:
     def test_get_pr_body(self) -> None:
         with patch(
