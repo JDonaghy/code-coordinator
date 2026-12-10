@@ -99,13 +99,14 @@ ACTION_UPSTREAM_PARKED = "followthrough-upstream-parked"
 #: invisible to it on the next sweep.
 ACTION_UPSTREAM_ALREADY_PARKED = "followthrough-upstream-already-parked"
 #: At least one `BLOCKED_ON_UPSTREAM` marker in the resolution text was NOT
-#: confirmed filed/linked by `process_upstream_gaps` — a per-gap failure
-#: (`status in {"error", "unknown-repo"}`, or any status that did not come
-#: back with either a real upstream issue number or a direct park) means
-#: there is nothing durable backing a "parked behind it" claim. Alerted, not
-#: recorded as :data:`ACTION_UPSTREAM_PARKED` — leaving the row eligible for
-#: a fresh attempt on the next sweep rather than silently stuck "already
-#: parked" behind a gap that was never actually filed.
+#: confirmed filed/linked (or confirmed not real, #4367) by
+#: `process_upstream_gaps` — a per-gap failure (`status in {"error",
+#: "unknown-repo"}`, or any status that did not come back with either a real
+#: upstream issue number or a `"not-a-gap"` verification) means there is
+#: nothing durable backing a "parked behind it" claim. Alerted, not recorded
+#: as :data:`ACTION_UPSTREAM_PARKED` — leaving the row eligible for a fresh
+#: attempt on the next sweep rather than silently stuck "already parked"
+#: behind a gap that was never actually filed.
 ACTION_UPSTREAM_PARK_FAILED = "followthrough-upstream-park-failed"
 #: Minted when `run_followthrough`'s own *already_rejected_unchanged*
 #: argument is ``True`` (seeded by the caller, `coord.board_doctor.
@@ -1515,22 +1516,40 @@ def _upstream_parked_comment(outcomes: Sequence[Any]) -> str:
 
 def _upstream_gap_resolved(outcome: Any) -> bool:
     """Did :func:`~coord.upstream_gaps.process_upstream_gaps` actually
-    confirm *outcome*'s gap filed/linked, rather than merely not raising
-    (#4079c)?
+    confirm *outcome*'s gap filed/linked — or verified not real at all —
+    rather than merely not raising (#4079c)?
 
     ``process_upstream_gaps`` catches per-gap failures internally and
     RETURNS them rather than raising, so ``status`` can come back
     ``"error"`` or ``"unknown-repo"`` (the gap's named repo is not in
     `coordinator.yml`) with no exception ever thrown. A resolved outcome is
     either a real, linked upstream issue (``"filed"``/``"already-filed"``/
-    ``"deduped"`` with ``number`` set) or a direct park that needed no
-    upstream issue at all (``"not-a-gap"`` with ``outcome.parked`` true,
-    #3930/#3977) — anything else did not actually land.
+    ``"deduped"`` with ``number`` set) or a confirmed-not-real gap
+    (``"not-a-gap"``, #3930/#3977) that needed no upstream issue at all —
+    anything else did not actually land.
+
+    ``"not-a-gap"`` is resolved regardless of ``outcome.parked`` (#4367):
+    that flag only reports whether :func:`~coord.upstream_gaps._park_queue_
+    row`'s SEPARATE drive-queue hold also landed, and it correctly comes
+    back ``False`` for THIS call site every time — a `merged-partial` row
+    (the only shape :func:`run_followthrough` ever calls this for) has
+    already landed as far as the queue is concerned, so that function
+    deliberately leaves it alone (see its own docstring: "A `done`/
+    `merged-partial` row is left alone"). Requiring ``parked`` here treated
+    that correct no-op as a failure and reported
+    :data:`ACTION_UPSTREAM_PARK_FAILED` forever for a gap that was, in
+    fact, verified not real and had nothing left to file or link —
+    quadrafiles#73 cascaded that stuck row into 17 unrelated held
+    dependents (#4177) before this was caught. The mechanical #3930
+    verification that actually confirms "not real" already happened
+    before ``status`` could come back ``"not-a-gap"`` at all — the queue
+    hold is a best-effort side effect on top of that, not part of the
+    confirmation itself.
     """
     if outcome.status in ("filed", "already-filed", "deduped"):
         return outcome.number is not None
     if outcome.status == "not-a-gap":
-        return bool(outcome.parked)
+        return True
     return False
 
 
