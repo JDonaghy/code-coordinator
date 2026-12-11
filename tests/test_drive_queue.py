@@ -8263,6 +8263,62 @@ def test_a_permanently_blocked_entry_is_not_resumed_even_once_its_after_lands():
     assert plan.launch is None
 
 
+def test_a_parked_entry_whose_after_lands_resumes_to_waiting():
+    """#4380: a `parked` row (parked for some cause unrelated to its
+    `after=` graph, e.g. #1891's CI-pending) whose `last_reason` still
+    carries `_resolve_prereqs`'s unsatisfiable-`after=` verdict gets the
+    SAME #2362 resume a `blocked` row with the identical cause already
+    gets, the moment every named pre-req lands — not just board-doctor's
+    slower #3901 sweep, which only ever reaches a row the ordinary tick has
+    stopped walking."""
+    dep_key = entry_key(REPO, 1650)
+    entries = [
+        entry(1650, position=0, state=STATE_DONE),
+        entry(
+            1655,
+            position=1,
+            after=(dep_key,),
+            state=STATE_PARKED,
+            attempts=0,
+            resumes=0,
+            last_reason=f"pre-req {dep_key} is queued but blocked — it will never satisfy",
+        ),
+    ]
+    plan = plan_tick(entries, board(merged=(1650,)), capacity=1)
+    reconcile = next(r for r in plan.reconciles if r.key == entry_key(REPO, 1655))
+    assert reconcile.outcome == "resumed"
+    assert reconcile.updates["state"] == STATE_WAITING
+    assert reconcile.updates["attempts"] == 0
+    assert reconcile.updates["resumes"] == 1
+
+
+def test_a_parked_entry_on_an_unrelated_cause_is_untouched_by_the_after_resume():
+    """The #4380 `parked` resume above stays scoped exactly like its
+    `blocked` sibling (`test_a_permanently_blocked_entry_is_not_resumed_
+    even_once_its_after_lands`): a row `parked` for a cause that has
+    nothing to do with its `after=` graph (here, a generic premise refusal)
+    must be untouched even though its `after=` pre-req has already landed —
+    the resume's own guard (`is_unsatisfiable_prereq_reason`) must never
+    fire on unrelated reason text."""
+    dep_key = entry_key(REPO, 1650)
+    entries = [
+        entry(1650, position=0, state=STATE_DONE),
+        entry(
+            1656,
+            position=1,
+            after=(dep_key,),
+            state=STATE_PARKED,
+            attempts=0,
+            last_reason=f"prerequisite unmet — {PREMISE_REFUSAL_MARKER}",
+        ),
+    ]
+    plan = plan_tick(entries, board(merged=(1650,)), capacity=2)
+    assert not any(
+        r.key == entry_key(REPO, 1656) and r.outcome == "resumed"
+        for r in plan.reconciles
+    )
+
+
 # ── #3934: a pre-req's live EntryTruth decides the after= edge, never its ──
 # own queue-row `state` — a stored conclusion that stays put even after a
 # DIFFERENT actor changes the pre-req's reality without rewriting that row.

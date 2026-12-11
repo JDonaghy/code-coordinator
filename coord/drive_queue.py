@@ -6586,8 +6586,17 @@ def _reconcile_blocked_after(
     ride_along_members: Mapping[str, str] | None = None,
 ) -> Reconcile | None:
     """#2362: resume a `blocked` entry whose ONLY cause was an unsatisfiable
-    `after=` pre-req, once every named pre-req has since landed. #2756:
-    ALSO resume it the moment the specific unsatisfiable condition clears
+    `after=` pre-req, once every named pre-req has since landed. #4380: the
+    identical caller, from the `STATE_PARKED` branch, for a `parked` entry
+    whose OWN `last_reason` (the top-of-function guard below) still names
+    the same unsatisfiable `after=` verdict — board-doctor's own #3901 sweep
+    (`coord.board_doctor.after_prereqs_landed_for_entry`) already treats
+    `blocked`/`parked` symmetrically for this exact shape, but only ever
+    reaches a row the ordinary tick's walk has stopped looking at; calling
+    this from the `parked` branch too gives it the SAME immediate, no-
+    board-doctor-round-trip resume `blocked` already gets, rather than
+    leaving `parked` to wait on the slower sweep alone. #2756: ALSO resume
+    it the moment the specific unsatisfiable condition clears
     even while OTHER named pre-reqs remain merely in flight — the entry
     returns to `waiting`, where step 4's ordinary deferral machinery takes
     over and produces a live, accurate reason instead of the frozen,
@@ -6721,15 +6730,16 @@ def _reconcile_blocked_after(
         # docstring note above).
         reason = (
             f"{entry.key}'s unsatisfiable pre-req condition cleared — "
-            f"resuming from blocked to waiting on: {diagnosis.dependency_reason} "
+            f"resuming from {entry.state} to waiting on: "
+            f"{diagnosis.dependency_reason} "
             "(#2756, #4310: no resume spent — every named pre-req is "
             "healthy, never this row's own failure)"
         )
     else:
         reason = (
             f"{entry.key}'s pre-req(s) ({', '.join(entry.after)}) now show "
-            "facts.landed — resuming from blocked without an operator "
-            "remove+add, attempt budget reset (#2362)"
+            f"facts.landed — resuming from {entry.state} without an "
+            "operator remove+add, attempt budget reset (#2362, #4380)"
         )
         updates["resumes"] = entry.resumes + 1
     updates["last_reason"] = reason
@@ -11735,8 +11745,94 @@ def plan_tick(
                 if new_attempts is not None:
                     effective_attempts[entry.key] = int(new_attempts)
             continue
-        # entry.state == STATE_PARKED falls through to the #1891/#2182/
-        # #2158/#2063 machinery below.
+        if entry.state == STATE_PARKED:
+            # #4380: give a `parked` row the SAME `after=` self-heal
+            # `blocked` already gets immediately above (#2362/#2756),
+            # before falling through to the `#1891`/`#2182`/`#2158`/`#2063`
+            # machinery below. A row parks for a cause that has nothing to
+            # do with its `after=` graph (a pending merge-gate CI check,
+            # an unrecorded Gate-A sign-off, ...), and every one of those
+            # park writes also overwrites `last_reason` with its OWN
+            # park cause — so `_reconcile_blocked_after`'s own top-of-
+            # function guard (`_is_unsatisfiable_prereq_reason`) only ever
+            # lets this fire for a `parked` row whose CURRENT, freshly-
+            # written `last_reason` happens to be exactly the unsatisfiable-
+            # `after=` verdict text, never for one parked on an unrelated
+            # cause — the two notions stay as mutually exclusive here as
+            # they already are for `blocked`. Before this, that exact
+            # combination had no re-check at all: board-doctor's own #3901
+            # sweep (`coord.board_doctor.after_prereqs_landed_for_entry`)
+            # already treats `blocked`/`parked` symmetrically for this
+            # shape, but only reaches a row the ordinary tick's walk has
+            # stopped looking at — this closes the gap at the tick itself,
+            # the same immediate resume `blocked` already has.
+            parked_after_reconcile = _reconcile_blocked_after(
+                entry,
+                board,
+                states,
+                cycle_keys,
+                live_prereq_terminal,
+                effective_last_reason,
+                prereq_truth,
+                effective_interventions,
+                tranche_members,
+                ride_along_members,
+            )
+            if parked_after_reconcile is not None:
+                # #3536: share the SAME per-repo stagger budget `blocked`'s
+                # identical resume draws from immediately above — a pre-req
+                # landing clears the identical unsatisfiable verdict for
+                # every row chained `--after` it on the same tick, `blocked`
+                # or `parked` alike, so both must draw from one quota rather
+                # than risk doubling the synchronized-poll burst #3536
+                # exists to bound.
+                if (
+                    max_resumes_per_tick_per_repo is not None
+                    and max_resumes_per_tick_per_repo > 0
+                ):
+                    used = resume_quota_used.get(entry.repo, 0)
+                    if used >= max_resumes_per_tick_per_repo:
+                        reason = (
+                            f"{entry.key}'s block cleared (a chained "
+                            "`after=` prereq landed), but this tick already "
+                            f"released {max_resumes_per_tick_per_repo}/"
+                            f"{max_resumes_per_tick_per_repo} {entry.repo} "
+                            "resume slot(s) — staggering the rest to avoid "
+                            "a mass clear tripping GitHub's secondary "
+                            "rate limit fleet-wide (#3536); resuming on a "
+                            "later tick"
+                        )
+                        reconciles.append(
+                            Reconcile(
+                                entry.key,
+                                "resume_staggered",
+                                reason,
+                                occupies=False,
+                                # Leave `last_reason` untouched (empty
+                                # updates): it already IS the unsatisfiable-
+                                # `after=` marker this branch's own guard
+                                # required to get here, so a later tick's
+                                # `_reconcile_blocked_after` call still
+                                # recognises this row and retries the resume
+                                # — same posture as the `blocked` stagger
+                                # branch above.
+                                updates={},
+                            )
+                        )
+                        continue
+                    resume_quota_used[entry.repo] = used + 1
+                reconciles.append(parked_after_reconcile)
+                new_state = parked_after_reconcile.updates.get("state")
+                if new_state:
+                    states[entry.key] = str(new_state)
+                new_attempts = parked_after_reconcile.updates.get("attempts")
+                if new_attempts is not None:
+                    effective_attempts[entry.key] = int(new_attempts)
+                continue
+        # entry.state == STATE_PARKED, once #4380's `after=` check just
+        # above declines to resume it (not that shape, or still
+        # unsatisfiable), falls through to the #1891/#2182/#2158/#2063
+        # machinery below.
         # #2182: a FRESH, single-entry re-derivation of this exact entry's
         # gate, taken by the shell THIS tick (see the `live_ci_gate`
         # parameter doc above) — authoritative over both the cached board
