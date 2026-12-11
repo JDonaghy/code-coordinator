@@ -8264,13 +8264,15 @@ def test_a_permanently_blocked_entry_is_not_resumed_even_once_its_after_lands():
 
 
 def test_a_parked_entry_whose_after_lands_resumes_to_waiting():
-    """#4380: a `parked` row (parked for some cause unrelated to its
-    `after=` graph, e.g. #1891's CI-pending) whose `last_reason` still
-    carries `_resolve_prereqs`'s unsatisfiable-`after=` verdict gets the
-    SAME #2362 resume a `blocked` row with the identical cause already
-    gets, the moment every named pre-req lands — not just board-doctor's
-    slower #3901 sweep, which only ever reaches a row the ordinary tick has
-    stopped walking."""
+    """#4380: a `parked` row never actually gets parked BECAUSE of its
+    `after=` graph (only the waiting walk's unsatisfiable-verdict branch
+    writes that, and it always writes `blocked`, never `parked`) — every
+    REAL park write stamps its own, unrelated cause. This pins the actual
+    production shape: the row parked on an ordinary #1891 CI-pending
+    reading (stale, nothing to do with `after=`), and its named pre-req has
+    SINCE landed — `_reconcile_parked_after` must notice from the live
+    board directly and resume it, not board-doctor's slower #3901 sweep
+    alone."""
     dep_key = entry_key(REPO, 1650)
     entries = [
         entry(1650, position=0, state=STATE_DONE),
@@ -8281,7 +8283,11 @@ def test_a_parked_entry_whose_after_lands_resumes_to_waiting():
             state=STATE_PARKED,
             attempts=0,
             resumes=0,
-            last_reason=f"pre-req {dep_key} is queued but blocked — it will never satisfy",
+            last_reason=(
+                "CI checks have not reported yet, launched 42s ago — "
+                "parking without spending an attempt; the queue resumes "
+                "it automatically once they do, no operator needed (#1891)"
+            ),
         ),
     ]
     plan = plan_tick(entries, board(merged=(1650,)), capacity=1)
@@ -8292,14 +8298,13 @@ def test_a_parked_entry_whose_after_lands_resumes_to_waiting():
     assert reconcile.updates["resumes"] == 1
 
 
-def test_a_parked_entry_on_an_unrelated_cause_is_untouched_by_the_after_resume():
+def test_a_parked_entry_on_an_unrelated_terminal_cause_is_untouched_by_the_after_resume():
     """The #4380 `parked` resume above stays scoped exactly like its
     `blocked` sibling (`test_a_permanently_blocked_entry_is_not_resumed_
-    even_once_its_after_lands`): a row `parked` for a cause that has
-    nothing to do with its `after=` graph (here, a generic premise refusal)
+    even_once_its_after_lands`): a row `parked` on one of the five "no
+    external verdict to poll for" markers (here, a generic premise refusal)
     must be untouched even though its `after=` pre-req has already landed —
-    the resume's own guard (`is_unsatisfiable_prereq_reason`) must never
-    fire on unrelated reason text."""
+    an operator must clear it by hand regardless."""
     dep_key = entry_key(REPO, 1650)
     entries = [
         entry(1650, position=0, state=STATE_DONE),
@@ -8315,6 +8320,38 @@ def test_a_parked_entry_on_an_unrelated_cause_is_untouched_by_the_after_resume()
     plan = plan_tick(entries, board(merged=(1650,)), capacity=2)
     assert not any(
         r.key == entry_key(REPO, 1656) and r.outcome == "resumed"
+        for r in plan.reconciles
+    )
+
+
+def test_a_parked_entry_with_live_merge_ci_in_flight_is_not_resumed_by_a_landed_prereq():
+    """#4380: unlike `blocked` (which `_resolve_prereqs` only ever marks
+    PRE-dispatch), every real `parked` write happens AFTER at least one
+    `coord drive` launch, so a `parked` row can have genuine, in-flight
+    merge-queue progress — here, its own PR with CI still pending. Even
+    though its named `after=` pre-req has landed, `_reconcile_parked_after`
+    must leave this row alone rather than reset it to `waiting` and
+    duplicate/clobber that real progress; the ordinary #1891 CI-pending
+    machinery stays the one re-checking it."""
+    dep_key = entry_key(REPO, 1650)
+    entries = [
+        entry(1650, position=0, state=STATE_DONE),
+        entry(
+            1657,
+            position=1,
+            after=(dep_key,),
+            state=STATE_PARKED,
+            attempts=1,
+            last_reason=(
+                "CI checks have not reported yet, launched 42s ago — "
+                "parking without spending an attempt; the queue resumes "
+                "it automatically once they do, no operator needed (#1891)"
+            ),
+        ),
+    ]
+    plan = plan_tick(entries, board(merged=(1650,), ci_pending=(1657,)), capacity=2)
+    assert not any(
+        r.key == entry_key(REPO, 1657) and r.outcome == "resumed"
         for r in plan.reconciles
     )
 
