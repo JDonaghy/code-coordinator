@@ -80,6 +80,26 @@ def _stuck_in_cooldown_hosts() -> dict[str, str | None]:
     return {h: target for h in hosts}
 
 
+def _last_tick_cordon_verdict() -> tuple[list[str], str | None]:
+    """Hosts the NEWEST `coord release propagate` tick itself cordoned, and
+    the target version it ran against (#4392).
+
+    Thin wrapper around
+    :func:`coord.commands.release._last_tick_cordoned_hosts` — same
+    journal, same "newest record only" reading, reused rather than
+    reimplemented (mirrors `_stuck_in_cooldown_hosts` above). Degrades to
+    ``([], None)`` on any error (no journal, an unreadable one, a thin
+    client) — never load-bearing, same contract as every other reader of
+    this journal in this module.
+    """
+    from coord.commands.release import _last_tick_cordoned_hosts  # noqa: PLC0415
+
+    try:
+        return _last_tick_cordoned_hosts()
+    except Exception:  # noqa: BLE001 — a status render must never fail on this
+        return [], None
+
+
 def _outside_reach_crit_advisories() -> list[dict]:
     """CRIT ``gate.advisory`` findings from the newest `coord release
     propagate` run (#2595) — same journal, same degrade-to-nothing contract
@@ -2174,7 +2194,12 @@ def doctor(
 
     from coord.board_service import read_board  # noqa: PLC0415
     from coord.machine_pause import cordons as fetch_release_cordons  # noqa: PLC0415
-    from coord.release_cordon import idle_overdue_cordons, uncordoned_behind_hosts  # noqa: PLC0415
+    from coord.release_cordon import (  # noqa: PLC0415
+        CordonedIdle,
+        UncordonedBehind,
+        idle_overdue_cordons,
+        uncordoned_behind_hosts,
+    )
 
     try:
         busy_names: set[str] | None = {
@@ -2188,7 +2213,7 @@ def doctor(
     host_versions = {
         name: (health or {}).get("version") for name, health in machine_health.items()
     }
-    overdue_idle: tuple = ()
+    overdue_idle: tuple[CordonedIdle, ...] = ()
     if busy_names is not None:
         idle_names = {mach.name for mach in cfg.machines} - busy_names
         try:
@@ -2200,36 +2225,36 @@ def doctor(
             )
         except Exception:  # noqa: BLE001
             overdue_idle = ()
-    if overdue_idle:
-        click.echo("")
-        click.echo("release cordons (coord release cordon):")
-        for overdue in overdue_idle:
-            any_problem = True
-            click.echo(f"  ✗ CRIT: {overdue.message}")
-
-    # #4392: the mirror case `idle_overdue_cordons` above cannot see — an
-    # idle, version-behind host with NO cordon record at all, not merely one
-    # that has drained and gone stale. `plan_cordons` cordons every such host
-    # on its own on every `coord release propagate` tick, so this should
-    # never outlive one cycle; observing it here at all is the finding (see
-    # `UncordonedBehind`'s own docstring). Uses the SAME `host_versions` /
-    # `idle_names` / cordon store already built above for `overdue_idle` —
-    # one read, two pure questions asked of it.
-    uncordoned_behind: tuple = ()
+    # #4392: the mirror case `idle_overdue_cordons` above cannot see — a host
+    # a propagate tick already decided to cordon (per that tick's own
+    # verdict, read back from the journal) whose cordon has since gone
+    # missing while it is still idle and behind. See `UncordonedBehind`'s
+    # and `uncordoned_behind_hosts`'s own docstrings for why this is built
+    # from propagate's decision rather than re-answered from scratch, and
+    # why that keeps collateral/cooldown/`--no-cordon` hosts out of it.
+    # Uses the SAME `host_versions`/`idle_names`/cordon store already built
+    # above for `overdue_idle` — one read, two pure questions asked of it.
+    uncordoned_behind: tuple[UncordonedBehind, ...] = ()
     if busy_names is not None:
         try:
+            confirmed_cordoned, confirmed_target = _last_tick_cordon_verdict()
             uncordoned_behind = uncordoned_behind_hosts(
                 host_versions=host_versions,
                 target_version=resolved_expected,
                 cordons=fetch_release_cordons(),
                 idle_hosts=idle_names,
                 now=_time.time(),
+                confirmed_cordoned=confirmed_cordoned,
+                confirmed_target_version=confirmed_target,
             )
         except Exception:  # noqa: BLE001
             uncordoned_behind = ()
-    if uncordoned_behind:
+    if overdue_idle or uncordoned_behind:
         click.echo("")
         click.echo("release cordons (coord release cordon):")
+        for overdue in overdue_idle:
+            any_problem = True
+            click.echo(f"  ✗ CRIT: {overdue.message}")
         for stuck in uncordoned_behind:
             any_problem = True
             click.echo(f"  ✗ CRIT: {stuck.message}")

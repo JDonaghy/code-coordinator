@@ -3730,6 +3730,45 @@ def _stuck_hosts_from_journal() -> tuple[list[str], str | None]:
     return [str(h) for h in stuck], (str(target) if target else None)
 
 
+def _last_tick_cordoned_hosts() -> tuple[list[str], str | None]:
+    """Hosts the NEWEST propagate tick itself cordoned, and the version it
+    ran against (#4392 review).
+
+    ``CordonOutcome.cordoned`` (journalled under a run's ``cordons`` key as
+    ``cordoned``) is the one thing on this journal that is propagate's OWN
+    verdict rather than something else re-deriving it: a host only lands
+    there when that exact tick's :func:`~coord.release_cordon.plan_cordons`
+    decided it should be cordoned AND the write succeeded. Every state that
+    makes "idle, behind, uncordoned" routine rather than a bug — #2176
+    collateral, #2240 cooldown, ``--no-cordon`` — leaves a host OUT of this
+    list by construction, so a caller comparing it against the *current*
+    live cordon store needs no separate exclusion list for any of them: a
+    host named here that has since lost its cordon is one propagate itself
+    already decided to cordon, not one a second implementation guessed at.
+
+    Same "newest record only, no journal degrades to nothing" contract as
+    :func:`_stuck_hosts_from_journal` — a point-in-time reading, never
+    load-bearing.
+    """
+    try:
+        records = _read_propagation_records()
+    except Exception:  # noqa: BLE001 — never load-bearing
+        return [], None
+    if not records:
+        return [], None
+    newest = records[-1]
+    if not isinstance(newest, dict):
+        return [], None
+    cordons = newest.get("cordons")
+    if not isinstance(cordons, dict):
+        return [], None
+    cordoned = cordons.get("cordoned") or []
+    if not isinstance(cordoned, list):
+        return [], None
+    target = newest.get("target_version")
+    return [str(h) for h in cordoned], (str(target) if target else None)
+
+
 def _echo_stuck_hosts(stuck_hosts: list[str], stuck_target: str | None) -> None:
     """The #2490 notice both branches of ``release_cordon`` share.
 
