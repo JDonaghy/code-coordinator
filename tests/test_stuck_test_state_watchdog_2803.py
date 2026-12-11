@@ -171,6 +171,72 @@ def test_recovers_done_smoke_child_as_lost_write(monkeypatch, config) -> None:
     assert "lost write" in calls[0]["failure_reason"] or "2803" in calls[0]["failure_reason"]
 
 
+def test_recovers_done_smoke_child_verdict_from_its_own_log(monkeypatch, config) -> None:
+    """A `status='done'` Test-stage child with no structured verdict on its
+    own row — the ordinary state for a single leg, since the live reap path
+    always writes an ordinary leg's verdict straight onto the parent — must
+    have its own log's `SMOKE: pass` marker recovered and propagated onto
+    the parent, instead of being misread as "no verdict ever recorded" and
+    cleared for a fresh Test-stage dispatch."""
+    from coord.progress import SmokeVerdict
+
+    now = time.time()
+
+    def _boom(**kw):
+        raise AssertionError(
+            "a leg whose own log carries an unambiguous SMOKE: pass marker "
+            "must never be routed through the environmental/work classifier"
+        )
+
+    monkeypatch.setattr("coord.reconcile.propagate_smoke_terminal_failure", _boom)
+    monkeypatch.setattr(
+        "coord.progress.parse_smoke_verdict_from_agent",
+        lambda host, assignment_id, *a, **kw: SmokeVerdict(kind="pass", reason="ordinary suite green"),
+    )
+    recorded, store = _fake_verdict_store(monkeypatch)
+    work = _work(finished_at=now - 3600)
+    smoke = _smoke(aid="s1", status="done", finished_at=now - 3600)
+    board = Board(completed=[work, smoke])
+
+    healed = diagnose.sweep_stuck_test_state_rows(board, config, now=now)
+
+    assert store == {"w1": "passed"}
+    assert len(healed) == 1
+    assert healed[0].assignment_id == "w1"
+    assert recorded[0]["test_state"] == "passed"
+    assert "SMOKE: pass" in recorded[0]["test_reason"]
+    assert "ordinary suite green" in recorded[0]["test_reason"]
+
+
+def test_does_not_recover_a_fanout_leg_verdict_from_its_own_log(monkeypatch, config) -> None:
+    """The log-recovery fallback must never fire for a #3182 fan-out
+    parent — only `finalize_smoke_fanout`'s manifest-aware fold across every
+    named leg may decide that row's aggregate verdict, never one leg's own
+    log read in isolation."""
+    from coord.progress import SmokeVerdict
+
+    now = time.time()
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        "coord.reconcile.propagate_smoke_terminal_failure",
+        lambda **kw: calls.append(kw),
+    )
+    monkeypatch.setattr(
+        "coord.progress.parse_smoke_verdict_from_agent",
+        lambda host, assignment_id, *a, **kw: SmokeVerdict(kind="pass", reason="green"),
+    )
+    work = _work(finished_at=now - 3600)
+    work.test_reason = "[[smoke-fanout:s1=gtk=]]"
+    smoke = _smoke(aid="s1", status="done", finished_at=now - 3600)
+    board = Board(completed=[work, smoke])
+
+    healed = diagnose.sweep_stuck_test_state_rows(board, config, now=now)
+
+    assert len(healed) == 1
+    assert calls[0]["parent_assignment_id"] == "w1"
+    assert calls[0]["environmental"] is True
+
+
 # ── #3453: don't discard a done child's already-recorded verdict ────────────
 
 

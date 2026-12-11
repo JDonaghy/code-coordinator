@@ -3097,6 +3097,81 @@ def _heal_stuck_xcheck_row(
     )
 
 
+def _recover_smoke_verdict_from_leg_log(
+    smoke: "Assignment", config: "Config",
+) -> tuple[str, str] | None:
+    """Best-effort recovery of a Test-stage child's own ``SMOKE:`` marker
+    straight from its log, for a child that reached ``status == "done"``
+    with no structured verdict on its own row (``smoke.test_state`` is
+    ``None``).
+
+    That is the ordinary, by-design state for a single (non-fan-out) leg:
+    ``coord.notify._record_smoke_verdict`` always writes an ordinary leg's
+    verdict straight onto the PARENT row, never onto the leg's own row. When
+    that parent write is the one that gets lost, the caller's "propagate the
+    child's own recorded verdict" path has nothing to propagate — the
+    child's own row was never going to carry one — and would otherwise
+    read an unambiguous, already-completed ``SMOKE: pass``/``SMOKE: fail``
+    as "no verdict ever recorded anywhere" and discard it for an
+    environmental clear.
+
+    Returns ``(test_state, reason)`` — one of ``"passed"``/``"failed"``/
+    ``"skipped"``, with a short human-readable reason quoting the recovered
+    marker — or ``None`` when no marker could be recovered (the machine is
+    unknown/unreachable, the agent has already pruned this leg from its own
+    history, or the leg genuinely never printed one, or it printed a
+    ``harness-crash`` marker with no assertion signal to grade). ``None``
+    here means "cannot tell", and the caller's existing environmental-clear
+    fallback applies exactly as it did before this recovery attempt existed
+    — this never fabricates a pass.
+
+    Deliberately not a live out-of-band re-confirmation
+    (``coord.notify._run_pass_confirmation``): every Test-stage dispatch
+    this codebase makes sets ``plain_runner=True`` unconditionally, so the
+    leg's own exit code is already a direct observation, not a worker's
+    self-report — there is nothing to re-confirm, and spending this
+    fleet-wide watchdog's own tick on a real rebuild per stuck row would be
+    a severe, unintended cost regression.
+    """
+    from coord.progress import parse_smoke_verdict_from_agent  # noqa: PLC0415
+
+    if not smoke.assignment_id or not smoke.machine_name:
+        return None
+    machine = next(
+        (m for m in config.machines if m.name == smoke.machine_name), None
+    )
+    if machine is None:
+        return None
+    try:
+        verdict = parse_smoke_verdict_from_agent(machine.host, smoke.assignment_id)
+    except Exception:  # noqa: BLE001 — best-effort; any failure means "cannot tell"
+        return None
+    if verdict is None:
+        return None
+    if verdict.kind == "pass":
+        return (
+            "passed",
+            "recovered this leg's own SMOKE: pass marker from its log: "
+            f"{verdict.reason or 'no reason given'}",
+        )
+    if verdict.kind == "fail":
+        return (
+            "failed",
+            "recovered this leg's own SMOKE: fail marker from its log: "
+            f"{verdict.reason or 'no reason given'}",
+        )
+    if verdict.kind == "baseline-red":
+        return (
+            "skipped",
+            "recovered this leg's own SMOKE: baseline-red marker from its "
+            f"log: {verdict.reason or 'every failure reproduces identically on the merge-base'}",
+        )
+    # harness-crash: no assertion signal to grade — leave this to the
+    # caller's existing environmental-clear fallback rather than invent a
+    # third interpretation here.
+    return None
+
+
 def sweep_stuck_test_state_rows(
     board: "Board",
     config: "Config",
@@ -3156,9 +3231,21 @@ def sweep_stuck_test_state_rows(
       so reporting a heal for it would credit this sweep with a verdict it
       did not produce.
     * **Child reached ``status == "done"`` with no verdict of its own
-      either** — genuinely lost: the child itself believes it succeeded but
-      never recorded why. Resolved environmentally: a lost write is a
-      coordinator/infra fault, never a code defect.
+      either** — the ordinary state for a single (non-fan-out) leg, whose
+      verdict (when the live reap succeeds) is written straight onto the
+      PARENT and never onto the leg's own row. Before concluding the
+      verdict is genuinely lost, :func:`_recover_smoke_verdict_from_leg_log`
+      re-derives it straight from the leg's own ``SMOKE:`` marker (the same
+      marker the live reap path reads) and, if found, propagates it exactly
+      like the "child's own recorded verdict" case above. Only when that
+      recovery also comes back empty (the machine is unreachable, the
+      agent has already pruned the leg's history, or it genuinely never
+      printed a marker) is this resolved environmentally: a lost write with
+      nothing left to recover is a coordinator/infra fault, never a code
+      defect. A capability-partition fan-out parent is excluded from this
+      recovery attempt entirely — only :func:`coord.smoke.
+      finalize_smoke_fanout`'s manifest-aware fold may decide a fan-out
+      row's aggregate verdict.
     * **Child still ``running``/``pending`` itself, or nothing to anchor an
       age from** — left alone. A child that is still genuinely executing
       (or phantom-dead) is :func:`sweep_dead_running_rows`'s /
@@ -3377,19 +3464,47 @@ def sweep_stuck_test_state_rows(
                         "discarding it for a fresh dispatch"
                     )
             else:
-                cause = (
-                    f"Test-stage worker {smoke.assignment_id} finished "
-                    "(status='done') but no verdict was ever recorded on the "
-                    "parent row"
+                # A capability-partition fan-out parent's own `test_reason`
+                # manifest can only be resolved by `finalize_smoke_fanout`'s
+                # manifest-aware, worst-wins fold across every named leg —
+                # recovering just
+                # THIS leg's own log here and propagating it verbatim (as
+                # the single-leg case below does) would let whichever leg
+                # happens to be found here silently decide the whole row's
+                # aggregate, the same risk the `fanout_legs` branch above
+                # guards against. Leave a fan-out parent to the existing
+                # environmental-clear fallback untouched.
+                recovered = (
+                    None
+                    if _parse_fanout_manifest(w.test_reason)
+                    else _recover_smoke_verdict_from_leg_log(smoke, config)
                 )
-                environmental = True
-                failure_reason = (
-                    f"watchdog (#2803): Test-stage worker {smoke.assignment_id} "
-                    "finished but the parent verdict write never landed (the "
-                    "DB-lock class of loss, #2802) — cleared for a fresh "
-                    "Test-stage dispatch. "
-                    f"{_stuck_test_state_heal_marker(smoke.assignment_id)}"
-                )
+                if recovered is not None:
+                    recorded_verdict, recovered_reason = recovered
+                    environmental = None
+                    failure_reason = None
+                    cause = (
+                        f"Test-stage worker {smoke.assignment_id} finished "
+                        "(status='done') with no structured verdict on its "
+                        "own row — the normal state for an ordinary leg — "
+                        f"but {recovered_reason}"
+                    )
+                else:
+                    cause = (
+                        f"Test-stage worker {smoke.assignment_id} finished "
+                        "(status='done') but no verdict was ever recorded on "
+                        "the parent row, and none could be recovered from "
+                        "its own log"
+                    )
+                    environmental = True
+                    failure_reason = (
+                        f"watchdog (#2803): Test-stage worker {smoke.assignment_id} "
+                        "finished but the parent verdict write never landed (the "
+                        "DB-lock class of loss, #2802), and no SMOKE: marker "
+                        "could be recovered from its own log either — cleared "
+                        "for a fresh Test-stage dispatch. "
+                        f"{_stuck_test_state_heal_marker(smoke.assignment_id)}"
+                    )
         else:
             continue  # still running/pending — not this sweep's job
 
