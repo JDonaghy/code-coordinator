@@ -232,6 +232,87 @@ def test_doctor_reports_crit_for_a_cordoned_idle_host(
     assert result.exit_code == 1, result.output
 
 
+def test_doctor_reports_crit_for_an_idle_behind_host_with_no_cordon_at_all(
+    valid_config_path, monkeypatch, coord_db, tmp_path,
+) -> None:
+    """#4392: `server` is idle and 22 releases behind, same as the cordoned
+    case above — but carries NO cordon record at all (never cordoned, or one
+    that already expired/cleared). `plan_cordons` is supposed to cordon any
+    such host on its own every tick; a human must not have to notice the gap
+    by reading `coord status`/`coord doctor` with nothing louder than the
+    passive `agent-version: ... ⚠` line."""
+    from coord.commands.status import doctor as doctor_cmd
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".coord").mkdir(exist_ok=True)
+
+    def _fake_check_all(machines, timeout=3.0, **kw):
+        return [
+            MachineStatus(
+                machine=m, state="online", latency_ms=1.0,
+                health={"version": "0.5.210"},
+            )
+            for m in machines
+        ]
+
+    monkeypatch.setattr(network_mod, "check_all", _fake_check_all)
+
+    runner = CliRunner()
+    result = runner.invoke(
+        doctor_cmd,
+        ["--config", str(valid_config_path), "--no-pypi", "--expected", "0.5.232"],
+        catch_exceptions=False,
+    )
+
+    assert "release cordons (coord release cordon):" in result.output, result.output
+    assert "CRIT: server is IDLE and 22 releases behind" in result.output, result.output
+    assert "with NO release cordon" in result.output, result.output
+    assert "coord agent update --machine server" in result.output
+    assert result.exit_code == 1, result.output
+
+
+def test_doctor_stays_quiet_for_an_idle_behind_host_that_is_already_cordoned(
+    valid_config_path, monkeypatch, coord_db, tmp_path,
+) -> None:
+    """Being cordoned (and within its drain deadline) is a normal, in-
+    progress drain — the #4392 CRIT above is strictly about a host with NO
+    cordon at all, never a duplicate alarm on top of a cordon that is
+    working exactly as intended."""
+    from coord.commands.status import doctor as doctor_cmd
+    from coord import machine_pause as mp
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".coord").mkdir(exist_ok=True)
+    # `valid_config_path` declares two machines (laptop, server) — cordon
+    # both, so the only behind+idle host left uncovered by a cordon is none
+    # at all, and the #4392 check genuinely has nothing to say.
+    for name in ("laptop", "server"):
+        mp.local_set_cordon(
+            name, target_version="0.5.232",
+            created_at=_time.time() - 60, ttl_seconds=3600,
+        )
+
+    def _fake_check_all(machines, timeout=3.0, **kw):
+        return [
+            MachineStatus(
+                machine=m, state="online", latency_ms=1.0,
+                health={"version": "0.5.210"},
+            )
+            for m in machines
+        ]
+
+    monkeypatch.setattr(network_mod, "check_all", _fake_check_all)
+
+    runner = CliRunner()
+    result = runner.invoke(
+        doctor_cmd,
+        ["--config", str(valid_config_path), "--no-pypi", "--expected", "0.5.232"],
+        catch_exceptions=False,
+    )
+
+    assert "with NO release cordon" not in result.output, result.output
+
+
 def test_status_shows_outside_reach_crit_advisories(
     valid_config_path, monkeypatch, coord_db, tmp_path,
 ) -> None:
@@ -372,7 +453,16 @@ def test_doctor_on_a_thin_client_uses_the_daemon_board_for_idleness(
             Assignment(
                 machine_name="server", repo_name="api", issue_number=42,
                 issue_title="Still working", status="running",
-            )
+            ),
+            # `laptop` is also idle+behind in this config/health fixture but
+            # carries no cordon at all — busy it too, so only `server`'s own
+            # cordoned-idle question (what this test actually exercises) is
+            # live; the #4392 uncordoned-behind check has its own dedicated
+            # coverage elsewhere.
+            Assignment(
+                machine_name="laptop", repo_name="api", issue_number=43,
+                issue_title="Also working", status="running",
+            ),
         ],
     )
 

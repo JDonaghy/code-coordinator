@@ -2174,7 +2174,7 @@ def doctor(
 
     from coord.board_service import read_board  # noqa: PLC0415
     from coord.machine_pause import cordons as fetch_release_cordons  # noqa: PLC0415
-    from coord.release_cordon import idle_overdue_cordons  # noqa: PLC0415
+    from coord.release_cordon import idle_overdue_cordons, uncordoned_behind_hosts  # noqa: PLC0415
 
     try:
         busy_names: set[str] | None = {
@@ -2206,6 +2206,33 @@ def doctor(
         for overdue in overdue_idle:
             any_problem = True
             click.echo(f"  ✗ CRIT: {overdue.message}")
+
+    # #4392: the mirror case `idle_overdue_cordons` above cannot see — an
+    # idle, version-behind host with NO cordon record at all, not merely one
+    # that has drained and gone stale. `plan_cordons` cordons every such host
+    # on its own on every `coord release propagate` tick, so this should
+    # never outlive one cycle; observing it here at all is the finding (see
+    # `UncordonedBehind`'s own docstring). Uses the SAME `host_versions` /
+    # `idle_names` / cordon store already built above for `overdue_idle` —
+    # one read, two pure questions asked of it.
+    uncordoned_behind: tuple = ()
+    if busy_names is not None:
+        try:
+            uncordoned_behind = uncordoned_behind_hosts(
+                host_versions=host_versions,
+                target_version=resolved_expected,
+                cordons=fetch_release_cordons(),
+                idle_hosts=idle_names,
+                now=_time.time(),
+            )
+        except Exception:  # noqa: BLE001
+            uncordoned_behind = ()
+    if uncordoned_behind:
+        click.echo("")
+        click.echo("release cordons (coord release cordon):")
+        for stuck in uncordoned_behind:
+            any_problem = True
+            click.echo(f"  ✗ CRIT: {stuck.message}")
 
     # #2607: name the #2587 roll-pending marker here too, not just in `coord
     # drive-queue status` — an operator running `coord doctor` to ask "why
