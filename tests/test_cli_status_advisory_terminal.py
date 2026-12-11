@@ -232,15 +232,70 @@ def test_doctor_reports_crit_for_a_cordoned_idle_host(
     assert result.exit_code == 1, result.output
 
 
-def test_doctor_reports_crit_for_an_idle_behind_host_with_no_cordon_at_all(
+def _seed_propagate_journal(tmp_path, *, target_version: str, cordons: dict) -> None:
+    """Write one propagation journal record — the newest-record verdict
+    `uncordoned_behind_hosts` now reads via `_last_tick_cordon_verdict`
+    (#4392 review) instead of re-deriving the cordon decision itself."""
+    from coord import release_propagate as rp
+    from coord.commands.release import _state_dir
+
+    rp.append_record(
+        _state_dir(),
+        rp.PropagationRecord(
+            started_at=1.0, target_version=target_version, cordons=cordons,
+        ),
+    )
+
+
+def test_doctor_reports_crit_for_an_idle_behind_host_whose_tick_cordon_went_missing(
     valid_config_path, monkeypatch, coord_db, tmp_path,
 ) -> None:
     """#4392: `server` is idle and 22 releases behind, same as the cordoned
     case above — but carries NO cordon record at all (never cordoned, or one
-    that already expired/cleared). `plan_cordons` is supposed to cordon any
-    such host on its own every tick; a human must not have to notice the gap
-    by reading `coord status`/`coord doctor` with nothing louder than the
+    that already expired/cleared) even though the newest `coord release
+    propagate` tick's own verdict, for this exact target version, already
+    named it as cordoned. A human must not have to notice the gap by
+    reading `coord status`/`coord doctor` with nothing louder than the
     passive `agent-version: ... ⚠` line."""
+    from coord.commands.status import doctor as doctor_cmd
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".coord").mkdir(exist_ok=True)
+    _seed_propagate_journal(
+        tmp_path, target_version="0.5.232", cordons={"cordoned": ["server"]},
+    )
+
+    def _fake_check_all(machines, timeout=3.0, **kw):
+        return [
+            MachineStatus(
+                machine=m, state="online", latency_ms=1.0,
+                health={"version": "0.5.210"},
+            )
+            for m in machines
+        ]
+
+    monkeypatch.setattr(network_mod, "check_all", _fake_check_all)
+
+    runner = CliRunner()
+    result = runner.invoke(
+        doctor_cmd,
+        ["--config", str(valid_config_path), "--no-pypi", "--expected", "0.5.232"],
+        catch_exceptions=False,
+    )
+
+    assert "release cordons (coord release cordon):" in result.output, result.output
+    assert "CRIT: server is IDLE and 22 releases behind" in result.output, result.output
+    assert "coord agent update --machine server" in result.output
+    assert result.exit_code == 1, result.output
+
+
+def test_doctor_stays_quiet_for_an_idle_behind_host_with_no_cordon_but_no_tick_yet(
+    valid_config_path, monkeypatch, coord_db, tmp_path,
+) -> None:
+    """#4392 review: an idle, behind, uncordoned host with NO propagate
+    journal at all (never ran, or a thin client) must stay quiet — this is
+    indistinguishable from the ordinary gap before the first tick for a
+    new target version, and must never CRIT fleet-wide on its own say-so."""
     from coord.commands.status import doctor as doctor_cmd
 
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -264,25 +319,140 @@ def test_doctor_reports_crit_for_an_idle_behind_host_with_no_cordon_at_all(
         catch_exceptions=False,
     )
 
-    assert "release cordons (coord release cordon):" in result.output, result.output
-    assert "CRIT: server is IDLE and 22 releases behind" in result.output, result.output
-    assert "with NO release cordon" in result.output, result.output
-    assert "coord agent update --machine server" in result.output
-    assert result.exit_code == 1, result.output
+    assert "IDLE and 22 releases behind" not in result.output, result.output
+
+
+def test_doctor_stays_quiet_for_a_collateral_spared_host(
+    valid_config_path, monkeypatch, coord_db, tmp_path,
+) -> None:
+    """#2176/#4392 review: the newest tick's own verdict spared this host
+    as collateral (behind a busy daemon host) rather than cordoning it — it
+    never lands in that tick's `cordoned` list, so it must never CRIT here
+    even though it is, right now, idle, behind, and uncordoned."""
+    from coord.commands.status import doctor as doctor_cmd
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".coord").mkdir(exist_ok=True)
+    _seed_propagate_journal(
+        tmp_path, target_version="0.5.232",
+        cordons={
+            "cordoned": [], "collateral_spared": ["server"],
+            "blocked_behind": "laptop",
+        },
+    )
+
+    def _fake_check_all(machines, timeout=3.0, **kw):
+        return [
+            MachineStatus(
+                machine=m, state="online", latency_ms=1.0,
+                health={"version": "0.5.210"},
+            )
+            for m in machines
+        ]
+
+    monkeypatch.setattr(network_mod, "check_all", _fake_check_all)
+
+    runner = CliRunner()
+    result = runner.invoke(
+        doctor_cmd,
+        ["--config", str(valid_config_path), "--no-pypi", "--expected", "0.5.232"],
+        catch_exceptions=False,
+    )
+
+    assert "IDLE and 22 releases behind" not in result.output, result.output
+
+
+def test_doctor_stays_quiet_for_a_stuck_in_cooldown_host(
+    valid_config_path, monkeypatch, coord_db, tmp_path,
+) -> None:
+    """#2240/#2490/#4392 review: a host left uncordoned only by the post-
+    release deadlock cooldown is #2490's own finding (`stuck_in_cooldown`),
+    already surfaced by `coord status`'s own dedicated line — it must not
+    ALSO fire this CRIT, which would just be the same finding twice under
+    two different names."""
+    from coord.commands.status import doctor as doctor_cmd
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".coord").mkdir(exist_ok=True)
+    _seed_propagate_journal(
+        tmp_path, target_version="0.5.232",
+        cordons={"cordoned": [], "stuck_in_cooldown": ["server"]},
+    )
+
+    def _fake_check_all(machines, timeout=3.0, **kw):
+        return [
+            MachineStatus(
+                machine=m, state="online", latency_ms=1.0,
+                health={"version": "0.5.210"},
+            )
+            for m in machines
+        ]
+
+    monkeypatch.setattr(network_mod, "check_all", _fake_check_all)
+
+    runner = CliRunner()
+    result = runner.invoke(
+        doctor_cmd,
+        ["--config", str(valid_config_path), "--no-pypi", "--expected", "0.5.232"],
+        catch_exceptions=False,
+    )
+
+    assert "IDLE and 22 releases behind" not in result.output, result.output
+
+
+def test_doctor_stays_quiet_for_a_tick_that_ran_against_an_older_target(
+    valid_config_path, monkeypatch, coord_db, tmp_path,
+) -> None:
+    """#4392 review case (d): right after a release, `resolved_expected`
+    moves to the new target before the next propagate tick has had a
+    chance to run against it — the newest journal record still reflects
+    the OLD target, which must never be read as a verdict for the new
+    one."""
+    from coord.commands.status import doctor as doctor_cmd
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".coord").mkdir(exist_ok=True)
+    _seed_propagate_journal(
+        tmp_path, target_version="0.5.231", cordons={"cordoned": ["server"]},
+    )
+
+    def _fake_check_all(machines, timeout=3.0, **kw):
+        return [
+            MachineStatus(
+                machine=m, state="online", latency_ms=1.0,
+                health={"version": "0.5.210"},
+            )
+            for m in machines
+        ]
+
+    monkeypatch.setattr(network_mod, "check_all", _fake_check_all)
+
+    runner = CliRunner()
+    result = runner.invoke(
+        doctor_cmd,
+        ["--config", str(valid_config_path), "--no-pypi", "--expected", "0.5.232"],
+        catch_exceptions=False,
+    )
+
+    assert "IDLE and 22 releases behind" not in result.output, result.output
 
 
 def test_doctor_stays_quiet_for_an_idle_behind_host_that_is_already_cordoned(
     valid_config_path, monkeypatch, coord_db, tmp_path,
 ) -> None:
     """Being cordoned (and within its drain deadline) is a normal, in-
-    progress drain — the #4392 CRIT above is strictly about a host with NO
-    cordon at all, never a duplicate alarm on top of a cordon that is
-    working exactly as intended."""
+    progress drain — the #4392 CRIT above is strictly about a host a tick
+    already decided to cordon that then went missing, never a duplicate
+    alarm on top of a cordon that is working exactly as intended."""
     from coord.commands.status import doctor as doctor_cmd
     from coord import machine_pause as mp
 
     monkeypatch.setenv("HOME", str(tmp_path))
     (tmp_path / ".coord").mkdir(exist_ok=True)
+    _seed_propagate_journal(
+        tmp_path, target_version="0.5.232",
+        cordons={"cordoned": ["laptop", "server"]},
+    )
     # `valid_config_path` declares two machines (laptop, server) — cordon
     # both, so the only behind+idle host left uncovered by a cordon is none
     # at all, and the #4392 check genuinely has nothing to say.
@@ -310,7 +480,7 @@ def test_doctor_stays_quiet_for_an_idle_behind_host_that_is_already_cordoned(
         catch_exceptions=False,
     )
 
-    assert "with NO release cordon" not in result.output, result.output
+    assert "IDLE and 22 releases behind" not in result.output, result.output
 
 
 def test_status_shows_outside_reach_crit_advisories(
