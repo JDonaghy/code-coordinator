@@ -6853,6 +6853,41 @@ def enqueue_approved_work(config, board=None) -> list[str]:
     return changed
 
 
+def find_queue_entry_for_assignment(
+    items: Iterable["QueuedMerge"],
+    assignment: Assignment,
+    repo_github: str | None,
+) -> "QueuedMerge | None":
+    """Resolve *assignment* to its merge-queue entry, the SAME match
+    :func:`refresh_entry_assignment` uses to decide create-vs-re-key:
+    ``(repo_github, branch)`` first, falling back to ``assignment_id``
+    alone.
+
+    #4382: a branch can be queued under a DIFFERENT ``assignment_id`` than
+    the one a caller is holding — :func:`group_branch_candidates`'s own
+    winner (the most-recently-dispatched row with a passed/skipped smoke
+    verdict) can differ from ``coord.notify``'s ``_pipeline_heads`` (the
+    most-recently-dispatched row, full stop, no verdict preference). A
+    caller asking "does *this* assignment's branch already have a queue
+    entry" by exact ``assignment_id`` alone can answer "no" even though
+    :func:`enqueue_approved_work` already created one — just keyed to the
+    sibling assignment `group_branch_candidates` picked as that branch's
+    winner. Every caller asking that question must use this one match, or
+    it can disagree with what ``enqueue_approved_work`` itself just did.
+    """
+    branch = getattr(assignment, "branch", None)
+    aid = getattr(assignment, "assignment_id", None)
+    return next(
+        (
+            x for x in items
+            if (repo_github is not None and branch and x.repo_github == repo_github
+                and x.branch == branch)
+            or (aid is not None and x.assignment_id == aid)
+        ),
+        None,
+    )
+
+
 def refresh_entry_assignment(
     assignment: Assignment,
     repo_github: str,
@@ -6897,15 +6932,11 @@ def refresh_entry_assignment(
     # Match by (repo_github, branch) first; also accept a match by
     # assignment_id alone so that a queue entry with a different branch but
     # the same assignment_id (e.g. a test-seeded entry or a manually-created
-    # entry) is treated as "already present" rather than spawning a second row.
-    existing = next(
-        (
-            x for x in items
-            if (x.repo_github == repo_github and x.branch == assignment.branch)
-            or x.assignment_id == assignment.assignment_id
-        ),
-        None,
-    )
+    # entry) is treated as "already present" rather than spawning a second
+    # row. #4382: the SAME match other callers need to answer "does this
+    # assignment's branch already have a queue entry" — see
+    # `find_queue_entry_for_assignment`.
+    existing = find_queue_entry_for_assignment(items, assignment, repo_github)
     if existing is None:
         # #776: populate size eagerly (same as enqueue()) and record enqueued_at.
         try:

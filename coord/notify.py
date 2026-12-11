@@ -921,9 +921,17 @@ def detect_stalled_pipeline(
             # it (approved, or advanced past advisory-only nits) — the only
             # remaining question is whether it made it into the merge queue,
             # and if it did, whether that entry is stuck.
-            matching_entry = next(
-                (m for m in merge_queue_items if m.assignment_id == work.assignment_id),
-                None,
+            # #4382: match the SAME way `enqueue_approved_work` itself
+            # resolves "does this assignment's branch already have a queue
+            # entry" (`find_queue_entry_for_assignment`) — an exact
+            # `assignment_id` match alone can miss an entry that genuinely
+            # exists, just keyed to a sibling same-branch assignment
+            # `group_branch_candidates`'s winner-selection picked instead
+            # of `work` (this function's own `_pipeline_heads` pick).
+            from coord.merge_queue import find_queue_entry_for_assignment  # noqa: PLC0415
+
+            matching_entry = find_queue_entry_for_assignment(
+                merge_queue_items, work, repo_github,
             )
             if matching_entry is None:
                 # #2085: `work` is a raw board Assignment — no
@@ -2093,7 +2101,11 @@ def dispatch_stalled_pipeline_action(
         )
 
     if detection.reason == "approved_not_queued":
-        from coord.merge_queue import enqueue_approved_work, load_queue  # noqa: PLC0415
+        from coord.merge_queue import (  # noqa: PLC0415
+            enqueue_approved_work,
+            find_queue_entry_for_assignment,
+            load_queue,
+        )
 
         changed = enqueue_approved_work(config, board)
         if work.assignment_id in changed:
@@ -2106,14 +2118,29 @@ def dispatch_stalled_pipeline_action(
         # enqueue for this assignment, this call's `changed` list comes back
         # without it (nothing new to do) even though it genuinely is queued —
         # checking `changed` alone would misreport a real outcome as
-        # `no_action`. Check queue membership directly instead of relying
-        # solely on `changed`.
-        if any(m.assignment_id == work.assignment_id for m in load_queue()):
+        # `no_action`.
+        #
+        # #4382: checking queue membership must use the SAME match
+        # `enqueue_approved_work` itself keys entries by
+        # (`find_queue_entry_for_assignment`) — plain `assignment_id`
+        # equality misses the branch when `group_branch_candidates`'s own
+        # winner-selection (preferring a sibling row that already carries a
+        # passed/skipped smoke verdict) picked a DIFFERENT same-branch
+        # assignment than `work` (this sweep's own `_pipeline_heads` pick)
+        # to key the entry. That is a genuine enqueue, not a decline — a
+        # plain id check misreported it as `no_action` (observed live on
+        # quadrafiles#83: the "nothing was dispatched... a human should
+        # look" comment, even though the branch had just been queued under
+        # a sibling's id).
+        repo = config.repo(work.repo_name)
+        repo_github = repo.github if repo is not None else None
+        if find_queue_entry_for_assignment(load_queue(), work, repo_github) is not None:
             return StalledDispatchAction(
                 kind="enqueued",
                 detail=(
-                    f"{work.assignment_id} already enqueued for merge (queued "
-                    "earlier in this sweep tick)"
+                    f"{work.repo_name}#{work.issue_number} branch {work.branch} "
+                    "already enqueued for merge (queued earlier in this sweep "
+                    "tick, possibly under a sibling same-branch assignment)"
                 ),
             )
         return StalledDispatchAction(

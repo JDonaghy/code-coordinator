@@ -1594,6 +1594,48 @@ class TestDispatchPerReason:
         assert action.kind == "enqueued"
         assert "already enqueued" in action.detail
 
+    def test_approved_not_queued_sibling_row_wins_the_branch_still_reports_enqueued(
+        self, config: Config, coord_db
+    ) -> None:
+        """#4382: `_pipeline_heads` (what `detect_stalled_pipeline` flags as
+        the stalled row) and `group_branch_candidates`/
+        `_select_winning_work_assignment` (what `enqueue_approved_work`
+        itself uses to key the branch's queue entry) are two independent
+        "which row represents this branch" answers. `_pipeline_heads`
+        always takes the most-recently-dispatched row; the enqueue winner
+        prefers a row with a passed/skipped smoke verdict over a newer one
+        that doesn't have one yet. When they disagree, `enqueue_approved_
+        work` (the REAL function — not mocked here) genuinely creates a
+        queue entry, just keyed to the sibling's assignment_id, not the
+        flagged row's. The dispatch arm's success check must still
+        classify that as `enqueued`, not misreport it as `no_action` (the
+        exact "nothing was dispatched automatically... a human should
+        look" comment observed live on quadrafiles#83)."""
+        config.pipeline.auto_dispatch_stalled = True
+        earlier = _work(
+            "work-1", test_state="passed", dispatched_at=1000.0, finished_at=1100.0,
+        )
+        later = _work(
+            "work-2", test_state=None, dispatched_at=1200.0, finished_at=1300.0,
+        )
+        review = _review("work-1", aid="review-1", review_verdict="approve")
+        board = _board(earlier, later, review)
+
+        detections = notify_mod.detect_stalled_pipeline(
+            config, board=board, merge_queue_items=[]
+        )
+        assert len(detections) == 1
+        detection, work = detections[0]
+        # `_pipeline_heads` picks the later-dispatched row as the stalled
+        # head, even though it has no smoke verdict of its own yet.
+        assert work.assignment_id == "work-2"
+        assert detection.reason == "approved_not_queued"
+
+        action = notify_mod.dispatch_stalled_pipeline_action(detection, work, board, config)
+
+        assert action.kind == "enqueued"
+        assert action.kind in notify_mod._STALLED_DISPATCH_KINDS
+
     def test_merge_conflict_unresolved_dispatches_conflict_fix(
         self, config: Config, monkeypatch
     ) -> None:
