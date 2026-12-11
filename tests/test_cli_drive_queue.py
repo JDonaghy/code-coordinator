@@ -5147,7 +5147,8 @@ def _running_check(name: str = "test (3.12)"):
 
 
 def _park_with_pr(
-    cli, seed, coord_db, issue: int = 2159, pr_number: int = 42
+    cli, seed, coord_db, issue: int = 2159, pr_number: int = 42,
+    reason: str = "CI running: test (3.12)",
 ) -> None:
     """`_park` above, plus a `pr_number` on the raw row.
 
@@ -5156,11 +5157,15 @@ def _park_with_pr(
     merge` attempt would already have set on this row before ever parking
     it (the CI gate only writes a `CI running:`/`CI infra:` error when
     `entry.pr_number` is truthy in the first place).
+
+    *reason* defaults to the plain CI-pending shape; pass a
+    `CI_FLAKY_PREFIX`-tagged one (#2252, "CI re-checking: ...") to exercise
+    that sibling park instead (#4384).
     """
     seed(issues={issue: "open"})
     cli("add", REPO, str(issue))
     cli("tick")
-    _seed_ci_pending_merge_row(coord_db, issue, reason="CI running: test (3.12)")
+    _seed_ci_pending_merge_row(coord_db, issue, reason=reason)
     coord_db.execute(
         "UPDATE merge_queue SET pr_number = ? WHERE issue_number = ?",
         (pr_number, issue),
@@ -5186,6 +5191,45 @@ def test_a_parked_entry_resumes_on_a_live_gate_recheck_well_inside_the_ceiling(
     assert len(launches) == 1, launches
 
     live_ci_backend([_green_check()])
+
+    result = cli_no_gates("tick")
+    assert result.exit_code == 0, result.output
+    entry = queued(2159)
+    assert entry["state"] == "running"  # resumed straight into a fresh launch
+    assert entry["attempts"] == 0  # #1891: still free — no attempt spent
+    assert len(launches) == 2, launches
+
+    status = cli_no_gates("status")
+    assert "parked" not in status.output
+
+
+def test_a_ci_flaky_park_resumes_on_a_live_gate_recheck_well_inside_the_ceiling(
+    cli_no_gates, seed, launches, coord_db, live_ci_backend,
+):
+    """THE #4384 regression, reproduced rather than injected.
+
+    claude-coordinator#4384, 2026-12-11 (quadraui#3338): an entry parked on
+    #2252's "CI re-checking: ... — re-running once before treating as
+    broken" (`CI_FLAKY_PREFIX`) sat for 2h12m after the rerun GitHub had
+    actually launched already reported `pass` — `_fetch_live_ci_gate`'s
+    `targets` filter named only `is_ci_pending_reason`/`is_ci_infra_reason`/
+    `is_ci_unreadable_reason`, so a #2252 park was never handed to the live
+    re-check #2182 built for exactly this shape, and could only ever clear
+    via the 45-minute `PARK_STALE_SECONDS` ceiling (or later, if the
+    daemon-host tick's own stale-reading fallback also missed it). Fixed by
+    adding `is_ci_flaky_reason` to that filter, mirroring the three
+    siblings it already covers.
+    """
+    _park_with_pr(
+        cli_no_gates, seed, coord_db,
+        reason=(
+            "CI re-checking: gtk (build, test, clippy) (failure) — "
+            "re-running once before treating as broken (1/1, #2252)"
+        ),
+    )
+    assert len(launches) == 1, launches
+
+    live_ci_backend([_green_check(name="gtk (build, test, clippy)")])
 
     result = cli_no_gates("tick")
     assert result.exit_code == 0, result.output
