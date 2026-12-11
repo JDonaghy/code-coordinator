@@ -685,6 +685,106 @@ class CordonedIdle:
         }
 
 
+@dataclass(frozen=True)
+class UncordonedBehind:
+    """An IDLE host that is version-behind the target and carries NO active
+    release cordon at all (#4392).
+
+    This is :class:`CordonedIdle`'s mirror image, not a duplicate of it:
+    that class is a host cordoning correctly but with nothing left to
+    drain; this one is a host that should have been cordoned but was not.
+    Every :func:`plan_cordons` run cordons any drift-behind, non-collateral,
+    non-busy host on its own, so "idle, behind, uncordoned" should not
+    outlive one propagate tick. Observed live 2026-12-11: `precision` sat
+    idle, un-cordoned and six releases behind for 3+ hours with nothing
+    louder than `coord status`'s passive ``agent-version: ... ⚠`` line —
+    indistinguishable from "mid-roll, about to be cordoned any moment" on
+    that surface, whether the real cause is a propagate run that has not
+    happened yet or one that already should have and silently did not.
+    Either way, this gives `coord doctor` a CRIT instead of a line that
+    reads exactly like an ordinary quiet moment.
+
+    No extra grace window beyond "idle and behind right now" is required,
+    for the same reason :class:`CordonedIdle` needs none beyond the drain
+    deadline it is already past: this combination is never supposed to be
+    observable for more than an instant, so observing it at all already is
+    the finding.
+    """
+
+    machine: str
+    drift: int
+    target_version: str | None = None
+
+    @property
+    def message(self) -> str:
+        version = f"v{self.target_version}" if self.target_version else "the current release"
+        if self.drift == CROSS_SERIES_DRIFT:
+            # #2595 review applies equally here: a sentinel is not a count.
+            behind = "a major/minor version behind"
+        else:
+            behind = f"{self.drift} release{'s' if self.drift != 1 else ''} behind"
+        return (
+            f"{self.machine} is IDLE and {behind} {version}, with NO release "
+            "cordon — nothing is pulling it onto the release and nothing is "
+            "stopping new work from routing there against a stale agent. "
+            "`coord release propagate` should have cordoned it already; if "
+            "it has not caught up on its own, run `coord agent update "
+            f"--machine {self.machine}` by hand."
+        )
+
+    def to_dict(self) -> dict:
+        return {
+            "machine": self.machine,
+            "drift": self.drift,
+            "target_version": self.target_version,
+            "message": self.message,
+        }
+
+
+def uncordoned_behind_hosts(
+    *,
+    host_versions: Mapping[str, str | None],
+    target_version: str | None,
+    cordons: Mapping[str, Cordon] | Iterable[Cordon] = (),
+    idle_hosts: Iterable[str] = (),
+    now: float,
+    threshold: int = DEFAULT_DRIFT_THRESHOLD,
+) -> tuple[UncordonedBehind, ...]:
+    """Every IDLE, version-behind host with no active cordon at all. Pure.
+
+    *cordons*/*idle_hosts* read exactly like :func:`idle_overdue_cordons` —
+    the caller's own cordon store and its own idea of "no active work right
+    now" (a live `/status` poll, or `coordinator.yml` machines minus a
+    board's busy set, same as `coord doctor` already builds for
+    :func:`idle_overdue_cordons`). A host that IS actively cordoned is
+    :func:`idle_overdue_cordons`'s question, not this one's, even if that
+    cordon happens to also be past its drain deadline — the two never fire
+    on the same host for the same reason at the same time.
+
+    A host whose version cannot be read, or that is level with or ahead of
+    *target_version*, never fires (:data:`DRIFT_UNKNOWN` / ``0``) — same
+    "unreadable degrades toward not flagging" direction every other read in
+    this module already fails toward. Sorted by machine name for a stable
+    rendering order.
+    """
+    idle = set(idle_hosts)
+    records = _as_records(cordons)
+    out: list[UncordonedBehind] = []
+    for host in sorted(idle):
+        existing = records.get(host)
+        if existing is not None and existing.active(now):
+            continue
+        drift = version_drift(host_versions.get(host), target_version)
+        if not drift or drift < threshold:
+            continue
+        out.append(
+            UncordonedBehind(
+                machine=host, drift=drift, target_version=target_version,
+            )
+        )
+    return tuple(out)
+
+
 def idle_overdue_cordons(
     cordons: Mapping[str, Cordon] | Iterable[Cordon],
     *,
