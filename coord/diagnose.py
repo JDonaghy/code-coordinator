@@ -2834,6 +2834,19 @@ def sweep_dead_running_rows(
 # guards against racing a session that might still be ALIVE; this one only
 # ever looks at a child that has ALREADY reached a terminal status, so the
 # only thing being waited out here is a slow write, never a slow worker.
+#
+# #4385 review: this sweep's own entry guard, a few lines into
+# `sweep_stuck_test_state_rows` below (`if w.status != "done" or
+# w.test_state != "running": continue`), means NOTHING here ever runs
+# against a parent row whose `test_state` is already `None` — only one
+# still pinned at the transient `"running"` marker. claude-coordinator#4380
+# observed `test_state=None smoke_test=None test_reason=None` on the stuck
+# row, which this sweep (recovery logic included) never even reaches. The
+# per-leg log recovery added here is real, independently useful hardening
+# for the `"running"`-forever shape this module exists for — but it is NOT
+# shown to be the mechanism behind #4380's specific incident, which needs
+# its own, still-open investigation into how that row's `test_state`
+# reached `None` with no `test_reason` at all in the first place.
 STUCK_TEST_STATE_GRACE_SECONDS = 600.0  # 10 minutes
 
 
@@ -3098,8 +3111,8 @@ def _heal_stuck_xcheck_row(
 
 
 def _recover_smoke_verdict_from_leg_log(
-    smoke: "Assignment", config: "Config",
-) -> tuple[str, str] | None:
+    work: "Assignment", smoke: "Assignment", config: "Config",
+) -> tuple[str, str, str | None] | None:
     """Best-effort recovery of a Test-stage child's own ``SMOKE:`` marker
     straight from its log, for a child that reached ``status == "done"``
     with no structured verdict on its own row (``smoke.test_state`` is
@@ -3115,9 +3128,23 @@ def _recover_smoke_verdict_from_leg_log(
     as "no verdict ever recorded anywhere" and discard it for an
     environmental clear.
 
-    Returns ``(test_state, reason)`` — one of ``"passed"``/``"failed"``/
-    ``"skipped"``, with a short human-readable reason quoting the recovered
-    marker — or ``None`` when no marker could be recovered (the machine is
+    The marker-to-verdict mapping itself is
+    ``coord.notify.smoke_marker_verdict_write`` — the same function
+    ``_record_smoke_verdict``'s live reap path calls — so a ``baseline-red``
+    recovery carries the same ``test_confirmation`` the merge gate's
+    bypass annotation depends on (#3378), a ``pass`` recovery goes through
+    the same #3455 native-verification downgrade a live pass would, and a
+    ``fail`` recovery persists the same ``test_output`` file and setup-
+    failure reclassification (#3949) a live failure would. *work* is the
+    PARENT work row (never *smoke*'s own id) — that is where the recovered
+    ``test_output`` file for a ``fail`` verdict must land, matching where
+    the caller's own ``record_test_verdict`` write below lands.
+
+    Returns ``(test_state, reason, test_confirmation)`` — *test_state* one
+    of ``"passed"``/``"failed"``/``"skipped"``, with a short human-readable
+    *reason* quoting the recovered marker, and *test_confirmation* one of
+    ``coord.confirm_test.TEST_CONFIRMATION_VALUES`` or ``None`` — or
+    ``None`` entirely when no marker could be recovered (the machine is
     unknown/unreachable, the agent has already pruned this leg from its own
     history, or the leg genuinely never printed one, or it printed a
     ``harness-crash`` marker with no assertion signal to grade). ``None``
@@ -3131,7 +3158,12 @@ def _recover_smoke_verdict_from_leg_log(
     leg's own exit code is already a direct observation, not a worker's
     self-report — there is nothing to re-confirm, and spending this
     fleet-wide watchdog's own tick on a real rebuild per stuck row would be
-    a severe, unintended cost regression.
+    a severe, unintended cost regression. ``smoke_marker_verdict_write``'s
+    own ``pass`` branch reaches the identical conclusion internally (its
+    plain-runner short-circuit inside ``_confirmed_pass_verdict_core``), so
+    this is not a second, diverging judgment call — just the one
+    ``smoke_marker_verdict_write`` already makes, stated here for why no
+    extra live round-trip precedes the call.
     """
     from coord.progress import parse_smoke_verdict_from_agent  # noqa: PLC0415
 
@@ -3148,28 +3180,35 @@ def _recover_smoke_verdict_from_leg_log(
         return None
     if verdict is None:
         return None
-    if verdict.kind == "pass":
-        return (
-            "passed",
-            "recovered this leg's own SMOKE: pass marker from its log: "
-            f"{verdict.reason or 'no reason given'}",
+    if verdict.kind not in ("pass", "fail", "baseline-red"):
+        # harness-crash: no assertion signal to grade — leave this to the
+        # caller's existing environmental-clear fallback rather than invent
+        # a third interpretation here.
+        return None
+
+    from coord.notify import Transition, smoke_marker_verdict_write  # noqa: PLC0415
+
+    transition = Transition(
+        assignment_id=smoke.assignment_id,
+        machine_name=smoke.machine_name,
+        repo_name=smoke.repo_name,
+        issue_number=smoke.issue_number,
+        event="completion",
+        exit_code=None,
+    )
+    entry = {"branch": smoke.branch, "spec": {"plain_runner": True}}
+    try:
+        state, reason, confirmation = smoke_marker_verdict_write(
+            verdict, transition, entry, work.assignment_id,
         )
-    if verdict.kind == "fail":
-        return (
-            "failed",
-            "recovered this leg's own SMOKE: fail marker from its log: "
-            f"{verdict.reason or 'no reason given'}",
-        )
-    if verdict.kind == "baseline-red":
-        return (
-            "skipped",
-            "recovered this leg's own SMOKE: baseline-red marker from its "
-            f"log: {verdict.reason or 'every failure reproduces identically on the merge-base'}",
-        )
-    # harness-crash: no assertion signal to grade — leave this to the
-    # caller's existing environmental-clear fallback rather than invent a
-    # third interpretation here.
-    return None
+    except Exception:  # noqa: BLE001 — best-effort; any failure means "cannot tell"
+        return None
+    return (
+        state,
+        f"recovered this leg's own SMOKE: {verdict.kind} marker from its "
+        f"log: {reason}",
+        confirmation,
+    )
 
 
 def sweep_stuck_test_state_rows(
@@ -3348,6 +3387,12 @@ def sweep_stuck_test_state_rows(
         # OWN row already carries a real "passed"/"failed"/"skipped" verdict —
         # the correct recovery is then to PROPAGATE it, never to discard it.
 
+        recorded_confirmation: str | None = None  # the `test_confirmation` to
+        # propagate alongside `recorded_verdict`, when one applies (the
+        # child's own row's, or one `_recover_smoke_verdict_from_leg_log`
+        # derived) — `None` is itself a valid, common value here (most
+        # verdicts carry no confirmation), not "not yet decided".
+
         fanout_finalize = False  # #3453 review: set only when the parent is a
         # #3182 fan-out round and the latest child's own verdict must defer
         # to `finalize_smoke_fanout`'s manifest-aware fold instead of being
@@ -3397,6 +3442,19 @@ def sweep_stuck_test_state_rows(
             if _already_healed_against(w.test_reason, smoke.assignment_id):
                 continue
             anchor = smoke.finished_at or smoke.dispatched_at
+            # Check the grace window BEFORE anything below that might fetch
+            # this leg's log over the network (the `_recover_smoke_verdict_
+            # from_leg_log` branch further down) — this child's status/
+            # test_state alone are free (already in *board*), but the common
+            # "ordinary propagation lag, not lost yet" case below is by far
+            # the most frequent outcome of this whole sweep, and every done
+            # leg still inside the window would otherwise cost one 15s-
+            # timeout-bounded agent round-trip per tick for no purpose: the
+            # same `running_for <= STUCK_TEST_STATE_GRACE_SECONDS` check the
+            # end of this loop applies to every branch uniformly, just run
+            # early here to skip the fetch, not just the write.
+            if anchor is not None and (now - anchor) <= STUCK_TEST_STATE_GRACE_SECONDS:
+                continue
             # #3453 review: `TEST_STATE_BLOCKED` ("blocked") belongs in this
             # set too — it is a first-class RECORDED terminal verdict, not an
             # absent one. `coord.smoke.finalize_smoke_fanout` already treats
@@ -3453,6 +3511,7 @@ def sweep_stuck_test_state_rows(
                     # (nothing died) and must never spend a #3315
                     # retry-budget tally.
                     recorded_verdict = smoke.test_state
+                    recorded_confirmation = smoke.test_confirmation
                     environmental = None
                     failure_reason = None
                     cause = (
@@ -3467,20 +3526,20 @@ def sweep_stuck_test_state_rows(
                 # A capability-partition fan-out parent's own `test_reason`
                 # manifest can only be resolved by `finalize_smoke_fanout`'s
                 # manifest-aware, worst-wins fold across every named leg —
-                # recovering just
-                # THIS leg's own log here and propagating it verbatim (as
-                # the single-leg case below does) would let whichever leg
-                # happens to be found here silently decide the whole row's
-                # aggregate, the same risk the `fanout_legs` branch above
-                # guards against. Leave a fan-out parent to the existing
-                # environmental-clear fallback untouched.
+                # recovering just THIS leg's own log here and propagating it
+                # verbatim (as the single-leg "if" branch above does) would
+                # let whichever leg happens to be found here silently decide
+                # the whole row's aggregate, the same risk the `fanout_legs`
+                # branch further above guards against. Leave a fan-out
+                # parent to the existing environmental-clear fallback
+                # untouched.
                 recovered = (
                     None
                     if _parse_fanout_manifest(w.test_reason)
-                    else _recover_smoke_verdict_from_leg_log(smoke, config)
+                    else _recover_smoke_verdict_from_leg_log(w, smoke, config)
                 )
                 if recovered is not None:
-                    recorded_verdict, recovered_reason = recovered
+                    recorded_verdict, recovered_reason, recorded_confirmation = recovered
                     environmental = None
                     failure_reason = None
                     cause = (
@@ -3674,6 +3733,7 @@ def sweep_stuck_test_state_rows(
                     assignment_id=w.assignment_id,
                     test_state=recorded_verdict,
                     test_reason=propagated_reason,
+                    test_confirmation=recorded_confirmation,
                 )
             except Exception as exc:  # noqa: BLE001 — never sink the sweep
                 log.warning(
