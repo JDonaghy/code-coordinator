@@ -2835,18 +2835,10 @@ def sweep_dead_running_rows(
 # ever looks at a child that has ALREADY reached a terminal status, so the
 # only thing being waited out here is a slow write, never a slow worker.
 #
-# #4385 review: this sweep's own entry guard, a few lines into
-# `sweep_stuck_test_state_rows` below (`if w.status != "done" or
-# w.test_state != "running": continue`), means NOTHING here ever runs
-# against a parent row whose `test_state` is already `None` — only one
-# still pinned at the transient `"running"` marker. claude-coordinator#4380
-# observed `test_state=None smoke_test=None test_reason=None` on the stuck
-# row, which this sweep (recovery logic included) never even reaches. The
-# per-leg log recovery added here is real, independently useful hardening
-# for the `"running"`-forever shape this module exists for — but it is NOT
-# shown to be the mechanism behind #4380's specific incident, which needs
-# its own, still-open investigation into how that row's `test_state`
-# reached `None` with no `test_reason` at all in the first place.
+# The sweep only ever touches a parent still pinned at `"running"` (its entry
+# guard skips every other `test_state`, `None` included). A Test leg's own
+# row carrying `test_state=None` is normal — its verdict lands on the parent,
+# not on itself (`coord gates` labels those rows to say so).
 STUCK_TEST_STATE_GRACE_SECONDS = 600.0  # 10 minutes
 
 
