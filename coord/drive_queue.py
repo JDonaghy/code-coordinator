@@ -6586,16 +6586,16 @@ def _reconcile_blocked_after(
     ride_along_members: Mapping[str, str] | None = None,
 ) -> Reconcile | None:
     """#2362: resume a `blocked` entry whose ONLY cause was an unsatisfiable
-    `after=` pre-req, once every named pre-req has since landed. #4380: the
-    identical caller, from the `STATE_PARKED` branch, for a `parked` entry
-    whose OWN `last_reason` (the top-of-function guard below) still names
-    the same unsatisfiable `after=` verdict — board-doctor's own #3901 sweep
-    (`coord.board_doctor.after_prereqs_landed_for_entry`) already treats
-    `blocked`/`parked` symmetrically for this exact shape, but only ever
-    reaches a row the ordinary tick's walk has stopped looking at; calling
-    this from the `parked` branch too gives it the SAME immediate, no-
-    board-doctor-round-trip resume `blocked` already gets, rather than
-    leaving `parked` to wait on the slower sweep alone. #2756: ALSO resume
+    `after=` pre-req, once every named pre-req has since landed. Gated on
+    `entry.last_reason` naming EXACTLY that unsatisfiable verdict
+    (:func:`_is_unsatisfiable_prereq_reason`) — the one and only shape the
+    waiting walk's own `verdict.unsatisfiable` branch writes `STATE_BLOCKED`
+    for, so that text is always trustworthy evidence for `blocked`. A
+    `parked` row has no equivalent guarantee (nothing ever writes
+    `STATE_PARKED` for an `after=` cause — see :func:`_reconcile_parked_
+    after` for the `parked` sibling this module's `plan_tick` calls
+    instead, from the `STATE_PARKED` branch, which cannot reuse this text
+    gate and checks the live board directly). #2756: ALSO resume
     it the moment the specific unsatisfiable condition clears
     even while OTHER named pre-reqs remain merely in flight — the entry
     returns to `waiting`, where step 4's ordinary deferral machinery takes
@@ -6739,7 +6739,7 @@ def _reconcile_blocked_after(
         reason = (
             f"{entry.key}'s pre-req(s) ({', '.join(entry.after)}) now show "
             f"facts.landed — resuming from {entry.state} without an "
-            "operator remove+add, attempt budget reset (#2362, #4380)"
+            "operator remove+add, attempt budget reset (#2362)"
         )
         updates["resumes"] = entry.resumes + 1
     updates["last_reason"] = reason
@@ -6749,6 +6749,134 @@ def _reconcile_blocked_after(
         reason,
         occupies=False,
         updates=updates,
+    )
+
+
+def _reconcile_parked_after(
+    entry: QueueEntry,
+    facts: "IssueFacts",
+    now: float | None,
+    board: BoardView,
+    states: Mapping[str, str],
+    cycle_keys: Mapping[str, str],
+    live_prereq_terminal: Mapping[str, bool] | None = None,
+    dep_reasons: Mapping[str, str] | None = None,
+    prereq_truth: Mapping[str, "EntryTruth"] | None = None,
+    dep_interventions: Mapping[str, Mapping[str, Any]] | None = None,
+    tranche_members: Mapping[str, str] | None = None,
+    ride_along_members: Mapping[str, str] | None = None,
+) -> Reconcile | None:
+    """#4380: the `parked` sibling of :func:`_reconcile_blocked_after`, for
+    the one causal class #2230's `blocked` resume and board-doctor's #3901
+    sweep both miss — a `parked` row whose named `after=` pre-req(s) have
+    ALL since landed, with no code path to notice on its own, so a human has
+    to catch it (`coord drive-queue remove` + `add`, re-declaring the same
+    edges) by hand.
+
+    This CANNOT reuse `_reconcile_blocked_after`'s own text-matching guard
+    (:func:`_is_unsatisfiable_prereq_reason`): that guard only recognises
+    the ONE verdict shape the waiting walk's `verdict.unsatisfiable` branch
+    writes, and that branch only ever writes `STATE_BLOCKED` — nothing in
+    this module writes `STATE_PARKED` for an `after=` cause. Every real
+    `STATE_PARKED` write comes from `_reconcile_running` (a Gate-A/size-
+    triage-pending dispatch refusal, a standing policy/premise/needs-
+    decomposition refusal, a pending/absent merge-gate CI reading, or a
+    stale issue cache) or `coord.upstream_gaps._park_queue_row`, and EVERY
+    one of those overwrites `last_reason` with its OWN park cause — so a
+    text-match guard keyed to the unsatisfiable-`after=` marker can never
+    fire for a real row. This checks the live board directly instead.
+
+    Returns ``None`` unless ALL of:
+
+    * *entry* declared a non-empty ``after=`` (nothing to re-derive
+      otherwise);
+    * *entry*'s `last_reason` is not one of the FIVE "no external verdict
+      to poll for" park markers (:func:`is_policy_refusal_reason`/
+      :func:`is_premise_refusal_reason`/:func:`is_needs_decomposition_
+      reason`/:func:`is_upstream_gap_park_reason`/:func:`is_native_
+      evidence_park_reason`) — those are standing refusals an operator must
+      clear by hand regardless of what the `after=` graph now shows, the
+      SAME posture `plan_tick`'s own parked pre-pass already gives them;
+    * *facts* shows no live evidence of in-flight work for *entry*'s OWN
+      issue that resuming to `waiting` (and re-dispatching a fresh `coord
+      drive`) could clobber or duplicate: no active work-like assignment
+      (`facts.active_work`), no completed-but-unmerged PR still owed Test/
+      Review/Merge (`facts.work_done`), no pending or absent merge-gate CI
+      reading (`facts.merge_ci_pending`/`merge_ci_absent`), and the cached
+      board is not stale enough (:func:`_issue_cache_stale`) to trust a
+      negative reading on any of those. Unlike the `blocked` shape (which
+      `_resolve_prereqs` only ever marks PRE-dispatch — `verdict.
+      unsatisfiable` is only ever reached before a launch), `STATE_PARKED`
+      is reachable only AFTER at least one real `coord drive` launch
+      (every write site above is inside `_reconcile_running`, or parks a
+      row that was `running`), so a `parked` entry can legitimately have
+      real, in-flight merge-queue progress that this check must never
+      discard;
+    * a fresh :func:`_resolve_prereqs` call against the CURRENT board reads
+      ``satisfied`` — every named pre-req now ``facts.landed`` (or a live
+      terminal/queue-row/truth signal says so, #4346's release-gating
+      respected). Deliberately NOT merely "not unsatisfiable" the way
+      `_reconcile_blocked_after`'s #2756 partial resume is: a `parked` row
+      was never actually blocked on its `after=` graph to begin with, so
+      there is no "cleared, but still unsatisfied" intermediate case to
+      resume into here — only a FULLY satisfied graph is the equivalent of
+      an operator's `remove` + `add` the issue's own fix asks for.
+
+    On resume: `state` flips to `waiting`, `attempts` resets to 0, and
+    `resumes` increments — the exact same reset `_reconcile_blocked_after`'s
+    `facts.landed` branch gives `blocked` (#2230's "give it another real
+    shot" accounting), since this is the identical positive event for a
+    `parked` row instead.
+    """
+    if not entry.after:
+        return None
+    if (
+        is_policy_refusal_reason(entry.last_reason)
+        or is_premise_refusal_reason(entry.last_reason)
+        or is_needs_decomposition_reason(entry.last_reason)
+        or is_upstream_gap_park_reason(entry.last_reason)
+        or is_native_evidence_park_reason(entry.last_reason)
+    ):
+        return None
+    if (
+        facts.active_work
+        or facts.work_done
+        or facts.merge_ci_pending
+        or facts.merge_ci_absent
+        or _issue_cache_stale(facts, now)
+    ):
+        return None
+    verdict = _resolve_prereqs(
+        entry,
+        board,
+        states,
+        cycle_keys,
+        None,
+        live_prereq_terminal,
+        dep_reasons,
+        prereq_truth,
+        dep_interventions,
+        tranche_members,
+        ride_along_members,
+    )
+    if not verdict.satisfied:
+        return None
+    reason = (
+        f"{entry.key}'s pre-req(s) ({', '.join(entry.after)}) now show "
+        "facts.landed — resuming from parked without an operator "
+        "remove+add, attempt budget reset (#4380)"
+    )
+    return Reconcile(
+        entry.key,
+        "resumed",
+        reason,
+        occupies=False,
+        updates={
+            "state": STATE_WAITING,
+            "attempts": 0,
+            "resumes": entry.resumes + 1,
+            "last_reason": reason,
+        },
     )
 
 
@@ -11746,28 +11874,24 @@ def plan_tick(
                     effective_attempts[entry.key] = int(new_attempts)
             continue
         if entry.state == STATE_PARKED:
-            # #4380: give a `parked` row the SAME `after=` self-heal
-            # `blocked` already gets immediately above (#2362/#2756),
-            # before falling through to the `#1891`/`#2182`/`#2158`/`#2063`
-            # machinery below. A row parks for a cause that has nothing to
-            # do with its `after=` graph (a pending merge-gate CI check,
-            # an unrecorded Gate-A sign-off, ...), and every one of those
-            # park writes also overwrites `last_reason` with its OWN
-            # park cause — so `_reconcile_blocked_after`'s own top-of-
-            # function guard (`_is_unsatisfiable_prereq_reason`) only ever
-            # lets this fire for a `parked` row whose CURRENT, freshly-
-            # written `last_reason` happens to be exactly the unsatisfiable-
-            # `after=` verdict text, never for one parked on an unrelated
-            # cause — the two notions stay as mutually exclusive here as
-            # they already are for `blocked`. Before this, that exact
-            # combination had no re-check at all: board-doctor's own #3901
-            # sweep (`coord.board_doctor.after_prereqs_landed_for_entry`)
-            # already treats `blocked`/`parked` symmetrically for this
-            # shape, but only reaches a row the ordinary tick's walk has
-            # stopped looking at — this closes the gap at the tick itself,
-            # the same immediate resume `blocked` already has.
-            parked_after_reconcile = _reconcile_blocked_after(
+            # #4380: `parked`'s own `after=` self-heal — the sibling of
+            # `blocked`'s immediately above, but a SEPARATE function
+            # (:func:`_reconcile_parked_after`), not the same call: nothing
+            # ever writes `STATE_PARKED` for an `after=` cause (only the
+            # waiting walk's `verdict.unsatisfiable` branch does, and that
+            # always writes `STATE_BLOCKED`), so `_reconcile_blocked_
+            # after`'s own last_reason-text guard can never match a real
+            # `parked` row — every actual park write overwrites
+            # `last_reason` with its OWN park cause. This checks the live
+            # board directly instead (see that function's own docstring for
+            # the full guard against clobbering real in-flight merge-queue
+            # progress). Before this, a `parked` row whose named pre-req(s)
+            # had all since landed had no re-check at all — a human had to
+            # notice and `coord drive-queue remove` + `add`.
+            parked_after_reconcile = _reconcile_parked_after(
                 entry,
+                facts,
+                now,
                 board,
                 states,
                 cycle_keys,
@@ -11781,11 +11905,11 @@ def plan_tick(
             if parked_after_reconcile is not None:
                 # #3536: share the SAME per-repo stagger budget `blocked`'s
                 # identical resume draws from immediately above — a pre-req
-                # landing clears the identical unsatisfiable verdict for
-                # every row chained `--after` it on the same tick, `blocked`
-                # or `parked` alike, so both must draw from one quota rather
-                # than risk doubling the synchronized-poll burst #3536
-                # exists to bound.
+                # landing clears the identical graph for every row chained
+                # `--after` it on the same tick, `blocked` or `parked`
+                # alike, so both must draw from one quota rather than risk
+                # doubling the synchronized-poll burst #3536 exists to
+                # bound.
                 if (
                     max_resumes_per_tick_per_repo is not None
                     and max_resumes_per_tick_per_repo > 0
@@ -11808,15 +11932,16 @@ def plan_tick(
                                 "resume_staggered",
                                 reason,
                                 occupies=False,
-                                # Leave `last_reason` untouched (empty
-                                # updates): it already IS the unsatisfiable-
-                                # `after=` marker this branch's own guard
-                                # required to get here, so a later tick's
-                                # `_reconcile_blocked_after` call still
-                                # recognises this row and retries the resume
-                                # — same posture as the `blocked` stagger
-                                # branch above.
-                                updates={},
+                                # Unlike the `blocked` stagger branch above,
+                                # `_reconcile_parked_after` never keys its
+                                # OWN re-check on `last_reason` text (it
+                                # reads the live board fresh every time), so
+                                # there is no marker to preserve here —
+                                # safe to refresh the displayed text like
+                                # any other report-only tick.
+                                updates=_refresh_only(
+                                    reason, entry.last_reason
+                                ),
                             )
                         )
                         continue
@@ -11830,9 +11955,10 @@ def plan_tick(
                     effective_attempts[entry.key] = int(new_attempts)
                 continue
         # entry.state == STATE_PARKED, once #4380's `after=` check just
-        # above declines to resume it (not that shape, or still
-        # unsatisfiable), falls through to the #1891/#2182/#2158/#2063
-        # machinery below.
+        # above declines to resume it (no `after=` graph, a standing
+        # refusal marker, live in-flight evidence, or a still-unsatisfied
+        # graph), falls through to the #1891/#2182/#2158/#2063 machinery
+        # below.
         # #2182: a FRESH, single-entry re-derivation of this exact entry's
         # gate, taken by the shell THIS tick (see the `live_ci_gate`
         # parameter doc above) — authoritative over both the cached board
