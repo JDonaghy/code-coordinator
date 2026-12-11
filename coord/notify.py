@@ -923,14 +923,21 @@ def detect_stalled_pipeline(
             # and if it did, whether that entry is stuck.
             # #4382: match the SAME way `enqueue_approved_work` itself
             # resolves "does this assignment's branch already have a queue
-            # entry" (`find_queue_entry_for_assignment`) — an exact
+            # entry" (`find_live_queue_entry_for_assignment`) — an exact
             # `assignment_id` match alone can miss an entry that genuinely
             # exists, just keyed to a sibling same-branch assignment
             # `group_branch_candidates`'s winner-selection picked instead
-            # of `work` (this function's own `_pipeline_heads` pick).
-            from coord.merge_queue import find_queue_entry_for_assignment  # noqa: PLC0415
+            # of `work` (this function's own `_pipeline_heads` pick). Uses
+            # the LIVE-only variant, not the raw match: a MERGED/SKIPPED/
+            # HUMAN_REQUIRED entry sharing the branch is the terminal record
+            # of a DIFFERENT, earlier occupant (e.g. a `--fix-of` leg reusing
+            # an already-merged branch) — treating that as "queued" would
+            # swallow the stall instead of surfacing it below.
+            from coord.merge_queue import (  # noqa: PLC0415
+                find_live_queue_entry_for_assignment,
+            )
 
-            matching_entry = find_queue_entry_for_assignment(
+            matching_entry = find_live_queue_entry_for_assignment(
                 merge_queue_items, work, repo_github,
             )
             if matching_entry is None:
@@ -2103,7 +2110,7 @@ def dispatch_stalled_pipeline_action(
     if detection.reason == "approved_not_queued":
         from coord.merge_queue import (  # noqa: PLC0415
             enqueue_approved_work,
-            find_queue_entry_for_assignment,
+            find_live_queue_entry_for_assignment,
             load_queue,
         )
 
@@ -2122,7 +2129,7 @@ def dispatch_stalled_pipeline_action(
         #
         # #4382: checking queue membership must use the SAME match
         # `enqueue_approved_work` itself keys entries by
-        # (`find_queue_entry_for_assignment`) — plain `assignment_id`
+        # (`find_live_queue_entry_for_assignment`) — plain `assignment_id`
         # equality misses the branch when `group_branch_candidates`'s own
         # winner-selection (preferring a sibling row that already carries a
         # passed/skipped smoke verdict) picked a DIFFERENT same-branch
@@ -2131,10 +2138,15 @@ def dispatch_stalled_pipeline_action(
         # plain id check misreported it as `no_action` (observed live on
         # quadrafiles#83: the "nothing was dispatched... a human should
         # look" comment, even though the branch had just been queued under
-        # a sibling's id).
+        # a sibling's id). Must also be LIVE (PENDING/MERGING/CONFLICT), not
+        # merely present: a MERGED/SKIPPED/HUMAN_REQUIRED entry sharing the
+        # branch is the terminal record of a DIFFERENT, earlier occupant —
+        # `refresh_entry_assignment` deliberately left it untouched, so
+        # `enqueue_approved_work` made no change here, and reporting
+        # "enqueued" would be the exact unconfirmed-success #2096 forbids.
         repo = config.repo(work.repo_name)
         repo_github = repo.github if repo is not None else None
-        if find_queue_entry_for_assignment(load_queue(), work, repo_github) is not None:
+        if find_live_queue_entry_for_assignment(load_queue(), work, repo_github) is not None:
             return StalledDispatchAction(
                 kind="enqueued",
                 detail=(
