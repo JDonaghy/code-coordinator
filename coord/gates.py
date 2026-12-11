@@ -61,7 +61,7 @@ from coord.models import WORK_LIKE_TYPES, effective_issue_number
 
 if TYPE_CHECKING:  # avoid import cycles / heavy imports at module load
     from coord.config import Config
-    from coord.merge_queue import GhOps
+    from coord.merge_queue import GhOps, SmokeVerdictStatus
     from coord.models import Assignment, Board
 
 # Mirrors the MergeEvent.kind tokens merge_queue.process() already emits for
@@ -289,6 +289,53 @@ def _select_winning_work_assignment(work_like: list["Assignment"]) -> "Assignmen
         if (a.dispatched_at or 0.0) >= (winner.dispatched_at or 0.0):
             winner = a
     return winner
+
+
+def _test_in_flight_note(
+    smoke_status: "SmokeVerdictStatus | None",
+    matching: list["Assignment"],
+) -> str | None:
+    """Explain a Test-gate MISSING refusal whose work row is still ``running``.
+
+    ``merge_queue.evaluate_smoke_verdict`` reports a row pinned at the
+    transient ``"running"`` marker, with a young Test leg, as ``SMOKE_MISSING``
+    ("smoke test required but no verdict recorded"). That wording is shared
+    with a verdict that was genuinely never written, and the two need
+    opposite responses: a Test leg that has finished on its agent but not yet
+    been reaped by a notify tick still has its ``SMOKE:`` verdict on the way
+    to the work row. This names the in-flight leg(s), says where the verdict
+    will land, and says that the leg's own row is never where it lands, so a
+    hand-recorded ``coord test <leg> --passed`` does not satisfy the gate.
+
+    ``None`` when the refusal is not a MISSING one, or the row it names is not
+    at ``running``, or no Test leg targets that row.
+    """
+    from coord.merge_queue import SMOKE_MISSING  # noqa: PLC0415
+
+    if smoke_status is None or smoke_status.ok or smoke_status.kind != SMOKE_MISSING:
+        return None
+    work_id = smoke_status.assignment_id
+    work_row = next((a for a in matching if a.assignment_id == work_id), None)
+    if work_row is None or work_row.test_state != "running":
+        return None
+    legs = [
+        a for a in matching
+        if a.type == "smoke" and a.review_of_assignment_id == work_id
+    ]
+    if not legs:
+        return None
+    leg_desc = ", ".join(
+        f"{leg.assignment_id} (status={leg.status or '?'})" for leg in legs
+    )
+    return (
+        f"test verdict not recorded YET, not lost: work row {work_id} is "
+        f"test_state='running' with Test leg(s) {leg_desc} reporting onto it. "
+        "A finished leg's SMOKE: verdict is written onto "
+        f"{work_id} when a notify tick reaps the leg — never onto the leg's "
+        "own row, whose test_state/smoke_test columns stay empty by design, "
+        f"so `coord test <leg> --passed` does not clear this gate. Wait for "
+        f"the next notify tick, or record the verdict on {work_id} itself."
+    )
 
 
 def assignments_for_issue(
@@ -901,6 +948,10 @@ def build_gate_report(
             "round has actually been tested (#2024)."
         )
 
+    in_flight_note = _test_in_flight_note(smoke_status, matching)
+    if in_flight_note:
+        report.notes.append(in_flight_note)
+
     # #3273 (S-5 of #3261): walk every OTHER registry-backed gate (today just
     # "uat" — "review"/"test" stay the bespoke blocks above, since they carry
     # richer per-gate detail — #1479 SHA staleness anchors, #1956 verdict-
@@ -1126,6 +1177,13 @@ def format_gate_report(report: GateReport) -> str:
         lines.append(
             f"      test_state={row.test_state}  smoke_test={row.smoke_test}  "
             f"test_reason={row.test_reason!r}"
+            # A Test-stage leg's verdict reaches the gate through the work
+            # row it tests; the leg's own columns are not what the gate reads.
+            + (
+                f"  (Test leg — the gate reads {row.review_of_assignment_id})"
+                if row.type == "smoke" and row.review_of_assignment_id
+                else ""
+            )
         )
         lines.append(
             f"      test_toolchain={row.test_toolchain or 'unknown'}"

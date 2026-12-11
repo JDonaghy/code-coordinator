@@ -460,6 +460,61 @@ class TestDecision:
         assert by_gate["test"].anchor is None  # MISSING, not STALE
         assert by_gate["merge"].reason == SMOKE_REQUIRED
 
+    def test_running_row_with_finished_test_leg_says_not_yet_recorded(
+        self, config: Config,
+    ) -> None:
+        """#4385: a Test leg that has finished on its agent but not yet been
+        reaped leaves the work row at ``running`` and the gate at MISSING.
+        The report must say the verdict is still on its way to the work row,
+        and that the leg's own empty columns are not where it lands, rather
+        than leave "no verdict recorded" beside a leg row reading
+        ``test_state=None`` (the shape that read as a lost write)."""
+        import time
+
+        now = time.time()
+        work = _work(test_state="running", dispatched_at=now - 60)
+        review = _review("w1", verdict="approve", dispatched_at=now - 50)
+        leg = Assignment(
+            machine_name="precision",
+            repo_name="api",
+            issue_number=42,
+            issue_title="[smoke] t",
+            assignment_id="leg1",
+            type="smoke",
+            status="done",
+            branch="issue-42-foo",
+            review_of_assignment_id="w1",
+            dispatched_at=now - 30,
+        )
+        board = Board(active=[], completed=[work, review, leg])
+        report = build_gate_report(board, config, "api", 42, gh_ops=FakeGh())
+
+        by_gate = {d.gate: d for d in report.decisions}
+        assert by_gate["test"].ok is False
+        assert by_gate["merge"].reason == SMOKE_REQUIRED
+        notes = [n for n in report.notes if "not recorded YET" in n]
+        assert len(notes) == 1
+        assert "leg1 (status=done)" in notes[0]
+        assert "onto w1" in notes[0]
+        assert "`coord test <leg> --passed` does not clear this gate" in notes[0]
+
+        text = format_gate_report(report)
+        assert "[smoke] leg1" in text
+        assert "(Test leg — the gate reads w1)" in text
+        assert "not recorded YET" in text
+
+    def test_never_tested_row_gets_no_in_flight_note(self, config: Config) -> None:
+        """#4385: the in-flight note is only for a row at ``running`` with a
+        Test leg on it — a genuinely missing verdict keeps the plain
+        refusal."""
+        work = _work(test_state=None)
+        review = _review("w1", verdict="approve")
+        board = Board(active=[], completed=[work, review])
+        report = build_gate_report(board, config, "api", 42, gh_ops=FakeGh())
+
+        assert not [n for n in report.notes if "not recorded YET" in n]
+        assert "(Test leg" not in format_gate_report(report)
+
     def test_base_move_alone_does_not_stale_1479(self, config: Config) -> None:
         """#3443: the verdict was recorded against an old base SHA and the
         base has since moved, but the branch's own head/patch-id are
