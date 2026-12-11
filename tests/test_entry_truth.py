@@ -43,6 +43,7 @@ def _work(
     review_verdict: str | None = "approve",
     required_gates: list[str] | None = None,
     dispatched_at: float | None = 1.0,
+    completion_summary: str | None = None,
 ) -> Assignment:
     return Assignment(
         machine_name="precision",
@@ -58,6 +59,7 @@ def _work(
         review_verdict=review_verdict,
         required_gates=required_gates or [],
         dispatched_at=dispatched_at,
+        completion_summary=completion_summary,
     )
 
 
@@ -225,6 +227,47 @@ class TestNextAction:
         gh = FakeGh(pr=None, pr_merged=True)
         truth = reconcile_entry(board, config, "api", 42, gh_ops=gh)
         assert truth.pr_state == "merged"
+        assert truth.next_action == NEXT_ACTION_MARK_DONE
+
+    def test_merged_partial_pr_escalates_instead_of_mark_done(
+        self, config: Config
+    ) -> None:
+        """#4390: an `ISSUE_RESOLUTION: partial` merge leaves the issue open
+        on purpose — `coord gates` must never tell an operator to `mark_done`
+        a row the worker itself flagged as still having real scope left."""
+        board = Board(
+            active=[],
+            completed=[
+                _work(completion_summary="ISSUE_RESOLUTION: partial — upstream gap"),
+                _review("w1"),
+            ],
+        )
+        gh = FakeGh(pr=None, pr_merged=True)
+        truth = reconcile_entry(board, config, "api", 42, gh_ops=gh)
+        assert truth.pr_state == "merged"
+        assert truth.merge_resolution == "partial"
+        assert truth.next_action == NEXT_ACTION_ESCALATE
+        assert "partial" in truth.next_action_reason
+        assert "mark_done" in truth.next_action_reason
+        # A successfully-read self-report, not a failed live probe.
+        assert truth.escalate_probe_failure is False
+
+    def test_merged_pr_with_explicit_resolved_marker_still_mark_done(
+        self, config: Config
+    ) -> None:
+        """An explicit `ISSUE_RESOLUTION: resolved` marker is the same
+        DEFAULT_ISSUE_RESOLUTION value as writing nothing at all — must not
+        be misread as a partial merge."""
+        board = Board(
+            active=[],
+            completed=[
+                _work(completion_summary="ISSUE_RESOLUTION: resolved"),
+                _review("w1"),
+            ],
+        )
+        gh = FakeGh(pr=None, pr_merged=True)
+        truth = reconcile_entry(board, config, "api", 42, gh_ops=gh)
+        assert truth.merge_resolution == "resolved"
         assert truth.next_action == NEXT_ACTION_MARK_DONE
 
     def test_refused_premise_escalates_rather_than_redispatching(

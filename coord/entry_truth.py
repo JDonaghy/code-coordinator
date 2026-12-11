@@ -66,6 +66,7 @@ from coord.gates import (
     build_gate_report,
     gate_columns_for_issue,
 )
+from coord.models import DEFAULT_ISSUE_RESOLUTION, parse_issue_resolution
 
 if TYPE_CHECKING:  # avoid import cycles / heavy imports at module load
     from coord.config import Config
@@ -186,6 +187,20 @@ class EntryTruth:
 
     # "open" / "closed" / "unknown" (read failed, or no `gh_ops`).
     issue_state: str = "unknown"
+
+    # #4390: the winning work-like assignment's own self-reported
+    # `ISSUE_RESOLUTION:` value (`coord.models.parse_issue_resolution` against
+    # its `completion_summary`) — a direct read of a fact the worker itself
+    # set once, same posture as `latest_worker_status` just below, never a
+    # re-derivation. Stays `DEFAULT_ISSUE_RESOLUTION` ("resolved") when there
+    # is no winning assignment, or it declared no marker at all. This is the
+    # SAME direct read `coord.drive_queue._merge_landed_state`'s own
+    # `merge_resolution` already treats as authoritative for "this merged PR
+    # deliberately does not fully resolve the issue" (`STATE_MERGED_PARTIAL`)
+    # — consulted so `_derive_next_action` never tells an operator to
+    # `mark_done` a row the worker itself flagged as `partial`/
+    # `investigation`.
+    merge_resolution: str = DEFAULT_ISSUE_RESOLUTION
 
     # The most recent work-like assignment's own outcome — `Assignment.
     # status` is itself a live write (set once by the worker/reaper that
@@ -536,6 +551,27 @@ def _derive_next_action(
     if truth.issue_state == "closed":
         return NEXT_ACTION_MARK_DONE, "issue is already closed", False
     if truth.pr_state == "merged":
+        if truth.merge_resolution != DEFAULT_ISSUE_RESOLUTION:
+            # #4390: the issue is OPEN on purpose — the winning assignment's
+            # own `ISSUE_RESOLUTION:` marker says this merged PR does not
+            # fully resolve it (`coord.drive_queue.STATE_MERGED_PARTIAL`'s
+            # own trigger). `mark_done` here would tell an operator/automation
+            # to close a row that is deliberately still open as its own
+            # remainder tracker — this never fires for the common race this
+            # branch otherwise exists for (a fully-resolving merge whose
+            # issue-close webhook just hasn't landed yet), only for a REAL
+            # `partial`/`investigation` self-report.
+            return (
+                NEXT_ACTION_ESCALATE,
+                "this branch's PR already merged with ISSUE_RESOLUTION: "
+                f"{truth.merge_resolution!r} — the issue is intentionally "
+                "still open for its own remaining scope, not a race to "
+                "close. Needs either the board-doctor merged-partial "
+                "follow-through to run, or a fresh work leg dispatched for "
+                "the remainder (e.g. `coord drive-queue add`) — never "
+                "mark_done.",
+                False,
+            )
         return NEXT_ACTION_MARK_DONE, "PR merged; issue should close", False
     if truth.latest_worker_status in (
         _REFUSED_PREMISE, _REFUSED_POLICY, _NEEDS_DECOMPOSITION,
@@ -733,6 +769,23 @@ def reconcile_entry(
     if winner_row is not None:
         truth.latest_worker_status = winner_row.status
         truth.latest_worker_assignment_id = winner_row.assignment_id
+        # #4390: read the winning assignment's own `ISSUE_RESOLUTION:`
+        # self-report directly off its `completion_summary` — the same raw
+        # fact `coord.drive_queue._merge_landed_state`'s `merge_resolution`
+        # is built from, never re-derived from the `mark_done`-adjacent
+        # verdict this function computes below it.
+        winner_assignment = next(
+            (
+                a
+                for a in assignments_for_issue(board, repo_name, issue_number)
+                if a.assignment_id == winner_row.assignment_id
+            ),
+            None,
+        )
+        if winner_assignment is not None:
+            truth.merge_resolution = parse_issue_resolution(
+                getattr(winner_assignment, "completion_summary", None)
+            ).value
 
     repo_cfg = config.repo(repo_name) if config is not None else None
     repo_github = repo_cfg.github if repo_cfg is not None else None
