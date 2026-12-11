@@ -7044,9 +7044,9 @@ def _fetch_live_ci_gate(
 ) -> tuple[dict[str, bool], dict[str, str]]:
     """``({entry_key: still_blocked}, {entry_key: reason})`` for every
     ``parked`` entry whose OWN park reason is CI-shaped
-    (#1891/#1892/#2347) — a FRESH, single-entry re-derivation of the SAME
-    gate ``coord merge --plan`` computes, taken live, right now, this tick
-    (#2182).
+    (#1891/#1892/#2252/#2347) — a FRESH, single-entry re-derivation of the
+    SAME gate ``coord merge --plan`` computes, taken live, right now, this
+    tick (#2182).
 
     The second dict (#2347, extended by #2556) carries the reason text
     :func:`coord.merge_queue.entry_gate_status` returned alongside each
@@ -7109,17 +7109,29 @@ def _fetch_live_ci_gate(
     being called from a thin client at all (#615).
     """
     from coord.merge_queue import (  # noqa: PLC0415
+        is_ci_flaky_reason,
         is_ci_infra_reason,
         is_ci_pending_reason,
         is_ci_unreadable_reason,
     )
 
+    # #4384: `is_ci_flaky_reason` (#2252's "re-running once before treating
+    # as broken" park) belongs in this filter for the exact reason the
+    # three siblings already are — it is self-refreshing (the rerun's
+    # answer can land at any moment) and the docstring above already
+    # described it as one of the covered classes. Leaving it out of this
+    # OR left every #2252 park unreached by the live re-check below, so it
+    # could only ever resume via the 45-minute `PARK_STALE_SECONDS`
+    # ceiling (or longer, when the daemon-host tick's own `facts.
+    # merge_ci_pending_live` fallback also reads stale) instead of the next
+    # poll after the rerun actually completed.
     targets = [
         e for e in entries
         if e.state == STATE_PARKED
         and (
             is_ci_pending_reason(getattr(e, "last_reason", "") or "")
             or is_ci_infra_reason(getattr(e, "last_reason", "") or "")
+            or is_ci_flaky_reason(getattr(e, "last_reason", "") or "")
             or is_ci_unreadable_reason(getattr(e, "last_reason", "") or "")
         )
     ]
