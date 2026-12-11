@@ -6875,17 +6875,49 @@ def find_queue_entry_for_assignment(
     winner. Every caller asking that question must use this one match, or
     it can disagree with what ``enqueue_approved_work`` itself just did.
     """
-    branch = getattr(assignment, "branch", None)
-    aid = getattr(assignment, "assignment_id", None)
+    branch = assignment.branch
     return next(
         (
             x for x in items
             if (repo_github is not None and branch and x.repo_github == repo_github
                 and x.branch == branch)
-            or (aid is not None and x.assignment_id == aid)
+            or x.assignment_id == assignment.assignment_id
         ),
         None,
     )
+
+
+# States in which a queue entry is still something `enqueue_approved_work`/
+# `refresh_entry_assignment` would actually touch. The mirror of
+# `_RESOLVE_TERMINAL_STATES` (MERGED, SKIPPED) plus HUMAN_REQUIRED — once an
+# entry reaches any of these, `refresh_entry_assignment` deliberately leaves
+# it alone ("don't touch terminal entries"), so finding one by
+# `find_queue_entry_for_assignment` is never evidence that a DIFFERENT,
+# newer assignment sharing its branch was ever enqueued (#4382: e.g. a
+# `--fix-of` leg reusing a branch whose previous occupant already merged).
+LIVE_QUEUE_STATES = (PENDING, MERGING, CONFLICT)
+
+
+def find_live_queue_entry_for_assignment(
+    items: Iterable["QueuedMerge"],
+    assignment: Assignment,
+    repo_github: str | None,
+) -> "QueuedMerge | None":
+    """Like :func:`find_queue_entry_for_assignment`, but only counts an entry
+    still in :data:`LIVE_QUEUE_STATES`.
+
+    #4382: a MERGED/SKIPPED/HUMAN_REQUIRED entry can share *assignment*'s
+    ``(repo_github, branch)`` while being the terminal record of a wholly
+    different, earlier assignment on that same branch — not a queue entry
+    `enqueue_approved_work` ever created or touched for *assignment*. A
+    caller asking "is this assignment's branch already queued for merge"
+    must use this function, not the raw match, or a stale terminal entry
+    reads as a live success that never happened.
+    """
+    entry = find_queue_entry_for_assignment(items, assignment, repo_github)
+    if entry is not None and entry.state not in LIVE_QUEUE_STATES:
+        return None
+    return entry
 
 
 def refresh_entry_assignment(
