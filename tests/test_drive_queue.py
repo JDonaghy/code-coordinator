@@ -8324,6 +8324,62 @@ def test_a_parked_entry_on_an_unrelated_terminal_cause_is_untouched_by_the_after
     )
 
 
+def test_a_gate_a_parked_entry_is_not_resumed_by_a_landed_prereq():
+    """#4380: a Gate-A park is raised PRE-dispatch, so the row has no
+    active work, PR or merge CI — none of `_reconcile_parked_after`'s
+    facts-based exclusions fire. A satisfied `after=` graph says nothing
+    about the human sign-off it waits on: resuming it would re-dispatch
+    straight back into the same refusal every tick."""
+    from coord import gate_a
+
+    dep_key = entry_key(REPO, 1650)
+    entries = [
+        entry(1650, position=0, state=STATE_DONE),
+        entry(
+            1658,
+            position=1,
+            after=(dep_key,),
+            state=STATE_PARKED,
+            attempts=0,
+            last_reason=f"parked ... {gate_a.park_marker('api', 37)}",
+        ),
+    ]
+    plan = plan_tick(
+        entries,
+        board(merged=(1650,)),
+        capacity=2,
+        gate_a_pending={entry_key(REPO, 1658): True},
+    )
+    assert not any(r.key == entry_key(REPO, 1658) for r in plan.reconciles)
+    assert plan.launch is None
+
+
+def test_a_size_triage_pending_parked_entry_is_not_resumed_by_a_landed_prereq():
+    """#4380: same as the Gate-A case — a size-triage-pending park resumes
+    only once the triage verdict posts, never because an unrelated
+    `after=` pre-req landed."""
+    dep_key = entry_key(REPO, 1650)
+    entries = [
+        entry(1650, position=0, state=STATE_DONE),
+        entry(
+            1659,
+            position=1,
+            after=(dep_key,),
+            state=STATE_PARKED,
+            attempts=0,
+            last_reason=TRIAGE_PENDING_REFUSAL,
+        ),
+    ]
+    plan = plan_tick(
+        entries,
+        board(merged=(1650,)),
+        capacity=2,
+        size_triage_pending={entry_key(REPO, 1659): True},
+    )
+    assert not any(r.key == entry_key(REPO, 1659) for r in plan.reconciles)
+    assert plan.launch is None
+
+
 def test_a_parked_entry_with_live_merge_ci_in_flight_is_not_resumed_by_a_landed_prereq():
     """#4380: unlike `blocked` (which `_resolve_prereqs` only ever marks
     PRE-dispatch), every real `parked` write happens AFTER at least one

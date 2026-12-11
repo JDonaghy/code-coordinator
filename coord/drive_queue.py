@@ -6797,6 +6797,13 @@ def _reconcile_parked_after(
       evidence_park_reason`) — those are standing refusals an operator must
       clear by hand regardless of what the `after=` graph now shows, the
       SAME posture `plan_tick`'s own parked pre-pass already gives them;
+    * nor one of the two "pending external verdict" park markers
+      (:func:`is_gate_a_refusal_reason`/:func:`is_size_triage_pending_
+      reason`) — those rows resume only when the human Gate-A sign-off or
+      the size-triage verdict lands, which `plan_tick`'s parked pre-pass
+      polls for itself; a satisfied `after=` graph says nothing about
+      either, and resuming on it would re-dispatch straight into the same
+      pre-dispatch refusal every tick;
     * *facts* shows no live evidence of in-flight work for *entry*'s OWN
       issue that resuming to `waiting` (and re-dispatching a fresh `coord
       drive`) could clobber or duplicate: no active work-like assignment
@@ -6836,6 +6843,8 @@ def _reconcile_parked_after(
         or is_needs_decomposition_reason(entry.last_reason)
         or is_upstream_gap_park_reason(entry.last_reason)
         or is_native_evidence_park_reason(entry.last_reason)
+        or is_gate_a_refusal_reason(entry.last_reason)
+        or is_size_triage_pending_reason(entry.last_reason)
     ):
         return None
     if (
