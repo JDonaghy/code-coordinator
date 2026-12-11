@@ -9322,6 +9322,41 @@ def newest_leg_already_reviewed(
     )
 
 
+def _intervening_legs_pass_test_gate(
+    entry, board: Board, prior_review: Assignment, config: Config,
+) -> bool:
+    """#4383: True unless the pipeline orders Test ahead of Review AND a
+    bounded fix leg :func:`coord.merge_queue.only_bounded_fix_since_review`
+    just attributed the delta to hasn't itself cleared the Test gate.
+
+    ``only_bounded_fix_since_review`` answers a narrower question —
+    "is the delta since *prior_review* fully accounted for by a DONE,
+    chain-linked bounded leg" — and is silent on whether that leg's own
+    Test verdict ever landed; a leg can be ``status="done"`` with
+    ``test_state`` still ``None``/``"running"`` (the smoke dispatch simply
+    hasn't happened yet). Without this check, :func:`dispatch_scoped_reviews_
+    for_queue`'s merge-queue sweep — which runs on its own schedule,
+    independent of and ungated by ``config.pipeline.test_precedes_review()``
+    — could win the race against the correctly-gated full-review paths
+    (`coord.review.dispatch_pending_reviews`'s bulk pass,
+    `coord.auto_loop.run_for_fix_transition`) and dispatch (and have
+    approved) a review for a fix round whose Test verdict never ran at all.
+
+    Only the bounded WORK_LIKE_TYPES legs themselves are checked — a
+    conflict-fix rebase carries no new content to test and is not in
+    :func:`coord.merge_queue.intervening_work_since_review`'s result.
+    """
+    pipeline = getattr(config, "pipeline", None)
+    if pipeline is None or not pipeline.test_precedes_review():
+        return True
+    from coord import merge_queue as mq  # noqa: PLC0415
+
+    return all(
+        getattr(leg, "test_state", None) in ("passed", "skipped")
+        for leg in mq.intervening_work_since_review(entry, board, prior_review)
+    )
+
+
 def dispatch_scoped_reviews_for_queue(
     board: Board,
     config: Config,
@@ -9482,6 +9517,12 @@ def dispatch_scoped_reviews_for_queue(
 
             if not mq.only_bounded_fix_since_review(entry, board, prior_review):
                 continue  # guardrail: another commit intervened — full review required
+
+            # #4383: Test precedes Review — a bounded fix leg being DONE
+            # doesn't mean its own Test verdict has landed yet. Hold the
+            # scoped dispatch exactly as the full-review paths already do.
+            if not _intervening_legs_pass_test_gate(entry, board, prior_review, config):
+                continue
 
             # #3161: run the #2192 nudge only when a ci-fix/fix-round leg
             # (not just a conflict-fix) contributed to this delta — see
@@ -9793,6 +9834,14 @@ def maybe_scoped_review_for_completed_fix(
             return None
 
         if not mq.only_bounded_fix_since_review(entry, board, prior_review):
+            return None
+
+        # #4383: same Test-gate check as `dispatch_scoped_reviews_for_queue`
+        # (belt-and-braces here — this function's own callers already hold
+        # off until `completed`'s Test verdict lands, but a synthesized
+        # throwaway `entry` can carry OTHER intervening legs this function
+        # never checked on its own).
+        if not _intervening_legs_pass_test_gate(entry, board, prior_review, config):
             return None
 
         # #3161 review follow-up (dedupe mechanism 1 — see docstring):
