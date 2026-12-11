@@ -6401,6 +6401,7 @@ def test_dispatch_scoped_reviews_for_queue_dispatches_when_fix_round_intervened(
         machine_name="laptop", repo_name="api", issue_number=1,
         issue_title="[fix-1] t", assignment_id="fix1", type="work", status="done",
         branch="issue-1-fix", review_of_assignment_id="w1", dispatched_at=250.0,
+        test_state="passed",
     )
     board = Board(completed=[work, prior, cf, fix_work])
     entry = _scoped_entry(state=mq.PENDING)
@@ -6436,7 +6437,7 @@ def test_dispatch_scoped_reviews_for_queue_dispatches_after_ci_fix(
         machine_name="laptop", repo_name="api", issue_number=1,
         issue_title="[ci-fix] t", assignment_id="cifix1", type="work",
         status="done", branch="issue-1-fix", review_of_assignment_id="w1",
-        dispatched_at=200.0,
+        dispatched_at=200.0, test_state="passed",
     )
     board = Board(completed=[work, prior, ci_fix])
     entry = _scoped_entry(state=mq.PENDING)
@@ -6471,7 +6472,7 @@ def test_dispatch_scoped_reviews_for_queue_dispatches_after_fix_round(
         machine_name="laptop", repo_name="api", issue_number=1,
         issue_title="[fix-1] t", assignment_id="fix1", type="work",
         status="done", branch="issue-1-fix", review_of_assignment_id="w1",
-        dispatched_at=200.0,
+        dispatched_at=200.0, test_state="passed",
     )
     board = Board(completed=[work, prior, fix_round])
     entry = _scoped_entry(state=mq.PENDING)
@@ -6514,7 +6515,7 @@ def test_dispatch_scoped_reviews_for_queue_stamps_review_scoped_work_id_on_newes
         machine_name="laptop", repo_name="api", issue_number=1,
         issue_title="[fix-1] t", assignment_id="fix1", type="work",
         status="done", branch="issue-1-fix", review_of_assignment_id="w1",
-        dispatched_at=200.0,
+        dispatched_at=200.0, test_state="passed",
     )
     board = Board(completed=[work, prior, fix_round])
     # Stale on purpose: still keyed to the root, exactly as a live queue
@@ -6571,6 +6572,111 @@ def test_dispatch_scoped_reviews_for_queue_falls_back_when_fix_still_running(
     assert dispatched == []
 
 
+def test_dispatch_scoped_reviews_for_queue_holds_when_fix_round_test_state_not_recorded(
+    two_machine_config: Config,
+) -> None:
+    """#4383: a DONE fix-round leg with no Test verdict yet
+    (``test_state=None``) must NOT get a scoped re-review dispatched for it
+    while ``pipeline.default_gates`` orders Test ahead of Review — this is
+    the merge-queue sweep's own schedule, independent of (and, before this
+    fix, ungated by) the Test-precedes-Review ordering every other
+    auto-dispatch path already honours. Observed live (quadrafiles#83): a
+    fix round's review was approved while `test_state`/`smoke_test`/
+    `test_reason` all read `None`, before and after the review."""
+    from coord import merge_queue as mq
+
+    work = Assignment(
+        machine_name="laptop", repo_name="api", issue_number=1, issue_title="t",
+        assignment_id="w1", type="work", status="done", branch="issue-1-fix",
+    )
+    prior = _scoped_prior_review()
+    fix_round = Assignment(
+        machine_name="laptop", repo_name="api", issue_number=1,
+        issue_title="[fix-1] t", assignment_id="fix1", type="work",
+        status="done", branch="issue-1-fix", review_of_assignment_id="w1",
+        dispatched_at=200.0, test_state=None,
+    )
+    board = Board(completed=[work, prior, fix_round])
+    entry = _scoped_entry(state=mq.PENDING)
+    entry.branch_head_sha = "newsha"
+    entry.branch_patch_id = "patchid-new"
+
+    client = _FakeHTTPClient({"id": "scoped-no-test"})
+    dispatched = dispatch_scoped_reviews_for_queue(
+        board, two_machine_config,
+        queue_items=[entry],
+        http_client=client,
+        diff_fetcher=_scoped_diff_fetcher,
+    )
+    assert dispatched == []
+    assert client.calls == []
+
+    # Once the fix round's own Test verdict lands, the scoped dispatch
+    # proceeds exactly as it did before this gate existed.
+    fix_round.test_state = "passed"
+    client2 = _FakeHTTPClient({"id": "scoped-test-passed"})
+    dispatched2 = dispatch_scoped_reviews_for_queue(
+        board, two_machine_config,
+        queue_items=[entry],
+        http_client=client2,
+        diff_fetcher=_scoped_diff_fetcher,
+    )
+    assert len(dispatched2) == 1
+
+
+def test_dispatch_scoped_reviews_for_queue_test_gate_off_dispatches_without_test_state(
+    repo: Repo,
+) -> None:
+    """#4383: the gate added above must be a no-op when the pipeline does
+    NOT order Test ahead of Review (``test`` absent from, or after
+    ``review`` in, ``default_gates``) — mirrors every other
+    ``test_precedes_review()``-gated dispatch path in this module."""
+    from coord import merge_queue as mq
+
+    config = Config(
+        repos=[repo],
+        machines=[
+            Machine(
+                name="laptop", host="laptop.tail",
+                capabilities=["python"], repos=["api"],
+                repo_paths={"api": "/work/api"},
+            ),
+            Machine(
+                name="server", host="server.tail",
+                capabilities=["python"], repos=["api"],
+                repo_paths={"api": "/srv/api"},
+            ),
+        ],
+        reviews=ReviewsConfig(enabled=True, auto_dispatch=True),
+        pipeline=PipelineConfig(default_gates=["review", "test", "merge"]),
+    )
+    assert config.pipeline.test_precedes_review() is False
+
+    work = Assignment(
+        machine_name="laptop", repo_name="api", issue_number=1, issue_title="t",
+        assignment_id="w1", type="work", status="done", branch="issue-1-fix",
+    )
+    prior = _scoped_prior_review()
+    fix_round = Assignment(
+        machine_name="laptop", repo_name="api", issue_number=1,
+        issue_title="[fix-1] t", assignment_id="fix1", type="work",
+        status="done", branch="issue-1-fix", review_of_assignment_id="w1",
+        dispatched_at=200.0, test_state=None,
+    )
+    board = Board(completed=[work, prior, fix_round])
+    entry = _scoped_entry(state=mq.PENDING)
+    entry.branch_head_sha = "newsha"
+    entry.branch_patch_id = "patchid-new"
+
+    dispatched = dispatch_scoped_reviews_for_queue(
+        config=config, board=board,
+        queue_items=[entry],
+        http_client=_FakeHTTPClient({"id": "scoped-gate-off"}),
+        diff_fetcher=_scoped_diff_fetcher,
+    )
+    assert len(dispatched) == 1
+
+
 def _bulk_diff_fetcher(repo: str, base: str, ref: str) -> str:
     """A diff with a large UNCHANGED bulk far from the one line the
     fix-round leg actually touched — #3161 acceptance #6's fixture.
@@ -6600,7 +6706,7 @@ def test_dispatch_scoped_reviews_for_queue_briefing_contains_delta_not_bulk(
         machine_name="laptop", repo_name="api", issue_number=1,
         issue_title="[fix-1] t", assignment_id="fix1", type="work",
         status="done", branch="issue-1-fix", review_of_assignment_id="w1",
-        dispatched_at=200.0,
+        dispatched_at=200.0, test_state="passed",
     )
     board = Board(completed=[work, prior, fix_round])
     entry = _scoped_entry(state=mq.PENDING)
@@ -7756,7 +7862,7 @@ def test_completed_fix_scoped_dispatch_blocks_later_queue_sweep(
         machine_name="laptop", repo_name="api", issue_number=1,
         issue_title="[ci-fix] t", assignment_id="cifix1", type="work",
         status="done", branch="issue-1-fix", review_of_assignment_id="w1",
-        dispatched_at=200.0,
+        dispatched_at=200.0, test_state="passed",
     )
     board = Board(completed=[work, prior, ci_fix])
     mq.save_queue([_scoped_entry()])
@@ -7809,7 +7915,7 @@ def test_maybe_scoped_review_dispatches_when_queue_entry_eligible(
         machine_name="laptop", repo_name="api", issue_number=1,
         issue_title="[ci-fix] t", assignment_id="cifix1", type="work",
         status="done", branch="issue-1-fix", review_of_assignment_id="w1",
-        dispatched_at=200.0,
+        dispatched_at=200.0, test_state="passed",
     )
     board = Board(completed=[work, prior, ci_fix])
     mq.save_queue([_scoped_entry()])  # the already-existing queue row
@@ -7953,7 +8059,7 @@ def test_maybe_scoped_review_dispatches_when_delta_has_non_ancillary_file(
         machine_name="laptop", repo_name="api", issue_number=1,
         issue_title="[ci-fix] t", assignment_id="cifix1", type="work",
         status="done", branch="issue-1-fix", review_of_assignment_id="w1",
-        dispatched_at=200.0,
+        dispatched_at=200.0, test_state="passed",
     )
     board = Board(completed=[work, prior, ci_fix])
     mq.save_queue([_scoped_entry()])
@@ -8027,7 +8133,7 @@ def test_maybe_scoped_review_dispatches_via_synthesized_entry(
         machine_name="laptop", repo_name="api", issue_number=1,
         issue_title="[ci-fix] t", assignment_id="cifix1", type="work",
         status="done", branch="issue-1-fix", review_of_assignment_id="w1",
-        dispatched_at=200.0,
+        dispatched_at=200.0, test_state="passed",
     )
     board = Board(completed=[work, prior, ci_fix])
 
@@ -8252,7 +8358,7 @@ def test_maybe_scoped_review_releases_claim_after_successful_dispatch(
         machine_name="laptop", repo_name="api", issue_number=1,
         issue_title="[ci-fix] t", assignment_id="cifix1", type="work",
         status="done", branch="issue-1-fix", review_of_assignment_id="w1",
-        dispatched_at=200.0,
+        dispatched_at=200.0, test_state="passed",
     )
     board = Board(completed=[work, prior, ci_fix])
     mq.save_queue([_scoped_entry()])
