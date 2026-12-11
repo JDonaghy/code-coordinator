@@ -3697,6 +3697,84 @@ def _release_smoke_dispatch_claim_for_leg(leg_assignment_id: str) -> None:
     release_smoke_claim_if_row_is_smoke_leg(leg_assignment_id)
 
 
+def smoke_marker_verdict_write(
+    verdict: SmokeVerdict,
+    transition: Transition,
+    entry: dict,
+    parent_id: str,
+) -> tuple[str, str, str | None]:
+    """The marker-to-``(test_state, test_reason, test_confirmation)`` mapping
+    for a ``pass``/``fail``/``baseline-red`` ``SMOKE:`` marker — the single
+    choke point both :func:`_record_smoke_verdict`'s live reap path and
+    :func:`coord.diagnose._recover_smoke_verdict_from_leg_log`'s #2803
+    watchdog recovery path call, so the same marker is graded identically
+    regardless of which path reads it (#2096: one question, one answer).
+
+    Before this was factored out, the watchdog recovery path reimplemented
+    this mapping on its own and disagreed with it in three ways: a
+    ``baseline-red`` recovery recorded a bare ``"skipped"`` with no
+    ``test_confirmation`` (the exact #3378 defect — `coord gates` then shows
+    the bypass as an unqualified pass), a ``pass`` recovery skipped the
+    #3455 native-verification downgrade entirely, and a ``fail`` recovery
+    skipped :func:`coord.confirm_test.write_test_output_file` and
+    :func:`_setup_failure_reason`, losing the failing output a fix round
+    needs and misclassifying setup failures as ordinary test failures.
+
+    As a side effect, a ``fail`` verdict's ``context`` (the captured log
+    tail preceding the marker) is persisted to *parent_id*'s ``test_output``
+    file exactly like the live path — callers must pass the actual PARENT
+    work row's assignment id here, not a Test-stage child's own id, so the
+    file lands where `plan_followup.fix()` looks for it.
+
+    *harness-crash* is deliberately NOT handled here: the live path routes
+    it through ``_HARNESS_CRASH_REASON``'s infra-outage signature
+    unconditionally, while the watchdog recovery path treats it as "no
+    assertion signal to grade" and defers to its own environmental-clear
+    fallback instead — two different, equally correct answers to two
+    different questions, not a disagreement over the same one.
+    """
+    from coord.confirm_test import (  # noqa: PLC0415
+        BASELINE_RED_REASON_PREFIX,
+        TEST_CONFIRMATION_BASELINE_RED,
+        write_test_output_file,
+    )
+
+    if verdict.kind == "baseline-red":
+        # #2170/#3378 — see `_record_smoke_verdict`'s identical branch for
+        # the full rationale.
+        return (
+            "skipped",
+            (
+                f"{BASELINE_RED_REASON_PREFIX}: {verdict.reason}"
+                if verdict.reason
+                else f"{BASELINE_RED_REASON_PREFIX}: every failure reproduces "
+                "identically on the merge-base"
+            ),
+            TEST_CONFIRMATION_BASELINE_RED,
+        )
+
+    if verdict.kind == "fail":
+        # #3949 — see `_record_smoke_verdict`'s identical branch for the
+        # full rationale.
+        write_test_output_file(parent_id, verdict.context)
+        setup_reason = _setup_failure_reason(verdict.context)
+        headline = setup_reason or (
+            f"headless smoke: {verdict.reason}"
+            if verdict.reason
+            else "headless smoke reported SMOKE: fail"
+        )
+        return ("failed", headline, None)
+
+    # verdict.kind == "pass" — #2464/#3455, see `_record_smoke_verdict`'s
+    # identical branch for the full rationale.
+    state, reason, confirmation = _confirmed_pass_verdict(
+        transition, entry, parent_id,
+        claim_reason="headless smoke reported SMOKE: pass",
+        native_unverified=_native_unverified_capabilities(transition, entry),
+    )
+    return state, reason, confirmation
+
+
 def _record_smoke_verdict(
     transition: Transition, entry: dict, parent_id: str,
 ) -> None:
@@ -3739,10 +3817,6 @@ def _record_smoke_verdict(
        the auto-queue and waits for `coord diagnose --stage test --reset`
        rather than re-dispatching forever.
     """
-    from coord.confirm_test import (  # noqa: PLC0415
-        BASELINE_RED_REASON_PREFIX,
-        TEST_CONFIRMATION_BASELINE_RED,
-    )
     from coord.state import (  # noqa: PLC0415
         load_assignment_test_reason,
         load_assignment_test_state,
@@ -3839,97 +3913,14 @@ def _record_smoke_verdict(
         )
         return
 
-    if verdict is not None and verdict.kind == "baseline-red":
-        # #2170: `skipped`, not `failed` — the merge gate treats a skipped
-        # Test stage as satisfied, and neither `coord fix` nor `coord drive`
-        # burns an attempt on breakage this branch did not cause.
-        #
-        # #3378: `test_confirmation=TEST_CONFIRMATION_BASELINE_RED` is NOT
-        # optional here — this is the ONE place a headless worker's own
-        # `SMOKE: baseline-red` report reaches this write (#2170's own
-        # convention: "a baseline-red verdict has no `coord test` flag",
-        # `coord/smoke.py`), and before this fix it recorded a bare
-        # `test_state="skipped"` with no provenance at all. `coord gates`'
-        # renderer (`_row_test_confirmation`, #3357) only appends the
-        # "(baseline-red — branch not at fault, #2170)" annotation when this
-        # column is set — omit it and the merge gate renders this bypass as
-        # a plain, unqualified "test : passed", indistinguishable from a
-        # verdict a suite actually validated (#3378).
-        record_test_verdict(
-            assignment_id=parent_id,
-            test_state="skipped",
-            test_reason=(
-                f"{BASELINE_RED_REASON_PREFIX}: {verdict.reason}"
-                if verdict.reason
-                else f"{BASELINE_RED_REASON_PREFIX}: every failure reproduces "
-                "identically on the merge-base"
-            ),
-            test_confirmation=TEST_CONFIRMATION_BASELINE_RED,
-        )
-        return
-
-    if verdict is not None and verdict.kind == "fail":
-        # #1384: no `smoke_test=` argument needed — the writer
-        # (`state._record_test_verdict_local`) derives the legacy mirror from
-        # `test_state`, so a headless smoke FAILURE lands as
-        # test_state='failed' AND smoke_test='fail' and stays reachable from
-        # `coord fix`.
-        #
-        # A plain-runner's marker line (`SMOKE: fail exit=1`) carries nothing
-        # but an exit code — useless to a fix worker who can't tell its own
-        # diff from a red base from that alone. `verdict.context` is the
-        # bounded log tail that preceded the marker, which for the
-        # plain-runner is the captured failing-test output (panic/assertion
-        # lines, the `error: test failed, to rerun pass -p <crate> --test
-        # <name>` hint), and for a `claude -p` smoke worker is usually the
-        # turn where it identified the failure.
-        #
-        # That text is raw worker-/suite-authored prose, so it goes to the
-        # dedicated `test_output` file (`coord.confirm_test.
-        # write_test_output_file`), never VERBATIM into `test_reason` —
-        # `test_reason` is scanned unanchored by several readers
-        # (`coord.state.classify_failure` on every failed write,
-        # `coord.smoke`'s budget tallies) that must only ever see the
-        # coordinator's own short summary, not a worker's log output which
-        # could coincidentally contain one of their matched phrases.
-        # `plan_followup.fix()` already prefers this file over `test_reason`
-        # when composing the briefing.
-        #
-        # #3949: the ONE exception is `_setup_failure_reason`, which runs
-        # `verdict.context` through `coord.failure_class.classify_failure`
-        # (the same anchored classifier, not a loose scan) and, only when
-        # it reports the Test-stage command's OWN setup phase failed before
-        # any test ran, hands back a short, classifier-matched signal —
-        # never the raw context — to use as `test_reason` instead of the
-        # generic headline below.
-        from coord.confirm_test import write_test_output_file  # noqa: PLC0415
-
-        write_test_output_file(parent_id, verdict.context)
-        setup_reason = _setup_failure_reason(verdict.context)
-        headline = setup_reason or (
-            f"headless smoke: {verdict.reason}"
-            if verdict.reason
-            else "headless smoke reported SMOKE: fail"
-        )
-        record_test_verdict(
-            assignment_id=parent_id,
-            test_state="failed",
-            test_reason=headline,
-        )
-        return
-
-    if verdict is not None and verdict.kind == "pass":
-        # #2464: `SMOKE: pass` is a line the worker chose to print, not a
-        # suite result. #2244 made the ACCIDENTAL version of a wrong pass less
-        # likely by reading the marker instead of the meaningless `claude -p`
-        # exit code, but the channel underneath is still self-report — nothing
-        # stopped a worker printing it after a partial or backgrounded run it
-        # never finished polling (#2272/#2301). Confirm it against a real run
-        # before it becomes a merge-gate-satisfying verdict.
-        state, reason, confirmation = _confirmed_pass_verdict(
-            transition, entry, parent_id,
-            claim_reason="headless smoke reported SMOKE: pass",
-            native_unverified=_native_unverified_capabilities(transition, entry),
+    if verdict is not None and verdict.kind in ("baseline-red", "fail", "pass"):
+        # #2170/#3378 (baseline-red), #1384/#3949 (fail), #2464/#3455 (pass):
+        # the full per-kind rationale lives on `smoke_marker_verdict_write`
+        # now — this is the ONE place that mapping is implemented, shared
+        # with `coord.diagnose._recover_smoke_verdict_from_leg_log`'s #2803
+        # watchdog recovery path (#2096: one question, one answer).
+        state, reason, confirmation = smoke_marker_verdict_write(
+            verdict, transition, entry, parent_id,
         )
         record_test_verdict(
             assignment_id=parent_id,

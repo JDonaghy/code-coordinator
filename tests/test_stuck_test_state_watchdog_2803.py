@@ -205,26 +205,134 @@ def test_recovers_done_smoke_child_verdict_from_its_own_log(monkeypatch, config)
     assert healed[0].assignment_id == "w1"
     assert recorded[0]["test_state"] == "passed"
     assert "SMOKE: pass" in recorded[0]["test_reason"]
-    assert "ordinary suite green" in recorded[0]["test_reason"]
+    # The recovered verdict is graded by `coord.notify.smoke_marker_verdict_
+    # write` — the SAME mapping the live reap path uses — rather than a
+    # second, diverging one (#2096). For a plain-runner pass (every
+    # Test-stage dispatch is one, #3673) that mapping records a fixed,
+    # machine-readable "confirmed" provenance, not the worker's own log
+    # prose, exactly like a live reap of the identical marker would.
+    assert recorded[0]["test_confirmation"] == "confirmed"
+
+
+def test_recovers_a_failed_verdict_from_its_own_log_with_test_output(
+    monkeypatch, config,
+) -> None:
+    """A recovered `SMOKE: fail` marker must go through the exact same
+    `fail` handling the live reap path uses: the failing log tail persisted
+    to the parent's `test_output` file (so a fix worker's briefing quotes
+    the real failure, not a one-line summary alone), not just a bare
+    `test_state='failed'` write."""
+    from coord.progress import SmokeVerdict
+
+    now = time.time()
+    monkeypatch.setattr(
+        "coord.progress.parse_smoke_verdict_from_agent",
+        lambda host, assignment_id, *a, **kw: SmokeVerdict(
+            kind="fail", reason="2 failed", context="AssertionError: boom\n",
+        ),
+    )
+    recorded, store = _fake_verdict_store(monkeypatch)
+    written: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        "coord.confirm_test.write_test_output_file",
+        lambda assignment_id, output: written.append((assignment_id, output)),
+    )
+    work = _work(finished_at=now - 3600)
+    smoke = _smoke(aid="s1", status="done", finished_at=now - 3600)
+    board = Board(completed=[work, smoke])
+
+    healed = diagnose.sweep_stuck_test_state_rows(board, config, now=now)
+
+    assert store == {"w1": "failed"}
+    assert len(healed) == 1
+    assert recorded[0]["test_state"] == "failed"
+    assert "SMOKE: fail" in recorded[0]["test_reason"]
+    # The test_output file must land under the PARENT work row's id (what a
+    # fix worker's briefing reads back by), never the Test-stage child's own
+    # id (`s1`).
+    assert written == [("w1", "AssertionError: boom\n")]
+
+
+def test_recovers_a_baseline_red_verdict_with_confirmation(monkeypatch, config) -> None:
+    """A recovered `SMOKE: baseline-red` marker must carry
+    `test_confirmation=TEST_CONFIRMATION_BASELINE_RED` — omitting it is the
+    exact #3378 defect: `coord gates` would otherwise render this bypass as
+    an unqualified plain pass."""
+    from coord.confirm_test import TEST_CONFIRMATION_BASELINE_RED
+    from coord.progress import SmokeVerdict
+
+    now = time.time()
+    monkeypatch.setattr(
+        "coord.progress.parse_smoke_verdict_from_agent",
+        lambda host, assignment_id, *a, **kw: SmokeVerdict(
+            kind="baseline-red", reason="fails identically on main",
+        ),
+    )
+    recorded, store = _fake_verdict_store(monkeypatch)
+    work = _work(finished_at=now - 3600)
+    smoke = _smoke(aid="s1", status="done", finished_at=now - 3600)
+    board = Board(completed=[work, smoke])
+
+    healed = diagnose.sweep_stuck_test_state_rows(board, config, now=now)
+
+    assert store == {"w1": "skipped"}
+    assert len(healed) == 1
+    assert recorded[0]["test_state"] == "skipped"
+    assert recorded[0]["test_confirmation"] == TEST_CONFIRMATION_BASELINE_RED
+    assert "SMOKE: baseline-red" in recorded[0]["test_reason"]
+
+
+def test_unreachable_agent_falls_back_to_environmental_clear(
+    monkeypatch, config,
+) -> None:
+    """When the recovery fetch itself raises (an unreachable/pruned agent),
+    recovery must report "cannot tell" — never crash the sweep — and fall
+    back to the existing environmental-clear path exactly as if no marker
+    had ever been recoverable."""
+    now = time.time()
+
+    def _boom_fetch(host, assignment_id, *a, **kw):
+        raise ConnectionError("agent unreachable")
+
+    monkeypatch.setattr("coord.progress.parse_smoke_verdict_from_agent", _boom_fetch)
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        "coord.reconcile.propagate_smoke_terminal_failure",
+        lambda **kw: calls.append(kw),
+    )
+    work = _work(finished_at=now - 3600)
+    smoke = _smoke(aid="s1", status="done", finished_at=now - 3600)
+    board = Board(completed=[work, smoke])
+
+    healed = diagnose.sweep_stuck_test_state_rows(board, config, now=now)
+
+    assert len(healed) == 1
+    assert calls[0]["parent_assignment_id"] == "w1"
+    assert calls[0]["environmental"] is True
 
 
 def test_does_not_recover_a_fanout_leg_verdict_from_its_own_log(monkeypatch, config) -> None:
     """The log-recovery fallback must never fire for a #3182 fan-out
     parent — only `finalize_smoke_fanout`'s manifest-aware fold across every
     named leg may decide that row's aggregate verdict, never one leg's own
-    log read in isolation."""
+    log read in isolation. Asserts the fetch itself never happens, not just
+    that its result goes unused — a fan-out leg's log is never fetched at
+    all for this question."""
     from coord.progress import SmokeVerdict
 
     now = time.time()
     calls: list[dict] = []
+    fetch_calls: list[tuple] = []
     monkeypatch.setattr(
         "coord.reconcile.propagate_smoke_terminal_failure",
         lambda **kw: calls.append(kw),
     )
-    monkeypatch.setattr(
-        "coord.progress.parse_smoke_verdict_from_agent",
-        lambda host, assignment_id, *a, **kw: SmokeVerdict(kind="pass", reason="green"),
-    )
+
+    def _fetch(host, assignment_id, *a, **kw):
+        fetch_calls.append((host, assignment_id))
+        return SmokeVerdict(kind="pass", reason="green")
+
+    monkeypatch.setattr("coord.progress.parse_smoke_verdict_from_agent", _fetch)
     work = _work(finished_at=now - 3600)
     work.test_reason = "[[smoke-fanout:s1=gtk=]]"
     smoke = _smoke(aid="s1", status="done", finished_at=now - 3600)
@@ -235,6 +343,7 @@ def test_does_not_recover_a_fanout_leg_verdict_from_its_own_log(monkeypatch, con
     assert len(healed) == 1
     assert calls[0]["parent_assignment_id"] == "w1"
     assert calls[0]["environmental"] is True
+    assert fetch_calls == []
 
 
 # ── #3453: don't discard a done child's already-recorded verdict ────────────
@@ -312,6 +421,7 @@ def test_done_child_with_recorded_verdict_propagates_it_not_environmental(
             "assignment_id": "w1",
             "test_state": "passed",
             "test_reason": recorded[0]["test_reason"],
+            "test_confirmation": None,
         }
     ]
     assert "s1" in recorded[0]["test_reason"]
