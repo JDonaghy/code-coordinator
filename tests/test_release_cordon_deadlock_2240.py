@@ -691,7 +691,11 @@ def test_a_fix_does_not_dispatch_onto_a_wholly_cordoned_fleet(tmp_home) -> None:
         "reversal of the pre-existing #2240 bypass"
     )
     assert failure_detail, "no failure reason was recorded for the decline"
-    assert "paused via `coord pause`" in failure_detail[0], failure_detail
+    # #4414: both hosts are cordoned, not `coord pause`d — the refusal must
+    # name the actual cordon reason, not misdirect the operator at
+    # `coord unpause`.
+    assert "cordoned: draining for v0.5.77" in failure_detail[0], failure_detail
+    assert "paused via `coord pause`" not in failure_detail[0], failure_detail
     assert "laptop" in failure_detail[0] and "server" in failure_detail[0], failure_detail
     mock_http.post.assert_not_called()
 
