@@ -181,6 +181,68 @@ def test_doctor_ssh_clears_a_healthy_unit(valid_config_path, monkeypatch) -> Non
     assert "some OTHER cause" in result.output
 
 
+def test_doctor_ssh_reports_stopped_unit_not_running(
+    valid_config_path, monkeypatch,
+) -> None:
+    """#4393 blocking fix: `inactive`/`deactivating` must never be folded
+    into `crashed=False` ("confirmed healthy") — that sent the operator
+    off to check firewalls/ports when the agent was simply stopped and
+    needed starting. A stopped unit gets its own outcome with the same
+    restart remedy, not a false "it's running" verdict."""
+    from coord.config import load
+    from coord.network import SshCrashCheck
+
+    cfg = load(valid_config_path)
+    statuses = [
+        MachineStatus(machine=cfg.machines[0], state=OFFLINE, reason="connection refused"),
+        MachineStatus(
+            machine=cfg.machines[1], state=ONLINE,
+            health=_health({"git": _ok_probe(), "gh": _ok_probe()}, cfg.machines[1]),
+        ),
+    ]
+    monkeypatch.setattr(
+        network_mod, "ssh_agent_crash_check",
+        lambda machine, **k: SshCrashCheck(
+            crashed=None, stopped=True, detail="is-failed: inactive",
+        ),
+    )
+    result = _run_doctor(valid_config_path, monkeypatch, statuses, extra_args=["--ssh"])
+    assert "is stopped, not crash-looped" in result.output
+    assert "systemctl --user restart coord-agent" in result.output
+    assert "some OTHER cause" not in result.output
+    assert "could not confirm over SSH" not in result.output
+
+
+def test_doctor_skips_ssh_probe_for_known_launchd_host(
+    valid_config_path, monkeypatch,
+) -> None:
+    """#4393 non-blocking fix: the probe only knows `systemctl`, so a host
+    `coordinator.yml` already declares as launchd must not be sent through
+    it — that would just read back "command not found" as "could not
+    determine" and point the operator at a systemd command that doesn't
+    exist on their box."""
+    from coord.config import load
+
+    cfg = load(valid_config_path)
+    cfg.machines[0].supervisor = "launchd"
+    statuses = [
+        MachineStatus(machine=cfg.machines[0], state=OFFLINE, reason="connection refused"),
+        MachineStatus(
+            machine=cfg.machines[1], state=ONLINE,
+            health=_health({"git": _ok_probe(), "gh": _ok_probe()}, cfg.machines[1]),
+        ),
+    ]
+
+    def _boom(*a, **k):
+        raise AssertionError("ssh_agent_crash_check must not be called for a launchd host")
+
+    monkeypatch.setattr(network_mod, "ssh_agent_crash_check", _boom)
+    result = _run_doctor(valid_config_path, monkeypatch, statuses, extra_args=["--ssh"])
+    assert "launchd host" in result.output
+    assert "launchctl kickstart" in result.output
+    assert "could not confirm over SSH" not in result.output
+
+
 def test_doctor_ssh_reports_unknown_rather_than_guessing(
     valid_config_path, monkeypatch,
 ) -> None:
