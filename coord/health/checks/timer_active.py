@@ -74,6 +74,23 @@ clock for this unit is dead". Only a dict that explicitly carries both
 elapse fields can trigger it, so a caller that never queried them (or an
 older systemd build without the property) reads as before, not as a false
 CRIT.
+
+...except while the triggered service is running
+--------------------------------------------------
+`timer_set_state()` clears both elapse fields to `infinity` for *every*
+move out of `TIMER_WAITING` — not only the dead-schedule case above, but
+also the ordinary, recurring `TIMER_RUNNING` state every `OnUnitActiveSec`
+timer in this fleet passes through on each firing. Sampled at the wrong
+moment, a perfectly healthy `coord-drive-queue.timer` reports
+`ActiveState=active`, `SubState=running`, and both elapse fields
+`infinity` — the identical shape this check otherwise grades as "systemd
+will never fire this again". `grade_timer_state` excludes `SubState==
+"running"` from that verdict for exactly this reason: a timer whose
+service is mid-run never settles into `TIMER_ELAPSED`
+(`SubState=elapsed`, systemd's actual "nothing left to arm" state), so
+grading on the elapse fields at all during `running` would false-CRIT on
+every one of the fleet's own periodic timers whenever a health tick
+happens to land mid-execution.
 """
 
 from __future__ import annotations
@@ -102,9 +119,9 @@ _INACTIVE_STATES = frozenset(
 #: reports for a trigger type that has nothing scheduled: "infinity" is the
 #: literal value systemd prints when a timer's internal clock for that
 #: trigger kind is dead, "n/a" is what the *other*, unused trigger type
-#: reports on an otherwise-healthy timer, and "" / "0" cover builds that
-#: omit or zero the field instead of printing either word.
-_NO_NEXT_RUN = frozenset({"", "0", "n/a", "infinity"})
+#: reports on an otherwise-healthy timer, and "" covers a build that omits
+#: the field rather than printing either word.
+_NO_NEXT_RUN = frozenset({"", "n/a", "infinity"})
 
 
 def _timer_states(
@@ -203,6 +220,22 @@ def grade_timer_state(fields: dict[str, str]) -> tuple[Severity, str]:
             f"enabled but not active (ActiveState={active or '?'}, "
             f"SubState={sub or '?'}) — check 'systemctl --user status <unit>'",
         )
+
+    # SubState=="running" means the timer's *triggered service* is currently
+    # executing — every packaged timer here uses `OnUnitActiveSec`, so this
+    # is a normal, recurring, healthy window, not a dead clock. systemd's
+    # own `timer_set_state()` disables both event sources and sets
+    # `next_elapse_{monotonic,realtime}` to infinity for *any* move out of
+    # `TIMER_WAITING`, including into `TIMER_RUNNING` — so a timer sampled
+    # mid-run reports exactly the same "both elapse fields infinity" shape
+    # as a timer whose schedule never got re-armed. The two are
+    # indistinguishable from the elapse fields alone; `SubState` is what
+    # tells them apart. A timer that really will never fire again settles
+    # into `TIMER_ELAPSED` (`SubState=elapsed`) once `timer_enter_waiting`
+    # finds nothing left to arm — `running` is never that state, so it must
+    # be excluded here rather than graded on the elapse fields at all.
+    if sub == "running":
+        return Severity.OK, f"enabled and active (state={state or '?'})"
 
     # Only a caller that actually queried both elapse fields can reach this
     # branch — one missing key (an older systemd, or a test fixture built
