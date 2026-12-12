@@ -661,6 +661,21 @@ NON_CONVERGENCE_LATCH_THRESHOLD = 6
 #: entry already uses.
 NON_CONVERGENCE_LATCH_MARKER = "(#4133)"
 
+#: #4399: the subset of :data:`coord.dao.TERMINAL_STATUSES` that
+#: ``coord.agent.AgentServer._reap`` can ONLY ever reach by construction
+#: through a clean, zero-commit exit — ``ADVISORY`` (#448: exit 0, nothing
+#: pushed), ``REFUSED_PREMISE``/``REFUSED_POLICY``/``NEEDS_DECOMPOSITION``
+#: (#3164/#2234/#3931: same zero-commit shape, distinguished only by what
+#: the worker's own final message says about *why* it pushed nothing).
+#: Deliberately excludes ``"done"``: a `deliverable:analysis` issue (#2188)
+#: can also land there with 0 commits, but that is this ONE status's own
+#: documented exception, not a status that is zero-commit *by construction*
+#: the way the four below are — see ``may_dispatch_rework``'s
+#: ``same_branch_terminal`` check, the one place this is consulted.
+_ZERO_COMMIT_TERMINAL_STATUSES = frozenset(
+    {"advisory", "refused_premise", "refused_policy", "needs_decomposition"}
+)
+
 
 def _issue_reopened_live(repo_github: str, issue_number: int) -> bool:
     """Best-effort live read of GitHub's own "a human explicitly reopened
@@ -752,16 +767,23 @@ def may_dispatch_rework(
        the live compare API) — the direct-push-merge / squash-merge-missed
        shape ``work_is_terminal`` alone cannot see. Only checked for a
        candidate branch resolved off a LIVE board row, and only once that
-       branch already has REAL prior history (at least one *terminal*
-       work-like assignment recorded on it): bare ancestry alone is
-       indistinguishable from a freshly-cut, never-advanced branch
-       (the ``coord.claim`` false-positive-forever shape this module's own
-       #3376/quadraui#2539 precedent warns about), so this can never fire
-       against a branch that simply hasn't started yet. A branch resolved
-       only from the live ``issue-{N}-*`` lookup (no board row) never has
-       that per-branch terminal-history evidence available, so this check
-       does not run for it — #2's merged/closed read above still covers
-       that branch.
+       branch already has REAL prior history: at least one *terminal*
+       work-like assignment recorded on it whose status is NOT one of
+       :data:`_ZERO_COMMIT_TERMINAL_STATUSES` (#4399: ``advisory`` /
+       ``refused_premise`` / ``refused_policy`` / ``needs_decomposition``
+       are each reachable ONLY through a clean, zero-commit exit, so a
+       branch whose only recorded leg landed one of those is itself the
+       "freshly-cut, never-advanced branch" case, not evidence against
+       it). Bare ancestry alone is indistinguishable from a freshly-cut,
+       never-advanced branch (the ``coord.claim`` false-positive-forever
+       shape this module's own #3376/quadraui#2539 precedent warns about —
+       quadrafiles#191/#4399 is the same shape recurring one layer deeper:
+       a branch WITH terminal history, but that history itself never made
+       a commit), so this can never fire against a branch that simply
+       hasn't started yet. A branch resolved only from the live
+       ``issue-{N}-*`` lookup (no board row) never has that per-branch
+       terminal-history evidence available, so this check does not run for
+       it — #2's merged/closed read above still covers that branch.
     4. The most recent work-like assignment already reported
        refused_premise/already-done
        (:func:`coord.worker_events.classify_zero_commit_outcome`) and is
@@ -912,9 +934,24 @@ def may_dispatch_rework(
         # one TERMINAL work-like row already recorded on this exact branch
         # before trusting `ahead_by == 0` as evidence of the former. That
         # evidence only exists for a branch the board itself named.
+        #
+        # #4399: a terminal row is not enough on its own — ADVISORY/
+        # REFUSED_PREMISE/REFUSED_POLICY/NEEDS_DECOMPOSITION are each
+        # reachable ONLY via a clean, zero-commit exit (see
+        # `_ZERO_COMMIT_TERMINAL_STATUSES`'s own comment), so a branch
+        # whose only recorded leg landed one of those never actually
+        # advanced past its base either — the quadrafiles#191 incident:
+        # board-doctor read a never-implemented branch's "nothing to do"
+        # terminal row as proof the work was already done, deleted the
+        # branch, and stranded the issue. Excluding them here means this
+        # check only fires once a row shows the branch had real commits
+        # that are now ancestors of base (landed elsewhere, superseded, or
+        # squash-merged) — never for a branch that simply never started.
         if branch_has_board_history:
             same_branch_terminal = any(
-                a.branch == branch and a.status in TERMINAL_STATUSES
+                a.branch == branch
+                and a.status in TERMINAL_STATUSES
+                and a.status not in _ZERO_COMMIT_TERMINAL_STATUSES
                 for a in work_rows
             )
             if same_branch_terminal:

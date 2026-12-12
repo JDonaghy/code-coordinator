@@ -198,6 +198,33 @@ def test_does_not_trust_ancestry_alone_on_a_branch_with_no_terminal_history():
     ahead.assert_not_called()
 
 
+def test_does_not_trust_ancestry_from_a_zero_commit_terminal_row():
+    """#4399 (quadrafiles#191 live): a leg that exited cleanly with 0
+    commits still reaches a TERMINAL status (``advisory``, ``refused_
+    premise``, ``refused_policy``, ``needs_decomposition``) — none of those
+    are evidence the branch ever advanced past its base, unlike ``done``/
+    ``failed``/etc. Trusting any terminal status here read a never-started
+    branch's own "nothing to do" conclusion as proof the WORK was already
+    done, deleted the branch, and stranded the issue."""
+    for zero_commit_status in (
+        "advisory", "refused_premise", "refused_policy", "needs_decomposition",
+    ):
+        work = _assignment(status=zero_commit_status)
+        with patch("coord.state.get_drive_queue_entry", return_value=None), patch(
+            "coord.state.build_board", return_value=_board(work)
+        ), patch("coord.config.load", return_value=_config()), patch(
+            "coord.github_ops.work_is_terminal", return_value=False
+        ), patch(
+            "coord.branch_model.resolve_base_branch_for_issue_number",
+            return_value="main",
+        ), patch(
+            "coord.github_ops.branch_commits_ahead", return_value=0
+        ) as ahead:
+            ok, reason = may_dispatch_rework(REPO, ISSUE, "fixit_leg")
+        assert ok is True, f"status={zero_commit_status!r} reason={reason!r}"
+        ahead.assert_not_called()
+
+
 # ── 4. refused_premise / already-done, identical state ──────────────────────
 
 
