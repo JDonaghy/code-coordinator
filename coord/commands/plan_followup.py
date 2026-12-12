@@ -682,6 +682,44 @@ def _read_ci(cfg: Config, assignment) -> CiRead:
     return CiRead(story="\n".join(lines), pr_number=pr_number)
 
 
+def _read_conflict_fix_door(cfg: Config, board, assignment) -> str | None:
+    """#4408: a fifth, no-`--force` door onto this command — review already
+    approved, test already passed, no red CI, no failed trust gate, but the
+    live reconciled verdict says this row's ``next_action`` is
+    ``conflict_fix`` (the PR itself reports CONFLICTING against its base,
+    e.g. a sibling merged ahead of it and moved the target branch).
+
+    Reuses the exact same reconciled verdict ``coord gates`` prints
+    (:func:`coord.entry_truth.reconcile_entry`) rather than re-deriving a
+    second PR-mergeability read here (#2096, "one question, one answer") —
+    so this can never disagree with what ``coord gates`` already told the
+    operator for the same row.
+
+    Returns the live ``next_action_reason`` text when the door is open,
+    ``None`` otherwise — including every read failure, fail-closed like
+    every other door in this function (a missing repo, no ``github:`` slug,
+    or a raised exception from the live lookup all just mean "this door
+    did not open", never "the PR is conflicted").
+    """
+    repo = cfg.repo(assignment.repo_name)
+    if repo is None or not repo.github:
+        return None
+    try:
+        from coord import github_ops  # noqa: PLC0415
+        from coord.ci_github import GitHubCi  # noqa: PLC0415
+        from coord.entry_truth import NEXT_ACTION_CONFLICT_FIX, reconcile_entry  # noqa: PLC0415
+
+        truth = reconcile_entry(
+            board, cfg, assignment.repo_name, assignment.issue_number,
+            gh_ops=github_ops, ci_store=GitHubCi(),
+        )
+    except Exception:  # noqa: BLE001 — advisory read, never fatal
+        return None
+    if truth.next_action != NEXT_ACTION_CONFLICT_FIX:
+        return None
+    return truth.next_action_reason
+
+
 def _fix_from_review(
     cfg: Config,
     board,
@@ -881,10 +919,11 @@ def _fix_from_review(
     help=(
         "Dispatch a headless same-branch fix worker.\n\n"
         "ASSIGNMENT_ID is either a WORK assignment whose test gate FAILED "
-        "(or whose PR has red CI, or whose oracle-loop acceptance trust "
-        "gate FAILED — #2344), or a REVIEW assignment whose verdict was "
-        "request-changes. Either way the fix lands on the ORIGINAL branch and "
-        "updates the ORIGINAL PR — no new issue-N-* branch, no orphan PR."
+        "(or whose PR has red CI, whose oracle-loop acceptance trust gate "
+        "FAILED — #2344, or whose PR is live-CONFLICTING against its base "
+        "— #4408), or a REVIEW assignment whose verdict was request-changes. "
+        "Either way the fix lands on the ORIGINAL branch and updates the "
+        "ORIGINAL PR — no new issue-N-* branch, no orphan PR."
     )
 )
 @click.argument("assignment_id")
@@ -900,7 +939,9 @@ def _fix_from_review(
         "trust gate shows a failure — for when the caller knows the PR is red "
         "but the check missed it (ci_store not configured, a transient read "
         "error). Since #2091 the refusal names which of those it was, so "
-        "check the `note:` line before reaching for this. Does NOT override "
+        "check the `note:` line before reaching for this. NOT needed for a "
+        "row whose PR is live-CONFLICTING against its base (#4408) — that is "
+        "its own door, checked automatically with no flag. Does NOT override "
         "max_review_iterations or the #522 terminal-work guard."
     ),
 )
@@ -1072,7 +1113,7 @@ def fix(
             err=True,
         )
 
-    # #2051 (extended by #2344): none of the four doors (failed test
+    # #2051 (extended by #2344, #4408): none of the four doors (failed test
     # verdict, red CI, a failed acceptance trust gate, or the review-id door
     # handled above) is open.  `_read_ci` is read-only and
     # fail-quiet (see :class:`CiRead`) — a missing story means "no CI
@@ -1083,16 +1124,32 @@ def fix(
     # that caller's release valve; it is NOT a way to skip the #555 / #522 /
     # max_review_iterations guards, which sit elsewhere.
     forced_without_evidence = False
+    conflict_only = False
+    conflict_reason: str | None = None
     if not test_failed and not acceptance_failed and ci_story is None:
-        if not force:
+        # #4408: a FIFTH door, checked before falling back to `--force` —
+        # review approved, test passed, no red CI, but the PR itself is
+        # live-CONFLICTING against a base that moved (another PR merged
+        # ahead of it). Nothing here is "failed" in the sense the other
+        # four doors check for, so the refusal below used to be the only
+        # outcome, and its own suggested escape (`--force`) was never
+        # documented for this purpose — it exists for the UNRELATED #555
+        # interactive-work exclusion and the "I attest the PR is red but
+        # the read missed it" case just below. This is independently
+        # confirmed live (not merely attested), so it needs no `--force`.
+        conflict_reason = _read_conflict_fix_door(cfg, board, assignment)
+        if conflict_reason is not None:
+            conflict_only = True
+        elif not force:
             click.echo(
                 f"error: assignment {assignment_id} test_state is "
                 f"{assignment.test_state!r} / smoke_test is "
                 f"{assignment.smoke_test!r} / acceptance_state is "
                 f"{assignment.acceptance_state!r}, expected a failed test "
                 "verdict (or red CI on its PR, a failed acceptance trust "
-                "gate, or a request-changes review id). If the PR is "
-                "actually red and this check missed it, re-run with --force.",
+                "gate, a CONFLICTING PR against its base, or a "
+                "request-changes review id). If the PR is actually red and "
+                "this check missed it, re-run with --force.",
                 err=True,
             )
             # #2091: say WHY there is no CI evidence.  Before this, six
@@ -1113,30 +1170,31 @@ def fix(
                     err=True,
                 )
             sys.exit(1)
-        if not guidance and uat_failed and assignment.uat_reason:
-            # #3208: the board already holds a full write-up of what's
-            # broken (`uat_reason` — the Gate-A/preview divergence detail a
-            # customer or operator recorded via `coord uat --failed`) — don't
-            # make the caller retype it.
-            guidance = assignment.uat_reason
-            click.echo(
-                f"  guidance: defaulted to uat_reason (#3208, {len(guidance)} "
-                "chars) — pass --guidance explicitly to override",
-            )
-        if not guidance:
-            # There's no failed verdict, CI read, uat_reason, or test-output
-            # file to brief the fix worker with — `--force` alone would
-            # dispatch it blind. Require the caller to say what's actually
-            # broken.
-            click.echo(
-                f"error: --force on assignment {assignment_id} also needs "
-                "--guidance — there's no failed test verdict, CI read, or "
-                "UAT reason to brief the fix worker with, so say what's "
-                "actually broken.",
-                err=True,
-            )
-            sys.exit(1)
-        forced_without_evidence = True
+        else:
+            if not guidance and uat_failed and assignment.uat_reason:
+                # #3208: the board already holds a full write-up of what's
+                # broken (`uat_reason` — the Gate-A/preview divergence detail a
+                # customer or operator recorded via `coord uat --failed`) — don't
+                # make the caller retype it.
+                guidance = assignment.uat_reason
+                click.echo(
+                    f"  guidance: defaulted to uat_reason (#3208, {len(guidance)} "
+                    "chars) — pass --guidance explicitly to override",
+                )
+            if not guidance:
+                # There's no failed verdict, CI read, uat_reason, or test-output
+                # file to brief the fix worker with — `--force` alone would
+                # dispatch it blind. Require the caller to say what's actually
+                # broken.
+                click.echo(
+                    f"error: --force on assignment {assignment_id} also needs "
+                    "--guidance — there's no failed test verdict, CI read, or "
+                    "UAT reason to brief the fix worker with, so say what's "
+                    "actually broken.",
+                    err=True,
+                )
+                sys.exit(1)
+            forced_without_evidence = True
 
     repo = cfg.repo(assignment.repo_name)
     if repo is None:
@@ -1148,7 +1206,13 @@ def fix(
     # Load stored test output if available
     test_output = ""
     test_output_file = COORD_DIR / "test_output" / f"{assignment_id}.txt"
-    if ci_story is not None:
+    if conflict_only:
+        # #4408: the live reconciled `next_action_reason` IS the evidence
+        # for this door — nothing here is a test/CI/acceptance/UAT
+        # failure, so none of the fallbacks below (which all describe one
+        # of those) apply.
+        test_output = conflict_reason or ""
+    elif ci_story is not None:
         test_output = ci_story
     elif acceptance_failed and not test_failed:
         # #2344: the trust gate's own recorded reason is the evidence for
@@ -1233,8 +1297,20 @@ def fix(
     else:
         failure_body = test_output
 
-    guidance_text = guidance or "Fix the failing tests and push."
-    if forced_without_evidence and uat_failed and assignment.uat_reason:
+    guidance_text = guidance or (
+        "Rebase this branch onto the latest target branch and resolve the "
+        "conflicts, then push."
+        if conflict_only
+        else "Fix the failing tests and push."
+    )
+    if conflict_only:
+        # #4408: nothing failed — review approved, test passed — the PR is
+        # just CONFLICTING against a base that moved. Its own heading, not
+        # the generic "unverified" one below: this door is confirmed live,
+        # not merely attested via --force.
+        _what = "a merge conflict against the PR's base (next_action: conflict_fix)"
+        _failure_heading = "Merge conflict (rebase needed)"
+    elif forced_without_evidence and uat_failed and assignment.uat_reason:
         # #3208: a real, board-recorded UAT failure — not the caller merely
         # attesting the PR is red — so give it its own heading rather than
         # the generic "unverified" one below.

@@ -791,6 +791,158 @@ class TestFixFromRedCi:
         assert "no acceptance slice yet" in result.output
 
 
+# ── Part 3b (#4408): a live-CONFLICTING PR as a fifth, no-`--force` door ─────
+
+
+class TestFixFromConflictingPr:
+    """#4408: review already approved, test already passed, no red CI — but
+    the PR itself is live-CONFLICTING against a base that moved (e.g. a
+    sibling merged ahead of it). This must dispatch WITHOUT `--force`: the
+    live reconciled verdict (the same one `coord gates` prints) confirms it,
+    unlike `--force`'s own unrelated "the caller merely attests the PR is
+    red" escape hatch.
+    """
+
+    @pytest.fixture
+    def ci_config(self, tmp_path: Path) -> Path:
+        p = tmp_path / "ci.yml"
+        p.write_text(CONFIG_YAML_CI)
+        return p
+
+    def test_conflicting_pr_dispatches_without_force(
+        self, ci_config: Path, coord_dir: Path, monkeypatch
+    ) -> None:
+        work = _work(test_state="passed", smoke_test="pass")
+        state_mod.save_board(Board(completed=[work]))
+
+        fake_store = MagicMock()
+        fake_store.is_available = True
+        fake_store.list_checks_for_pr.return_value = [_check("build", "success")]
+        monkeypatch.setattr(
+            "coord.ci_store.build_ci_store", lambda _type, **_kw: fake_store
+        )
+
+        fake_truth = MagicMock()
+        fake_truth.next_action = "conflict_fix"
+        fake_truth.next_action_reason = "PR reports CONFLICTING against its base"
+        monkeypatch.setattr(
+            "coord.entry_truth.reconcile_entry", lambda *a, **kw: fake_truth
+        )
+
+        captured = {}
+
+        def fake_dispatch(proposal, config, **kwargs):
+            captured["briefing"] = proposal.briefing
+            captured["target_branch"] = proposal.target_branch
+            return {"id": "fix-conflict"}
+
+        with patch("coord.dispatch.dispatch", side_effect=fake_dispatch), \
+             patch("coord.github_ops.post_issue_comment"):
+            result = CliRunner().invoke(
+                main, ["fix", "work-abc", "--config", str(ci_config)]
+            )
+
+        assert result.exit_code == 0, result.output
+        assert captured["target_branch"] == WORK_BRANCH
+        assert "PR reports CONFLICTING against its base" in captured["briefing"]
+        assert "Merge conflict (rebase needed)" in captured["briefing"]
+        assert "Rebase this branch onto the latest target branch" in captured["briefing"]
+
+    def test_conflicting_pr_with_explicit_guidance_overrides_default(
+        self, ci_config: Path, coord_dir: Path, monkeypatch
+    ) -> None:
+        work = _work(test_state="passed", smoke_test="pass")
+        state_mod.save_board(Board(completed=[work]))
+
+        fake_store = MagicMock()
+        fake_store.is_available = True
+        fake_store.list_checks_for_pr.return_value = [_check("build", "success")]
+        monkeypatch.setattr(
+            "coord.ci_store.build_ci_store", lambda _type, **_kw: fake_store
+        )
+
+        fake_truth = MagicMock()
+        fake_truth.next_action = "conflict_fix"
+        fake_truth.next_action_reason = "PR reports CONFLICTING against its base"
+        monkeypatch.setattr(
+            "coord.entry_truth.reconcile_entry", lambda *a, **kw: fake_truth
+        )
+
+        captured = {}
+
+        def fake_dispatch(proposal, config, **kwargs):
+            captured["briefing"] = proposal.briefing
+            return {"id": "fix-conflict"}
+
+        with patch("coord.dispatch.dispatch", side_effect=fake_dispatch), \
+             patch("coord.github_ops.post_issue_comment"):
+            result = CliRunner().invoke(
+                main,
+                [
+                    "fix", "work-abc", "--guidance", "resolve in favor of ours",
+                    "--config", str(ci_config),
+                ],
+            )
+
+        assert result.exit_code == 0, result.output
+        assert "resolve in favor of ours" in captured["briefing"]
+
+    def test_mergeable_pr_still_refuses_without_force(
+        self, ci_config: Path, coord_dir: Path, monkeypatch
+    ) -> None:
+        """A row with no evidence of ANY kind — not even a confirmed
+        conflict — must keep refusing exactly as before this door existed."""
+        work = _work(test_state="passed", smoke_test="pass")
+        state_mod.save_board(Board(completed=[work]))
+
+        fake_store = MagicMock()
+        fake_store.is_available = True
+        fake_store.list_checks_for_pr.return_value = [_check("build", "success")]
+        monkeypatch.setattr(
+            "coord.ci_store.build_ci_store", lambda _type, **_kw: fake_store
+        )
+
+        fake_truth = MagicMock()
+        fake_truth.next_action = "wait"
+        fake_truth.next_action_reason = "nothing to do"
+        monkeypatch.setattr(
+            "coord.entry_truth.reconcile_entry", lambda *a, **kw: fake_truth
+        )
+
+        result = CliRunner().invoke(
+            main, ["fix", "work-abc", "--config", str(ci_config)]
+        )
+        assert result.exit_code != 0
+        assert "expected a failed test verdict" in result.output
+        assert "--force" in result.output
+
+    def test_a_failed_live_read_fails_closed_and_still_refuses(
+        self, ci_config: Path, coord_dir: Path, monkeypatch
+    ) -> None:
+        """The live reconciled read is advisory — a raised exception must
+        read as "this door did not open", never as a confirmed conflict."""
+        work = _work(test_state="passed", smoke_test="pass")
+        state_mod.save_board(Board(completed=[work]))
+
+        fake_store = MagicMock()
+        fake_store.is_available = True
+        fake_store.list_checks_for_pr.return_value = [_check("build", "success")]
+        monkeypatch.setattr(
+            "coord.ci_store.build_ci_store", lambda _type, **_kw: fake_store
+        )
+
+        def boom(*a, **kw):
+            raise RuntimeError("gh exploded")
+
+        monkeypatch.setattr("coord.entry_truth.reconcile_entry", boom)
+
+        result = CliRunner().invoke(
+            main, ["fix", "work-abc", "--config", str(ci_config)]
+        )
+        assert result.exit_code != 0
+        assert "expected a failed test verdict" in result.output
+
+
 # ── Part 4 (#2344): a failed oracle-loop acceptance trust gate as a fourth
 # trigger, mirroring the red-CI door above ────────────────────────────────────
 
