@@ -28,6 +28,7 @@ from coord.worker_events import (
     iter_events,
     latest_assistant_turn_text,
     latest_assistant_turn_text_from_text,
+    looks_like_bare_crash_traceback,
     looks_like_policy_refusal,
     looks_like_premise_refusal,
     parse_event,
@@ -1848,3 +1849,103 @@ class TestClassifyZeroCommitOutcome:
     @pytest.mark.parametrize("text", [None, ""])
     def test_empty_input_classifies_as_none(self, text) -> None:
         assert classify_zero_commit_outcome(text) is None
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# #4396: `looks_like_bare_crash_traceback` / `classify_zero_commit_outcome`'s
+# "crash" outcome — a worker whose own setup/tooling threw an uncaught
+# exception before any genuine investigation happened must never classify
+# as an investigated premise/policy/needs-decomposition refusal, purely
+# because the traceback text happens to overlap one of those marker lists.
+# ═══════════════════════════════════════════════════════════════════════════
+
+# The quadraui#3368 incident shape #4396 was filed for: a dell64 worker's
+# whole log was this traceback — its OWN setup trying to reach the board
+# service during a network outage, never getting far enough to investigate
+# the issue at all.
+_DELL64_CONNECT_TIMEOUT_TRACEBACK = (
+    "Traceback (most recent call last):\n"
+    '  File "/home/dell64/.coord/setup.py", line 42, in register\n'
+    "    resp = httpx.get(board_url, timeout=5)\n"
+    '  File "/home/dell64/.venv/lib/httpx/_client.py", line 1721, in get\n'
+    "    return self.request(\"GET\", url)\n"
+    '  File "/home/dell64/.venv/lib/httpx/_transports/default.py", line '
+    "218, in handle_request\n"
+    "    raise ConnectTimeout(str(exc)) from exc\n"
+    "httpx.ConnectTimeout: timed out"
+)
+
+
+class TestLooksLikeBareCrashTraceback:
+    def test_matches_the_dell64_quadraui_3368_shape(self) -> None:
+        assert (
+            looks_like_bare_crash_traceback(_DELL64_CONNECT_TIMEOUT_TRACEBACK)
+            is True
+        )
+
+    def test_matches_a_short_preamble_plus_traceback(self) -> None:
+        text = (
+            "Error running setup:\n" + _DELL64_CONNECT_TIMEOUT_TRACEBACK
+        )
+        assert looks_like_bare_crash_traceback(text) is True
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            None,
+            "",
+            "STUCK: could not find the relevant module after two approaches.",
+            _QUADRAUI_812_FINAL_MESSAGE,
+            _CLAUDE_2195_FINAL_MESSAGE,
+        ],
+    )
+    def test_does_not_match_ordinary_text(self, text) -> None:
+        assert looks_like_bare_crash_traceback(text) is False
+
+    def test_does_not_match_investigation_that_merely_quotes_an_error(
+        self,
+    ) -> None:
+        """A worker that reproduces and quotes an exception as EVIDENCE for
+        a real, considered finding is not "bare" — the paragraph of
+        investigation around the quote must still be free to classify
+        normally."""
+        text = (
+            "I reproduced the issue's claimed crash and confirmed it is "
+            "real: running the repro script raises exactly this, which is "
+            "already fixed upstream and merged into main, so there is "
+            "nothing left to build here.\n"
+            + _DELL64_CONNECT_TIMEOUT_TRACEBACK
+        )
+        assert looks_like_bare_crash_traceback(text) is False
+
+
+class TestClassifyZeroCommitOutcomeCrash:
+    def test_bare_traceback_classifies_as_crash(self) -> None:
+        assert (
+            classify_zero_commit_outcome(_DELL64_CONNECT_TIMEOUT_TRACEBACK)
+            == "crash"
+        )
+
+    def test_crash_wins_over_the_issue_resolution_fallback(self) -> None:
+        """A bare crash must not fall through to the `ISSUE_RESOLUTION:
+        investigation` needs_decomposition fallback either — the worker
+        never investigated anything, so the fallback's own premise ("the
+        worker investigated and the issue needs splitting") does not hold."""
+        assert (
+            classify_zero_commit_outcome(
+                _DELL64_CONNECT_TIMEOUT_TRACEBACK,
+                issue_resolution="investigation",
+            )
+            == "crash"
+        )
+
+    def test_explicit_work_outcome_marker_still_wins_over_a_crash(self) -> None:
+        """The authoritative `WORK_OUTCOME:` marker (#3931) outranks every
+        prose heuristic, including the new crash detector — an explicit,
+        deliberate self-report beats an incidental traceback elsewhere in
+        the same message."""
+        text = (
+            "WORK_OUTCOME: already-done — confirmed via grep before the "
+            "setup step below crashed\n" + _DELL64_CONNECT_TIMEOUT_TRACEBACK
+        )
+        assert classify_zero_commit_outcome(text) == "already_done"
