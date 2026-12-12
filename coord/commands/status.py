@@ -1338,15 +1338,32 @@ def _agent_crash_check_lines(
     Without `--ssh` this only names the gap (so an operator staring at
     "unreachable" at 3am knows there IS a sharper answer available, not
     just that there isn't one). With `--ssh` it actually asks, and reports
-    whichever of :class:`coord.network.SshCrashCheck`'s three outcomes
-    came back — including "could not determine", which must read as
+    whichever of :class:`coord.network.SshCrashCheck`'s outcomes came
+    back — a confirmed crash-loop, a confirmed-stopped unit (same remedy,
+    different cause — see `SshCrashCheck.stopped`), confirmed running
+    (some other cause), or "could not determine", which must read as
     exactly that, never as silently confirming either a crash or a clean
-    bill of health.
+    bill of health. A known-launchd host skips the probe entirely — it
+    only knows how to ask systemd.
     """
-    from coord import network  # noqa: PLC0415
+    from coord import network, restart_cmd  # noqa: PLC0415
 
     if state != network.OFFLINE:
         return []
+    # The probe only knows how to ask systemd (`systemctl --user is-failed
+    # coord-agent`) — a launchd host (no live /health to ask, since it's
+    # offline) would just get "command not found" back, which reads as
+    # "could not determine" and sends the operator to a systemd command
+    # that doesn't exist on their box. Say so plainly instead of probing.
+    if restart_cmd.resolve_supervisor(machine) == restart_cmd.LAUNCHD:
+        return [
+            "  → connection refused could mean coord-agent crash-looped "
+            "(fixable with a restart) rather than the host being "
+            f"unreachable — but {machine.host} is a launchd host and this "
+            "check only knows how to ask systemd, so --ssh can't help "
+            "here; check by hand with "
+            f"{restart_cmd.restart_hint(restart_cmd.LAUNCHD)}."
+        ]
     if not probe_ssh:
         return [
             "  → connection refused could mean coord-agent crash-looped "
@@ -1354,20 +1371,27 @@ def _agent_crash_check_lines(
             "unreachable — re-run with --ssh to check."
         ]
     check = network.ssh_agent_crash_check(machine, timeout=ssh_timeout)
+    supervisor = restart_cmd.resolve_supervisor(machine)
     if check.crashed is True:
-        from coord.restart_cmd import SYSTEMD, restart_hint  # noqa: PLC0415
-
         return [
             f"  → confirmed over SSH ({check.detail}): coord-agent "
             "crash-looped to a permanent systemd failure — the host "
-            f"itself is reachable. Remedy: {restart_hint(SYSTEMD)} on "
-            f"{machine.host}."
+            f"itself is reachable. Remedy: "
+            f"{restart_cmd.restart_hint(supervisor)} on {machine.host}."
         ]
     if check.crashed is False:
         return [
             f"  → checked over SSH ({check.detail}): coord-agent's unit "
             "is running — connection refused has some OTHER cause (wrong "
             "port, firewall, agent bound to a different address)."
+        ]
+    if check.stopped:
+        return [
+            f"  → confirmed over SSH ({check.detail}): coord-agent's unit "
+            "is stopped, not crash-looped — it was stopped by hand or "
+            "exited cleanly before `Restart=on-failure` fired. The host "
+            f"itself is reachable. Remedy: "
+            f"{restart_cmd.restart_hint(supervisor)} on {machine.host}."
         ]
     return [
         f"  → could not confirm over SSH ({check.detail}) whether this "

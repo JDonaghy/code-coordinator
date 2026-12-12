@@ -531,6 +531,48 @@ class TestSshAgentCrashCheck:
         )
         assert result.crashed is False
 
+    def test_inactive_unit_is_not_reported_as_running(self) -> None:
+        """#4393 blocking fix: `is-failed` prints `inactive` for a unit
+        that was stopped by hand, exited cleanly before `Restart=on-failure`
+        fired, or was never installed/loaded at all. None of those is
+        "confirmed healthy" — folding it into `crashed=False` sent the
+        operator off to check firewalls/ports instead of starting the
+        agent."""
+        machine = _m(name="dell64", host="dell64.tailf46ef8.ts.net")
+        result = network.ssh_agent_crash_check(
+            machine, runner=self._fake_runner(stdout="inactive\n")
+        )
+        assert result.crashed is not False
+        assert result.crashed is None
+        assert result.stopped is True
+
+    def test_deactivating_unit_is_not_reported_as_running(self) -> None:
+        machine = _m(name="dell64", host="dell64.tailf46ef8.ts.net")
+        result = network.ssh_agent_crash_check(
+            machine, runner=self._fake_runner(stdout="deactivating\n")
+        )
+        assert result.crashed is not False
+        assert result.stopped is True
+
+    def test_remote_command_uses_xdg_runtime_dir_for_user_bus(self) -> None:
+        """Matches the existing SSH escalation path in
+        `coord/commands/agent_ops.py`'s `_escalate_restart` — a
+        non-interactive `ssh host cmd` session often has no user bus, and
+        without this prefix `systemctl --user is-failed` fails with
+        "Failed to connect to bus" rather than reporting the unit state."""
+        machine = _m(name="dell64", host="dell64.tailf46ef8.ts.net")
+        captured = {}
+
+        def _run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            result = MagicMock()
+            result.stdout = "active\n"
+            result.stderr = ""
+            return result
+
+        network.ssh_agent_crash_check(machine, runner=_run)
+        assert "XDG_RUNTIME_DIR=/run/user/$(id -u)" in captured["cmd"][-1]
+
     def test_unrecognized_output_is_unknown_not_a_guess(self) -> None:
         machine = _m(name="dell64", host="dell64.tailf46ef8.ts.net")
         result = network.ssh_agent_crash_check(

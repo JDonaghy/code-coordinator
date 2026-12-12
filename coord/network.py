@@ -343,17 +343,29 @@ class SshCrashCheck:
       is-failed coord-agent` reports ``failed``. The host itself answered
       SSH, so it is NOT physically unreachable — only its agent supervisor
       unit is wedged, which a restart fixes.
-    - ``False`` — confirmed healthy: the unit reports running, so
-      `connection refused` has some OTHER cause (wrong port, firewall, the
-      agent bound to a different address) that this probe cannot name.
-    - ``None`` — could not determine: no local `ssh` binary, no key/agent
-      access, the host unreachable over SSH too, a timeout, or a supervisor
-      this probe doesn't recognize (e.g. launchd, which has no `systemctl`
-      to ask). Every one of these reads as "unknown", never as a guess.
+    - ``False`` — confirmed healthy: the unit reports actually running
+      (``active``/``reloading``/``activating``), so `connection refused`
+      has some OTHER cause (wrong port, firewall, the agent bound to a
+      different address) that this probe cannot name.
+    - ``None`` — could not determine whether the unit is crash-looped.
+      This covers no local `ssh` binary, no key/agent access, the host
+      unreachable over SSH too, a timeout, a supervisor this probe
+      doesn't recognize (e.g. launchd, which has no `systemctl` to ask) —
+      and also a unit that reports ``inactive``/``deactivating``
+      (``stopped`` is then ``True``): that is NOT "running" either, so it
+      must never be folded into ``crashed=False``, but it is also not the
+      same as a crash-loop — see ``stopped``. Every one of these reads as
+      "unknown"/"not running", never as a guess.
     """
 
     crashed: bool | None
     detail: str = ""
+    stopped: bool = False
+    """``True`` when the unit was confirmed stopped/not-loaded
+    (``inactive``/``deactivating``) rather than merely undetermined —
+    distinct from ``crashed`` because a cleanly-stopped unit (or one never
+    started, or not installed) is not the same finding as a crash-loop,
+    even though the remedy is the same shape: start it."""
 
 
 def ssh_agent_crash_check(
@@ -390,7 +402,8 @@ def ssh_agent_crash_check(
         "-o", f"ConnectTimeout={max(1, int(timeout))}",
         "-o", "StrictHostKeyChecking=accept-new",
         machine.host,
-        "systemctl --user is-failed coord-agent 2>&1",
+        "XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user is-failed "
+        "coord-agent 2>&1",
     ]
     try:
         result = run(cmd, capture_output=True, text=True, timeout=timeout + 5.0)
@@ -402,9 +415,20 @@ def ssh_agent_crash_check(
             crashed=True,
             detail="systemctl --user is-failed coord-agent: failed",
         )
-    if out in ("active", "activating", "reloading", "inactive", "deactivating"):
+    # Only a unit that is actually up counts as "running" — `inactive` and
+    # `deactivating` mean stopped/not-loaded, not crash-looped, but they
+    # are just as un-running as "unknown" and must never read as
+    # `crashed=False` ("confirmed healthy"), a verdict the observation
+    # doesn't support.
+    if out in ("active", "activating", "reloading"):
         return SshCrashCheck(
             crashed=False,
+            detail=f"systemctl --user is-failed coord-agent: {out}",
+        )
+    if out in ("inactive", "deactivating"):
+        return SshCrashCheck(
+            crashed=None,
+            stopped=True,
             detail=f"systemctl --user is-failed coord-agent: {out}",
         )
     return SshCrashCheck(
