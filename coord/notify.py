@@ -25,9 +25,11 @@ log = logging.getLogger(__name__)
 # briefly too loaded to accept new connections) must give up quickly. A bare
 # float `timeout=` applies the SAME budget to connect AND read/write/pool, so
 # giving a slow endpoint (a big `/logs` tail) more time to respond also gives
-# a dead handshake that much longer to hang — exactly the failure mode that
-# wedged `coord notify` for 12+ minutes on one `SYN-SENT` socket. Keeping the
-# connect leg fixed and short, independent of the read budget, bounds that.
+# a slow-to-respond handshake that much longer before the call gives up.
+# Keeping the connect leg fixed and short, independent of the read budget,
+# bounds that — see `tests/test_notify.py::TestAgentConnectTimeout4398` for
+# the real (non-mocked) connect against an unroutable address this is
+# checked against.
 AGENT_CONNECT_TIMEOUT_SECS = 5.0
 
 
