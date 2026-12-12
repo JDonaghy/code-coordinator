@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -6743,15 +6744,15 @@ class TestEnsureStalledRootPush:
 
 
 class TestAgentConnectTimeout4398:
-    """#4398: one transient TCP handshake stall against a worker's
-    coord-agent must give up quickly and never block the rest of a
-    `coord notify` run.
+    """#4398: a coord-agent call's connect leg is bounded independently of
+    its read budget, and a connect failure is swallowed the same way any
+    other per-machine reachability failure is.
 
     A bare float ``timeout=`` applies the SAME budget to connect AND
     read/write/pool, so a call that needs a generous read budget (a big
-    ``/logs`` tail) also tolerates a dead handshake for just as long.
-    ``_agent_timeout`` decouples the two: a short, fixed connect budget
-    regardless of how long the read leg is allowed to run.
+    ``/logs`` tail) also tolerates a slow-to-respond connect for just as
+    long. ``_agent_timeout`` decouples the two: a short, fixed connect
+    budget regardless of how long the read leg is allowed to run.
     """
 
     def test_agent_timeout_connect_is_short_and_independent_of_read(self) -> None:
@@ -6764,14 +6765,14 @@ class TestAgentConnectTimeout4398:
     def test_agent_status_passes_a_short_connect_timeout(self) -> None:
         """``_agent_status`` must hand httpx a `Timeout` whose connect leg
         is `AGENT_CONNECT_TIMEOUT_SECS`, not the same value as its read
-        budget — the exact gap #4398 reports."""
+        budget."""
         captured = {}
 
         def _get(url, timeout=None):
             captured["timeout"] = timeout
-            resp = type(
-                "R", (), {"raise_for_status": lambda self: None, "json": lambda self: {}},
-            )()
+            resp = MagicMock()
+            resp.raise_for_status.return_value = None
+            resp.json.return_value = {}
             return resp
 
         with patch.object(notify_mod.httpx, "get", _get):
@@ -6781,10 +6782,9 @@ class TestAgentConnectTimeout4398:
         assert captured["timeout"].read == 30.0
 
     def test_agent_status_a_stuck_connect_returns_none_not_a_hang(self) -> None:
-        """A `ConnectTimeout` (the never-ACKed-SYN case from #4398's live
-        incident) must be swallowed and reported as unreachable — exactly
-        like any other per-machine reachability failure — never raised up
-        into the `coord notify` loop."""
+        """A `ConnectTimeout` must be swallowed and reported as
+        unreachable — exactly like any other per-machine reachability
+        failure — never raised up into the `coord notify` loop."""
         import httpx
 
         def _get(url, timeout=None):
@@ -6805,3 +6805,35 @@ class TestAgentConnectTimeout4398:
             )
 
         assert result is None
+
+    def test_agent_status_a_real_unresponsive_host_is_bounded(self) -> None:
+        """No mocking of httpx/exceptions: exercises the REAL connect path
+        against ``192.0.2.1`` (RFC 5737 TEST-NET-1 — reserved for
+        documentation/testing, never routable) so the actual
+        httpx/httpcore connect-timeout machinery has to fire, not a stand-
+        in for it. Runs the call on a thread with a bounded ``Event.wait``
+        so a regression (e.g. a future caller passing ``timeout=None``,
+        which httpx treats as "block forever") fails this test promptly
+        instead of hanging the suite. The assertion window is generous
+        (connect budget + 10s) to absorb CI network variance; a genuinely
+        unbounded connect would still exceed it by many minutes."""
+        result: dict = {}
+        done = threading.Event()
+
+        def _call() -> None:
+            result["value"] = notify_mod._agent_status("192.0.2.1")
+            done.set()
+
+        thread = threading.Thread(target=_call, daemon=True)
+        start = time.monotonic()
+        thread.start()
+        finished = done.wait(timeout=notify_mod.AGENT_CONNECT_TIMEOUT_SECS + 10.0)
+        elapsed = time.monotonic() - start
+
+        assert finished, (
+            "agent status call to an unresponsive host did not return "
+            "within a bounded connect window — the connect leg is no "
+            "longer timed out"
+        )
+        assert elapsed < notify_mod.AGENT_CONNECT_TIMEOUT_SECS + 10.0
+        assert result["value"] is None
