@@ -282,7 +282,9 @@ class ClaudeProvider(Provider):
                 # branch — force earlier auto-compaction for work-shaped legs.
                 # #3697: fix/conflict-fix legs carry the review findings as
                 # their first user message — compacting that away destroys the
-                # roadmap. Use FIX_AUTOCOMPACT_TOKENS (None = disabled).
+                # roadmap. FIX_AUTOCOMPACT_TOKENS is pinned high (not None) so
+                # a future drop in the CLI's own default can't reintroduce
+                # this — see its docstring in coord/agent.py.
                 if spec.type in ("fix", "conflict-fix"):
                     autocompact_tokens = FIX_AUTOCOMPACT_TOKENS
                 else:
