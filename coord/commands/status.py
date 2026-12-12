@@ -1627,6 +1627,57 @@ def _unit_enablement_lines(health: dict) -> list[tuple[bool, str]]:
     return out
 
 
+#: `check_id` -> human label, for the two H-1 checks that answer "is this
+#: host running out of disk" (#4402): the shared cache/per-checkout `target/`
+#: scan (`coord/health/checks/cargo_targets.py`) is as much a disk-space
+#: signal as the raw filesystem probe (`coord/health/checks/disk.py`) — the
+#: 2026-12-12 incident's actual 165G offender was a stale cargo-target
+#: directory, not bare `df` usage alone.
+_DISK_SPACE_CHECK_LABELS = {"disk": "disk", "cargo_targets": "cargo targets"}
+
+
+def _disk_space_lines(health: dict) -> list[tuple[bool, str]]:
+    """Render a machine's ``disk``/``cargo_targets`` H-1 results (#4402) as
+    ``coord doctor`` lines.
+
+    Before this, `/health`'s `health` block already carried both checks —
+    every agent has run them on its own `/health` poll since #1628/#2137 —
+    but `coord doctor` never projected them into its own report, so a host
+    at 100% full produced no line here at all. This mirrors
+    `_unit_drift_lines` immediately above: project the one check id(s)
+    `coord doctor` cares about, nothing recomputed.
+
+    An agent predating #1628 simply has no ``disk``/``cargo_targets``
+    entries here, so this renders nothing for it — never a false "clean".
+
+    Pure function — no I/O — so it's testable without a live fleet.
+    """
+    out: list[tuple[bool, str]] = []
+    results = ((health.get("health") or {}).get("results") or [])
+    for r in results:
+        check_id = r.get("check_id")
+        label = _DISK_SPACE_CHECK_LABELS.get(check_id)
+        if label is None:
+            continue
+        severity = r.get("severity")
+        subject = r.get("subject")
+        headroom = r.get("headroom", "")
+        suffix = f" {subject}" if subject else ""
+        if severity == "crit":
+            out.append((True, f"  ✗ CRIT {label}{suffix}: {headroom}"))
+            detail = r.get("detail")
+            if detail:
+                out.append((True, f"        {detail}"))
+        elif severity == "warn":
+            out.append((True, f"  ⚠ {label}{suffix}: {headroom}"))
+            detail = r.get("detail")
+            if detail:
+                out.append((True, f"        {detail}"))
+        elif severity == "unknown":
+            out.append((False, f"  ? {label}{suffix}: {headroom}"))
+    return out
+
+
 def _graph_refresh_lines(
     health: dict, now: float | None = None,
 ) -> list[tuple[bool, str]]:
@@ -2086,6 +2137,17 @@ def doctor(
         # machine, and it must not be skipped just because the agent is also
         # too old to report tool_versions.
         for is_problem, line in _health_vs_config_lines(m, health):
+            click.echo(line)
+            if is_problem:
+                any_problem = True
+
+        # #4402: a host at 100% full crashes workers with zero captured
+        # output and fails `coord agent update` outright — and neither
+        # showed up anywhere in this command until now. The agent already
+        # runs the `disk`/`cargo_targets` H-1 checks on every `/health`
+        # poll; this just surfaces them the same way `_unit_drift_lines`
+        # does for unit drift immediately below.
+        for is_problem, line in _disk_space_lines(health):
             click.echo(line)
             if is_problem:
                 any_problem = True

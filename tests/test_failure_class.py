@@ -30,6 +30,7 @@ from coord.failure_class import (
     ENVIRONMENTAL,
     ENVIRONMENTAL_API_STATUSES,
     KIND_API_ERROR,
+    KIND_DISK,
     KIND_INFRA,
     KIND_NETWORK,
     KIND_SETUP,
@@ -412,6 +413,54 @@ class TestClassifySetup:
         ],
     )
     def test_genuine_failures_are_not_misclassified_as_setup(
+        self, reason: str
+    ) -> None:
+        c = classify_failure(failure_reason=reason)
+        assert c.failure_class == WORK
+        assert c.kind == KIND_WORK
+
+
+# ── #4402: the host itself ran out of disk — the OS's own ENOSPC/"No space ─
+# left on device" errno text classifies environmental, never as a code
+# defect. The live incident: `ensurepip`'s `OSError: [Errno 28] No space
+# left on device` inside a `venv creation failed` wrapper, and a worker
+# dying mid-build with that same errno in its terminal text.
+
+
+class TestClassifyDisk:
+    @pytest.mark.parametrize(
+        "reason",
+        [
+            "venv creation failed (exit 1): ensurepip failed: OSError: "
+            "[Errno 28] No space left on device",
+            "No space left on device",
+            "OSError: [Errno 28] No space left on device",
+            "write() failed: ENOSPC",
+            "ENOSPC: no space left on device, write",
+        ],
+    )
+    def test_disk_signatures_classify_environmental(self, reason: str) -> None:
+        c = classify_failure(failure_reason=reason)
+        assert c.failure_class == ENVIRONMENTAL
+        assert c.kind == KIND_DISK
+
+    def test_disk_reason_says_environmental_and_names_4402(self) -> None:
+        c = classify_failure(failure_reason="No space left on device")
+        assert "environmental" in c.reason
+        assert "#4402" in c.reason
+
+    @pytest.mark.parametrize(
+        "reason",
+        [
+            # Mentions "disk"/"space" individually, but not the anchored
+            # errno phrasing — a genuine test asserting disk-space handling
+            # must never be reclassified away on those words alone.
+            "test_disk_space_warning_renders_crit failed: AssertionError",
+            "3 tests failed: test_foo, test_bar (exit code 1)",
+            "AssertionError: expected 'disk full' warning, got none",
+        ],
+    )
+    def test_genuine_failures_are_not_misclassified_as_disk(
         self, reason: str
     ) -> None:
         c = classify_failure(failure_reason=reason)
