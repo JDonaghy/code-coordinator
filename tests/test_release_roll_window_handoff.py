@@ -467,6 +467,77 @@ class TestTickFiresAtTheInterDriveGap:
         assert payload["roll_pending"]["target_version"] == "0.5.230"
 
 
+class TestFirePendingRollSetenvFallback:
+    """#4410: dellserver's `systemctl --user` build rejects `--setenv=`
+    outright (``unrecognized option '--setenv=...'``) — confirmed on
+    systemd 255/255.4-1ubuntu8.19. `_fire_pending_roll` must still get the
+    roll started on a host like that, retrying once without `--setenv=`
+    rather than burning every deferral on a start that can never succeed."""
+
+    @staticmethod
+    def _unrecognized_setenv_result():
+        class _Result:
+            returncode = 1
+            stdout = ""
+            stderr = (
+                "systemctl: unrecognized option "
+                "'--setenv=COORD_ROLL_INVOKER=drive-queue-tick'"
+            )
+
+        return _Result()
+
+    @staticmethod
+    def _ok_result():
+        class _Result:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        return _Result()
+
+    def test_retries_without_setenv_and_still_fires(self, monkeypatch):
+        calls: list[list[str]] = []
+
+        def fake_run(argv, **_kw):
+            calls.append(list(argv))
+            if any(a.startswith("--setenv=") for a in argv):
+                return self._unrecognized_setenv_result()
+            return self._ok_result()
+
+        monkeypatch.setattr("coord.commands.drive_queue.subprocess.run", fake_run)
+
+        fired, detail = dq_cmd._fire_pending_roll(dry_run=False)
+
+        assert fired is True
+        assert "started coord-release-window.service" in detail
+        assert "without --setenv=" in detail
+        # exactly two attempts: the --setenv= one that failed, then the bare one
+        assert len(calls) == 2
+        assert any(a.startswith("--setenv=") for a in calls[0])
+        assert not any(a.startswith("--setenv=") for a in calls[1])
+        assert "coord-release-window.service" in calls[1]
+
+    def test_other_failures_never_trigger_a_retry(self, monkeypatch):
+        calls: list[list[str]] = []
+
+        def fake_run(argv, **_kw):
+            calls.append(list(argv))
+            class _Result:
+                returncode = 1
+                stdout = ""
+                stderr = "Failed to start coord-release-window.service: unit not found"
+
+            return _Result()
+
+        monkeypatch.setattr("coord.commands.drive_queue.subprocess.run", fake_run)
+
+        fired, detail = dq_cmd._fire_pending_roll(dry_run=False)
+
+        assert fired is False
+        assert "unit not found" in detail
+        assert len(calls) == 1  # no retry — the deferral path handles this instead
+
+
 class TestTickFiresOnTheBetweenLegsSettleWindowReading:
     """#2870 part 2: apply #2854's between-legs/settle-window reading to the
     tick's own fire condition, not just `coord release propagate`'s.
