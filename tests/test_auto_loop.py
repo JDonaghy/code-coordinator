@@ -5210,6 +5210,59 @@ class TestSelectFixMachine:
             ("laptop", "cordoned: draining for v0.5.953")
         ]
 
+    def test_quiet_hours_machine_is_named_as_quiet_not_coord_pause(self) -> None:
+        """#4414: `local_paused_set()` folds an active quiet-hours window
+        into `paused_set()`'s result too, so this must not mislabel THAT
+        case as a hand pause either — same bug, different `paused_set()`
+        member."""
+        from coord.dispatch import select_fix_machine
+        from coord.machine_pause import PauseState
+
+        quiet_state = PauseState(kind="quiet", detail="until 08:00 (UTC)")
+        with (
+            patch("coord.machine_pause.paused_set", return_value={"laptop"}),
+            patch("coord.machine_pause.cordons", return_value={}),
+            patch("coord.machine_pause.describe_pause_state", return_value=quiet_state),
+        ):
+            selection = select_fix_machine(
+                original_machine_name="laptop",
+                repo_name="api",
+                machines=self._machines(),
+                status_fetcher=_reachable_status_fetcher,
+            )
+        assert selection.machine is not None
+        assert selection.machine.name == "server"
+        assert selection.tried == [
+            ("laptop", "in quiet hours until 08:00 (UTC)")
+        ]
+
+    def test_mixed_fleet_cordon_and_hand_pause_named_distinctly(self) -> None:
+        """#4414: a cordoned machine and a hand-paused machine in the same
+        `tried` list must each get their OWN reason, not both collapse to
+        "paused via `coord pause`"."""
+        from coord.dispatch import select_fix_machine
+        from coord.release_cordon import Cordon
+
+        cordon = Cordon(machine="laptop", target_version="0.5.953")
+        with (
+            patch(
+                "coord.machine_pause.paused_set",
+                return_value={"laptop", "server"},
+            ),
+            patch("coord.machine_pause.cordons", return_value={"laptop": cordon}),
+        ):
+            selection = select_fix_machine(
+                original_machine_name="laptop",
+                repo_name="api",
+                machines=self._machines(),
+                status_fetcher=_reachable_status_fetcher,
+            )
+        assert selection.machine is None
+        assert selection.tried == [
+            ("laptop", "cordoned: draining for v0.5.953"),
+            ("server", "paused via `coord pause`"),
+        ]
+
 
 class TestDescribeFixMachineFailure:
     """`coord.dispatch.describe_fix_machine_failure` — the message BOTH
