@@ -1008,7 +1008,6 @@ def test_uncordoned_behind_hosts_fires_on_an_idle_behind_host_a_tick_already_cor
     assert "precision" in found.message
     assert "IDLE" in found.message
     assert "6 releases behind" in found.message
-    assert "coord agent update --machine precision" in found.message
 
 
 def test_uncordoned_behind_hosts_ignores_a_busy_host():

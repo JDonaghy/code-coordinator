@@ -250,13 +250,16 @@ def _seed_propagate_journal(tmp_path, *, target_version: str, cordons: dict) -> 
 def test_doctor_reports_crit_for_an_idle_behind_host_whose_tick_cordon_went_missing(
     valid_config_path, monkeypatch, coord_db, tmp_path,
 ) -> None:
-    """#4392: `server` is idle and 22 releases behind, same as the cordoned
-    case above — but carries NO cordon record at all (never cordoned, or one
-    that already expired/cleared) even though the newest `coord release
-    propagate` tick's own verdict, for this exact target version, already
-    named it as cordoned. A human must not have to notice the gap by
-    reading `coord status`/`coord doctor` with nothing louder than the
-    passive `agent-version: ... ⚠` line."""
+    """#4392/#4416: `server` is idle and 22 releases behind, same as the
+    cordoned case above — but carries NO cordon record at all (never
+    cordoned, or one that already expired/cleared) even though the newest
+    `coord release propagate` tick's own verdict, for this exact target
+    version, already named it as cordoned. `coord doctor` must not only
+    name the gap (the original #4392 incident ran for 3+ hours despite
+    `coord status` already showing it passively) — it must also write the
+    cordon back, through the same store `coord release propagate` itself
+    writes, so the host stops being eligible for new dispatch right there."""
+    from coord import machine_pause as mp
     from coord.commands.status import doctor as doctor_cmd
 
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -285,7 +288,62 @@ def test_doctor_reports_crit_for_an_idle_behind_host_whose_tick_cordon_went_miss
 
     assert "release cordons (coord release cordon):" in result.output, result.output
     assert "CRIT: server is IDLE and 22 releases behind" in result.output, result.output
-    assert "coord agent update --machine server" in result.output
+    assert "auto-cordoned server just now (#4416)" in result.output, result.output
+    assert result.exit_code == 1, result.output
+
+    # Black-box confirmation that the write actually landed, not just that
+    # `doctor` printed a success-sounding line: a fresh read of the SAME
+    # cordon store `coord release propagate` reads must show it active.
+    live = mp.cordons()
+    assert "server" in live, live
+    assert live["server"].target_version == "0.5.232"
+
+
+def test_doctor_names_a_by_hand_fallback_when_the_auto_cordon_write_fails(
+    valid_config_path, monkeypatch, coord_db, tmp_path,
+) -> None:
+    """#4416: if the write-back itself fails (daemon unreachable, store
+    error), `coord doctor` must say so and name the manual override — never
+    claim "auto-cordoned" from the mere absence of an exception it never
+    actually got, and never go silent just because the automatic path
+    didn't work."""
+    from coord import machine_pause as mp
+    from coord.commands.status import doctor as doctor_cmd
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".coord").mkdir(exist_ok=True)
+    _seed_propagate_journal(
+        tmp_path, target_version="0.5.232", cordons={"cordoned": ["server"]},
+    )
+
+    def _fake_check_all(machines, timeout=3.0, **kw):
+        return [
+            MachineStatus(
+                machine=m, state="online", latency_ms=1.0,
+                health={"version": "0.5.210"},
+            )
+            for m in machines
+        ]
+
+    monkeypatch.setattr(network_mod, "check_all", _fake_check_all)
+
+    def _boom(*a, **k):
+        raise RuntimeError("store unreachable")
+
+    monkeypatch.setattr(mp, "set_cordon", _boom)
+
+    runner = CliRunner()
+    result = runner.invoke(
+        doctor_cmd,
+        ["--config", str(valid_config_path), "--no-pypi", "--expected", "0.5.232"],
+        catch_exceptions=False,
+    )
+
+    assert "CRIT: server is IDLE and 22 releases behind" in result.output, result.output
+    assert "tried to auto-cordon server but it did not take effect" in result.output
+    assert "store unreachable" in result.output
+    assert "coord release cordon server --target 0.5.232" in result.output
+    assert "auto-cordoned server just now" not in result.output
     assert result.exit_code == 1, result.output
 
 
