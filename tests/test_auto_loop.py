@@ -5185,6 +5185,31 @@ class TestSelectFixMachine:
         assert selection.machine.name == "server"
         assert selection.tried == [("laptop", "paused via `coord pause`")]
 
+    def test_cordoned_machine_is_named_as_cordoned_not_coord_pause(self) -> None:
+        """#4414: a machine in `paused_set()`'s result because of an active
+        release cordon must be reported with the cordon's own reason, not
+        the flatly wrong "paused via `coord pause`" — that string sends an
+        operator at `coord unpause`, which does nothing for a cordon."""
+        from coord.dispatch import select_fix_machine
+        from coord.release_cordon import Cordon
+
+        cordon = Cordon(machine="laptop", target_version="0.5.953")
+        with (
+            patch("coord.machine_pause.paused_set", return_value={"laptop"}),
+            patch("coord.machine_pause.cordons", return_value={"laptop": cordon}),
+        ):
+            selection = select_fix_machine(
+                original_machine_name="laptop",
+                repo_name="api",
+                machines=self._machines(),
+                status_fetcher=_reachable_status_fetcher,
+            )
+        assert selection.machine is not None
+        assert selection.machine.name == "server"
+        assert selection.tried == [
+            ("laptop", "cordoned: draining for v0.5.953")
+        ]
+
 
 class TestDescribeFixMachineFailure:
     """`coord.dispatch.describe_fix_machine_failure` — the message BOTH
