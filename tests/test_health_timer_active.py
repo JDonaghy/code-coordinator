@@ -106,6 +106,59 @@ def test_enabled_and_active_is_ok() -> None:
     assert "enabled and active" in headroom
 
 
+def test_enabled_active_with_no_elapse_fields_queried_is_ok() -> None:
+    """A caller (or systemd build) that never queried the elapse fields at
+    all must read exactly as before this check existed — "unverified" is
+    not "dead"."""
+    severity, _ = ta.grade_timer_state(
+        {"UnitFileState": "enabled", "ActiveState": "active", "SubState": "waiting"}
+    )
+    assert severity is Severity.OK
+
+
+def test_enabled_active_with_a_live_monotonic_schedule_is_ok() -> None:
+    severity, _ = ta.grade_timer_state(
+        {
+            "UnitFileState": "enabled",
+            "ActiveState": "active",
+            "SubState": "waiting",
+            "NextElapseUSecMonotonic": "1700000000000000",
+            "NextElapseUSecRealtime": "n/a",
+        }
+    )
+    assert severity is Severity.OK
+
+
+def test_enabled_active_with_both_elapse_fields_infinity_is_crit() -> None:
+    """The exact dellserver repro: enabled, active, but both elapse fields
+    read `infinity` — systemd will never fire this timer again on its own."""
+    severity, headroom = ta.grade_timer_state(
+        {
+            "UnitFileState": "enabled",
+            "ActiveState": "active",
+            "SubState": "waiting",
+            "NextElapseUSecMonotonic": "infinity",
+            "NextElapseUSecRealtime": "infinity",
+        }
+    )
+    assert severity is Severity.CRIT
+    assert "no next scheduled run" in headroom
+
+
+def test_enabled_active_with_both_elapse_fields_blank_is_crit() -> None:
+    severity, headroom = ta.grade_timer_state(
+        {
+            "UnitFileState": "enabled",
+            "ActiveState": "active",
+            "SubState": "waiting",
+            "NextElapseUSecMonotonic": "",
+            "NextElapseUSecRealtime": "n/a",
+        }
+    )
+    assert severity is Severity.CRIT
+    assert "no next scheduled run" in headroom
+
+
 def test_static_and_active_is_ok() -> None:
     """A `static` unit (no [Install] of its own — the .service half of a
     timer pair) with no meaningful UnitFileState still reads OK as long as
@@ -206,6 +259,41 @@ def test_installed_enabled_active_timer_is_ok(tmp_path, monkeypatch) -> None:
     assert results[0].severity is Severity.OK
 
 
+def test_installed_timer_with_dead_schedule_is_crit(tmp_path, monkeypatch) -> None:
+    """The full wiring test for the post-reboot repro: `enabled`/`active`
+    from systemd's own state fields, but both elapse fields `infinity` —
+    nothing in the enabled/active branch alone would ever catch this."""
+    packaged = _make_deploy_dir(tmp_path, {"coord-drive-queue.timer": TIMER_TEXT})
+    use_packaged(monkeypatch, packaged)
+    installed_dir = tmp_path / ".config" / "systemd" / "user"
+    installed_dir.mkdir(parents=True)
+    (installed_dir / "coord-drive-queue.timer").write_text(TIMER_TEXT)
+
+    monkeypatch.setattr(
+        ta, "_timer_states",
+        lambda units: {
+            "coord-drive-queue.timer": {
+                "Id": "coord-drive-queue.timer",
+                "UnitFileState": "enabled",
+                "UnitFilePreset": "enabled",
+                "ActiveState": "active",
+                "SubState": "waiting",
+                "NextElapseUSecMonotonic": "infinity",
+                "NextElapseUSecRealtime": "infinity",
+            }
+        },
+    )
+    results = ta.probe_timer_active(make_ctx(tmp_path))
+    assert len(results) == 1
+    r = results[0]
+    assert r.subject == "coord-drive-queue.timer"
+    assert r.severity is Severity.CRIT
+    assert "no next scheduled run" in r.headroom
+    assert r.detail == "systemctl --user restart coord-drive-queue.timer"
+    assert r.values["next_elapse_monotonic"] == "infinity"
+    assert r.values["next_elapse_realtime"] == "infinity"
+
+
 def test_installed_timer_with_no_systemd_is_unknown(tmp_path, monkeypatch) -> None:
     packaged = _make_deploy_dir(tmp_path, {"coord-release-propagate.timer": TIMER_TEXT})
     use_packaged(monkeypatch, packaged)
@@ -227,6 +315,28 @@ def test_timer_states_parses_a_wedged_systemctl_gracefully(monkeypatch) -> None:
 
     monkeypatch.setattr(subprocess, "run", _boom)
     assert ta._timer_states(("x.timer",)) == {}
+
+
+def test_timer_states_queries_the_elapse_properties(monkeypatch) -> None:
+    """The batched `systemctl --user show` call must ask for the elapse
+    fields too — `grade_timer_state` can only grade a schedule it was
+    actually given."""
+    import subprocess
+
+    captured = {}
+
+    def _record(argv, **kwargs):
+        captured["argv"] = argv
+
+        class _Proc:
+            stdout = ""
+
+        return _Proc()
+
+    monkeypatch.setattr(subprocess, "run", _record)
+    ta._timer_states(("x.timer",))
+    assert "--property=NextElapseUSecMonotonic" in captured["argv"]
+    assert "--property=NextElapseUSecRealtime" in captured["argv"]
 
 
 # ── #3219: masked-by-policy sentinel ──────────────────────────────────────
