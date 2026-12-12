@@ -131,12 +131,15 @@ def test_enabled_active_with_a_live_monotonic_schedule_is_ok() -> None:
 
 def test_enabled_active_with_both_elapse_fields_infinity_is_crit() -> None:
     """The exact dellserver repro: enabled, active, but both elapse fields
-    read `infinity` — systemd will never fire this timer again on its own."""
+    read `infinity` — systemd will never fire this timer again on its own.
+    `SubState=elapsed` is the real state a dead-schedule timer settles into
+    (`timer_enter_waiting` found nothing left to arm) — not `waiting`,
+    which by construction means at least one event source IS armed."""
     severity, headroom = ta.grade_timer_state(
         {
             "UnitFileState": "enabled",
             "ActiveState": "active",
-            "SubState": "waiting",
+            "SubState": "elapsed",
             "NextElapseUSecMonotonic": "infinity",
             "NextElapseUSecRealtime": "infinity",
         }
@@ -150,13 +153,33 @@ def test_enabled_active_with_both_elapse_fields_blank_is_crit() -> None:
         {
             "UnitFileState": "enabled",
             "ActiveState": "active",
-            "SubState": "waiting",
+            "SubState": "elapsed",
             "NextElapseUSecMonotonic": "",
             "NextElapseUSecRealtime": "n/a",
         }
     )
     assert severity is Severity.CRIT
     assert "no next scheduled run" in headroom
+
+
+def test_enabled_active_running_with_both_elapse_fields_infinity_is_ok() -> None:
+    """The false-CRIT this fix closes: while a timer's triggered *service*
+    is executing, systemd reports `ActiveState=active`, `SubState=running`,
+    and both elapse fields `infinity` — the identical shape the dead-
+    schedule branch above grades as CRIT — but this is the normal,
+    recurring window every `OnUnitActiveSec` timer in this fleet passes
+    through on each firing, not a dead clock."""
+    severity, headroom = ta.grade_timer_state(
+        {
+            "UnitFileState": "enabled",
+            "ActiveState": "active",
+            "SubState": "running",
+            "NextElapseUSecMonotonic": "infinity",
+            "NextElapseUSecRealtime": "n/a",
+        }
+    )
+    assert severity is Severity.OK
+    assert "enabled and active" in headroom
 
 
 def test_static_and_active_is_ok() -> None:
@@ -277,7 +300,7 @@ def test_installed_timer_with_dead_schedule_is_crit(tmp_path, monkeypatch) -> No
                 "UnitFileState": "enabled",
                 "UnitFilePreset": "enabled",
                 "ActiveState": "active",
-                "SubState": "waiting",
+                "SubState": "elapsed",
                 "NextElapseUSecMonotonic": "infinity",
                 "NextElapseUSecRealtime": "infinity",
             }
