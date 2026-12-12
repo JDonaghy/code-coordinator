@@ -1304,6 +1304,59 @@ def _host_resolution_lines(machine, ts_map: dict[str, tuple[str, str]] | None) -
     )]
 
 
+def _agent_crash_check_lines(
+    machine, state: str, *, probe_ssh: bool, ssh_timeout: float,
+) -> list[str]:
+    """#4393: `OFFLINE` (`connection refused`) only proves "nothing is
+    listening" — it cannot say whether that's because `coord-agent`
+    crash-looped past systemd's restart rate limit (fixable with one
+    remote command) or because something else entirely is going on. A
+    `TIMEOUT`/`DNS_ERROR` host never answered the original probe at all,
+    so an SSH attempt would not tell us anything new either — this only
+    ever fires for `OFFLINE` specifically.
+
+    Without `--ssh` this only names the gap (so an operator staring at
+    "unreachable" at 3am knows there IS a sharper answer available, not
+    just that there isn't one). With `--ssh` it actually asks, and reports
+    whichever of :class:`coord.network.SshCrashCheck`'s three outcomes
+    came back — including "could not determine", which must read as
+    exactly that, never as silently confirming either a crash or a clean
+    bill of health.
+    """
+    from coord import network  # noqa: PLC0415
+
+    if state != network.OFFLINE:
+        return []
+    if not probe_ssh:
+        return [
+            "  → connection refused could mean coord-agent crash-looped "
+            "(fixable with a restart) rather than the host being "
+            "unreachable — re-run with --ssh to check."
+        ]
+    check = network.ssh_agent_crash_check(machine, timeout=ssh_timeout)
+    if check.crashed is True:
+        from coord.restart_cmd import SYSTEMD, restart_hint  # noqa: PLC0415
+
+        return [
+            f"  → confirmed over SSH ({check.detail}): coord-agent "
+            "crash-looped to a permanent systemd failure — the host "
+            f"itself is reachable. Remedy: {restart_hint(SYSTEMD)} on "
+            f"{machine.host}."
+        ]
+    if check.crashed is False:
+        return [
+            f"  → checked over SSH ({check.detail}): coord-agent's unit "
+            "is running — connection refused has some OTHER cause (wrong "
+            "port, firewall, agent bound to a different address)."
+        ]
+    return [
+        f"  → could not confirm over SSH ({check.detail}) whether this "
+        "is a crash-looped agent or a genuinely unreachable host — "
+        f"check by hand: ssh {machine.host} 'systemctl --user is-failed "
+        "coord-agent'."
+    ]
+
+
 def _health_vs_config_lines(machine, health: dict) -> list[tuple[bool, str]]:
     """Cross-check a machine's ``/health`` against what ``coordinator.yml``
     declares for it. Returns ``(is_problem, line)`` pairs (#1712).
@@ -1912,12 +1965,28 @@ def _store_backend_lines(
         "--pypi` uses, and the same resolution (`_resolve_expected`)."
     ),
 )
+@click.option(
+    "--ssh/--no-ssh", "probe_ssh", default=False, show_default=True,
+    help=(
+        "For a machine that reads `connection refused`, also SSH in and "
+        "check whether `coord-agent`'s systemd unit crash-looped to a "
+        "permanent failure (#4393) — distinguishes 'host unreachable, go "
+        "check the box' from 'host is fine, just run a restart command' "
+        "instead of reporting both identically as 'unreachable'."
+    ),
+)
+@click.option(
+    "--ssh-timeout", default=8.0, show_default=True, type=float,
+    help="Timeout for the --ssh crash-check probe (seconds).",
+)
 def doctor(
     config_path: Path,
     machine_filter: str | None,
     timeout: float,
     expected: str | None,
     use_pypi: bool,
+    probe_ssh: bool,
+    ssh_timeout: float,
 ) -> None:
     from coord import network
     from coord.network import check_all
@@ -1960,6 +2029,10 @@ def doctor(
         if not s.is_online:
             click.echo(f"  ✗ unreachable — {s.reason}")
             any_problem = True
+            for line in _agent_crash_check_lines(
+                m, s.state, probe_ssh=probe_ssh, ssh_timeout=ssh_timeout
+            ):
+                click.echo(line)
             continue
 
         health = s.health or {}

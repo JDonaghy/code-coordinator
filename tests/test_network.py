@@ -502,6 +502,78 @@ class TestCheckHostResolution:
         assert result.matches is True
 
 
+class TestSshAgentCrashCheck:
+    """#4393: does `coord-agent`'s systemd unit read FAILED over SSH — the
+    opportunistic diagnostic that turns `connection refused` into either a
+    confirmed crash-loop (with a restart command) or "could not tell"."""
+
+    def _fake_runner(self, stdout: str = "", returncode: int = 0, stderr: str = ""):
+        def _run(cmd, **kwargs):
+            result = MagicMock()
+            result.returncode = returncode
+            result.stdout = stdout
+            result.stderr = stderr
+            return result
+        return _run
+
+    def test_failed_unit_is_confirmed_crashed(self) -> None:
+        machine = _m(name="dell64", host="dell64.tailf46ef8.ts.net")
+        result = network.ssh_agent_crash_check(
+            machine, runner=self._fake_runner(stdout="failed\n")
+        )
+        assert result.crashed is True
+        assert "failed" in result.detail
+
+    def test_active_unit_clears_the_crash_theory(self) -> None:
+        machine = _m(name="dell64", host="dell64.tailf46ef8.ts.net")
+        result = network.ssh_agent_crash_check(
+            machine, runner=self._fake_runner(stdout="active\n")
+        )
+        assert result.crashed is False
+
+    def test_unrecognized_output_is_unknown_not_a_guess(self) -> None:
+        machine = _m(name="dell64", host="dell64.tailf46ef8.ts.net")
+        result = network.ssh_agent_crash_check(
+            machine, runner=self._fake_runner(stdout="unknown\n")
+        )
+        assert result.crashed is None
+
+    def test_ssh_timeout_is_unknown(self) -> None:
+        machine = _m(name="dell64", host="dell64.tailf46ef8.ts.net")
+
+        def _run(cmd, **kwargs):
+            raise network.subprocess.TimeoutExpired(cmd="ssh", timeout=8)
+
+        result = network.ssh_agent_crash_check(machine, runner=_run)
+        assert result.crashed is None
+        assert "ssh probe failed" in result.detail
+
+    def test_no_local_ssh_binary_is_unknown(self) -> None:
+        machine = _m(name="dell64", host="dell64.tailf46ef8.ts.net")
+
+        def _run(cmd, **kwargs):
+            raise FileNotFoundError("no ssh")
+
+        result = network.ssh_agent_crash_check(machine, runner=_run)
+        assert result.crashed is None
+
+    def test_command_targets_the_right_host_and_unit(self) -> None:
+        machine = _m(name="dell64", host="dell64.tailf46ef8.ts.net")
+        captured = {}
+
+        def _run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            result = MagicMock()
+            result.stdout = "active\n"
+            result.stderr = ""
+            return result
+
+        network.ssh_agent_crash_check(machine, runner=_run)
+        assert captured["cmd"][-2] == "dell64.tailf46ef8.ts.net"
+        assert "coord-agent" in captured["cmd"][-1]
+        assert "is-failed" in captured["cmd"][-1]
+
+
 class TestClaudeCredentialReachable:
     """#3371: the live half of the single source of truth — is a machine's
     claude credential NOT confirmed dead right now."""
