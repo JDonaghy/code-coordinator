@@ -3583,20 +3583,21 @@ def select_fix_machine(
     wholly-cordoned fleet can hold a fix leg waiting, not a per-dispatch
     bypass.
     """
-    from coord.machine_pause import cordons, paused_set
+    from coord.machine_pause import cordons, describe_pause_state, paused_set
     from coord.network import fetch_status as _fetch_status
     from coord.network import probe_reachable
 
     fetch = status_fetcher or _fetch_status
     paused = paused_set(machines)
-    # #4414: `paused` merges explicit `coord pause` state with active release
-    # cordons (see `paused_set()`'s own docstring) — fine for the ROUTING
-    # decision, but reporting every member as "paused via `coord pause`"
-    # misdirects an operator debugging a refusal straight at `coord unpause`,
-    # which does nothing for a cordon. `cordons()` is the same daemon-aware
-    # seam `describe_pause_state()` already reads for `coord status`, so this
-    # answers "why is this one actually blocked" the same way that surface
-    # does rather than re-deriving it here.
+    # #4414: `paused` merges explicit `coord pause` state, quiet hours and
+    # active release cordons into one set (see `paused_set()`'s own
+    # docstring) — fine for the ROUTING decision, but reporting every member
+    # as "paused via `coord pause`" misdirects an operator debugging a
+    # refusal straight at `coord unpause`, which does nothing for a cordon
+    # or a quiet-hours window. `describe_pause_state()` is the same
+    # daemon-aware lookup `coord status`, `coord release` and the `coord
+    # dispatch` CLI refusal already use to answer "why is this one actually
+    # blocked" — called here rather than re-deriving any of its branches.
     active_cordons = cordons()
     failing_sets = [tuple(caps) for caps in failing_capability_sets if tuple(caps)]
 
@@ -3655,8 +3656,13 @@ def select_fix_machine(
 
     for m in candidates:
         if m.name in paused:
-            cordon = active_cordons.get(m.name)
-            reason = cordon.describe() if cordon is not None else "paused via `coord pause`"
+            state = describe_pause_state(m, paused, cordons=active_cordons)
+            if state is not None and state.kind == "cordon":
+                reason = state.detail
+            elif state is not None and state.kind == "quiet":
+                reason = f"in quiet hours {state.detail}"
+            else:
+                reason = "paused via `coord pause`"
             tried.append((m.name, reason))
             continue
         if not _capable(m):
