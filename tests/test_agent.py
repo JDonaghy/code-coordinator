@@ -2682,6 +2682,26 @@ def test_default_worker_command_non_work_types_omit_autocompact(spec_type: str) 
     assert "--autocompact" not in argv
 
 
+@pytest.mark.parametrize("spec_type", ["fix", "conflict-fix"])
+def test_default_worker_command_fix_type_carries_pinned_autocompact(spec_type: str) -> None:
+    """#3697 / the CLI-default-drop incident: a fix/conflict-fix leg must
+    carry an explicit `--autocompact` pinned to FIX_AUTOCOMPACT_TOKENS, not
+    rely on the installed `claude` CLI's own default — a lower CLI default
+    silently reintroduces #3697's review-findings-lost-to-compaction failure
+    for exactly these leg types."""
+    from coord.agent import FIX_AUTOCOMPACT_TOKENS
+
+    assert FIX_AUTOCOMPACT_TOKENS is not None
+    spec = AssignmentSpec(
+        repo_name="api", repo_path="/tmp/repo", issue_number=1,
+        issue_title="t", briefing="b", type=spec_type,
+    )
+    argv = default_worker_command(spec)
+    assert "--autocompact" in argv
+    idx = argv.index("--autocompact")
+    assert argv[idx + 1] == FIX_AUTOCOMPACT_TOKENS
+
+
 def test_default_worker_command_work_type_system_prompt_carries_turn_ceiling() -> None:
     """The launch command's own `--system-prompt` is what actually teaches
     the worker the ceiling/continuation-marker contract #3672 relies on —
