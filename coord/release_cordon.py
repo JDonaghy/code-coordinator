@@ -329,11 +329,33 @@ resumes. :attr:`CordonPlan.collateral_spared` /
 the next puzzle like this one is one line of output, not a 40-minute read of
 `/board`.
 
+#4392/#4416: A REPORTED GAP IS STILL A GAP UNTIL SOMETHING WRITES TO IT
+--------------------------------------------------------------------------
+#4392 gave :func:`uncordoned_behind_hosts` a correctly-scoped CRIT for a
+host a past propagate tick already decided belongs in ``cordoned`` but
+that carries no active cordon right now. That was still entirely passive:
+the host stayed exactly as eligible for new dispatch as before the CRIT
+existed, and the original incident (``precision`` idle, un-cordoned and
+six releases behind for 3+ hours) is only actually prevented by something
+*writing* a cordon for this case, not by naming it more loudly.
+
+``coord doctor`` is that writer. Having computed the same
+:class:`UncordonedBehind` finding it always has, it now calls
+:func:`coord.machine_pause.set_cordon` for each one — the identical
+cordon-store API :func:`~coord.commands.release._apply_cordons` writes
+through on every ordinary propagate tick, with the same
+:func:`cordon_reason` string a fresh propagate-issued cordon would carry,
+so a cordon written this way is indistinguishable from one `plan_cordons`
+wrote directly. The decision of WHICH hosts qualify stays exactly here,
+pure; only the write moved, into the CLI shell that already had a
+cordon-store round trip in hand to make it with.
+
 PURITY
 ------
 Nothing here reads the clock, the filesystem, the network or the DB — same
 split :mod:`coord.release_propagate` documents, for the same reason. The
-clock is passed in; ``coord/commands/release.py`` is the I/O shell.
+clock is passed in; ``coord/commands/release.py`` and ``coord doctor``
+(in ``coord/commands/status.py``) are the I/O shells.
 """
 
 from __future__ import annotations
@@ -426,6 +448,19 @@ DRIFT_UNKNOWN = None
 #: The drift reported for a host on a different ``major.minor`` series than
 #: the target: larger than any sane threshold, because it genuinely is.
 CROSS_SERIES_DRIFT = 9999
+
+
+def cordon_reason(target_version: str | None) -> str:
+    """The ``Cordon.reason`` every write path uses, so the sentence
+    describing *why* a host is cordoned can never drift between the places
+    that write one: :func:`plan_cordons`'s own ``to_cordon`` loop, and
+    `coord doctor`'s #4416 self-heal write for a host a past tick already
+    confirmed belongs in ``cordoned`` but that now carries no active cordon
+    (see :func:`uncordoned_behind_hosts`). One question ("why is this host
+    cordoned?"), one answer, rather than two call sites independently
+    spelling the same ternary.
+    """
+    return f"draining for v{target_version}" if target_version else "draining for a release"
 
 
 def normalize_version(raw: str | None) -> str | None:
@@ -712,6 +747,21 @@ class UncordonedBehind:
     "mid-roll, about to be cordoned any moment" on that surface. This gives
     `coord doctor` a CRIT instead, once a tick's own decision to cordon the
     host has gone stale.
+
+    #4416: a CRIT alone left the original incident's host "silently
+    eligible for dispatch against a stale agent" until an operator noticed
+    and acted by hand — so `coord doctor` now also WRITES the cordon back
+    (:func:`coord.machine_pause.set_cordon`, the same cordon-store API
+    `coord release propagate` itself writes through, with
+    :func:`cordon_reason` producing the identical ``reason`` string a fresh
+    propagate-issued cordon would carry) rather than only reporting the gap.
+    :attr:`message` therefore no longer names a by-hand remedy command —
+    that only matters now when the write itself fails, which `coord doctor`
+    reports separately, alongside this message, when it happens. This
+    dataclass and :func:`uncordoned_behind_hosts` stay exactly the pure
+    decision they always were — "does this host meet the condition?" — the
+    write is the CLI shell's business, same split as everywhere else in this
+    module.
     """
 
     machine: str
@@ -729,10 +779,8 @@ class UncordonedBehind:
         return (
             f"{self.machine} is IDLE and {behind} {version} — the last "
             "`coord release propagate` tick cordoned it, but that cordon is "
-            "gone now and nothing has renewed it, so new work can route "
-            "there against a stale agent. Run `coord agent update "
-            f"--machine {self.machine}` by hand, or `coord release propagate` "
-            "to let it re-cordon on its own."
+            "gone now and nothing has renewed it, so new work could route "
+            "there against a stale agent."
         )
 
     def to_dict(self) -> dict:
@@ -1695,7 +1743,7 @@ def plan_cordons(
             Cordon(
                 machine=host,
                 owner=OWNER_RELEASE,
-                reason=f"draining for v{target_version}" if target_version else "draining for a release",
+                reason=cordon_reason(target_version),
                 target_version=target_version,
                 created_at=created,
                 renewed_at=now,
