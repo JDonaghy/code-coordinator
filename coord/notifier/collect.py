@@ -511,6 +511,147 @@ def drain_overdue(*, now: float, deadline: float | None = None) -> list[HaltedDr
     return out
 
 
+def _host_versions(fleet_health: Mapping[str, Any] | None) -> dict[str, str | None]:
+    """Machine name -> reported running version, from the SAME fleet-health
+    snapshot ``coord.serve_app`` threads into every notifier tick (#4417).
+
+    ``machine_health`` rows' ``agent_runtime_version`` is literally that
+    machine's own ``/health`` response's top-level ``version`` field
+    (:func:`coord.health.fleet_snapshot.FleetHealthRefresher.refresh`) —
+    the identical fact `coord doctor` reads straight off its own per-machine
+    ``/health`` fetch into ``host_versions`` for the exact same
+    :func:`coord.release_cordon.version_drift` call. Degrades to ``{}`` on
+    any shape surprise (no snapshot yet, an old caller passing ``None``) —
+    a missing version reads as "unknown" to ``version_drift`` which already
+    fails toward not flagging, never toward a wrong drift count.
+    """
+    if not isinstance(fleet_health, Mapping):
+        return {}
+    rows = fleet_health.get("machine_health")
+    if not isinstance(rows, list):
+        return {}
+    out: dict[str, str | None] = {}
+    for row in rows:
+        if isinstance(row, dict) and row.get("machine"):
+            out[str(row["machine"])] = row.get("agent_runtime_version")
+    return out
+
+
+def idle_release_cordon_crits(
+    config: Any, *, now: float, fleet_health: Mapping[str, Any] | None = None,
+) -> list[HaltedDrive]:
+    """CRITs for an idle host a release cordon should be naming, but whose
+    severity never reaches anyone away from a terminal (#4417).
+
+    Two pure decisions from :mod:`coord.release_cordon`, both already
+    rendered by `coord status`/`coord doctor` and reused verbatim here so
+    the wording can never drift between the terminal and the phone:
+
+    * :func:`~coord.release_cordon.idle_overdue_cordons` — an ACTIVE cordon
+      on a host with zero active work, past its drain deadline (#2595).
+      `coord.health.checks.release_cordon`'s `release_cordon_idle` probe
+      already computes this per-machine, but a machine-scope CRIT can only
+      reach this notifier via `fleet_crits`, which unconditionally requires
+      the machine to be BUSY — the opposite of what this condition means by
+      construction, so it can never arrive that way. See the module
+      docstring's #4417 section.
+    * :func:`~coord.release_cordon.uncordoned_behind_hosts` — the mirror
+      case (#4392): a host a past `coord release propagate` tick's own
+      verdict already named for cordoning, now idle, behind, and carrying
+      no active cordon at all. Sourced from the SAME propagation-journal
+      read (:func:`coord.commands.release._last_tick_cordoned_hosts`)
+      `coord doctor` uses for *confirmed_cordoned*/*confirmed_target_version*
+      — using that tick's own target as *target_version* too, so the
+      equality :func:`uncordoned_behind_hosts` itself requires is satisfied
+      by construction rather than needing a second, PyPI-resolved "current
+      expected version" call on every notifier tick.
+
+    Modelled directly on :func:`drain_overdue` above, not routed through
+    the health-check registry: both conditions need the canonical board
+    (for "idle"), the canonical cordon store, and the propagation journal —
+    a view that is only trustworthy gathered centrally, on the one host
+    actually running this collector, the same reason `drain_overdue` reads
+    the cordon store directly rather than through a machine-scope probe.
+
+    One ``HaltedDrive`` per affected host per condition, keyed uniquely so
+    every host gets its own notification and its own dedupe identity.
+    ``urgent=True`` unconditionally, same rule `drain_overdue` applies: a
+    host already excluded from (or wrongly left eligible for) new dispatch
+    is the #1632 "opts out of quiet hours" class, not a severity judgement.
+    """
+    from coord.commands.release import _last_tick_cordoned_hosts  # noqa: PLC0415
+    from coord.machine_pause import cordons as fetch_cordons  # noqa: PLC0415
+    from coord.release_cordon import (  # noqa: PLC0415
+        idle_overdue_cordons,
+        uncordoned_behind_hosts,
+    )
+
+    try:
+        live = fetch_cordons(now=now)
+    except Exception as exc:  # noqa: BLE001 — see module docstring
+        log.debug("notifier: cordon store unavailable (%s)", exc)
+        live = {}
+
+    machine_names = {m.name for m in getattr(config, "machines", ()) or () if m.name}
+    busy_names = {
+        str(getattr(a, "machine_name", "") or "")
+        for a in _board_active()
+        if str(getattr(a, "status", "")) in _ACTIVE_STATUSES
+    }
+    idle_names = machine_names - busy_names
+    host_versions = _host_versions(fleet_health)
+
+    out: list[HaltedDrive] = []
+
+    try:
+        overdue_idle = idle_overdue_cordons(
+            live, now=now, idle_hosts=idle_names, host_versions=host_versions,
+        )
+    except Exception as exc:  # noqa: BLE001 — see module docstring
+        log.debug("notifier: idle_overdue_cordons failed (%s)", exc)
+        overdue_idle = ()
+    for item in overdue_idle:
+        out.append(
+            HaltedDrive(
+                repo=f"(release-cordon-idle:{item.machine})",
+                issue=0,
+                reason=item.message,
+                urgent=True,
+            )
+        )
+
+    try:
+        confirmed_cordoned, confirmed_target = _last_tick_cordoned_hosts()
+    except Exception as exc:  # noqa: BLE001 — see module docstring
+        log.debug("notifier: propagation journal unavailable (%s)", exc)
+        confirmed_cordoned, confirmed_target = [], None
+
+    try:
+        behind = uncordoned_behind_hosts(
+            host_versions=host_versions,
+            target_version=confirmed_target,
+            cordons=live,
+            idle_hosts=idle_names,
+            now=now,
+            confirmed_cordoned=confirmed_cordoned,
+            confirmed_target_version=confirmed_target,
+        )
+    except Exception as exc:  # noqa: BLE001 — see module docstring
+        log.debug("notifier: uncordoned_behind_hosts failed (%s)", exc)
+        behind = ()
+    for item in behind:
+        out.append(
+            HaltedDrive(
+                repo=f"(release-cordon-behind:{item.machine})",
+                issue=0,
+                reason=item.message,
+                urgent=True,
+            )
+        )
+
+    return out
+
+
 def fleet_crits(
     fleet_health: Mapping[str, Any] | None,
     *,
@@ -611,7 +752,8 @@ def collect(
         probes=probes,
         parked=parked_gates(notifier_state=notifier_state, now=now),
         halted=halted_drives(notifier_state=notifier_state, now=now)
-        + drain_overdue(now=now),
+        + drain_overdue(now=now)
+        + idle_release_cordon_crits(config, now=now, fleet_health=fleet_health),
         fleet_crits=fleet_crits(fleet_health, busy_machines=busy),
         web_base_url=getattr(getattr(config, "notifications", None), "web_base_url", None),
     )

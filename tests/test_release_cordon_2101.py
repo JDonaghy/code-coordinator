@@ -1273,6 +1273,156 @@ def test_drain_overdue_flows_through_the_full_collector(tmp_home):
 
 
 # ══════════════════════════════════════════════════════════════════════════
+# #4417: `idle_overdue_cordons` and `uncordoned_behind_hosts` are each only a
+# PRODUCED CRIT, same trap `drain_overdue` above already closed for
+# `DrainEscalation` — neither reaches the notifier's phone-push pipeline on
+# its own, and `fleet_crits` cannot carry either (it requires the affected
+# machine to be BUSY, which an idle-host condition can never satisfy).
+# ══════════════════════════════════════════════════════════════════════════
+
+
+class _FleetHost:
+    def __init__(self, name):
+        self.name = name
+
+
+class _FleetCfg:
+    def __init__(self, machines):
+        self.machines = list(machines)
+
+
+def _fleet_health(versions: dict) -> dict:
+    return {
+        "machine_health": [
+            {"machine": name, "agent_runtime_version": version}
+            for name, version in versions.items()
+        ]
+    }
+
+
+def test_idle_overdue_cordon_reaches_the_notifier(tmp_home):
+    """#2595's CRIT, on an idle host, now reaches `collect`'s own `halted`
+    list — not just `coord doctor`'s terminal output."""
+    import time as _time
+
+    from coord.notifier import collect
+
+    mp.local_set_cordon(
+        "precision", target_version="0.5.232",
+        created_at=_time.time() - 7200, ttl_seconds=3600,
+    )
+    cfg = _FleetCfg([_FleetHost("precision")])
+
+    found = collect.idle_release_cordon_crits(cfg, now=_time.time())
+
+    assert len(found) == 1
+    halted = found[0]
+    assert halted.repo == "(release-cordon-idle:precision)"
+    assert halted.urgent is True
+    assert "cordoned and IDLE" in halted.reason
+    assert "precision" in halted.reason
+
+
+def test_idle_overdue_cordon_silent_on_a_busy_host(tmp_home, monkeypatch):
+    """The exact same overdue cordon, but the host has active work right
+    now — `idle_overdue_cordons` itself must not fire, so neither does this
+    collector."""
+    import time as _time
+    import types
+
+    from coord.notifier import collect
+
+    mp.local_set_cordon(
+        "precision", target_version="0.5.232",
+        created_at=_time.time() - 7200, ttl_seconds=3600,
+    )
+    monkeypatch.setattr(
+        collect, "_board_active",
+        lambda: [types.SimpleNamespace(machine_name="precision", status="running")],
+    )
+    cfg = _FleetCfg([_FleetHost("precision")])
+
+    assert collect.idle_release_cordon_crits(cfg, now=_time.time()) == []
+
+
+def test_uncordoned_behind_host_reaches_the_notifier(tmp_home):
+    """#4392's mirror case: no active cordon at all, but the last propagate
+    tick's own verdict already named this idle, behind host for cordoning."""
+    import time as _time
+
+    from coord import release_propagate as rp
+    from coord.commands.release import _state_dir
+    from coord.notifier import collect
+
+    rp.append_record(
+        _state_dir(),
+        rp.PropagationRecord(
+            started_at=1.0, target_version="0.5.232",
+            cordons={"cordoned": ["precision"]},
+        ),
+    )
+    cfg = _FleetCfg([_FleetHost("precision")])
+    fleet_health = _fleet_health({"precision": "0.5.210"})
+
+    found = collect.idle_release_cordon_crits(
+        cfg, now=_time.time(), fleet_health=fleet_health,
+    )
+
+    assert len(found) == 1
+    halted = found[0]
+    assert halted.repo == "(release-cordon-behind:precision)"
+    assert halted.urgent is True
+    assert "precision is IDLE and 22 releases behind" in halted.reason
+
+
+def test_uncordoned_behind_host_silent_when_no_tick_ever_named_it(tmp_home):
+    """No propagation journal at all (a thin client, or a host that has
+    never run propagate) degrades to nothing — never a fabricated CRIT."""
+    import time as _time
+
+    from coord.notifier import collect
+
+    cfg = _FleetCfg([_FleetHost("precision")])
+    fleet_health = _fleet_health({"precision": "0.5.210"})
+
+    assert collect.idle_release_cordon_crits(
+        cfg, now=_time.time(), fleet_health=fleet_health,
+    ) == []
+
+
+def test_uncordoned_behind_host_flows_through_the_full_collector(tmp_home):
+    """Not just the standalone helper — the exact `PipelineSnapshot` field
+    `coord notifier` evaluates every tick, same shape as the drain-overdue
+    flow test above."""
+    import time as _time
+    import types
+
+    from coord import release_propagate as rp
+    from coord.commands.release import _state_dir
+    from coord.notifier import collect
+    from coord.notifier.store import NotifierState
+
+    rp.append_record(
+        _state_dir(),
+        rp.PropagationRecord(
+            started_at=1.0, target_version="0.5.232",
+            cordons={"cordoned": ["precision"]},
+        ),
+    )
+
+    class _Cfg:
+        machines = [_FleetHost("precision")]
+        notifications = types.SimpleNamespace(web_base_url=None)
+
+    snapshot = collect.collect(
+        _Cfg(), now=_time.time(), notifier_state=NotifierState(),
+        fleet_health=_fleet_health({"precision": "0.5.210"}),
+    )
+
+    assert any(h.repo == "(release-cordon-behind:precision)" for h in snapshot.halted)
+
+
+# ══════════════════════════════════════════════════════════════════════════
 # #2595: "outside propagation's reach" CRIT advisories (#2403's remedy line)
 # reach nowhere but the timer's own stderr today — `rp.latest_crit_advisories`
 # is the read side that lets `coord status` show the newest run's findings

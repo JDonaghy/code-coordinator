@@ -350,12 +350,40 @@ wrote directly. The decision of WHICH hosts qualify stays exactly here,
 pure; only the write moved, into the CLI shell that already had a
 cordon-store round trip in hand to make it with.
 
+#4417: A CRIT ONLY A TERMINAL SHOWS IS STILL INVISIBLE TO AN OPERATOR ASLEEP
+--------------------------------------------------------------------------
+#4392 gave :func:`uncordoned_behind_hosts` a CRIT; #4416 made `coord doctor`
+write the cordon back. Neither reaches anyone who isn't actively running
+`coord doctor` at the moment the condition exists — and the matching gap
+was older still: :func:`idle_overdue_cordons` has had a CRIT since #2595,
+surfaced by the `release_cordon_idle` health check
+(:mod:`coord.health.checks.release_cordon`), but that check's own severity
+never reached a phone either. The reason is structural, not an oversight:
+`coord.notifier.collect.fleet_crits` is the one path a machine-scope health
+CRIT can ride to the phone-push notifier, and it unconditionally requires
+the machine to be BUSY (see its own docstring) — exactly backwards for a
+condition that is, by definition, only ever true on an IDLE host.
+
+So `coord.notifier.collect` now computes both conditions directly from live
+state, the same way :func:`~coord.notifier.collect.drain_overdue` already
+does for the sibling `DrainEscalation` condition, rather than trying to
+route either one through the busy-gated `fleet_crits` path: the canonical
+cordon store, the canonical board (for "idle" — zero active work), the
+fleet-health snapshot's own per-host reported version, and the SAME
+propagation-journal read (:func:`coord.commands.release.
+_last_tick_cordoned_hosts`) `coord doctor` uses for *confirmed_cordoned*/
+*confirmed_target_version*. One `HaltedDrive` per affected host reaches the
+existing #1632 pipeline — the same quiet-hours and coalescing behaviour
+every other fleet-health push already gets, for free, because it is the
+same `halted` list `drain_overdue` already feeds.
+
 PURITY
 ------
 Nothing here reads the clock, the filesystem, the network or the DB — same
 split :mod:`coord.release_propagate` documents, for the same reason. The
-clock is passed in; ``coord/commands/release.py`` and ``coord doctor``
-(in ``coord/commands/status.py``) are the I/O shells.
+clock is passed in; ``coord/commands/release.py``, ``coord doctor``
+(in ``coord/commands/status.py``) and ``coord.notifier.collect`` are the
+I/O shells.
 """
 
 from __future__ import annotations
