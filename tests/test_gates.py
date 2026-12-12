@@ -460,6 +460,33 @@ class TestDecision:
         assert by_gate["test"].anchor is None  # MISSING, not STALE
         assert by_gate["merge"].reason == SMOKE_REQUIRED
 
+    def test_smoke_failed_blocks_merge_with_the_recorded_reason(
+        self, config: Config,
+    ) -> None:
+        """#4406: a work row carrying ``test_state="failed"`` — a real,
+        persisted verdict, e.g. from ``coord test <aid> --fail --reason
+        "..."`` — must block the Test gate with THAT reason, never with the
+        "no verdict recorded" wording reserved for a row that was never
+        tested at all. Before the fix, the aggregator's smoke-verdict loop
+        only recognised ``"passed"``/``"skipped"`` as terminal and silently
+        skipped a ``"failed"`` row straight to the SMOKE_MISSING fallback."""
+        work = _work(
+            test_state="failed",
+            test_reason="environmental: 3600s wall-clock timeout under heavy "
+            "host load, not a code defect",
+        )
+        review = _review("w1", verdict="approve")
+        board = Board(active=[], completed=[work, review])
+        report = build_gate_report(board, config, "api", 42, gh_ops=FakeGh())
+
+        by_gate = {d.gate: d for d in report.decisions}
+        assert by_gate["test"].required is True
+        assert by_gate["test"].ok is False
+        assert by_gate["test"].reason is not None
+        assert "no verdict recorded" not in by_gate["test"].reason
+        assert "environmental: 3600s wall-clock timeout" in by_gate["test"].reason
+        assert by_gate["merge"].reason == SMOKE_REQUIRED
+
     def test_running_row_with_finished_test_leg_says_not_yet_recorded(
         self, config: Config,
     ) -> None:

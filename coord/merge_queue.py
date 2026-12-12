@@ -2506,11 +2506,21 @@ def scoped_review_block_reason(
 # branch — is why the suite fails, and #3378 found that claim, satisfied
 # every time, merges a repo whose `main` has been red for 33 days without
 # anyone noticing. See `coord.state.baseline_red_merge_blocked`.
+#
+# A fifth: SMOKE_FAILED — the latest work row in the chain carries a
+# `test_state="failed"` verdict, i.e. the Test gate WAS asked and DID answer,
+# just in the negative. "No verdict recorded" is a false statement about a
+# row that reads `failed` right there on it, so a genuine recorded failure
+# gets its own kind rather than collapsing into SMOKE_MISSING. Checked ONLY
+# against the latest (most-recently-dispatched) row in the chain — an older
+# row's own stale/unknown/failed reading never pre-empts it, since that is
+# the one a merge attempt is actually asking about.
 SMOKE_OK = "ok"
 SMOKE_MISSING = "missing"
 SMOKE_STALE = "stale"
 SMOKE_UNKNOWN = "unknown"
 SMOKE_BASELINE_RED_BLOCKED = "baseline_red_blocked"
+SMOKE_FAILED = "failed"
 
 
 def _short_sha(sha: str | None) -> str:
@@ -2555,7 +2565,7 @@ class SmokeVerdictStatus:
     """
 
     ok: bool
-    kind: str  # SMOKE_OK | SMOKE_MISSING | SMOKE_STALE | SMOKE_UNKNOWN
+    kind: str  # SMOKE_OK | SMOKE_MISSING | SMOKE_STALE | SMOKE_UNKNOWN | SMOKE_FAILED
     assignment_id: str | None = None
     anchor: str | None = None  # "base" | "branch" | "run" (SMOKE_STALE/SMOKE_UNKNOWN only)
     recorded_sha: str | None = None
@@ -2570,6 +2580,13 @@ class SmokeVerdictStatus:
     # #3386: the repo's consecutive baseline-red streak that produced a
     # SMOKE_BASELINE_RED_BLOCKED verdict — `None` for every other kind.
     baseline_red_streak: int | None = None
+    # The latest work row's own ``test_reason`` — set only for a
+    # SMOKE_FAILED verdict, `None` for every other kind. Carried through
+    # verbatim (a worker's own `SMOKE: fail` explanation, or an operator's
+    # `coord test --fail --reason "..."`) so `short_reason`/`message` quote
+    # the actual recorded reason instead of a generic "it failed" that
+    # throws away the one piece of evidence the row already carries.
+    test_reason: str | None = None
 
     @property
     def short_reason(self) -> str | None:
@@ -2597,6 +2614,12 @@ class SmokeVerdictStatus:
                 f"test verdict stale (recorded against {noun} "
                 f"{_short_sha(self.recorded_sha)}, {noun} now "
                 f"{_short_sha(self.current_sha)})"
+            )
+        if self.kind == SMOKE_FAILED:
+            # Distinct from "test verdict missing" — a verdict exists and
+            # reads failed.
+            return (
+                f"test failed: {self.test_reason}" if self.test_reason else "test failed"
             )
         return "test verdict missing"
 
@@ -2643,6 +2666,13 @@ class SmokeVerdictStatus:
                 f"{_short_sha(self.current_sha)} — re-verify against the "
                 f"current base, then `coord test {aid} --passed`"
             )
+        if self.kind == SMOKE_FAILED:
+            # Says what the row it read from already says — a recorded
+            # FAILURE, not an absence of one. "no verdict recorded" here
+            # would be a false statement.
+            aid = self.assignment_id or "<assignment>"
+            reason = f": {self.test_reason}" if self.test_reason else ""
+            return f"smoke test failed on {aid}{reason}"
         return "smoke test required but no verdict recorded"
 
 
@@ -4860,6 +4890,26 @@ def evaluate_smoke_verdict(
     # Fail open: no work assignment found → can't block without evidence.
     if not branch_work:
         return SmokeVerdictStatus(ok=True, kind=SMOKE_OK)
+
+    # The LATEST work row's own recorded `test_state` is checked for a
+    # FAILED verdict before the pass/skip loop below even starts. That loop
+    # only recognises `"passed"`/`"skipped"` as terminal and otherwise moves
+    # on to the next-older row in the chain, which is the right behaviour for
+    # "nothing recorded yet" but wrong for "something was recorded, and it
+    # says failed" — the latest row's own answer must not be silently
+    # shadowed by an older row's unrelated verdict. Checked only against
+    # `branch_work[0]` — the most-recently-dispatched row, the same
+    # "winning" row every other reader in this function treats as
+    # authoritative — so an older row's own passed/failed verdict never
+    # pre-empts what the branch is actually asking to merge right now.
+    latest_work = branch_work[0]
+    if getattr(latest_work, "test_state", None) == "failed":
+        return SmokeVerdictStatus(
+            ok=False,
+            kind=SMOKE_FAILED,
+            assignment_id=getattr(latest_work, "assignment_id", None),
+            test_reason=getattr(latest_work, "test_reason", None),
+        )
 
     current_base_sha = getattr(entry, "target_branch_head_sha", None)
     current_branch_sha = getattr(entry, "branch_head_sha", None)

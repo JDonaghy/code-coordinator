@@ -6828,7 +6828,9 @@ class TestSmokeGate:
         return Board(active=list(active or []), completed=list(completed or []))
 
     @staticmethod
-    def _work(aid: str = "w1", *, test_state: str | None = None) -> Assignment:
+    def _work(
+        aid: str = "w1", *, test_state: str | None = None, test_reason: str | None = None,
+    ) -> Assignment:
         return Assignment(
             machine_name="m1",
             repo_name="api",
@@ -6839,6 +6841,7 @@ class TestSmokeGate:
             status="done",
             branch=f"worker/{aid}",
             test_state=test_state,
+            test_reason=test_reason,
         )
 
     # ── requires_smoke / has_smoke_verdict helpers ──
@@ -6897,6 +6900,42 @@ class TestSmokeGate:
         work = self._work("w1", test_state="failed")
         board = self._board(completed=[work])
         assert mq.has_smoke_verdict(_q("w1"), board) is False
+
+    def test_evaluate_smoke_verdict_failed_reports_failed_not_missing(self) -> None:
+        """#4406: the latest work row's own ``test_state="failed"`` must read
+        back as a recorded FAILURE, never as "no verdict recorded" — the
+        aggregator (``coord gates``) reads this same
+        :func:`~coord.merge_queue.evaluate_smoke_verdict` call, and a
+        ``coord test <aid> --fail --reason "..."`` write that visibly
+        persists must not leave the Test gate claiming nothing was ever
+        recorded."""
+        work = self._work(
+            "w1", test_state="failed",
+            test_reason="environmental: 3600s wall-clock timeout",
+        )
+        board = self._board(completed=[work])
+        status = mq.evaluate_smoke_verdict(_q("w1"), board)
+        assert status.ok is False
+        assert status.kind == mq.SMOKE_FAILED
+        assert status.assignment_id == "w1"
+        assert "no verdict recorded" not in (status.message or "")
+        assert "environmental: 3600s wall-clock timeout" in (status.message or "")
+
+    def test_evaluate_smoke_verdict_failed_outranks_an_older_passed_row(self) -> None:
+        """#4406: a FAILED verdict on the latest (most-recently-dispatched)
+        work row is authoritative even when an OLDER row in the same chain
+        recorded a passing verdict — the branch is asking to merge the
+        LATEST code, not the older round's."""
+        older_pass = self._work("w0", test_state="passed")
+        older_pass.dispatched_at = 1000.0
+        latest_fail = self._work("w1", test_state="failed", test_reason="regression")
+        latest_fail.dispatched_at = 2000.0
+        latest_fail.review_of_assignment_id = "w0"
+        board = self._board(completed=[older_pass, latest_fail])
+        status = mq.evaluate_smoke_verdict(_q("w1"), board)
+        assert status.ok is False
+        assert status.kind == mq.SMOKE_FAILED
+        assert status.assignment_id == "w1"
 
     def test_has_smoke_verdict_mock_author_none_returns_false(self) -> None:
         """#930 fix: a ``type="mock-author"`` (Gate A) entry with no test
