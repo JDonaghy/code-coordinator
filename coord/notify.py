@@ -20,6 +20,25 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
+# #4398: a connect attempt to a worker's coord-agent that never completes the
+# TCP handshake (a transient SYN the far side never ACKs — e.g. a machine
+# briefly too loaded to accept new connections) must give up quickly. A bare
+# float `timeout=` applies the SAME budget to connect AND read/write/pool, so
+# giving a slow endpoint (a big `/logs` tail) more time to respond also gives
+# a dead handshake that much longer to hang — exactly the failure mode that
+# wedged `coord notify` for 12+ minutes on one `SYN-SENT` socket. Keeping the
+# connect leg fixed and short, independent of the read budget, bounds that.
+AGENT_CONNECT_TIMEOUT_SECS = 5.0
+
+
+def _agent_timeout(read_seconds: float) -> httpx.Timeout:
+    """Per-call timeout for a coord-agent request: a short, fixed connect
+    budget (``AGENT_CONNECT_TIMEOUT_SECS``) plus *read_seconds* for
+    read/write/pool — so a slow body can be given more time without also
+    extending how long a dead TCP handshake is tolerated."""
+    return httpx.Timeout(read_seconds, connect=AGENT_CONNECT_TIMEOUT_SECS)
+
+
 # Cache: machine_name → host. Populated by `run(config)` so post_transition →
 # _try_parse_and_post_review can fetch a remote agent's log via /logs/<id>
 # without threading the Config through every helper.
@@ -426,9 +445,13 @@ def _latest_turn_text_for_liveness(
 
         try:
             resp = httpx.get(
-                f"http://{host}:{AGENT_PORT}/logs/{assignment_id}", timeout=15.0
+                f"http://{host}:{AGENT_PORT}/logs/{assignment_id}",
+                timeout=_agent_timeout(15.0),
             )
             resp.raise_for_status()
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            log.debug("agent %s unreachable for /logs fetch: %s", host, exc)
+            return None
         except (httpx.HTTPError, httpx.TimeoutException):
             return None
         return latest_assistant_turn_text_from_text(resp.text[-65536:])
@@ -2385,9 +2408,14 @@ def post_stalled_pipeline_dispatch(
 
 def _agent_status(host: str, port: int = AGENT_PORT, timeout: float = 5.0) -> dict | None:
     try:
-        resp = httpx.get(f"http://{host}:{port}/status", timeout=timeout)
+        resp = httpx.get(
+            f"http://{host}:{port}/status", timeout=_agent_timeout(timeout)
+        )
         resp.raise_for_status()
         return resp.json()
+    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+        log.debug("agent %s:%s unreachable for /status: %s", host, port, exc)
+        return None
     except (httpx.HTTPError, httpx.TimeoutException):
         return None
 
@@ -4361,10 +4389,13 @@ def _fetch_raw_log_text_by_id(
         try:
             resp = httpx.get(
                 f"http://{host}:{AGENT_PORT}/logs/{assignment_id}",
-                timeout=15.0,
+                timeout=_agent_timeout(15.0),
             )
             resp.raise_for_status()
             return resp.text
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            log.debug("agent %s unreachable for /logs fetch: %s", host, exc)
+            return None
         except (httpx.HTTPError, httpx.TimeoutException):
             return None
     return None

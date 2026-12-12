@@ -6740,3 +6740,68 @@ class TestEnsureStalledRootPush:
         )
 
         assert result is False
+
+
+class TestAgentConnectTimeout4398:
+    """#4398: one transient TCP handshake stall against a worker's
+    coord-agent must give up quickly and never block the rest of a
+    `coord notify` run.
+
+    A bare float ``timeout=`` applies the SAME budget to connect AND
+    read/write/pool, so a call that needs a generous read budget (a big
+    ``/logs`` tail) also tolerates a dead handshake for just as long.
+    ``_agent_timeout`` decouples the two: a short, fixed connect budget
+    regardless of how long the read leg is allowed to run.
+    """
+
+    def test_agent_timeout_connect_is_short_and_independent_of_read(self) -> None:
+        t = notify_mod._agent_timeout(15.0)
+
+        assert t.connect == notify_mod.AGENT_CONNECT_TIMEOUT_SECS
+        assert t.connect < 15.0
+        assert t.read == 15.0
+
+    def test_agent_status_passes_a_short_connect_timeout(self) -> None:
+        """``_agent_status`` must hand httpx a `Timeout` whose connect leg
+        is `AGENT_CONNECT_TIMEOUT_SECS`, not the same value as its read
+        budget — the exact gap #4398 reports."""
+        captured = {}
+
+        def _get(url, timeout=None):
+            captured["timeout"] = timeout
+            resp = type(
+                "R", (), {"raise_for_status": lambda self: None, "json": lambda self: {}},
+            )()
+            return resp
+
+        with patch.object(notify_mod.httpx, "get", _get):
+            notify_mod._agent_status("dell64.tailnet", timeout=30.0)
+
+        assert captured["timeout"].connect == notify_mod.AGENT_CONNECT_TIMEOUT_SECS
+        assert captured["timeout"].read == 30.0
+
+    def test_agent_status_a_stuck_connect_returns_none_not_a_hang(self) -> None:
+        """A `ConnectTimeout` (the never-ACKed-SYN case from #4398's live
+        incident) must be swallowed and reported as unreachable — exactly
+        like any other per-machine reachability failure — never raised up
+        into the `coord notify` loop."""
+        import httpx
+
+        def _get(url, timeout=None):
+            raise httpx.ConnectTimeout("timed out")
+
+        with patch.object(notify_mod.httpx, "get", _get):
+            assert notify_mod._agent_status("dell64.tailnet") is None
+
+    def test_fetch_raw_log_text_by_id_a_stuck_connect_returns_none(self) -> None:
+        import httpx
+
+        def _get(url, timeout=None):
+            raise httpx.ConnectError("connection refused")
+
+        with patch.object(notify_mod.httpx, "get", _get):
+            result = notify_mod._fetch_raw_log_text_by_id(
+                "abc123", None, "dell64.tailnet",
+            )
+
+        assert result is None
