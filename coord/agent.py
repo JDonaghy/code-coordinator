@@ -4739,10 +4739,15 @@ WORK_AUTOCOMPACT_TOKENS = "400000"
 # the precise surgical instructions the worker needs. At 100k the
 # compaction fires within ~15 turns and the worker loses file names, line
 # numbers, and reasoning — then over-explores to rediscover what it had.
-# Disable autocompact for fix legs entirely: they should be short and
-# targeted; if they're long enough to need compaction, the briefing loss
-# makes them worse, not better.
-FIX_AUTOCOMPACT_TOKENS: str | None = None
+#
+# This used to be left as `None` (no `--autocompact` flag at all) to inherit
+# whatever the installed `claude` CLI's own default threshold was — at the
+# time, high enough (~1M) to effectively never trigger on a normal fix leg.
+# Anthropic later lowered that CLI-side default to 400k, which silently
+# re-introduced the exact #3697 failure mode this constant exists to avoid.
+# Pin it explicitly to the flag's max instead, so a future CLI default
+# change can't do that again.
+FIX_AUTOCOMPACT_TOKENS: str | None = "1000000"
 
 # `BASH_DEFAULT_TIMEOUT_MS`/`BASH_MAX_TIMEOUT_MS` (claude -p env vars, not
 # CLI flags) — see `_worker_subprocess_env`. #3672: quadraui#1321's 5
