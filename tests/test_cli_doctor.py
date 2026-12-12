@@ -802,6 +802,117 @@ def test_doctor_is_silent_about_a_matching_unit(valid_config_path, monkeypatch) 
     assert "unit drift" not in result.output
 
 
+# ── #4402: `disk`/`cargo_targets` H-1 results surfaced in `coord doctor` ───
+# see `_disk_space_lines` in coord/commands/status.py. Reuses
+# `_health_with_unit_drift` above — it's a generic `health["health"] =
+# {"results": [...]}` stub, not actually unit_drift-specific.
+
+
+def test_doctor_reports_a_full_disk_as_crit(valid_config_path, monkeypatch) -> None:
+    from coord.config import load
+
+    cfg = load(valid_config_path)
+    m = cfg.machines[0]
+    statuses = [
+        MachineStatus(
+            machine=m, state=ONLINE,
+            health=_health_with_unit_drift(
+                {"git": _ok_probe(), "gh": _ok_probe()}, m,
+                unit_results=[{
+                    "check_id": "disk",
+                    "subject": "/",
+                    "severity": "crit",
+                    "headroom": "100% used (5.7M free)",
+                    "detail": "",
+                }],
+            ),
+        ),
+        *[
+            MachineStatus(
+                machine=other, state=ONLINE,
+                health=_health({"git": _ok_probe(), "gh": _ok_probe()}, other),
+            )
+            for other in cfg.machines[1:]
+        ],
+    ]
+    result = _run_doctor(valid_config_path, monkeypatch, statuses)
+    assert result.exit_code == 1, result.output
+    assert "CRIT disk /" in result.output
+    assert "100% used" in result.output
+
+
+def test_doctor_reports_a_stale_cargo_target_as_warn(
+    valid_config_path, monkeypatch,
+) -> None:
+    from coord.config import load
+
+    cfg = load(valid_config_path)
+    m = cfg.machines[0]
+    statuses = [
+        MachineStatus(
+            machine=m, state=ONLINE,
+            health=_health_with_unit_drift(
+                {"git": _ok_probe(), "gh": _ok_probe()}, m,
+                unit_results=[{
+                    "check_id": "cargo_targets",
+                    "subject": None,
+                    "severity": "warn",
+                    "headroom": "165G",
+                    "detail": "fix: cargo cache GC could not get under cap",
+                }],
+            ),
+        ),
+        *[
+            MachineStatus(
+                machine=other, state=ONLINE,
+                health=_health({"git": _ok_probe(), "gh": _ok_probe()}, other),
+            )
+            for other in cfg.machines[1:]
+        ],
+    ]
+    result = _run_doctor(valid_config_path, monkeypatch, statuses)
+    assert result.exit_code == 1, result.output
+    assert "cargo targets" in result.output
+    assert "165G" in result.output
+    assert "fix:" in result.output
+
+
+def test_doctor_is_silent_about_healthy_disk_and_cargo_targets(
+    valid_config_path, monkeypatch,
+) -> None:
+    from coord.config import load
+
+    cfg = load(valid_config_path)
+    machines = cfg.machines
+    statuses = [
+        MachineStatus(
+            machine=m, state=ONLINE,
+            health=_health_with_unit_drift(
+                {"git": _ok_probe(), "gh": _ok_probe()}, m,
+                unit_results=[
+                    {
+                        "check_id": "disk",
+                        "subject": "/",
+                        "severity": "ok",
+                        "headroom": "20% used (300G free)",
+                    },
+                    {
+                        "check_id": "cargo_targets",
+                        "subject": None,
+                        "severity": "ok",
+                        "headroom": "4G",
+                    },
+                ],
+            ),
+        )
+        for m in machines
+    ]
+    result = _run_doctor(valid_config_path, monkeypatch, statuses)
+    assert result.exit_code == 0, result.output
+    assert "disk" not in result.output
+    assert "cargo targets" not in result.output
+
+
 def test_doctor_reports_a_path_shadow_risk_as_crit(valid_config_path, monkeypatch) -> None:
     from coord.config import load
 

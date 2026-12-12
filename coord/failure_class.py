@@ -111,6 +111,15 @@ KIND_SILENT = "silent"
 #: is classified the same way as the Test-stage #3670 infra outage: wait
 #: and retry, don't spend the work-attempt budget on it.
 KIND_SETUP = "setup"
+#: #4402: the host itself ran out of disk — a worktree/venv/build step dies
+#: with the OS's own `ENOSPC`/"No space left on device" errno text, not
+#: because the work is broken. Same bucket as `KIND_INFRA`/`KIND_SETUP`: the
+#: coordinator's/agent's own environment failed to prepare, never a verdict
+#: about code a worker wrote (the 2026-12-12 incident: a worker crashed with
+#: zero captured output, and a separate `coord agent update` failed with
+#: `venv creation failed` — both were the SAME disk-full host, surfaced
+#: nowhere as that root cause until now).
+KIND_DISK = "disk"
 KIND_WORK = "work"
 
 #: HTTP statuses from the Claude API that mean "the provider, not the work".
@@ -354,6 +363,18 @@ _SETUP_RE = re.compile(
     re.IGNORECASE,
 )
 
+# #4402: the OS's own disk-exhaustion errno text — `ENOSPC` is the symbolic
+# name libc/Python raise it under, "No space left on device" is `strerror(28)`
+# verbatim (what `OSError.__str__` renders, and what a shell command's own
+# stderr prints). Anchored on these exact, OS-authored strings rather than a
+# loose word like "disk" or "space" alone, which a genuine test asserting
+# disk-space handling could print on its own without the host actually being
+# full.
+_DISK_RE = re.compile(
+    r"(no\s+space\s+left\s+on\s+device|\bENOSPC\b)",
+    re.IGNORECASE,
+)
+
 # How much worker-authored terminal prose to consider. An error `result` is a
 # one-liner plus a JSON blob; anything past this is a transcript that should
 # not have been passed here in the first place.
@@ -369,6 +390,12 @@ def _environmental_infra(text: str) -> str | None:
 def _environmental_setup(text: str) -> str | None:
     """The matched pre-spawn setup-failure signature, if *text* carries one."""
     m = _SETUP_RE.search(text)
+    return m.group(1) if m else None
+
+
+def _environmental_disk(text: str) -> str | None:
+    """The matched disk-exhaustion signature, if *text* carries one (#4402)."""
+    m = _DISK_RE.search(text)
     return m.group(1) if m else None
 
 
@@ -515,6 +542,11 @@ def classify_failure(
        pull, failing before any worker started) in ``failure_reason`` /
        ``terminal_reason`` — same treatment as 5, via
        :func:`_environmental_setup`.
+    7. An anchored disk-exhaustion signature (#4402: the OS's own
+       ``ENOSPC``/"No space left on device" errno text — a worker's
+       worktree/venv/build step dying because the HOST ran out of disk, not
+       because the work is broken) in ``failure_reason`` / ``terminal_reason``
+       — same treatment as 5 and 6, via :func:`_environmental_disk`.
 
     Anything that matches none of those is :data:`WORK`, including the case
     where no evidence was supplied at all. ``is_error=True`` on its own is not
@@ -624,6 +656,18 @@ def classify_failure(
                     "(#4018)"
                 ),
                 signal=setup,
+            )
+
+        disk = _environmental_disk(text)
+        if disk is not None:
+            return FailureClassification(
+                failure_class=ENVIRONMENTAL,
+                kind=KIND_DISK,
+                reason=(
+                    "environmental (disk): the host ran out of disk space — "
+                    "not a defect in the work (#4402)"
+                ),
+                signal=disk,
             )
 
     detail = next((t for t in (failure_reason, terminal_reason) if t), None)
