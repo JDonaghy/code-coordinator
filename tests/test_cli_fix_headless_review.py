@@ -825,6 +825,8 @@ class TestFixFromConflictingPr:
         fake_truth = MagicMock()
         fake_truth.next_action = "conflict_fix"
         fake_truth.next_action_reason = "PR reports CONFLICTING against its base"
+        fake_truth.target_branch = "main"
+        fake_truth.branch = WORK_BRANCH
         monkeypatch.setattr(
             "coord.entry_truth.reconcile_entry", lambda *a, **kw: fake_truth
         )
@@ -845,8 +847,18 @@ class TestFixFromConflictingPr:
         assert result.exit_code == 0, result.output
         assert captured["target_branch"] == WORK_BRANCH
         assert "PR reports CONFLICTING against its base" in captured["briefing"]
-        assert "Merge conflict (rebase needed)" in captured["briefing"]
-        assert "Rebase this branch onto the latest target branch" in captured["briefing"]
+        assert "Merge conflict (merge needed)" in captured["briefing"]
+        # #4408 review: a rebase followed by a plain `git push origin HEAD`
+        # (the only push instruction this leg type ever gets — it is NOT a
+        # `_HISTORY_REWRITE_TYPES` leg) is always rejected as
+        # non-fast-forward, silently stranding the fix. The briefing must
+        # tell the worker to MERGE (no history rewrite) so the plain push
+        # it's told to run keeps working, and must name the PR's real base
+        # rather than a generic "latest target branch".
+        assert "Merge origin/main into this branch" in captured["briefing"]
+        assert "do NOT rebase" in captured["briefing"]
+        assert "push with git push origin HEAD" in captured["briefing"]
+        assert "git push --force-with-lease origin" not in captured["briefing"]
 
     def test_conflicting_pr_with_explicit_guidance_overrides_default(
         self, ci_config: Path, coord_dir: Path, monkeypatch
@@ -864,6 +876,8 @@ class TestFixFromConflictingPr:
         fake_truth = MagicMock()
         fake_truth.next_action = "conflict_fix"
         fake_truth.next_action_reason = "PR reports CONFLICTING against its base"
+        fake_truth.target_branch = "main"
+        fake_truth.branch = WORK_BRANCH
         monkeypatch.setattr(
             "coord.entry_truth.reconcile_entry", lambda *a, **kw: fake_truth
         )
@@ -935,6 +949,39 @@ class TestFixFromConflictingPr:
             raise RuntimeError("gh exploded")
 
         monkeypatch.setattr("coord.entry_truth.reconcile_entry", boom)
+
+        result = CliRunner().invoke(
+            main, ["fix", "work-abc", "--config", str(ci_config)]
+        )
+        assert result.exit_code != 0
+        assert "expected a failed test verdict" in result.output
+
+    def test_branch_mismatch_fails_closed_and_still_refuses(
+        self, ci_config: Path, coord_dir: Path, monkeypatch
+    ) -> None:
+        """#4408 (review, non-blocking): `reconcile_entry` reads the
+        ISSUE's winning WORK row, not this specific assignment — if the
+        live-reconciled branch disagrees with `assignment.branch`, the
+        conflict evidence belongs to a DIFFERENT branch and must not open
+        this door for `assignment.branch`."""
+        work = _work(test_state="passed", smoke_test="pass")
+        state_mod.save_board(Board(completed=[work]))
+
+        fake_store = MagicMock()
+        fake_store.is_available = True
+        fake_store.list_checks_for_pr.return_value = [_check("build", "success")]
+        monkeypatch.setattr(
+            "coord.ci_store.build_ci_store", lambda _type, **_kw: fake_store
+        )
+
+        fake_truth = MagicMock()
+        fake_truth.next_action = "conflict_fix"
+        fake_truth.next_action_reason = "PR reports CONFLICTING against its base"
+        fake_truth.target_branch = "main"
+        fake_truth.branch = "some-other-superseded-branch"
+        monkeypatch.setattr(
+            "coord.entry_truth.reconcile_entry", lambda *a, **kw: fake_truth
+        )
 
         result = CliRunner().invoke(
             main, ["fix", "work-abc", "--config", str(ci_config)]
