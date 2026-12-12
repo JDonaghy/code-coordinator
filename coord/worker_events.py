@@ -606,6 +606,73 @@ def classify_zero_commit_refusal(text: str | None) -> str | None:
     return None
 
 
+# ── Bare crash traceback detection (#4396) ───────────────────────────────────
+#
+# A worker's own setup — git/worktree provisioning, a `coord` CLI call that
+# itself talks to the board over HTTP, ... — can throw an uncaught exception
+# before the model ever gets a turn to investigate anything. The dispatch's
+# "final message" is then the raw traceback itself, not a considered
+# conclusion. Left unguarded, that traceback can read as an investigated
+# premise/policy refusal (or trip the `ISSUE_RESOLUTION: investigation`
+# needs-decomposition fallback below) purely on incidental word overlap —
+# routing a transient, environmental failure into the heavier REFUSED_
+# PREMISE/NEEDS_DECOMPOSITION park, which needs an operator's `clear-refusal`
+# to recover, instead of an ordinary retry. `classify_zero_commit_outcome`
+# checks this BEFORE any of those heuristics.
+_TRACEBACK_HEADER_RE = re.compile(r"Traceback \(most recent call last\):")
+_TRACEBACK_FRAME_RE = re.compile(
+    r'^[ \t]*File "[^"\n]*", line \d+, in [^\n]*$', re.MULTILINE
+)
+_TRACEBACK_EXC_LINE_RE = re.compile(
+    r"^[ \t]*[\w.]+(?:Error|Exception|Timeout)\b.*$", re.MULTILINE
+)
+
+# How much of *text* may remain once the traceback header, its stack frames,
+# and its final exception line are stripped out, before this still counts as
+# "bare" — a few leading/trailing words of context (e.g. "Error running
+# setup:") are tolerated; a paragraph of investigation prose is not.
+_BARE_CRASH_RESIDUAL_CHARS = 80
+
+
+def looks_like_bare_crash_traceback(text: str | None) -> bool:
+    """#4396: does *text* read as an uncaught exception traceback with no
+    accompanying investigation, rather than a worker's own considered
+    conclusion?
+
+    Requires the literal Python ``Traceback (most recent call last):``
+    header — a specific, low-false-positive signal, mirroring this module's
+    other "positive, specific signal, never a blanket catch" heuristics —
+    AND at least one ``File "...", line N, in ...`` stack frame.
+
+    The traceback BODY (the header, every stack frame, and every arbitrary
+    source-code line between them, up to the last recognisable frame/
+    exception-class line) is never itself required to be short — a real
+    traceback can run to dozens of lines. What must be short is whatever
+    surrounds it: the text before the header plus the text after the last
+    matched frame/exception line. A traceback accompanied by a genuine
+    paragraph of investigation (e.g. a worker that quotes an error as
+    evidence while explaining an actual finding, with that explanation
+    BEFORE or AFTER the quote) is NOT bare, and stays free to classify on
+    that prose.
+    """
+    if not text:
+        return False
+    header_match = _TRACEBACK_HEADER_RE.search(text)
+    if header_match is None:
+        return False
+    frames = list(_TRACEBACK_FRAME_RE.finditer(text, header_match.end()))
+    if not frames:
+        return False
+    exc_lines = list(_TRACEBACK_EXC_LINE_RE.finditer(text, header_match.end()))
+    block_end = max(
+        [m.end() for m in frames] + [m.end() for m in exc_lines]
+        + [header_match.end()]
+    )
+    preamble = text[: header_match.start()]
+    postamble = text[block_end:]
+    return len((preamble + postamble).strip()) <= _BARE_CRASH_RESIDUAL_CHARS
+
+
 # ── Structured zero-commit outcome marker (#3931) ───────────────────────────
 #
 # #3926 (the predecessor to this section) only ever recognised "already
@@ -697,7 +764,8 @@ def classify_zero_commit_outcome(
     """Classify a worker's own final message on a clean, 0-commit exit (#3931).
 
     Returns one of ``"already_done"``, ``"needs_decomposition"``,
-    ``"premise"``, ``"policy"``, or ``None`` (the #448 ADVISORY default).
+    ``"premise"``, ``"policy"``, ``"crash"``, or ``None`` (the #448 ADVISORY
+    default).
 
     Resolution order:
 
@@ -705,31 +773,41 @@ def classify_zero_commit_outcome(
        AUTHORITATIVE — it wins outright, even over prose in the SAME message
        that would otherwise match a different outcome via the heuristics
        below.
-    2. Absent a marker, falls back to :func:`classify_zero_commit_refusal`'s
+    2. Absent a marker, a bare, uncaught exception traceback with no
+       accompanying investigation (:func:`looks_like_bare_crash_traceback`,
+       #4396) classifies as ``"crash"`` — checked BEFORE the premise/policy
+       prose heuristics and the `issue_resolution` fallback below, since a
+       crash report can overlap one of those marker lists purely
+       incidentally and must never be mistaken for an investigated
+       conclusion. `coord.agent._reap` maps this to FAILED (an ordinary,
+       retry-eligible outcome), not one of the "no attempt spent" parks.
+    3. Otherwise falls back to :func:`classify_zero_commit_refusal`'s
        existing premise/policy prose heuristics unchanged — every log that
        predates this marker, or simply never used it, classifies exactly as
        it always has.
-    3. *issue_resolution* — the caller's already-parsed `ISSUE_RESOLUTION:`
+    4. *issue_resolution* — the caller's already-parsed `ISSUE_RESOLUTION:`
        value (`coord.models.parse_issue_resolution(text).value`; parsed by
        the caller rather than here, since that marker's home is
-       `coord.models`, not this module) — ``"investigation"`` with neither a
-       `WORK_OUTCOME:` marker nor a premise/policy prose match also counts as
-       ``"needs_decomposition"`` (#3931 item 3's "unless another marker says
-       otherwise": steps 1 and 2 above already took priority, so this is
-       only ever consulted once both came back empty) — UNLESS *text* also
-       carries a `BLOCKED_ON_UPSTREAM:` marker (`coord.upstream_gaps.
-       UPSTREAM_GAP_MARKER`): a leg that found the root cause in another
-       repo and reported it that way is a distinct, common fleet shape (the
-       dependency gap is already named and actionable — file the upstream
-       issue, `coord.notify.file_pending_upstream_gaps` already does this)
-       and must not read as "needs epic decomposition", which would hand
-       the operator the wrong remedy for it.
+       `coord.models`, not this module) — ``"investigation"`` with none of
+       the above also counts as ``"needs_decomposition"`` (#3931 item 3's
+       "unless another marker says otherwise": steps 1-3 above already took
+       priority, so this is only ever consulted once all three came back
+       empty) — UNLESS *text* also carries a `BLOCKED_ON_UPSTREAM:` marker
+       (`coord.upstream_gaps.UPSTREAM_GAP_MARKER`): a leg that found the
+       root cause in another repo and reported it that way is a distinct,
+       common fleet shape (the dependency gap is already named and
+       actionable — file the upstream issue, `coord.notify.
+       file_pending_upstream_gaps` already does this) and must not read as
+       "needs epic decomposition", which would hand the operator the wrong
+       remedy for it.
     """
     outcome = parse_work_outcome(text)
     if outcome.value == WORK_OUTCOME_ALREADY_DONE:
         return "already_done"
     if outcome.value == WORK_OUTCOME_NEEDS_DECOMPOSITION:
         return "needs_decomposition"
+    if looks_like_bare_crash_traceback(text):
+        return "crash"
     prose = classify_zero_commit_refusal(text)
     if prose is not None:
         return prose

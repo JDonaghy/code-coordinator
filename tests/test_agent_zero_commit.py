@@ -964,6 +964,71 @@ def test_health_counts_refused_premise_as_completed(
     server.shutdown()
 
 
+# ── bare crash traceback — must be FAILED, not REFUSED_PREMISE (#4396) ──────
+#
+# A worker's own setup (git/worktree provisioning, a `coord` CLI call that
+# itself talks to the board over HTTP, ...) can throw an uncaught exception
+# before the model ever gets a turn to investigate anything — the quadraui
+# #3368 incident: a dell64 worker's whole log was a `httpx.ConnectTimeout`
+# traceback from its OWN setup reaching the board during a network outage,
+# never getting far enough to investigate the issue. Classifying that as
+# REFUSED_PREMISE parks the row behind an operator's `clear-refusal` for a
+# transient, environmental failure that an ordinary retry would resolve.
+
+_CRASH_TRACEBACK_RESULT_LINE = (
+    '{"type": "result", "subtype": "success", "is_error": false, '
+    '"result": "Traceback (most recent call last):\\n  File '
+    '\\"/home/dell64/.coord/setup.py\\", line 42, in register\\n    resp = '
+    'httpx.get(board_url, timeout=5)\\n  File '
+    '\\"/home/dell64/.venv/lib/httpx/_client.py\\", line 1721, in get\\n   '
+    ' return self.request(\\"GET\\", url)\\nhttpx.ConnectTimeout: timed '
+    'out"}'
+)
+
+
+def test_crash_traceback_zero_commit_is_failed_not_refused_premise(
+    tmp_path: Path, repo_local_only: Path
+) -> None:
+    """#4396's core regression guard: 0 commits + clean exit + a final
+    message that is a bare, uncaught exception traceback → FAILED (an
+    ordinary, retry-eligible outcome), not REFUSED_PREMISE/REFUSED_POLICY/
+    NEEDS_DECOMPOSITION/ADVISORY."""
+    server = AgentServer(
+        machine_name="t",
+        repos=["api"],
+        repo_paths={"api": str(repo_local_only)},
+        state_dir=tmp_path / "state",
+        worker_command=lambda spec: [
+            sys.executable, "-c", f"print({_CRASH_TRACEBACK_RESULT_LINE!r})"
+        ],
+    )
+    spec = AssignmentSpec(
+        repo_name="api",
+        repo_path=str(repo_local_only),
+        issue_number=3368,
+        issue_title="a dispatch that crashed during its own setup",
+        briefing="b",
+        branch="main",
+    )
+    a = server.assign(spec)
+    final = server.wait_for(a.id, timeout=10)
+
+    assert final.status == FAILED, (
+        f"expected FAILED for a bare crash-traceback 0-commit exit, got "
+        f"{final.status!r}"
+    )
+    assert final.exit_code == 0
+    assert final.premise_refusal_reason is None, (
+        "must not ALSO carry the #3164 premise-refusal reason — mutually "
+        "exclusive"
+    )
+    assert final.policy_refusal_reason is None
+    assert final.needs_decomposition_reason is None
+    assert final.zero_commit_reason is None
+    assert final.error is not None
+    server.shutdown()
+
+
 # ── structured zero-commit outcomes: WORK_OUTCOME marker (#3931) ────────────
 #
 # #3926 only recognised "already implemented" via the #3923 prose heuristic's

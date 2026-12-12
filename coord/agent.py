@@ -13983,10 +13983,21 @@ class AgentServer:
         # "already_done"/"needs_decomposition"/"premise"/"policy"/`None`),
         # decided in the same `_ahead == 0` branch below.
         _needs_decomposition_reason: str | None = None
+        # #4396: the worker's own final message is a bare, uncaught
+        # exception traceback (`coord.worker_events.
+        # looks_like_bare_crash_traceback`) — the worker's own setup/tooling
+        # crashed before any genuine investigation happened, so none of
+        # `_premise_refusal_reason`/`_policy_refusal_reason`/
+        # `_needs_decomposition_reason` may fire off incidental word overlap
+        # with the traceback text. Maps to FAILED below (an ordinary,
+        # retry-eligible outcome), never one of the "no attempt spent"
+        # parks — a transient/environmental crash is not evidence the
+        # dispatched work was refused.
+        _crash_reason: str | None = None
         # #2316: checked FIRST in the `_ahead == 0` branch below, ahead of
         # `_analysis_deliverable`/`_policy_refusal_reason`/
         # `_premise_refusal_reason`/`_needs_decomposition_reason`/
-        # `_zero_commit_reason` — a truncated run's
+        # `_crash_reason`/`_zero_commit_reason` — a truncated run's
         # `result_text` is whatever the model managed to emit before the
         # ceiling cut it off, not a considered final message, so it must not
         # be read as a positive "deliverable" or "refusal" signal just
@@ -14044,6 +14055,36 @@ class AgentServer:
                                     f"{_base}; stop_reason="
                                     f"{_worker_summary.stop_reason!r}, status "
                                     "set to failed (#2316)\n"
+                                )
+                        except OSError:
+                            pass
+                    elif _refusal_kind == "crash":
+                        # #4396: the worker's own final message is a bare,
+                        # uncaught exception traceback — its own setup/tool
+                        # invocation crashed (e.g. a transient network
+                        # failure reaching the board service) before any
+                        # genuine investigation happened. Checked ahead of
+                        # the premise/policy/needs_decomposition branches
+                        # below for the same reason truncation is checked
+                        # first: a crash report can overlap one of those
+                        # marker lists purely incidentally, and must never
+                        # be mistaken for an investigated, refused
+                        # conclusion — that would park the row behind the
+                        # heavier `clear-refusal` recovery path instead of
+                        # an ordinary, retry-eligible failure.
+                        _crash_reason = _worker_summary.result_text or (
+                            "worker's final message is an unhandled "
+                            "exception traceback, not an investigated "
+                            "conclusion"
+                        )
+                        try:
+                            with open(assignment.log_path, "a", encoding="utf-8") as reopen:
+                                reopen.write(
+                                    "# reap: crash — 0 commits ahead of "
+                                    f"{_base}; worker's final message is a "
+                                    "bare, unhandled exception traceback "
+                                    "with no investigation content, status "
+                                    "set to failed (#4396)\n"
                                 )
                         except OSError:
                             pass
@@ -14216,9 +14257,11 @@ class AgentServer:
                     elif _truncation_reason is not None:
                         # #2316: the worker's own output-token ceiling cut it
                         # off before it committed anything — checked BEFORE
-                        # `_policy_refusal_reason`/`_premise_refusal_reason`/
-                        # `_zero_commit_reason` (the `_reap` computation above
-                        # already guarantees the five are mutually exclusive;
+                        # `_crash_reason`/`_policy_refusal_reason`/
+                        # `_premise_refusal_reason`/
+                        # `_needs_decomposition_reason`/`_zero_commit_reason`
+                        # (the `_reap` computation above already guarantees
+                        # they're all mutually exclusive;
                         # kept parallel here for readability). FAILED, not
                         # ADVISORY: exit_code==0 is not evidence of a clean
                         # finish for a truncated run, and nobody re-drives an
@@ -14230,6 +14273,22 @@ class AgentServer:
                         assignment.status = FAILED
                         assignment.truncation_reason = _truncation_reason
                         assignment.error = _truncation_reason
+                    elif _crash_reason is not None:
+                        # #4396: the worker's final message is a bare,
+                        # unhandled exception traceback — checked BEFORE
+                        # `_premise_refusal_reason`/`_policy_refusal_reason`/
+                        # `_needs_decomposition_reason` (the `_reap`
+                        # computation above already guarantees these are
+                        # mutually exclusive; kept parallel here for
+                        # readability). FAILED, not REFUSED_PREMISE/
+                        # REFUSED_POLICY/NEEDS_DECOMPOSITION: a crash during
+                        # the worker's own setup is a transient/
+                        # environmental dispatch failure, eligible for an
+                        # ordinary retry — not an investigated, permanent
+                        # refusal that would park the row behind `clear-
+                        # refusal`.
+                        assignment.status = FAILED
+                        assignment.error = _crash_reason
                     elif _premise_refusal_reason is not None:
                         # #3164: clean exit, no commits, and the worker's own
                         # final message reports an investigated, refuted
