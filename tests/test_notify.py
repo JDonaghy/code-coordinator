@@ -1710,6 +1710,70 @@ class TestPostOrphanedReviewFindings:
 
         assert "orphan5" in state_mod.load_notified()
 
+    def test_blank_repo_github_resolved_from_config(
+        self, coord_dir: Path, config: Config, tmp_path: Path
+    ) -> None:
+        """A row with a blank `repo_github` column (an older/migrated row)
+        still posts — the repo is re-resolved from `coordinator.yml` via
+        `repo_name`, instead of handing `gh` an empty `--repo`."""
+        _record_review_assignment("orphan7", review_target="91", repo_github="")
+        from coord.db import get_connection
+        conn = get_connection()
+        conn.execute(
+            "UPDATE assignments SET status='done', finished_at=1234.0, "
+            "repo_github=NULL WHERE assignment_id='orphan7'"
+        )
+        conn.commit()
+
+        log_path = _make_log_with_review(tmp_path, "approve", "Fine.")
+        agent_status = {
+            "active": [],
+            "completed": [_agent_completed("orphan7", "done", log_path=log_path)],
+        }
+        with patch.object(notify_mod, "_agent_status", return_value=agent_status), \
+             patch("coord.notify.github_ops.post_pr_review") as mock_review:
+            posted = notify_mod.post_orphaned_review_findings(config)
+
+        assert "orphan7" in posted
+        mock_review.assert_called_once()
+        repo_arg = mock_review.call_args.args[0]
+        assert repo_arg == "acme/api"  # resolved from config's `api` repo, not left blank
+
+    def test_blank_repo_github_and_unknown_repo_name_skips(
+        self, coord_dir: Path, config: Config, tmp_path: Path
+    ) -> None:
+        """When neither the stored `repo_github` nor a config lookup by
+        `repo_name` can resolve a repo, skip (never post with an empty
+        `--repo`) and release the post claim so a later retry isn't
+        permanently blocked."""
+        _record_review_assignment("orphan8", review_target="92", repo_github="")
+        from coord.db import get_connection
+        conn = get_connection()
+        conn.execute(
+            "UPDATE assignments SET status='done', finished_at=1234.0, "
+            "repo_github=NULL, repo_name='no-such-repo' WHERE assignment_id='orphan8'"
+        )
+        conn.commit()
+
+        log_path = _make_log_with_review(tmp_path, "approve", "Fine.")
+        agent_status = {
+            "active": [],
+            "completed": [_agent_completed("orphan8", "done", log_path=log_path)],
+        }
+        with patch.object(notify_mod, "_agent_status", return_value=agent_status), \
+             patch("coord.notify.github_ops.post_pr_review") as mock_review, \
+             patch("coord.notify.github_ops.post_issue_comment") as mock_comment:
+            posted = notify_mod.post_orphaned_review_findings(config)
+
+        assert posted == []
+        mock_review.assert_not_called()
+        mock_comment.assert_not_called()
+
+        # Claim was released, not left stuck — a later pass can retry.
+        from coord.state import claim_review_post, release_review_post_claim
+        assert claim_review_post("orphan8")
+        release_review_post_claim("orphan8")
+
     def test_run_calls_orphaned_posting(
         self, coord_dir: Path, config: Config, tmp_path: Path
     ) -> None:

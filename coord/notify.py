@@ -5817,6 +5817,36 @@ def post_orphaned_review_findings(
             repo_github = row.get("repo_github") or ""
             issue_number = row.get("issue_number", 0)
 
+            # The stored `repo_github` column can be blank on an
+            # older/migrated row even though `repo_name` is always present
+            # (it's the dispatch-target validation key — see
+            # `_validate_dispatch_target`). Re-derive it from
+            # `coordinator.yml` the same way the original dispatch did
+            # (`repo.github`, e.g. `coord.review.dispatch_review`), rather
+            # than falling through to `gh` with an empty `--repo`: `gh`
+            # then tries to resolve the repo from the *ambient* git
+            # checkout, which fails outright in a cwd that isn't one (the
+            # coordinator process's own working directory, not a repo
+            # worktree).
+            if not repo_github:
+                repo_cfg = config.repo(row.get("repo_name") or "")
+                repo_github = getattr(repo_cfg, "github", None) or ""
+                if repo_github:
+                    log.info(
+                        "post_orphaned: %s had a blank repo_github column — "
+                        "re-resolved %r from coordinator.yml",
+                        aid, repo_github,
+                    )
+                else:
+                    log.warning(
+                        "post_orphaned: %s has no repo_github and repo_name "
+                        "%r is not in coordinator.yml — cannot post, "
+                        "releasing claim",
+                        aid, row.get("repo_name"),
+                    )
+                    release_review_post_claim(aid)
+                    continue
+
             pr_number: int | None = None
             if review_target:
                 try:
