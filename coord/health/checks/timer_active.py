@@ -56,6 +56,24 @@ also checks the SAME sentinel the watchdog already honours
 `values["suppressed"]` (plus `"suppress_reason"`/`"suppress_set"`), so a
 policy-aware consumer (`coord release verify`, #3049) can render "masked by
 policy" instead of surfacing an unclearable CRIT.
+
+Enabled and active is not the same as armed
+--------------------------------------------
+`UnitFileState=enabled` plus `ActiveState=active` only proves systemd
+*intends* to run a timer — not that it still has anything scheduled. After
+an OS-level reboot a `.timer` unit can come back reporting exactly that
+pair while its monotonic schedule never got re-armed: both
+`NextElapseUSecMonotonic` and `NextElapseUSecRealtime` read `infinity`
+(systemd's own "nothing queued" value), meaning the unit will sit `active`/
+`waiting` forever without ever firing again. `grade_timer_state` treats
+that combination — active, but no next elapse of either kind — as CRIT in
+its own right, distinct from (and checked after) the disabled/inactive
+cases above: those catch "systemd was told not to run this"; this one
+catches "systemd was told to run it and still says so, but its internal
+clock for this unit is dead". Only a dict that explicitly carries both
+elapse fields can trigger it, so a caller that never queried them (or an
+older systemd build without the property) reads as before, not as a false
+CRIT.
 """
 
 from __future__ import annotations
@@ -79,6 +97,14 @@ _SYSTEMCTL_TIMEOUT = 5.0
 _INACTIVE_STATES = frozenset(
     {"disabled", "linked", "linked-runtime", "masked", "masked-runtime"}
 )
+
+#: Values `systemctl --user show -p NextElapseUSec{Monotonic,Realtime}`
+#: reports for a trigger type that has nothing scheduled: "infinity" is the
+#: literal value systemd prints when a timer's internal clock for that
+#: trigger kind is dead, "n/a" is what the *other*, unused trigger type
+#: reports on an otherwise-healthy timer, and "" / "0" cover builds that
+#: omit or zero the field instead of printing either word.
+_NO_NEXT_RUN = frozenset({"", "0", "n/a", "infinity"})
 
 
 def _timer_states(
@@ -111,6 +137,8 @@ def _timer_states(
         "--property=UnitFilePreset",
         "--property=ActiveState",
         "--property=SubState",
+        "--property=NextElapseUSecMonotonic",
+        "--property=NextElapseUSecRealtime",
         *units,
     ]
     run = runner or subprocess.run
@@ -174,6 +202,27 @@ def grade_timer_state(fields: dict[str, str]) -> tuple[Severity, str]:
             Severity.CRIT,
             f"enabled but not active (ActiveState={active or '?'}, "
             f"SubState={sub or '?'}) — check 'systemctl --user status <unit>'",
+        )
+
+    # Only a caller that actually queried both elapse fields can reach this
+    # branch — one missing key (an older systemd, or a test fixture built
+    # before this property existed) reads as "unverified", not "dead", so
+    # the check this adds cannot false-CRIT on a build that never offered
+    # the data to grade in the first place.
+    next_monotonic = fields.get("NextElapseUSecMonotonic")
+    next_realtime = fields.get("NextElapseUSecRealtime")
+    if (
+        next_monotonic is not None
+        and next_realtime is not None
+        and next_monotonic in _NO_NEXT_RUN
+        and next_realtime in _NO_NEXT_RUN
+    ):
+        return (
+            Severity.CRIT,
+            "enabled and active but has no next scheduled run "
+            f"(NextElapseUSecMonotonic={next_monotonic or '?'}, "
+            f"NextElapseUSecRealtime={next_realtime or '?'}) — systemd will "
+            "never fire this timer again until it is re-armed",
         )
 
     return Severity.OK, f"enabled and active (state={state or '?'})"
@@ -281,8 +330,20 @@ def probe_timer_active(ctx: HealthContext) -> list[CheckResult]:
                 "unit_file_preset": fields.get("UnitFilePreset"),
                 "active_state": fields.get("ActiveState"),
                 "sub_state": fields.get("SubState"),
+                "next_elapse_monotonic": fields.get("NextElapseUSecMonotonic"),
+                "next_elapse_realtime": fields.get("NextElapseUSecRealtime"),
             }
         )
+        if severity is Severity.CRIT:
+            # "no next scheduled run" needs a kick to re-arm the clock, not
+            # (re-)enabling a unit that is already enabled and active.
+            detail = (
+                f"systemctl --user restart {name}"
+                if "no next scheduled run" in headroom
+                else f"systemctl --user enable --now {name}"
+            )
+        else:
+            detail = ""
         results.append(
             CheckResult(
                 check_id="timer_active",
@@ -290,8 +351,11 @@ def probe_timer_active(ctx: HealthContext) -> list[CheckResult]:
                 subject=name,
                 severity=severity,
                 headroom=headroom,
-                detail=f"systemctl --user enable --now {name}" if severity is Severity.CRIT else "",
-                threshold="crit when an installed timer is not enabled and active",
+                detail=detail,
+                threshold=(
+                    "crit when an installed timer is not enabled and active, "
+                    "or is active with no next scheduled run"
+                ),
                 values=values,
             )
         )
