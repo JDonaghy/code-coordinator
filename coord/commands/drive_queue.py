@@ -5933,16 +5933,40 @@ def _fire_pending_roll(*, dry_run: bool = False) -> tuple[bool, str]:
     transient `--setenv=` on top of a unit's static `Environment=`), so
     "what invoked this run" is answerable from `coord release
     window-history` instead of requiring a live reproduction.
+
+    #4410: at least one host's ``systemctl`` build rejects ``--setenv=`` on
+    a ``--user`` start outright (``unrecognized option '--setenv=...'`` —
+    confirmed on dellserver, systemd 255/255.4-1ubuntu8.19; root cause not
+    isolated, but the failure is 100% reproducible). That must not be a
+    roll this host can never complete: on exactly that stderr signature,
+    retry once via `_start_release_window_unit` without ``--setenv=`` —
+    the roll itself still happens, at the cost of `invoked_by` reading the
+    unit's own static ``timer-or-manual`` default instead of
+    ``drive-queue-tick`` for that one invocation.
     """
     if dry_run:
         return True, "--dry-run: would run `systemctl --user start --no-block coord-release-window.service`"
+    fired, detail = _start_release_window_unit(setenv=True)
+    if not fired and "--setenv" in detail and "unrecognized option" in detail:
+        fired, detail = _start_release_window_unit(setenv=False)
+        if fired:
+            detail += " (retried without --setenv=: unsupported by this host's systemctl, see #4410)"
+    return fired, detail
+
+
+def _start_release_window_unit(*, setenv: bool) -> tuple[bool, str]:
+    """One ``systemctl --user start --no-block coord-release-window.service``
+    attempt, with ``--setenv=COORD_ROLL_INVOKER=drive-queue-tick`` included
+    only when *setenv* is true. Returns ``(fired, detail)``, never raises —
+    see `_fire_pending_roll`'s own docstring for why.
+    """
+    argv = ["systemctl", "--user", "start", "--no-block"]
+    if setenv:
+        argv.append("--setenv=COORD_ROLL_INVOKER=drive-queue-tick")
+    argv.append("coord-release-window.service")
     try:
         proc = subprocess.run(  # noqa: S603, S607 — fixed argv, no shell
-            [
-                "systemctl", "--user", "start", "--no-block",
-                "--setenv=COORD_ROLL_INVOKER=drive-queue-tick",
-                "coord-release-window.service",
-            ],
+            argv,
             capture_output=True,
             text=True,
             timeout=30,
