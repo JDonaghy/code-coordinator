@@ -38,6 +38,41 @@ The actual "cordoned + idle + overdue" decision is
 :func:`coord.release_cordon.idle_overdue_cordons` — the SAME pure function
 `coord status` and `coord doctor` call, so the wording and the threshold
 can never drift apart between this check and those two surfaces.
+
+#4417: THIS CHECK'S OWN CRIT NEVER REACHED A PHONE, AND NEITHER DOES THE
+SIBLING #4392 CONDITION FROM HERE
+--------------------------------------------------------------------------
+This module stops at *producing* the CRIT above; it does not get it to
+``coord.notifier`` on its own. ``coord.notifier.collect.fleet_crits`` is
+the one path a machine-scope health CRIT can ride to the phone-push
+pipeline, and it unconditionally requires the affected machine to be BUSY
+(see that function's own docstring) — exactly backwards for a condition
+that, by construction, is only ever true on an IDLE host. So
+``coord.notifier.collect`` now computes both this condition and #4392's
+mirror case (:func:`coord.release_cordon.uncordoned_behind_hosts`)
+directly from live state instead, the same way it already does for the
+sibling drain-deadline condition (:func:`~coord.notifier.collect.
+drain_overdue`) — see :mod:`coord.release_cordon`'s own #4417 docstring
+section for why, and :func:`~coord.notifier.collect.idle_release_cordon_crits`
+for the implementation.
+
+This module deliberately does NOT also grow a machine-scope probe for the
+#4392 condition itself (``uncordoned_behind_hosts``'s own confirmed-cordoned
+list, read via :func:`coord.commands.release._last_tick_cordoned_hosts`).
+That function reads a propagation-journal file that is local to whichever
+single host actually runs `coord release propagate` — a fact about the
+FLEET's cordon decisions, not about the machine a `/health` probe happens
+to be running on. A probe here could only ever answer "was *this* host
+named by the last tick" when *this* host is itself the one with the
+journal; on every other machine (almost always including whichever host
+the condition actually describes) it would silently see no journal, by
+construction never fire, and look identical to a check that is OK — the
+unreachable-failing-verdict shape a per-machine probe must not have for a
+question that is fleet-wide by nature. `coord doctor` and the notifier
+both already read that journal from the one place it is trustworthy
+(centrally, on the host running the collector); duplicating that into a
+probe that can only ever be right about its own host would be a second,
+narrower implementation of the same question, not a fix for the gap.
 """
 
 from __future__ import annotations
