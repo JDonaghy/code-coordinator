@@ -73,36 +73,40 @@ def _make_deploy_dir(tmp_path: Path, units: dict[str, str]) -> Path:
 
 def test_disabled_with_a_present_installed_copy_is_crit() -> None:
     """The exact #2082 repro: content matched, `UnitFileState=disabled`."""
-    severity, headroom = ta.grade_timer_state(
+    severity, reason, headroom = ta.grade_timer_state(
         {"UnitFileState": "disabled", "UnitFilePreset": "enabled",
          "ActiveState": "inactive", "SubState": "dead"}
     )
     assert severity is Severity.CRIT
+    assert reason is ta.TimerReason.INACTIVE_UNIT_FILE
     assert "DISABLED" in headroom
     assert "enable --now" in headroom
 
 
 def test_masked_is_crit() -> None:
-    severity, _ = ta.grade_timer_state(
+    severity, reason, _ = ta.grade_timer_state(
         {"UnitFileState": "masked", "ActiveState": "inactive"}
     )
     assert severity is Severity.CRIT
+    assert reason is ta.TimerReason.INACTIVE_UNIT_FILE
 
 
 def test_enabled_but_inactive_is_crit() -> None:
     """Enabled alone is not enough — it must also be running."""
-    severity, headroom = ta.grade_timer_state(
+    severity, reason, headroom = ta.grade_timer_state(
         {"UnitFileState": "enabled", "ActiveState": "inactive", "SubState": "dead"}
     )
     assert severity is Severity.CRIT
+    assert reason is ta.TimerReason.NOT_ACTIVE
     assert "not active" in headroom
 
 
 def test_enabled_and_active_is_ok() -> None:
-    severity, headroom = ta.grade_timer_state(
+    severity, reason, headroom = ta.grade_timer_state(
         {"UnitFileState": "enabled", "ActiveState": "active", "SubState": "waiting"}
     )
     assert severity is Severity.OK
+    assert reason is ta.TimerReason.OK
     assert "enabled and active" in headroom
 
 
@@ -110,14 +114,15 @@ def test_enabled_active_with_no_elapse_fields_queried_is_ok() -> None:
     """A caller (or systemd build) that never queried the elapse fields at
     all must read exactly as before this check existed — "unverified" is
     not "dead"."""
-    severity, _ = ta.grade_timer_state(
+    severity, reason, _ = ta.grade_timer_state(
         {"UnitFileState": "enabled", "ActiveState": "active", "SubState": "waiting"}
     )
     assert severity is Severity.OK
+    assert reason is ta.TimerReason.OK
 
 
 def test_enabled_active_with_a_live_monotonic_schedule_is_ok() -> None:
-    severity, _ = ta.grade_timer_state(
+    severity, reason, _ = ta.grade_timer_state(
         {
             "UnitFileState": "enabled",
             "ActiveState": "active",
@@ -127,6 +132,7 @@ def test_enabled_active_with_a_live_monotonic_schedule_is_ok() -> None:
         }
     )
     assert severity is Severity.OK
+    assert reason is ta.TimerReason.OK
 
 
 def test_enabled_active_with_both_elapse_fields_infinity_is_crit() -> None:
@@ -135,7 +141,7 @@ def test_enabled_active_with_both_elapse_fields_infinity_is_crit() -> None:
     `SubState=elapsed` is the real state a dead-schedule timer settles into
     (`timer_enter_waiting` found nothing left to arm) — not `waiting`,
     which by construction means at least one event source IS armed."""
-    severity, headroom = ta.grade_timer_state(
+    severity, reason, headroom = ta.grade_timer_state(
         {
             "UnitFileState": "enabled",
             "ActiveState": "active",
@@ -145,11 +151,12 @@ def test_enabled_active_with_both_elapse_fields_infinity_is_crit() -> None:
         }
     )
     assert severity is Severity.CRIT
+    assert reason is ta.TimerReason.NO_NEXT_RUN
     assert "no next scheduled run" in headroom
 
 
 def test_enabled_active_with_both_elapse_fields_blank_is_crit() -> None:
-    severity, headroom = ta.grade_timer_state(
+    severity, reason, headroom = ta.grade_timer_state(
         {
             "UnitFileState": "enabled",
             "ActiveState": "active",
@@ -159,6 +166,7 @@ def test_enabled_active_with_both_elapse_fields_blank_is_crit() -> None:
         }
     )
     assert severity is Severity.CRIT
+    assert reason is ta.TimerReason.NO_NEXT_RUN
     assert "no next scheduled run" in headroom
 
 
@@ -169,7 +177,7 @@ def test_enabled_active_running_with_both_elapse_fields_infinity_is_ok() -> None
     schedule branch above grades as CRIT — but this is the normal,
     recurring window every `OnUnitActiveSec` timer in this fleet passes
     through on each firing, not a dead clock."""
-    severity, headroom = ta.grade_timer_state(
+    severity, reason, headroom = ta.grade_timer_state(
         {
             "UnitFileState": "enabled",
             "ActiveState": "active",
@@ -179,6 +187,7 @@ def test_enabled_active_running_with_both_elapse_fields_infinity_is_ok() -> None
         }
     )
     assert severity is Severity.OK
+    assert reason is ta.TimerReason.OK
     assert "enabled and active" in headroom
 
 
@@ -186,15 +195,17 @@ def test_static_and_active_is_ok() -> None:
     """A `static` unit (no [Install] of its own — the .service half of a
     timer pair) with no meaningful UnitFileState still reads OK as long as
     it is active; only a genuinely off state is CRIT."""
-    severity, _ = ta.grade_timer_state(
+    severity, reason, _ = ta.grade_timer_state(
         {"UnitFileState": "static", "ActiveState": "active", "SubState": "running"}
     )
     assert severity is Severity.OK
+    assert reason is ta.TimerReason.OK
 
 
 def test_no_fields_at_all_is_unknown_not_ok() -> None:
-    severity, headroom = ta.grade_timer_state({})
+    severity, reason, headroom = ta.grade_timer_state({})
     assert severity is Severity.UNKNOWN
+    assert reason is ta.TimerReason.NO_STATE
     assert "no state" in headroom
 
 
@@ -315,6 +326,50 @@ def test_installed_timer_with_dead_schedule_is_crit(tmp_path, monkeypatch) -> No
     assert r.detail == "systemctl --user restart coord-drive-queue.timer"
     assert r.values["next_elapse_monotonic"] == "infinity"
     assert r.values["next_elapse_realtime"] == "infinity"
+
+
+def test_remediation_branches_on_reason_code_not_headroom_wording(
+    tmp_path, monkeypatch
+) -> None:
+    """`probe_timer_active` must pick its remediation command from
+    `grade_timer_state`'s explicit `TimerReason`, not by matching a
+    substring against the free-text headroom. Stub `grade_timer_state` to
+    return the `NO_NEXT_RUN` reason with headroom text that does NOT
+    contain "no next scheduled run" — if the probe were still doing
+    substring matching, this would (wrongly) fall through to the
+    `enable --now` branch."""
+    packaged = _make_deploy_dir(tmp_path, {"coord-drive-queue.timer": TIMER_TEXT})
+    use_packaged(monkeypatch, packaged)
+    installed_dir = tmp_path / ".config" / "systemd" / "user"
+    installed_dir.mkdir(parents=True)
+    (installed_dir / "coord-drive-queue.timer").write_text(TIMER_TEXT)
+
+    monkeypatch.setattr(
+        ta, "_timer_states",
+        lambda units: {
+            "coord-drive-queue.timer": {
+                "Id": "coord-drive-queue.timer",
+                "UnitFileState": "enabled",
+                "UnitFilePreset": "enabled",
+                "ActiveState": "active",
+                "SubState": "elapsed",
+                "NextElapseUSecMonotonic": "infinity",
+                "NextElapseUSecRealtime": "infinity",
+            }
+        },
+    )
+    monkeypatch.setattr(
+        ta,
+        "grade_timer_state",
+        lambda fields: (
+            Severity.CRIT,
+            ta.TimerReason.NO_NEXT_RUN,
+            "this timer's clock is dead",
+        ),
+    )
+    results = ta.probe_timer_active(make_ctx(tmp_path))
+    assert len(results) == 1
+    assert results[0].detail == "systemctl --user restart coord-drive-queue.timer"
 
 
 def test_installed_timer_with_no_systemd_is_unknown(tmp_path, monkeypatch) -> None:
