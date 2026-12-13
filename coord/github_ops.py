@@ -1235,6 +1235,24 @@ def has_open_children(repo: str, issue_number: int) -> bool:
     return bool(get_open_children(repo, issue_number))
 
 
+def labels_include_epic(labels: Any) -> bool:
+    """True when *labels* (a ``gh --json labels`` list of ``{"name": ...}``
+    dicts, as returned by :func:`get_issue`/:func:`get_relatedness_
+    candidate_issues`/etc.) carries the tracking/epic label.
+
+    One question, one answer: both :func:`is_epic_issue` (merge-time) and
+    ``coord.board_doctor._issue_carries_epic_label`` (#4435's relatedness-
+    cluster sweep) call this instead of each re-deriving the same label
+    check against :data:`coord.milestone_order.TRACKING_ISSUE_LABEL`.
+    """
+    from coord.milestone_order import TRACKING_ISSUE_LABEL  # noqa: PLC0415
+
+    names = {
+        lbl.get("name", "") for lbl in (labels or []) if isinstance(lbl, dict)
+    }
+    return TRACKING_ISSUE_LABEL in names
+
+
 def is_epic_issue(repo: str, issue_number: int) -> bool:
     """True when *issue_number* carries the tracking/epic label (#1318).
 
@@ -1249,14 +1267,11 @@ def is_epic_issue(repo: str, issue_number: int) -> bool:
     Fail-open: any ``gh`` error returns ``False`` — a transient read failure
     must not itself block a merge; the caller still has its other gates.
     """
-    from coord.milestone_order import TRACKING_ISSUE_LABEL  # noqa: PLC0415
-
     try:
         issue_data = get_issue(repo, issue_number)
     except RuntimeError:
         return False
-    labels = {lbl.get("name", "") for lbl in (issue_data.get("labels") or [])}
-    return TRACKING_ISSUE_LABEL in labels
+    return labels_include_epic(issue_data.get("labels"))
 
 
 def close_issue(

@@ -1968,6 +1968,22 @@ class BoardDoctorConfig:
     call (``coord.board_doctor_policy._triage_tier_enabled``, never
     cached), so flipping it here takes effect on the very next tick/poll
     — no daemon or ``coord drive`` restart needed.
+
+    ``discover_relatedness_clusters`` (#4435) is the fleet-wide opt-in for
+    the standalone relatedness-cluster discovery sweep
+    (``coord.board_doctor.run_relatedness_cluster_sweep``) — UNLIKE every
+    switch above, it defaults ``False``: the sweep does its own fresh `gh
+    issue list` read per configured repo (never reusing an ordinary
+    sweep's already-fetched rows) and is a brand new heuristic with a
+    real false-positive risk (#4421), so it ships off until an operator
+    explicitly arms it here. There is no per-repo override — the sweep
+    already walks every configured repo itself, so there is nothing for a
+    per-repo field to narrow. Read fresh every call
+    (``coord.board_doctor.run_sweep``'s own ``discover_relatedness_
+    clusters_sweep`` parameter defaults to ``None`` and falls back to this
+    field exactly when the caller does not explicitly pass ``True``/
+    ``False``), so flipping it here takes effect on the very next
+    scheduled sweep with no daemon restart.
     """
 
     investigate: bool = True
@@ -1985,6 +2001,7 @@ class BoardDoctorConfig:
     auto_split: bool = True
     config_drift_autofix: bool = True
     triage: bool = True
+    discover_relatedness_clusters: bool = False
 
 
 KNOWN_GATE_NAMES = ("test", "review", "uat", "merge")
@@ -4244,6 +4261,13 @@ def _parse_board_doctor(raw: Any) -> BoardDoctorConfig:
         if not isinstance(triage, bool):
             raise ConfigError("board_doctor.triage must be a boolean")
         cfg.triage = triage
+    if "discover_relatedness_clusters" in raw:
+        discover_relatedness_clusters = raw["discover_relatedness_clusters"]
+        if not isinstance(discover_relatedness_clusters, bool):
+            raise ConfigError(
+                "board_doctor.discover_relatedness_clusters must be a boolean"
+            )
+        cfg.discover_relatedness_clusters = discover_relatedness_clusters
     return cfg
 
 

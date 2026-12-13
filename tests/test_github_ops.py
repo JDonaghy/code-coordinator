@@ -1153,6 +1153,24 @@ _EPIC_ISSUE = json.dumps({
 })
 
 
+class TestLabelsIncludeEpic:
+    """#4435: ``labels_include_epic`` is the one shared answer to "does
+    this label list carry the tracking/epic label" — both ``is_epic_issue``
+    and ``coord.board_doctor._issue_carries_epic_label`` call it."""
+
+    def test_true_when_the_epic_label_is_present(self) -> None:
+        assert github_ops.labels_include_epic(
+            [{"name": "bug"}, {"name": "epic"}]
+        ) is True
+
+    def test_false_for_an_empty_or_missing_label_list(self) -> None:
+        assert github_ops.labels_include_epic([]) is False
+        assert github_ops.labels_include_epic(None) is False
+
+    def test_false_when_the_epic_label_is_absent(self) -> None:
+        assert github_ops.labels_include_epic([{"name": "bug"}]) is False
+
+
 class TestIsEpicIssue:
     def test_true_for_epic_labelled_issue(self) -> None:
         with patch("coord.github_ops._gh", return_value=_EPIC_ISSUE):

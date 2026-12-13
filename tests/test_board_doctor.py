@@ -8669,6 +8669,67 @@ class TestDriveQueueSweepCliFollowthroughOutput:
         assert result.exit_code == 0, result.output
         assert captured_kwargs["followthrough"] is False
 
+    def test_relatedness_clusters_flag_forces_the_sweep_on(self, monkeypatch) -> None:
+        """#4435 review: the relatedness-cluster sweep must be reachable
+        from the CLI, not just a `coordinator.yml` edit."""
+        from click.testing import CliRunner
+
+        from coord.commands.drive_queue import drive_queue_sweep
+
+        captured_kwargs: dict = {}
+
+        monkeypatch.setattr("coord.board_service.is_remote", lambda: False)
+        monkeypatch.setattr(
+            "coord.commands._common._load_config",
+            lambda path, **k: Config(repos=[], machines=[]),
+        )
+
+        def fake_run_sweep(**kwargs):
+            captured_kwargs.update(kwargs)
+            import coord.board_doctor as board_doctor_mod
+
+            return board_doctor_mod.SweepReport(sweep_id="s1", rows_observed=0)
+
+        monkeypatch.setattr("coord.board_doctor.run_sweep", fake_run_sweep)
+
+        runner = CliRunner()
+        result = runner.invoke(drive_queue_sweep, ["--relatedness-clusters"])
+
+        assert result.exit_code == 0, result.output
+        assert captured_kwargs["discover_relatedness_clusters_sweep"] is True
+
+    def test_omitting_the_relatedness_clusters_flag_defers_to_config(
+        self, monkeypatch,
+    ) -> None:
+        """Absent the flag, `run_sweep` must see ``None`` (defer to
+        `coordinator.yml`), never a hardcoded ``False`` that would
+        override a config opt-in."""
+        from click.testing import CliRunner
+
+        from coord.commands.drive_queue import drive_queue_sweep
+
+        captured_kwargs: dict = {}
+
+        monkeypatch.setattr("coord.board_service.is_remote", lambda: False)
+        monkeypatch.setattr(
+            "coord.commands._common._load_config",
+            lambda path, **k: Config(repos=[], machines=[]),
+        )
+
+        def fake_run_sweep(**kwargs):
+            captured_kwargs.update(kwargs)
+            import coord.board_doctor as board_doctor_mod
+
+            return board_doctor_mod.SweepReport(sweep_id="s1", rows_observed=0)
+
+        monkeypatch.setattr("coord.board_doctor.run_sweep", fake_run_sweep)
+
+        runner = CliRunner()
+        result = runner.invoke(drive_queue_sweep, [])
+
+        assert result.exit_code == 0, result.output
+        assert captured_kwargs["discover_relatedness_clusters_sweep"] is None
+
     def test_dry_run_prints_the_rendered_plan_and_writes_nothing(self, monkeypatch) -> None:
         import coord.board_doctor as board_doctor_mod
 
@@ -14703,6 +14764,112 @@ class TestRelatednessCandidateIssuesForRepo:
 
         assert candidates[0].author == ""
 
+    def test_excludes_an_existing_epics_work_order_members_even_unlabeled(
+        self,
+    ) -> None:
+        # #4435 review: "epic-less" must drop more than the epic issue
+        # itself — a sibling the epic's own `## Work order` already claims
+        # is exactly the false-positive bundling noise #4421 warns against,
+        # even though #10 itself carries no epic label of its own.
+        issues = [
+            {
+                "number": 10,
+                "title": "no spacing primitive: Button",
+                "body": "## Files\n- widgets/button.py",
+                "createdAt": "2026-12-01T10:00:00Z",
+                "author": {"login": "alice"},
+                "labels": [],
+            },
+            {
+                "number": 40,
+                "title": "tracking: spacing work",
+                "body": "## Work order\n- [ ] #10\n- [ ] #41",
+                "createdAt": "2026-12-01T09:00:00Z",
+                "author": {"login": "alice"},
+                "labels": [{"name": "epic"}],
+            },
+            {
+                "number": 50,
+                "title": "unrelated standalone bug",
+                "body": "",
+                "createdAt": "2026-12-01T11:00:00Z",
+                "author": {"login": "carol"},
+                "labels": [],
+            },
+        ]
+
+        candidates = relatedness_candidate_issues_for_repo(
+            "acme/widgets",
+            github_repo="acme/widgets",
+            queued_issue_numbers=set(),
+            list_issues=lambda _repo: issues,
+        )
+
+        assert [c.issue_number for c in candidates] == [50]
+
+    def test_excludes_an_existing_epics_sub_issues_members_too(self) -> None:
+        issues = [
+            {
+                "number": 10,
+                "title": "no spacing primitive: Button",
+                "body": "## Files\n- widgets/button.py",
+                "createdAt": "2026-12-01T10:00:00Z",
+                "author": {"login": "alice"},
+                "labels": [],
+            },
+            {
+                "number": 40,
+                "title": "tracking: spacing work",
+                "body": "## Sub-issues\n- [ ] #10",
+                "createdAt": "2026-12-01T09:00:00Z",
+                "author": {"login": "alice"},
+                "labels": [{"name": "epic"}],
+            },
+        ]
+
+        candidates = relatedness_candidate_issues_for_repo(
+            "acme/widgets",
+            github_repo="acme/widgets",
+            queued_issue_numbers=set(),
+            list_issues=lambda _repo: issues,
+        )
+
+        assert [c.issue_number for c in candidates] == []
+
+    def test_an_epic_with_an_unparseable_work_order_never_sinks_the_rest(
+        self,
+    ) -> None:
+        issues = [
+            {
+                "number": 10,
+                "title": "standalone bug",
+                "body": "",
+                "createdAt": "2026-12-01T10:00:00Z",
+                "author": {"login": "alice"},
+                "labels": [],
+            },
+            {
+                "number": 40,
+                "title": "broken epic",
+                "body": "## Work order\n- [ ] #10 {after: #999999}",
+                "createdAt": "2026-12-01T09:00:00Z",
+                "author": {"login": "alice"},
+                "labels": [{"name": "epic"}],
+            },
+        ]
+
+        candidates = relatedness_candidate_issues_for_repo(
+            "acme/widgets",
+            github_repo="acme/widgets",
+            queued_issue_numbers=set(),
+            list_issues=lambda _repo: issues,
+        )
+
+        # The malformed work order (an `after:` target not itself declared
+        # in the same block) fails to parse — #10 is left un-excluded
+        # rather than the whole exclusion set blowing up.
+        assert [c.issue_number for c in candidates] == [10]
+
 
 class TestRunRelatednessClusterSweep:
     """#4435: ``run_relatedness_cluster_sweep`` is the standalone,
@@ -14924,4 +15091,73 @@ class TestRunSweepRelatednessClusterIntegration:
 
         # Advisory-only: a failed pass reports nothing but the rest of the
         # sweep (and the CLI's exit 0) is unaffected.
+        assert report.relatedness_clusters == []
+
+    def test_config_opt_in_enables_it_with_no_explicit_kwarg(
+        self, monkeypatch,
+    ) -> None:
+        # #4435 review: this must be reachable in production with no
+        # caller passing `discover_relatedness_clusters_sweep` at all —
+        # `coord drive-queue sweep` (absent `--relatedness-clusters`)
+        # doesn't — so `board_doctor.discover_relatedness_clusters: true`
+        # in coordinator.yml alone must be enough to arm it.
+        import coord.board_doctor as board_doctor_mod
+
+        monkeypatch.setattr(
+            board_doctor_mod, "_collect_rows_with_board",
+            lambda **_: ([], Board()),
+        )
+        fake_result = [{
+            "repo": "acme/widgets", "issue_numbers": [20, 21],
+            "confidence": 0.8, "rationale": "2 issues cluster", "alerted": True,
+        }]
+        config = Config(
+            repos=[Repo(name="acme/widgets", github="acme/widgets")],
+            machines=[],
+            board_doctor=BoardDoctorConfig(discover_relatedness_clusters=True),
+        )
+
+        report = board_doctor_mod.run_sweep(
+            config=config,
+            auto_refile=False, followthrough=False,
+            drop_predicted_after_edges=False, hold_merged_partial_dependents=False,
+            conflict_fix_ceiling_requeue=False, config_drift_autofix_apply=False,
+            base_sync_fix_ceiling_dispatch=False, auto_close_already_done=False,
+            relatedness_cluster_sweep=lambda **_kw: fake_result,
+        )
+
+        assert report.relatedness_clusters == fake_result
+
+    def test_an_explicit_false_kwarg_overrides_a_true_config(
+        self, monkeypatch,
+    ) -> None:
+        import coord.board_doctor as board_doctor_mod
+
+        monkeypatch.setattr(
+            board_doctor_mod, "_collect_rows_with_board",
+            lambda **_: ([], Board()),
+        )
+
+        def never_call(**_kwargs):
+            raise AssertionError(
+                "an explicit discover_relatedness_clusters_sweep=False "
+                "kwarg must win over a True config value"
+            )
+
+        config = Config(
+            repos=[Repo(name="acme/widgets", github="acme/widgets")],
+            machines=[],
+            board_doctor=BoardDoctorConfig(discover_relatedness_clusters=True),
+        )
+
+        report = board_doctor_mod.run_sweep(
+            config=config,
+            auto_refile=False, followthrough=False,
+            drop_predicted_after_edges=False, hold_merged_partial_dependents=False,
+            conflict_fix_ceiling_requeue=False, config_drift_autofix_apply=False,
+            base_sync_fix_ceiling_dispatch=False, auto_close_already_done=False,
+            discover_relatedness_clusters_sweep=False,
+            relatedness_cluster_sweep=never_call,
+        )
+
         assert report.relatedness_clusters == []
