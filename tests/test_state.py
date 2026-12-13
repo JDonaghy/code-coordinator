@@ -1166,7 +1166,13 @@ class TestReconcileBoardWriteHelpers:
         assert sibling[1] == "approve"
 
     def _insert_review_row(
-        self, *, assignment_id: str, branch: str, review_of_assignment_id: str
+        self,
+        *,
+        assignment_id: str,
+        branch: str,
+        review_of_assignment_id: str | None = None,
+        review_target: str | None = None,
+        issue_number: int = 42,
     ) -> None:
         from coord.models import Assignment
         from coord.state import record_dispatched_assignment
@@ -1174,7 +1180,7 @@ class TestReconcileBoardWriteHelpers:
         review = Assignment(
             machine_name="laptop",
             repo_name="myrepo",
-            issue_number=42,
+            issue_number=issue_number,
             issue_title="t",
             assignment_id=assignment_id,
             status="done",
@@ -1182,6 +1188,7 @@ class TestReconcileBoardWriteHelpers:
             type="review",
             dispatched_at=0.0,
             review_of_assignment_id=review_of_assignment_id,
+            review_target=review_target,
         )
         record_dispatched_assignment(assignment=review, repo_github="acme/myrepo")
 
@@ -1242,6 +1249,66 @@ class TestReconcileBoardWriteHelpers:
             "SELECT assignment_id FROM assignments WHERE type='review'"
         ).fetchall()
         assert remaining == []
+
+    def test_delete_assignments_for_issue_by_own_assignment_id(
+        self, coord_db
+    ) -> None:
+        """#4427: a size-triage leg's `type='review'` row carries no
+        `review_of_assignment_id` FK at all (it never reviewed another
+        assignment) — `assignment_id` lets a caller delete that ONE row by
+        its own id instead, leaving a sibling `type='review'` row for the
+        same issue untouched."""
+        from coord.db import get_connection
+        from coord.state import delete_assignments_for_issue
+
+        self._insert_review_row(
+            assignment_id="size-triage-leg",
+            branch="main",
+            review_target="size-triage-77",
+            issue_number=77,
+        )
+        self._insert_review_row(
+            assignment_id="rv-other",
+            branch="issue-77-fix",
+            review_of_assignment_id="w1",
+            issue_number=77,
+        )
+
+        deleted = delete_assignments_for_issue(
+            "myrepo", 77, types=("review",), assignment_id="size-triage-leg",
+        )
+
+        assert deleted == 1
+        conn = get_connection()
+        remaining = conn.execute(
+            "SELECT assignment_id FROM assignments WHERE type='review' ORDER BY assignment_id"
+        ).fetchall()
+        assert [r[0] for r in remaining] == ["rv-other"]
+
+    def test_count_review_rows_for_reset_by_assignment_id(self, coord_db) -> None:
+        """#4427: the re-read verification half of the same size-triage
+        delete — counts by the row's own id rather than the FK."""
+        from coord.state import count_review_rows_for_reset
+
+        self._insert_review_row(
+            assignment_id="size-triage-leg",
+            branch="main",
+            review_target="size-triage-77",
+            issue_number=77,
+        )
+
+        assert (
+            count_review_rows_for_reset(
+                "myrepo", 77, assignment_id="size-triage-leg",
+            )
+            == 1
+        )
+        assert (
+            count_review_rows_for_reset(
+                "myrepo", 77, assignment_id="no-such-id",
+            )
+            == 0
+        )
 
 
 class TestPromoteAdvisoryWithCommits:
