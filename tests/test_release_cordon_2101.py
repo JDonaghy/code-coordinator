@@ -1330,6 +1330,7 @@ def test_idle_overdue_cordon_silent_on_a_busy_host(tmp_home, monkeypatch):
     import time as _time
     import types
 
+    from coord import state as coord_state
     from coord.notifier import collect
 
     mp.local_set_cordon(
@@ -1337,9 +1338,42 @@ def test_idle_overdue_cordon_silent_on_a_busy_host(tmp_home, monkeypatch):
         created_at=_time.time() - 7200, ttl_seconds=3600,
     )
     monkeypatch.setattr(
-        collect, "_board_active",
-        lambda: [types.SimpleNamespace(machine_name="precision", status="running")],
+        coord_state, "build_board",
+        lambda: types.SimpleNamespace(
+            active=[types.SimpleNamespace(machine_name="precision", status="running")],
+        ),
     )
+    cfg = _FleetCfg([_FleetHost("precision")])
+
+    assert collect.idle_release_cordon_crits(cfg, now=_time.time()) == []
+
+
+def test_idle_release_cordon_crits_fails_closed_on_a_board_read_failure(
+    tmp_home, monkeypatch,
+):
+    """A board read failure must never read as "everyone is idle" (#4417).
+
+    `_board_active()` (used by `running_probes`, a different fail-open
+    caller) degrades a board failure to `[]`, which here would make
+    `busy_names` empty and `idle_names` every configured machine — inventing
+    a CRIT for a host that may well be busy. `idle_release_cordon_crits`
+    must instead fail CLOSED and report nothing, the same choice
+    `coord doctor` makes for the identical input.
+    """
+    import time as _time
+
+    from coord import state as coord_state
+    from coord.notifier import collect
+
+    mp.local_set_cordon(
+        "precision", target_version="0.5.232",
+        created_at=_time.time() - 7200, ttl_seconds=3600,
+    )
+
+    def _boom():
+        raise RuntimeError("board unavailable (test)")
+
+    monkeypatch.setattr(coord_state, "build_board", _boom)
     cfg = _FleetCfg([_FleetHost("precision")])
 
     assert collect.idle_release_cordon_crits(cfg, now=_time.time()) == []
@@ -1373,6 +1407,38 @@ def test_uncordoned_behind_host_reaches_the_notifier(tmp_home):
     assert halted.repo == "(release-cordon-behind:precision)"
     assert halted.urgent is True
     assert "precision is IDLE and 22 releases behind" in halted.reason
+
+
+def test_uncordoned_behind_host_silent_on_a_busy_host(tmp_home, monkeypatch):
+    """The exact same tick-named, behind host, but it has active work right
+    now — `uncordoned_behind_hosts` itself must not fire for a busy host."""
+    import time as _time
+    import types
+
+    from coord import release_propagate as rp
+    from coord import state as coord_state
+    from coord.commands.release import _state_dir
+    from coord.notifier import collect
+
+    rp.append_record(
+        _state_dir(),
+        rp.PropagationRecord(
+            started_at=1.0, target_version="0.5.232",
+            cordons={"cordoned": ["precision"]},
+        ),
+    )
+    monkeypatch.setattr(
+        coord_state, "build_board",
+        lambda: types.SimpleNamespace(
+            active=[types.SimpleNamespace(machine_name="precision", status="running")],
+        ),
+    )
+    cfg = _FleetCfg([_FleetHost("precision")])
+    fleet_health = _fleet_health({"precision": "0.5.210"})
+
+    assert collect.idle_release_cordon_crits(
+        cfg, now=_time.time(), fleet_health=fleet_health,
+    ) == []
 
 
 def test_uncordoned_behind_host_silent_when_no_tick_ever_named_it(tmp_home):
