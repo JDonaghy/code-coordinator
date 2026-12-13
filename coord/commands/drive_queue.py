@@ -4202,10 +4202,26 @@ def drive_queue_diagnose(output_json: bool, dry_run: bool, config_path: Path) ->
         "hourly sweep — see coord-board-doctor-fast.timer."
     ),
 )
+@click.option(
+    "--relatedness-clusters",
+    is_flag=True,
+    default=False,
+    help=(
+        "Force this invocation's relatedness-cluster discovery sweep "
+        "(#4435, coord.board_doctor.run_relatedness_cluster_sweep) ON "
+        "regardless of `board_doctor.discover_relatedness_clusters` in "
+        "coordinator.yml — a standalone, read-only pass that clusters "
+        "open/unqueued/epic-less issues per configured repo and logs an "
+        "advisory for any cluster confident enough to be worth filing an "
+        "epic + `## Work order` for (never auto-filed). Suppressed "
+        "automatically under `--mechanical-only`, same as every other "
+        "non-mechanical pass here."
+    ),
+)
 @_CONFIG_OPTION
 def drive_queue_sweep(
     output_json: bool, dry_run: bool, no_investigate: bool, no_followthrough: bool,
-    mechanical_only: bool, config_path: Path,
+    mechanical_only: bool, relatedness_clusters: bool, config_path: Path,
 ) -> None:
     """Board-doctor sweep: classify every stuck row, dispatch, record (#3758).
 
@@ -4302,6 +4318,18 @@ def drive_queue_sweep(
     cadence runs safely alongside the full hourly sweep: cheap, narrow,
     side-effect-bounded to the handful of causes `coord.
     board_doctor_policy.mechanical_causes()` names.
+
+    #4435: the relatedness-cluster discovery pass is OFF by default (it
+    pays for one fresh `gh issue list` per configured repo on top of the
+    rest of this sweep) and never touches a drive-queue/merge-queue row
+    at all — it scans every configured repo's own open, unqueued,
+    epic-less issues directly and alerts on any cluster confident enough
+    to be worth bundling into one epic. It reaches production two ways:
+    set `board_doctor.discover_relatedness_clusters: true` in
+    `coordinator.yml` so every scheduled sweep picks it up, or pass
+    `--relatedness-clusters` to force it on for just this invocation
+    (overriding config either way). `--mechanical-only` always suppresses
+    it, same as every other non-mechanical pass here.
     """
     from coord import board_doctor, board_doctor_followthrough, board_doctor_policy  # noqa: PLC0415
     from coord.board_service import is_remote  # noqa: PLC0415
@@ -4335,6 +4363,9 @@ def drive_queue_sweep(
             followthrough=not no_followthrough,
             mechanical_causes=(
                 board_doctor_policy.mechanical_causes() if mechanical_only else None
+            ),
+            discover_relatedness_clusters_sweep=(
+                True if relatedness_clusters else None
             ),
         )
     finally:

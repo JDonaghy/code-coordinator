@@ -62,7 +62,7 @@ import re
 import time as _time
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Callable, Collection, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Mapping, Sequence
 
 from coord import board_doctor_followthrough, queue_diagnose
 from coord.dao import TERMINAL_STATUSES as _ASSIGNMENT_TERMINAL_STATUSES
@@ -9124,18 +9124,45 @@ RELATEDNESS_CLUSTER_ALERT_CONFIDENCE = 0.5
 
 def _issue_carries_epic_label(issue: Mapping[str, Any]) -> bool:
     """``True`` when *issue* (one ``gh issue list --json ...,labels`` dict)
-    carries the tracking/epic label — the same
-    :data:`coord.milestone_order.TRACKING_ISSUE_LABEL`
-    :func:`coord.github_ops.is_epic_issue` checks, so "is this issue itself
-    an epic" has one answer across this codebase."""
-    from coord.milestone_order import TRACKING_ISSUE_LABEL  # noqa: PLC0415
+    carries the tracking/epic label — delegates to
+    :func:`coord.github_ops.labels_include_epic` so "is this issue itself
+    an epic" has one answer across this codebase (the same check
+    :func:`coord.github_ops.is_epic_issue` makes)."""
+    from coord import github_ops  # noqa: PLC0415
 
-    labels = {
-        lbl.get("name", "")
-        for lbl in (issue.get("labels") or ())
-        if isinstance(lbl, Mapping)
-    }
-    return TRACKING_ISSUE_LABEL in labels
+    return github_ops.labels_include_epic(issue.get("labels"))
+
+
+def _epic_member_issue_numbers(issues: Iterable[Mapping[str, Any]]) -> set[int]:
+    """Every issue number already claimed by an OPEN epic's own
+    ``## Work order``/``## Sub-issues`` block, across every *issues* entry
+    that itself carries the epic label (#4435 review).
+
+    "Epic-less" means more than "is not itself labelled epic": a sub-issue
+    or ``## Work order`` member of an EXISTING epic already has a home —
+    clustering it again here is exactly the false-positive bundling noise
+    #4421 says this gate must avoid, since :func:`coord.preflight_size.
+    propose_ride_along`'s existing epic-sibling machinery already bundles
+    those siblings. *issues* is the SAME raw ``gh issue list`` batch
+    :func:`relatedness_candidate_issues_for_repo` is filtering — every
+    epic's body is already in that one fetch, so finding its members costs
+    no extra `gh` call. A single epic whose body fails to parse (malformed
+    ``## Work order``/``## Sub-issues``) is skipped, never sinking the rest
+    of the exclusion set."""
+    from coord.milestone_order import parse_sub_issues, parse_work_order  # noqa: PLC0415
+
+    members: set[int] = set()
+    for issue in issues:
+        if not _issue_carries_epic_label(issue):
+            continue
+        body = issue.get("body") or ""
+        for parser in (parse_work_order, parse_sub_issues):
+            try:
+                work_order = parser(body)
+            except Exception:  # noqa: BLE001 — one unparseable epic body must not sink the exclusion set
+                continue
+            members.update(node.issue_number for node in work_order.nodes)
+    return members
 
 
 def relatedness_candidate_issues_for_repo(
@@ -9145,9 +9172,10 @@ def relatedness_candidate_issues_for_repo(
     queued_issue_numbers: Collection[int],
     list_issues: Callable[[str], list[dict]],
 ) -> list[Any]:
-    """Open, unqueued, epic-less issues in *github_repo*, converted to
-    :class:`~coord.preflight_size.CandidateIssue` for
-    :func:`~coord.preflight_size.discover_relatedness_clusters` (#4435).
+    """Open, unqueued, epic-less issues in *github_repo* (logged as
+    *repo_name*, the board-local name, in any read failure the caller
+    surfaces), converted to :class:`~coord.preflight_size.CandidateIssue`
+    for :func:`~coord.preflight_size.discover_relatedness_clusters` (#4435).
 
     *list_issues* is always :func:`coord.github_ops.
     get_relatedness_candidate_issues` in production — injectable so a test
@@ -9156,15 +9184,32 @@ def relatedness_candidate_issues_for_repo(
     board-local state `github_ops`'s own read has no way to know, so it is
     always resolved by the caller, never re-derived here from a second
     queue read.
+
+    "Epic-less" excludes both the epic issues themselves AND every issue
+    already claimed as a member of an open epic's own ``## Work order``/
+    ``## Sub-issues`` block (:func:`_epic_member_issue_numbers`) — those
+    siblings already have a home that :func:`coord.preflight_size.
+    propose_ride_along` bundles on its own, so re-clustering them here
+    would just be false-positive noise.
     """
     from coord.preflight_size import CandidateIssue  # noqa: PLC0415
 
+    all_issues = list_issues(github_repo)
+    epic_member_numbers = _epic_member_issue_numbers(all_issues)
+
     candidates: list[Any] = []
-    for issue in list_issues(github_repo):
+    for issue in all_issues:
         number = issue.get("number")
         if number is None or int(number) in queued_issue_numbers:
             continue
         if _issue_carries_epic_label(issue):
+            continue
+        if int(number) in epic_member_numbers:
+            _log.debug(
+                "relatedness-cluster sweep: %s issue #%s already belongs "
+                "to an epic's Work order/Sub-issues block — excluded",
+                repo_name, number,
+            )
             continue
         author_field = issue.get("author")
         login = (
@@ -9349,7 +9394,7 @@ def run_sweep(
     already_done_verify_sweep: Callable[..., list[dict]] = (
         run_already_done_verify_sweep
     ),
-    discover_relatedness_clusters_sweep: bool = False,
+    discover_relatedness_clusters_sweep: bool | None = None,
     relatedness_cluster_sweep: Callable[..., list[dict]] = run_relatedness_cluster_sweep,
 ) -> SweepReport:
     """Production entry point: :func:`collect_rows` then :func:`sweep` (#3758).
@@ -9541,14 +9586,32 @@ def run_sweep(
     other pass here it never touches *rows*/*board* at all: it scans every
     CONFIGURED REPO's own open issues directly — one `gh issue list` call
     per repo, every call — rather than working off *collect_rows*'s
-    already-fetched candidates, so *discover_relatedness_clusters_sweep*
-    defaults to ``False`` (every other kill switch above defaults
-    ``True``): a caller that wants it must opt in explicitly, rather than
-    every existing `run_sweep` call (tests included) paying for N fresh
-    `gh` reads it never asked for. No drive-queue row exists yet for the
-    issues it clusters — discovering that is the whole point.
+    already-fetched candidates.
+
+    *discover_relatedness_clusters_sweep* defaults to ``None``, NOT a plain
+    ``False`` (every other kill switch above defaults ``True``/``False``
+    directly): when the caller leaves it unset, this resolves live, every
+    call, to ``config``'s own ``board_doctor.discover_relatedness_
+    clusters`` (:data:`coord.config.BoardDoctorConfig.
+    discover_relatedness_clusters`, itself defaulting ``False``) — the same
+    "read fresh from config every sweep, no daemon restart needed" posture
+    *log_retention_days*/*backoff_initial_hours*/etc. already get a few
+    lines down. A caller that explicitly passes ``True``/``False`` (every
+    existing test, and the mechanical-only gate above) always wins over
+    config either way. Production's only caller, ``coord drive-queue
+    sweep``, leaves this ``None`` unless its own ``--relatedness-clusters``
+    flag is given (which forces ``True``) — so it is reachable in
+    production either via that one-shot CLI flag or via the
+    `coordinator.yml` knob, never a hardcoded default, since the sweep
+    pays for N fresh `gh` reads no existing `run_sweep` call should have to
+    opt out of by hand. No drive-queue row exists yet for the issues it
+    clusters — discovering that is the whole point.
     """
     board_doctor_cfg = getattr(config, "board_doctor", None)
+    if discover_relatedness_clusters_sweep is None:
+        discover_relatedness_clusters_sweep = bool(
+            getattr(board_doctor_cfg, "discover_relatedness_clusters", False)
+        )
     rows, board = _collect_rows_with_board(
         config=config,
         merge_pending_stale_after_seconds=(

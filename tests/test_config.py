@@ -4346,6 +4346,35 @@ def test_repo_board_doctor_triage_rejects_non_bool() -> None:
         _parse_board_doctor_repo_config({"triage": "true"}, 0)
 
 
+# ── #4435: board_doctor.discover_relatedness_clusters ─────────────────────
+
+
+def test_board_doctor_discover_relatedness_clusters_defaults_to_false() -> None:
+    """Unlike `triage`/`auto_refile`/`auto_split`/`config_drift_autofix`,
+    this is a brand new heuristic with a real false-positive risk (#4421),
+    so absent `board_doctor:` it stays OFF until an operator explicitly
+    arms it."""
+    cfg = _parse_board_doctor(None)
+    assert cfg.discover_relatedness_clusters is False
+
+
+def test_board_doctor_discover_relatedness_clusters_parses_bool() -> None:
+    assert _parse_board_doctor(
+        {"discover_relatedness_clusters": True}
+    ).discover_relatedness_clusters is True
+    assert _parse_board_doctor(
+        {"discover_relatedness_clusters": False}
+    ).discover_relatedness_clusters is False
+
+
+def test_board_doctor_discover_relatedness_clusters_rejects_non_bool() -> None:
+    with pytest.raises(
+        ConfigError,
+        match="board_doctor.discover_relatedness_clusters must be a boolean",
+    ):
+        _parse_board_doctor({"discover_relatedness_clusters": "true"})
+
+
 def test_repo_board_doctor_mechanic_leg_cap_defaults_to_one() -> None:
     cfg = _parse_board_doctor_repo_config(None, 0)
     assert cfg.mechanic_leg_cap == 1
