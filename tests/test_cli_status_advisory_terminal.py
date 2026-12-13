@@ -347,6 +347,58 @@ def test_doctor_names_a_by_hand_fallback_when_the_auto_cordon_write_fails(
     assert result.exit_code == 1, result.output
 
 
+def test_doctor_reports_when_the_uncordoned_behind_check_cannot_be_evaluated(
+    valid_config_path, monkeypatch, coord_db, tmp_path,
+) -> None:
+    """#4418: a journal/cordon-store read failure inside the uncordoned-behind
+    check must never collapse into a silent empty result — that is
+    indistinguishable from "nothing wrong". It degrades WITH visibility, same
+    as `release_cordon_idle`'s own probe, and does not fail `doctor` the way
+    a CRIT would (an unreadable store is UNKNOWN, not a confirmed problem)."""
+    from coord import release_cordon as rc
+    from coord.commands.status import doctor as doctor_cmd
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".coord").mkdir(exist_ok=True)
+
+    def _fake_check_all(machines, timeout=3.0, **kw):
+        return [
+            MachineStatus(
+                machine=m, state="online", latency_ms=1.0,
+                health={"version": "0.5.210"},
+            )
+            for m in machines
+        ]
+
+    monkeypatch.setattr(network_mod, "check_all", _fake_check_all)
+
+    def _boom(*a, **k):
+        raise RuntimeError("journal unreadable")
+
+    monkeypatch.setattr(rc, "uncordoned_behind_hosts", _boom)
+
+    runner = CliRunner()
+    result = runner.invoke(
+        doctor_cmd,
+        ["--config", str(valid_config_path), "--no-pypi", "--expected", "0.5.232"],
+        catch_exceptions=False,
+    )
+
+    assert "release cordons (coord release cordon):" in result.output, result.output
+    assert (
+        "could not evaluate the uncordoned-behind check: journal unreadable"
+        in result.output
+    ), result.output
+    # The degrade is UNKNOWN, not a confirmed problem — the release-cordons
+    # section itself must carry no CRIT line of its own (any CRIT in the
+    # wider output here is from the unrelated capabilities/repos/version
+    # mismatches the deliberately bare health stub produces).
+    assert "IDLE and 22 releases behind" not in result.output, result.output
+    cordon_section = result.output.split("release cordons (coord release cordon):")[1]
+    cordon_section = cordon_section.split("\n\n")[0]
+    assert "CRIT" not in cordon_section, cordon_section
+
+
 def test_doctor_stays_quiet_for_an_idle_behind_host_with_no_cordon_but_no_tick_yet(
     valid_config_path, monkeypatch, coord_db, tmp_path,
 ) -> None:

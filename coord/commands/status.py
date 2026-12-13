@@ -2398,6 +2398,7 @@ def doctor(
     # Uses the SAME `host_versions`/`idle_names`/cordon store already built
     # above for `overdue_idle` — one read, two pure questions asked of it.
     uncordoned_behind: tuple[UncordonedBehind, ...] = ()
+    uncordoned_behind_error: str | None = None
     if busy_names is not None:
         try:
             confirmed_cordoned, confirmed_target = _last_tick_cordon_verdict()
@@ -2410,8 +2411,13 @@ def doctor(
                 confirmed_cordoned=confirmed_cordoned,
                 confirmed_target_version=confirmed_target,
             )
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            # #4418: degrade WITH visibility, same as `release_cordon_idle`'s
+            # own probe (`Severity.UNKNOWN` / "could not read the cordon
+            # store: {exc}") — an empty tuple here is indistinguishable from
+            # "nothing wrong" unless we say the check itself didn't run.
             uncordoned_behind = ()
+            uncordoned_behind_error = str(exc)
     # #4416: #4392's CRIT above was entirely passive — the host stayed
     # exactly as eligible for new dispatch as before the finding existed,
     # which is how the original incident ran for 3+ hours despite `coord
@@ -2444,9 +2450,17 @@ def doctor(
                 )
         except Exception as exc:  # noqa: BLE001 — doctor must still report everything else
             auto_cordon_errors[stuck.machine] = str(exc)
-    if overdue_idle or uncordoned_behind:
+    if overdue_idle or uncordoned_behind or uncordoned_behind_error:
         click.echo("")
         click.echo("release cordons (coord release cordon):")
+        if uncordoned_behind_error is not None:
+            # #4418: UNKNOWN, not a problem — surfaced so an unreadable
+            # cordon store is never indistinguishable from "nothing wrong",
+            # but it does not fail `doctor` the way a CRIT would.
+            click.echo(
+                "  ⚠ could not evaluate the uncordoned-behind check: "
+                f"{uncordoned_behind_error}"
+            )
         for overdue in overdue_idle:
             any_problem = True
             click.echo(f"  ✗ CRIT: {overdue.message}")
