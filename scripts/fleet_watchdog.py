@@ -58,6 +58,7 @@ import argparse
 import functools
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -812,6 +813,78 @@ def _repair_orphaned_worktree(ctx: WatchdogContext, *, wt: Path, assignment_id: 
     return True, f"removed orphaned worktree {wt}"
 
 
+def _claude_channel_state(ctx: WatchdogContext) -> tuple[Path, str, str, str] | None:
+    """``(binary, channel, installed, target)`` or ``None`` when unknowable.
+
+    Stdlib only (constraint 3): the registry fetch and version parse mirror
+    ``coord.health.checks.claude_version`` rather than importing it.
+    """
+    binary = ctx.home / ".local" / "bin" / "claude"
+    if not binary.exists():
+        return None
+    channel = "latest"
+    try:
+        value = json.loads((ctx.home / ".claude" / "settings.json").read_text()).get("autoUpdatesChannel")
+        if value in ("latest", "stable"):
+            channel = value
+    except (OSError, ValueError, AttributeError):
+        pass
+    ver = re.compile(r"\d+(?:\.\d+)+")
+    try:
+        out = subprocess.run([str(binary), "--version"], capture_output=True, text=True, timeout=30).stdout
+        installed = ver.search(out)
+        url = "https://registry.npmjs.org/-/package/@anthropic-ai/claude-code/dist-tags"
+        with urllib.request.urlopen(url, timeout=ctx.http_timeout * 2) as resp:
+            target = json.load(resp).get(channel)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if not installed or not isinstance(target, str) or not ver.fullmatch(target):
+        return None
+    return binary, channel, installed.group(0), target
+
+
+def _version_tuple(v: str) -> tuple[int, ...]:
+    return tuple(int(p) for p in v.split("."))
+
+
+def check_claude_version_drift(ctx: WatchdogContext) -> list[Finding]:
+    """Tier 1 item 7: ``claude`` behind its own update channel.
+
+    Claude's auto-updater only fires when an interactive session starts, so a
+    host that only runs headless ``claude -p`` workers never updates. Behind
+    means strictly older than what the host's configured channel points at; an
+    install *ahead* of its channel (just switched to ``stable``) is left alone.
+    """
+    state = _claude_channel_state(ctx)
+    if state is None:
+        return []
+    _binary, channel, installed, target = state
+    if _version_tuple(installed) >= _version_tuple(target):
+        return []
+    return [
+        Finding(
+            condition="claude-version-drift",
+            signature="claude-version-drift",
+            tier=1,
+            summary=f"claude {installed} is behind {channel} ({target})",
+            repair_fn=_repair_claude_version_drift,
+        )
+    ]
+
+
+def _repair_claude_version_drift(ctx: WatchdogContext) -> tuple[bool, str]:
+    state = _claude_channel_state(ctx)
+    if state is None:
+        return True, "claude state no longer readable — nothing to do"
+    binary, channel, installed, target = state
+    if _version_tuple(installed) >= _version_tuple(target):
+        return True, f"claude already {installed} ({channel})"
+    proc = subprocess.run([str(binary), "update"], capture_output=True, text=True, timeout=600)
+    if proc.returncode != 0:
+        return False, (proc.stderr or proc.stdout).strip()[-500:]
+    return True, f"claude update: {installed} -> {channel} {target}"
+
+
 TIER1_CHECKS: list[Check] = [
     Check("venv-rollback", 1, check_venv_rollback),
     Check("local-bin-symlink", 1, check_local_bin_symlink),
@@ -819,6 +892,7 @@ TIER1_CHECKS: list[Check] = [
     Check("stale-git-lock", 1, check_stale_git_lock),
     Check("expired-cordon", 1, check_expired_cordon),
     Check("orphaned-worktree", 1, check_orphaned_worktrees),
+    Check("claude-version-drift", 1, check_claude_version_drift),
 ]
 
 
