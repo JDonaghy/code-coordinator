@@ -578,6 +578,18 @@ def idle_release_cordon_crits(
     ``urgent=True`` unconditionally, same rule `drain_overdue` applies: a
     host already excluded from (or wrongly left eligible for) new dispatch
     is the #1632 "opts out of quiet hours" class, not a severity judgement.
+
+    Fails CLOSED on a board read failure, deliberately the opposite of this
+    module's own "fail open to nothing" rule (see the module docstring):
+    both conditions below mean "idle", and the module-level
+    ``_board_active()`` helper (used by :func:`running_probes`, where
+    "nothing active" safely means "no probes to emit") degrades a board
+    failure to an empty list — which here would read as *every configured
+    machine is idle* and invent a CRIT for every busy, cordoned host.
+    ``coord doctor`` (``coord/commands/status.py``) makes the same choice
+    for the identical input, for the identical reason: a board we can't
+    read tells us nothing about which hosts are idle, so we skip both
+    checks rather than guess.
     """
     from coord.commands.release import _last_tick_cordoned_hosts  # noqa: PLC0415
     from coord.machine_pause import cordons as fetch_cordons  # noqa: PLC0415
@@ -585,6 +597,7 @@ def idle_release_cordon_crits(
         idle_overdue_cordons,
         uncordoned_behind_hosts,
     )
+    from coord.state import build_board  # noqa: PLC0415
 
     try:
         live = fetch_cordons(now=now)
@@ -592,10 +605,16 @@ def idle_release_cordon_crits(
         log.debug("notifier: cordon store unavailable (%s)", exc)
         live = {}
 
+    try:
+        board = build_board()
+    except Exception as exc:  # noqa: BLE001 — fail CLOSED, see docstring above
+        log.debug("notifier: board unavailable, skipping idle cordon checks (%s)", exc)
+        return []
+
     machine_names = {m.name for m in getattr(config, "machines", ()) or () if m.name}
     busy_names = {
         str(getattr(a, "machine_name", "") or "")
-        for a in _board_active()
+        for a in getattr(board, "active", []) or []
         if str(getattr(a, "status", "")) in _ACTIVE_STATUSES
     }
     idle_names = machine_names - busy_names
