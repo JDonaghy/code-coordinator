@@ -23,10 +23,15 @@ from coord.milestone_order import parse_sub_issues
 from coord.models import SplitChunk, SplitProposal
 from coord.overlap_predict import parse_declared_files
 from coord.preflight_size import (
+    DEFAULT_EDGE_CONFIDENCE_THRESHOLD,
+    DEFAULT_PROXIMITY_HOURS,
     DEFAULT_THRESHOLDS,
+    DEFAULT_TITLE_SIMILARITY_THRESHOLD,
     MAX_TRANCHE_MEMBERS,
     MIN_TRANCHE_MEMBERS,
     NO_BACKEND_SPLIT_MARKER,
+    CandidateIssue,
+    RelatednessCluster,
     SealedAmendment,
     SiblingIssue,
     SizeThresholds,
@@ -34,7 +39,9 @@ from coord.preflight_size import (
     build_cross_backend_split_proposal,
     build_slice_child_body,
     detect_cross_backend_scope,
+    discover_relatedness_clusters,
     propose_tranche,
+    render_relatedness_cluster_advisory,
     render_tranche_advisory,
     score_issue_size,
     sealed_amendment_numbers,
@@ -2594,3 +2601,312 @@ class TestTrancheMemberCapConstants:
     def test_defaults_match_the_4129_fallback_rules(self) -> None:
         assert MIN_TRANCHE_MEMBERS == 3
         assert MAX_TRANCHE_MEMBERS == 9
+
+
+# ── discover_relatedness_clusters / render_relatedness_cluster_advisory (#4434) ──
+
+
+class TestDiscoverRelatednessClustersFileOverlap:
+    def test_two_issues_sharing_a_declared_file_cluster(self) -> None:
+        candidates = [
+            CandidateIssue(
+                issue_number=101,
+                title="Spacing primitive missing on Grid",
+                body=_files_body("src/widgets/grid.rs"),
+            ),
+            CandidateIssue(
+                issue_number=102,
+                title="Totally unrelated title for the other one",
+                body=_files_body("src/widgets/grid.rs"),
+            ),
+        ]
+        clusters = discover_relatedness_clusters(candidates)
+        assert len(clusters) == 1
+        cluster = clusters[0]
+        assert cluster.issue_numbers == (101, 102)
+        assert "grid.rs" in cluster.members[1].reason
+
+    def test_disjoint_files_and_titles_do_not_cluster(self) -> None:
+        candidates = [
+            CandidateIssue(
+                issue_number=201,
+                title="Alpha widget crashes on resize",
+                body=_files_body("src/alpha/resize.rs"),
+            ),
+            CandidateIssue(
+                issue_number=202,
+                title="Beta exporter mis-renders PNG output",
+                body=_files_body("src/beta/export.rs"),
+            ),
+        ]
+        assert discover_relatedness_clusters(candidates) == ()
+
+
+class TestDiscoverRelatednessClustersTitleSimilarity:
+    def test_shared_title_words_above_threshold_cluster(self) -> None:
+        candidates = [
+            CandidateIssue(
+                issue_number=301,
+                title="No inter-item spacing primitive: TreeTable",
+                body="TreeTable rows render flush against each other.",
+            ),
+            CandidateIssue(
+                issue_number=302,
+                title="No inter-item spacing primitive: IconGrid",
+                body="IconGrid cells render flush against each other.",
+            ),
+            CandidateIssue(
+                issue_number=303,
+                title="No inter-item spacing primitive: ListView",
+                body="ListView rows render flush against each other.",
+            ),
+        ]
+        clusters = discover_relatedness_clusters(candidates)
+        assert len(clusters) == 1
+        assert clusters[0].issue_numbers == (301, 302, 303)
+
+    def test_a_couple_of_shared_generic_words_is_not_enough(self) -> None:
+        candidates = [
+            CandidateIssue(
+                issue_number=401,
+                title="Widget crashes on startup",
+                body="Something about a widget breaking during startup.",
+            ),
+            CandidateIssue(
+                issue_number=402,
+                title="Widget flickers during resize",
+                body="A different widget flickering while being resized.",
+            ),
+        ]
+        assert discover_relatedness_clusters(candidates) == ()
+
+
+class TestDiscoverRelatednessClustersProximity:
+    def test_same_author_close_in_time_with_weak_title_overlap_clusters(self) -> None:
+        base = 1_700_000_000.0
+        candidates = [
+            CandidateIssue(
+                issue_number=501,
+                title="No spacing primitive on Grid widget",
+                body="Grid cells are flush.",
+                created_at=base,
+                author="jdonaghy",
+            ),
+            CandidateIssue(
+                issue_number=502,
+                title="No spacing primitive on List widget",
+                body="List rows are flush.",
+                created_at=base + 1800,  # 30 minutes later
+                author="jdonaghy",
+            ),
+        ]
+        clusters = discover_relatedness_clusters(candidates)
+        assert len(clusters) == 1
+        assert clusters[0].issue_numbers == (501, 502)
+        reason = clusters[0].members[1].reason
+        assert "same author" in reason
+
+    def test_proximity_alone_within_a_minute_is_still_too_weak(self) -> None:
+        base = 1_700_000_000.0
+        candidates = [
+            CandidateIssue(
+                issue_number=601,
+                title="Completely different alpha topic",
+                body="Nothing shared here at all.",
+                created_at=base,
+                author="jdonaghy",
+            ),
+            CandidateIssue(
+                issue_number=602,
+                title="Wholly separate beta concern",
+                body="No overlap whatsoever with the other one.",
+                created_at=base + 60,
+                author="jdonaghy",
+            ),
+        ]
+        assert discover_relatedness_clusters(candidates) == ()
+
+    def test_different_authors_never_get_a_proximity_signal(self) -> None:
+        base = 1_700_000_000.0
+        candidates = [
+            CandidateIssue(
+                issue_number=701,
+                title="Completely different alpha topic",
+                body="Nothing shared here at all.",
+                created_at=base,
+                author="alice",
+            ),
+            CandidateIssue(
+                issue_number=702,
+                title="Wholly separate beta concern",
+                body="No overlap whatsoever with the other one.",
+                created_at=base + 60,
+                author="bob",
+            ),
+        ]
+        assert discover_relatedness_clusters(candidates) == ()
+
+    def test_missing_created_at_never_fires_proximity(self) -> None:
+        candidates = [
+            CandidateIssue(
+                issue_number=801,
+                title="Completely different alpha topic",
+                body="Nothing shared here at all.",
+                author="jdonaghy",
+            ),
+            CandidateIssue(
+                issue_number=802,
+                title="Wholly separate beta concern",
+                body="No overlap whatsoever with the other one.",
+                author="jdonaghy",
+            ),
+        ]
+        assert discover_relatedness_clusters(candidates) == ()
+
+
+class TestDiscoverRelatednessClustersCombinedConfidence:
+    def test_corroborating_signals_raise_confidence_above_either_alone(self) -> None:
+        base = 1_700_000_000.0
+        shared_file_only = [
+            CandidateIssue(
+                issue_number=901,
+                title="Totally different alpha",
+                body=_files_body("src/shared/module.rs"),
+            ),
+            CandidateIssue(
+                issue_number=902,
+                title="Wholly separate beta",
+                body=_files_body("src/shared/module.rs"),
+            ),
+        ]
+        file_only_confidence = discover_relatedness_clusters(shared_file_only)[0].confidence
+
+        file_and_proximity = [
+            CandidateIssue(
+                issue_number=903,
+                title="Totally different alpha",
+                body=_files_body("src/shared/module.rs"),
+                created_at=base,
+                author="jdonaghy",
+            ),
+            CandidateIssue(
+                issue_number=904,
+                title="Wholly separate beta",
+                body=_files_body("src/shared/module.rs"),
+                created_at=base + 600,
+                author="jdonaghy",
+            ),
+        ]
+        combined_confidence = discover_relatedness_clusters(file_and_proximity)[0].confidence
+
+        assert combined_confidence > file_only_confidence
+
+    def test_transitive_membership_via_different_signals(self) -> None:
+        # #101 <-> #102 share a file; #102 <-> #103 share title words; #101
+        # and #103 share neither directly -- all three must still land in
+        # one cluster via #102's transitive bridge.
+        candidates = [
+            CandidateIssue(
+                issue_number=1001,
+                title="Alpha widget needs a fix",
+                body=_files_body("src/shared/module.rs"),
+            ),
+            CandidateIssue(
+                issue_number=1002,
+                title="No inter-item spacing primitive anywhere",
+                body=_files_body("src/shared/module.rs"),
+            ),
+            CandidateIssue(
+                issue_number=1003,
+                title="No inter-item spacing primitive anywhere else",
+                body="Totally different files and content.",
+            ),
+        ]
+        clusters = discover_relatedness_clusters(candidates)
+        assert len(clusters) == 1
+        assert clusters[0].issue_numbers == (1001, 1002, 1003)
+
+
+class TestDiscoverRelatednessClustersEdgeCases:
+    def test_fewer_than_two_candidates_returns_nothing(self) -> None:
+        assert discover_relatedness_clusters([]) == ()
+        assert (
+            discover_relatedness_clusters(
+                [CandidateIssue(issue_number=1, title="Solo issue")]
+            )
+            == ()
+        )
+
+    def test_results_sorted_by_confidence_then_issue_number(self) -> None:
+        candidates = [
+            # Strong cluster: shared file AND shared title words.
+            CandidateIssue(
+                issue_number=2001,
+                title="No inter-item spacing primitive: Grid",
+                body=_files_body("src/shared/spacing.rs"),
+            ),
+            CandidateIssue(
+                issue_number=2002,
+                title="No inter-item spacing primitive: List",
+                body=_files_body("src/shared/spacing.rs"),
+            ),
+            # Weaker cluster: file overlap only.
+            CandidateIssue(
+                issue_number=1001,
+                title="Alpha widget needs a fix",
+                body=_files_body("src/other/module.rs"),
+            ),
+            CandidateIssue(
+                issue_number=1002,
+                title="Beta widget needs a different fix",
+                body=_files_body("src/other/module.rs"),
+            ),
+        ]
+        clusters = discover_relatedness_clusters(candidates)
+        assert len(clusters) == 2
+        assert clusters[0].confidence >= clusters[1].confidence
+        assert clusters[0].issue_numbers == (2001, 2002)
+        assert clusters[1].issue_numbers == (1001, 1002)
+
+    def test_custom_thresholds_are_honored(self) -> None:
+        candidates = [
+            CandidateIssue(issue_number=1, title="Grid alpha beta gamma delta"),
+            CandidateIssue(issue_number=2, title="List alpha beta gamma epsilon"),
+        ]
+        # Default threshold is loose enough to catch this; tightening it to
+        # near-1.0 must suppress the cluster.
+        assert discover_relatedness_clusters(candidates) != ()
+        assert (
+            discover_relatedness_clusters(
+                candidates, title_similarity_threshold=0.99, edge_confidence_threshold=0.99
+            )
+            == ()
+        )
+
+    def test_defaults_are_the_documented_constants(self) -> None:
+        assert DEFAULT_TITLE_SIMILARITY_THRESHOLD == 0.35
+        assert DEFAULT_PROXIMITY_HOURS == 24.0
+        assert DEFAULT_EDGE_CONFIDENCE_THRESHOLD == 0.3
+
+
+class TestRenderRelatednessClusterAdvisory:
+    def test_renders_members_and_rationale(self) -> None:
+        candidates = [
+            CandidateIssue(
+                issue_number=11,
+                title="No inter-item spacing primitive: Grid",
+                body=_files_body("src/shared/spacing.rs"),
+            ),
+            CandidateIssue(
+                issue_number=12,
+                title="No inter-item spacing primitive: List",
+                body=_files_body("src/shared/spacing.rs"),
+            ),
+        ]
+        cluster = discover_relatedness_clusters(candidates)[0]
+        assert isinstance(cluster, RelatednessCluster)
+        text = render_relatedness_cluster_advisory(cluster)
+        assert "#11" in text and "#12" in text
+        assert "Relatedness cluster found" in text
+        assert f"{cluster.confidence:.2f}" in text
+        assert cluster.rationale in text
