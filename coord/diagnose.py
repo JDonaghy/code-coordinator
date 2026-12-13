@@ -270,6 +270,43 @@ def _is_size_triage_row(assignment: "Assignment") -> bool:
     )
 
 
+def _size_triage_has_parseable_verdict(assignment: "Assignment", config: "Config") -> bool:
+    """#4427: whether a terminal size-triage row (:func:`_is_size_triage_row`)
+    produced a parseable verdict — the SAME observation
+    ``enforce_preflight_guard``'s terminal-match branch (``dispatch.py``)
+    makes before deciding ``triage_cleared``, so diagnose can never answer
+    "is this leg dead?" differently than the guard that actually gates
+    dispatch. Fetches the raw transcript and runs it through
+    :func:`coord.decomposition_chat.parse_size_triage_response`; ``True``
+    for any parseable verdict (PROCEED or SPLIT — both clear the guard),
+    ``False`` when the log is unreachable or the response had no parseable
+    ``SIZE_TRIAGE_VERDICT`` block. Read-only; safe during ``--dry-run``."""
+    from coord.decomposition_chat import (  # noqa: PLC0415
+        SizeTriageError,
+        parse_size_triage_response,
+    )
+    from coord.notify import _fetch_raw_log_text_by_id  # noqa: PLC0415
+
+    if not assignment.assignment_id:
+        return False
+    machine = _resolve_machine(config, assignment.machine_name)
+    if machine is None:
+        return False
+    raw_log = _fetch_raw_log_text_by_id(assignment.assignment_id, None, machine.host)
+    if raw_log is None:
+        return False
+    try:
+        parse_size_triage_response(
+            raw_log,
+            repo_name=assignment.repo_name,
+            issue_number=assignment.issue_number,
+            issue_title=f"issue #{assignment.issue_number}",
+        )
+    except SizeTriageError:
+        return False
+    return True
+
+
 def _flag_contradictory_failed(latest: "Assignment", res: DiagnoseResult) -> None:
     """#1451: flag a ``status='failed'`` work row whose own fields already
     prove it isn't — a passing test verdict and/or an approved review on a
@@ -1323,24 +1360,40 @@ def _recover_review(
             res.findings.append("findings NOT recoverable from transcript — re-review needed")
             res.needs_reset = True
     elif _is_size_triage_row(latest) and latest.status == "done":
-        # #4427: a size-triage leg finalised `done` without ever posting a
-        # parseable `SIZE_TRIAGE_VERDICT` block. It never carries a
-        # `review_verdict` at all — `dispatch_size_triage_review`'s own
-        # comment: its result is consumed straight out of the raw
-        # transcript by `enforce_preflight_guard`
-        # (`parse_size_triage_response`), not through this row's
-        # `review_verdict` field — so this branch is the row's ONLY
-        # terminal "done" shape, not a special case of the generic #812
-        # "no verdict" one just below. `_recover_review_findings` expects
-        # the REVIEW_VERDICT/END_REVIEW markers a real review posts, which
-        # this session never produces, so it is never attempted here —
-        # only `--reset` (`_reset_size_triage_stage`) actually clears this.
-        res.findings.append(
-            "size-triage leg finalised as done but never posted a "
-            "SIZE_TRIAGE_VERDICT — re-run with --reset to clear it so the "
-            "next drive-queue tick dispatches a fresh triage review (#4427)"
-        )
-        res.needs_reset = True
+        # #4427: a size-triage row never carries a `review_verdict` at all
+        # — `dispatch_size_triage_review`'s own comment: its result is
+        # consumed straight out of the raw transcript by
+        # `enforce_preflight_guard` (`parse_size_triage_response`), not
+        # through this row's `review_verdict` field — so this branch is
+        # the row's ONLY terminal "done" shape, not a special case of the
+        # generic #812 "no verdict" one just below.
+        #
+        # `latest.status == "done"` alone does NOT mean the leg is dead:
+        # the guard's own terminal-row branch (`dispatch.py`,
+        # `enforce_preflight_guard`) answers "is this done?" by fetching
+        # the raw transcript and running `parse_size_triage_response` —
+        # ANY parseable verdict (PROCEED or SPLIT) makes it
+        # `triage_cleared=True`, i.e. healthy, not stuck. Asking a
+        # different question here (just `status == "done"`) made diagnose
+        # flag every finished triage leg, including ones that posted a
+        # valid verdict, so `_size_triage_has_parseable_verdict` below
+        # replicates the guard's exact check instead of inventing a
+        # second one.
+        if _size_triage_has_parseable_verdict(latest, config):
+            res.findings.append(
+                "size-triage leg finalised as done with a parseable "
+                "verdict — the preflight guard already treats this as "
+                "cleared; nothing to recover"
+            )
+            res.recovered = True
+        else:
+            res.findings.append(
+                "size-triage leg finalised as done but never posted a "
+                "parseable SIZE_TRIAGE_VERDICT — re-run with --reset to "
+                "clear it so the next drive-queue tick dispatches a fresh "
+                "triage review (#4427)"
+            )
+            res.needs_reset = True
     elif latest.status == "done" and verdict is None:
         # #812: review finalised as done but no verdict was ever captured.
         # The session likely failed to start (no session_id, no exit_code) or
@@ -2022,20 +2075,9 @@ def _do_reset(
         return
 
     if stage == "review":
-        # #4427: a size-triage leg is dispatched with `type="review"` (see
-        # `coord.decomposition_chat.dispatch_size_triage_review`'s own
-        # comment) purely to reuse the agent's read-only deny-list — it
-        # never reviewed another assignment, so it carries no
-        # `review_of_assignment_id` FK and there is no corresponding
-        # `work`/`plan` row to reset either. `_reset_review_stage` below is
-        # keyed on exactly that FK (and `reset_work_review_state` is keyed
-        # on a `work`/`plan` row), so both match zero rows against it —
-        # the dead-leg-never-clears incident this closes. Checked BEFORE
-        # the #3668 superseded-leg branch: `_superseded_review_target`
-        # already returns `None` for a size-triage row (no done work leg
-        # exists yet to be superseded), so ordering doesn't matter for
-        # correctness, but checking the narrower, cheaper case first reads
-        # clearer.
+        # #4427: a size-triage row needs its own reset shape — see
+        # `_reset_size_triage_stage`'s docstring for why (no FK, no
+        # `work`/`plan` row to key the generic review reset on).
         if _is_size_triage_row(latest):
             _reset_size_triage_stage(
                 config, repo_name, issue_number, res,
@@ -2376,16 +2418,17 @@ def _reset_size_triage_stage(
         repo_name, issue_number, assignment_id=assignment_id,
     )
     if still_present:
-        res.actions_taken.append(
+        res.findings.append(
             f"delete requested for {deleted} size-triage row(s), but "
             f"{still_present} still present on re-read — the row delete did "
-            "NOT persist"
+            "NOT persist; --reset did not recover this issue"
         )
-    else:
-        res.actions_taken.append(
-            f"deleted {deleted} size-triage row(s) → stage grey, "
-            "re-triageable on the next drive-queue tick"
-        )
+        res.needs_reset = True
+        return
+    res.actions_taken.append(
+        f"deleted {deleted} size-triage row(s) → stage grey, "
+        "re-triageable on the next drive-queue tick"
+    )
     res.reset_performed = True
     res.recovered = True
     res.branch_preserved = True

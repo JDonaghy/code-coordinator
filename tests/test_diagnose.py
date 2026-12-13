@@ -685,6 +685,11 @@ def test_size_triage_done_no_verdict_needs_reset_with_own_message(
     monkeypatch.setattr(
         "coord.state.load_assignment_review_findings", lambda aid: None
     )
+    # No parseable SIZE_TRIAGE_VERDICT in the transcript — the dead-leg case.
+    monkeypatch.setattr(
+        "coord.notify._fetch_raw_log_text_by_id",
+        lambda aid, log_path, host: "agent crashed before posting anything",
+    )
     a = _assign(
         aid="st1", typ="review", status="done", verdict=None,
         review_target="size-triage-3392", issue=3392,
@@ -698,6 +703,36 @@ def test_size_triage_done_no_verdict_needs_reset_with_own_message(
     # markers — never attempted for a size-triage leg, which doesn't produce
     # them.
     assert "st1" not in calls["recover"]
+
+
+def test_size_triage_done_with_parseable_verdict_is_not_flagged(
+    monkeypatch, config
+) -> None:
+    """#4427 fix-review: a size-triage leg that finalised `done` AFTER
+    posting a parseable verdict (PROCEED here) must read as healthy — the
+    same observation `enforce_preflight_guard`'s terminal-row branch makes
+    before setting `triage_cleared=True`. Flagging it dead would make
+    `coord diagnose --reset` delete a good verdict and pay for a fresh
+    triage session for no reason."""
+    calls = _stub(monkeypatch, session="dead", recover_verdict=None)
+    monkeypatch.setattr(
+        "coord.state.load_assignment_review_findings", lambda aid: None
+    )
+    monkeypatch.setattr(
+        "coord.notify._fetch_raw_log_text_by_id",
+        lambda aid, log_path, host: (
+            "SIZE_TRIAGE_VERDICT: proceed\nEND_SIZE_TRIAGE\n"
+        ),
+    )
+    a = _assign(
+        aid="st2", typ="review", status="done", verdict=None,
+        review_target="size-triage-3393", issue=3393,
+    )
+    board = Board(completed=[a])
+    res = diagnose.diagnose_stage(board, config, "api", 3393, "review")
+    assert res.needs_reset is False
+    assert res.recovered is True
+    assert "st2" not in calls["recover"]
 
 
 # ── #1180: review stage must see wedged test-author/mock-author rows ────────
@@ -1180,6 +1215,35 @@ def test_reset_size_triage_deletes_row_by_own_id_not_fk(monkeypatch, config) -> 
     assert res.branch_preserved is True
     assert delete_calls == [("api", 3392, ("review",), None, "st1")]
     assert any("deleted 1 size-triage row" in x for x in res.actions_taken)
+
+
+def test_reset_size_triage_delete_that_does_not_persist_is_not_recovered(
+    monkeypatch, config
+) -> None:
+    """#4427 fix-review: when the re-read after the delete still finds the
+    row, the reset must report failure, not success — `needs_reset=True`,
+    `reset_performed`/`recovered` both False — so callers that gate on
+    `res.needs_reset or not res.recovered` (board_doctor.py's #2096 check,
+    the CLI exit code) correctly treat this as still-broken instead of
+    recovered."""
+    _stub(monkeypatch, session="dead")
+    monkeypatch.setattr(
+        "coord.state.delete_assignments_for_issue", lambda *a, **k: 1
+    )
+    # The delete's own rowcount says 1, but the row is still there on re-read.
+    monkeypatch.setattr("coord.state.count_review_rows_for_reset", lambda *a, **k: 1)
+
+    a = _assign(
+        aid="st1b", typ="review", status="done", verdict=None,
+        review_target="size-triage-3394", issue=3394,
+    )
+    board = Board(completed=[a])
+    res = diagnose.diagnose_stage(board, config, "api", 3394, "review", reset=True)
+
+    assert res.recovered is False
+    assert res.reset_performed is False
+    assert res.needs_reset is True
+    assert any("did NOT persist" in x for x in res.findings), res.findings
 
 
 def test_reset_size_triage_stops_live_session_first(monkeypatch, config) -> None:
