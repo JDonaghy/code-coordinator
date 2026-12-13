@@ -13,6 +13,7 @@ re-acted on, and ``dry_run=True`` mutates nothing.
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -45,6 +46,7 @@ from coord.board_doctor import (
     MECHANICAL_SWEEP_COUNTER_NAMESPACE,
     MERGE_PENDING_STALE_AFTER_SECONDS,
     NEXT_ACTION_UNPERFORMED_STALE_AFTER_SECONDS,
+    RELATEDNESS_CLUSTER_ALERT_CONFIDENCE,
     STRANDED_PREREQ_OPT_OUT_LABEL,
     TEST_FAILURE_EDGE_COUNTER_NAMESPACE,
     TIER_ALERT,
@@ -56,6 +58,7 @@ from coord.board_doctor import (
     _ceiling_blocked_integration_red_candidates,
     _dispatch_base_sync_fix,
     _episode_stuck_row,
+    _issue_carries_epic_label,
     _reclassify_blocked_never_nothing_blocking,
     _reclassify_branch_merged_guard,
     _reclassify_ceiling_blocked,
@@ -84,12 +87,14 @@ from coord.board_doctor import (
     next_action_unperformed_rows,
     no_progress_rows,
     predicted_after_target_drop_reason,
+    relatedness_candidate_issues_for_repo,
     run_already_done_verify_sweep,
     run_base_sync_fix_ceiling_sweep,
     run_conflict_fix_ceiling_pending_sweep,
     run_followthrough_sweep,
     run_pending_refile_close_sweep,
     run_refile_sweep,
+    run_relatedness_cluster_sweep,
     smoke_no_verdict_rows,
     stranded_prereq_dep,
     stranded_prereq_guard,
@@ -14597,3 +14602,326 @@ class TestRunSweepAlreadyDoneIntegration:
         assert report.already_done_verify == [
             {"repo": "acme/widgets", "issue": 67, "action": "would-close", "detail": "would close"},
         ]
+
+
+class TestIssueCarriesEpicLabel:
+    """#4435: ``_issue_carries_epic_label`` is the one place
+    ``run_relatedness_cluster_sweep`` decides "is this issue itself an
+    epic", keyed off the same ``TRACKING_ISSUE_LABEL`` constant
+    ``coord.github_ops.is_epic_issue`` checks."""
+
+    def test_a_plain_issue_is_not_an_epic(self) -> None:
+        assert _issue_carries_epic_label({"number": 1, "labels": []}) is False
+
+    def test_an_issue_with_no_labels_key_is_not_an_epic(self) -> None:
+        assert _issue_carries_epic_label({"number": 1}) is False
+
+    def test_an_issue_carrying_the_epic_label_is_an_epic(self) -> None:
+        issue = {"number": 1, "labels": [{"name": "bug"}, {"name": "epic"}]}
+        assert _issue_carries_epic_label(issue) is True
+
+
+class TestRelatednessCandidateIssuesForRepo:
+    """#4435: ``relatedness_candidate_issues_for_repo`` filters GitHub's
+    raw ``gh issue list`` dicts down to open/unqueued/epic-less and
+    converts the survivors to ``CandidateIssue`` for
+    ``discover_relatedness_clusters``."""
+
+    _RAW_ISSUES = [
+        {
+            "number": 10,
+            "title": "no spacing primitive: Button",
+            "body": "## Files\n- widgets/button.py",
+            "createdAt": "2026-12-01T10:00:00Z",
+            "author": {"login": "alice"},
+            "labels": [],
+        },
+        {
+            "number": 11,
+            "title": "tracking: spacing work",
+            "body": "",
+            "createdAt": "2026-12-01T10:05:00Z",
+            "author": {"login": "alice"},
+            "labels": [{"name": "epic"}],
+        },
+        {
+            "number": 12,
+            "title": "already queued fix",
+            "body": "",
+            "createdAt": "2026-12-01T10:10:00Z",
+            "author": {"login": "bob"},
+            "labels": [],
+        },
+    ]
+
+    def test_excludes_epics_and_queued_issues_keeping_the_rest(self) -> None:
+        candidates = relatedness_candidate_issues_for_repo(
+            "acme/widgets",
+            github_repo="acme/widgets",
+            queued_issue_numbers={12},
+            list_issues=lambda _repo: self._RAW_ISSUES,
+        )
+
+        assert [c.issue_number for c in candidates] == [10]
+
+    def test_resolves_author_login_and_created_at_from_raw_gh_fields(self) -> None:
+        candidates = relatedness_candidate_issues_for_repo(
+            "acme/widgets",
+            github_repo="acme/widgets",
+            queued_issue_numbers=set(),
+            list_issues=lambda _repo: [self._RAW_ISSUES[0]],
+        )
+
+        assert len(candidates) == 1
+        candidate = candidates[0]
+        assert candidate.title == "no spacing primitive: Button"
+        assert candidate.body == "## Files\n- widgets/button.py"
+        assert candidate.author == "alice"
+        assert candidate.created_at == pytest.approx(
+            datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc).timestamp()
+        )
+
+    def test_a_blank_or_unparseable_created_at_degrades_to_zero(self) -> None:
+        issue = dict(self._RAW_ISSUES[0], createdAt="not-a-date")
+        candidates = relatedness_candidate_issues_for_repo(
+            "acme/widgets",
+            github_repo="acme/widgets",
+            queued_issue_numbers=set(),
+            list_issues=lambda _repo: [issue],
+        )
+
+        assert candidates[0].created_at == 0.0
+
+    def test_a_non_mapping_author_field_degrades_to_blank(self) -> None:
+        issue = dict(self._RAW_ISSUES[0], author=None)
+        candidates = relatedness_candidate_issues_for_repo(
+            "acme/widgets",
+            github_repo="acme/widgets",
+            queued_issue_numbers=set(),
+            list_issues=lambda _repo: [issue],
+        )
+
+        assert candidates[0].author == ""
+
+
+class TestRunRelatednessClusterSweep:
+    """#4435: ``run_relatedness_cluster_sweep`` is the standalone,
+    read-only sweep that clusters open/unqueued/epic-less issues per repo
+    and alerts on any cluster crossing the confidence gate — it never
+    files or edits anything itself."""
+
+    @staticmethod
+    def _config() -> Config:
+        return Config(repos=[
+            Repo(name="acme/widgets", github="acme/widgets"),
+        ], machines=[])
+
+    _CLUSTERABLE_ISSUES = [
+        {
+            "number": 20,
+            "title": "no inter-item spacing primitive: Button",
+            "body": "## Files\n- widgets/button.py\n- widgets/spacing.py",
+            "createdAt": "2026-12-01T10:00:00Z",
+            "author": {"login": "alice"},
+            "labels": [],
+        },
+        {
+            "number": 21,
+            "title": "no inter-item spacing primitive: Checkbox",
+            "body": "## Files\n- widgets/checkbox.py\n- widgets/spacing.py",
+            "createdAt": "2026-12-01T10:30:00Z",
+            "author": {"login": "alice"},
+            "labels": [],
+        },
+    ]
+
+    def test_a_confident_cluster_is_alerted_and_reported(self) -> None:
+        alerted: list[tuple[str, object]] = []
+
+        results = run_relatedness_cluster_sweep(
+            config=self._config(),
+            list_issues=lambda _repo: self._CLUSTERABLE_ISSUES,
+            queued_issue_numbers_by_repo={"acme/widgets": set()},
+            alert_dispatcher=lambda repo_name, cluster: alerted.append(
+                (repo_name, cluster)
+            ) or True,
+        )
+
+        assert len(results) == 1
+        result = results[0]
+        assert result["repo"] == "acme/widgets"
+        assert result["issue_numbers"] == [20, 21]
+        assert result["alerted"] is True
+        assert result["confidence"] >= RELATEDNESS_CLUSTER_ALERT_CONFIDENCE
+        assert len(alerted) == 1
+        assert alerted[0][0] == "acme/widgets"
+
+    def test_unrelated_issues_never_cluster_or_alert(self) -> None:
+        unrelated = [
+            {
+                "number": 30, "title": "fix typo in README", "body": "",
+                "createdAt": "", "author": {}, "labels": [],
+            },
+            {
+                "number": 31, "title": "crash on startup", "body": "",
+                "createdAt": "", "author": {}, "labels": [],
+            },
+        ]
+        alerted: list[object] = []
+
+        results = run_relatedness_cluster_sweep(
+            config=self._config(),
+            list_issues=lambda _repo: unrelated,
+            queued_issue_numbers_by_repo={"acme/widgets": set()},
+            alert_dispatcher=lambda repo_name, cluster: alerted.append(cluster) or True,
+        )
+
+        assert results == []
+        assert alerted == []
+
+    def test_a_cluster_below_the_confidence_gate_is_dropped_not_alerted(self) -> None:
+        alerted: list[object] = []
+
+        results = run_relatedness_cluster_sweep(
+            config=self._config(),
+            list_issues=lambda _repo: self._CLUSTERABLE_ISSUES,
+            queued_issue_numbers_by_repo={"acme/widgets": set()},
+            alert_dispatcher=lambda repo_name, cluster: alerted.append(cluster) or True,
+            min_confidence=1.01,
+        )
+
+        assert results == []
+        assert alerted == []
+
+    def test_never_auto_files_only_ever_calls_the_alert_dispatcher(self) -> None:
+        calls: list[str] = []
+
+        def recording_dispatcher(repo_name: str, cluster: object) -> bool:
+            calls.append(repo_name)
+            return True
+
+        run_relatedness_cluster_sweep(
+            config=self._config(),
+            list_issues=lambda _repo: self._CLUSTERABLE_ISSUES,
+            queued_issue_numbers_by_repo={"acme/widgets": set()},
+            alert_dispatcher=recording_dispatcher,
+        )
+
+        # The only externally-observable effect of a confident cluster is
+        # one call to *alert_dispatcher* — nothing here ever calls
+        # `coord.github_ops.create_issue`/`edit_issue`/`add_sub_issue` or
+        # any other mutating GitHub write.
+        assert calls == ["acme/widgets"]
+
+    def test_a_gh_read_failure_for_one_repo_never_sinks_the_rest_of_the_sweep(self) -> None:
+        def flaky_list_issues(github_repo: str) -> list[dict]:
+            if github_repo == "acme/broken":
+                raise RuntimeError("gh: rate limited")
+            return self._CLUSTERABLE_ISSUES
+
+        config = Config(repos=[
+            Repo(name="acme/broken", github="acme/broken"),
+            Repo(name="acme/widgets", github="acme/widgets"),
+        ], machines=[])
+
+        results = run_relatedness_cluster_sweep(
+            config=config,
+            list_issues=flaky_list_issues,
+            queued_issue_numbers_by_repo={"acme/broken": set(), "acme/widgets": set()},
+            alert_dispatcher=lambda repo_name, cluster: True,
+        )
+
+        assert [r["repo"] for r in results] == ["acme/widgets"]
+
+    def test_queued_issue_numbers_are_resolved_from_the_live_drive_queue_by_default(
+        self, monkeypatch,
+    ) -> None:
+        monkeypatch.setattr(
+            state, "list_drive_queue",
+            lambda: [{"repo_name": "acme/widgets", "issue_number": 21}],
+        )
+        alerted: list[object] = []
+
+        results = run_relatedness_cluster_sweep(
+            config=self._config(),
+            list_issues=lambda _repo: self._CLUSTERABLE_ISSUES,
+            alert_dispatcher=lambda repo_name, cluster: alerted.append(cluster) or True,
+        )
+
+        # #21 is already queued, so only #20 survives — too few members
+        # left to form a cluster at all.
+        assert results == []
+        assert alerted == []
+
+
+class TestRunSweepRelatednessClusterIntegration:
+    """#4435: ``coord.board_doctor.run_sweep`` wires the relatedness-
+    cluster sweep in as its own standalone pass, never through the
+    StuckRow/queue_diagnose cause-tier pipeline."""
+
+    @staticmethod
+    def _config() -> Config:
+        return Config(repos=[Repo(name="acme/widgets", github="acme/widgets")], machines=[])
+
+    def _run_sweep_with_no_rows(self, monkeypatch, **overrides):
+        import coord.board_doctor as board_doctor_mod
+
+        monkeypatch.setattr(
+            board_doctor_mod, "_collect_rows_with_board",
+            lambda **_: ([], Board()),
+        )
+        return board_doctor_mod.run_sweep(
+            config=self._config(),
+            auto_refile=False, followthrough=False,
+            drop_predicted_after_edges=False, hold_merged_partial_dependents=False,
+            conflict_fix_ceiling_requeue=False, config_drift_autofix_apply=False,
+            base_sync_fix_ceiling_dispatch=False, auto_close_already_done=False,
+            **overrides,
+        )
+
+    def test_defaults_off_so_an_ordinary_sweep_never_pays_for_a_live_gh_read(
+        self, monkeypatch,
+    ) -> None:
+        def never_call(**_kwargs):
+            raise AssertionError(
+                "run_sweep must not call the relatedness-cluster sweep "
+                "unless discover_relatedness_clusters_sweep=True"
+            )
+
+        report = self._run_sweep_with_no_rows(
+            monkeypatch, relatedness_cluster_sweep=never_call,
+        )
+
+        assert report.relatedness_clusters == []
+
+    def test_opting_in_reports_the_sweeps_own_result_onto_relatedness_clusters(
+        self, monkeypatch,
+    ) -> None:
+        fake_result = [{
+            "repo": "acme/widgets", "issue_numbers": [20, 21],
+            "confidence": 0.8, "rationale": "2 issues cluster", "alerted": True,
+        }]
+
+        report = self._run_sweep_with_no_rows(
+            monkeypatch,
+            discover_relatedness_clusters_sweep=True,
+            relatedness_cluster_sweep=lambda **_kw: fake_result,
+        )
+
+        assert report.relatedness_clusters == fake_result
+
+    def test_a_failure_in_the_relatedness_sweep_never_sinks_the_rest_of_the_report(
+        self, monkeypatch,
+    ) -> None:
+        def boom(**_kw):
+            raise RuntimeError("gh: rate limited")
+
+        report = self._run_sweep_with_no_rows(
+            monkeypatch,
+            discover_relatedness_clusters_sweep=True,
+            relatedness_cluster_sweep=boom,
+        )
+
+        # Advisory-only: a failed pass reports nothing but the rest of the
+        # sweep (and the CLI's exit 0) is unaffected.
+        assert report.relatedness_clusters == []
