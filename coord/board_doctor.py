@@ -1132,6 +1132,56 @@ PLAN_LEG_POLL_INTERVAL_SECONDS = 15.0
 _PLAN_LEG_TERMINAL_STATUSES = _ASSIGNMENT_TERMINAL_STATUSES
 
 
+def _done_rows_live_as_merged_partial(
+    entries: Sequence[Any], board_view: Any,
+) -> list[Any]:
+    """Re-derive every ``done`` drive-queue row's live landed state via
+    :func:`coord.drive_queue._merge_landed_state` (#4430) and return a
+    corrected (:func:`dataclasses.replace`) copy of each one this finds
+    actually ``merged-partial`` — the drive-queue row was written `done`
+    before the merge's `ISSUE_RESOLUTION: partial` verdict caught up (the
+    `#3863` race), or by any other cause predating that fix.
+
+    `_merge_landed_state` is the SAME function :func:`coord.drive_queue.
+    plan_tick`'s own `#3863` self-heal loop calls — until now, that loop
+    was the only place a row already written wrong this way ever got
+    re-checked, so a row whose `coord drive-queue tick` happened to lag
+    (an outage, a disabled timer) stayed invisible to this sweep's
+    `merged-partial` followthrough no matter how many times it ran
+    (#4430). Routed through `_merge_landed_state` rather than re-deciding
+    `merged-partial` vs `done` inline, same discipline the #3863 call
+    site's own comment documents: one question, one answer (#2096).
+
+    Never writes the correction back to the stored drive-queue row —
+    :func:`collect_rows` is a pure, read-only walk (#3758); only
+    `plan_tick`'s own `#3863` pass persists it. Logs a warning for every
+    row this finds so the gap is operator-visible even on a sweep that,
+    for whatever reason, never gets to dispatch a followthrough leg for
+    it.
+    """
+    from coord.drive_queue import STATE_DONE, _merge_landed_state  # noqa: PLC0415
+
+    healed: list[Any] = []
+    for entry in entries:
+        if entry.state != STATE_DONE:
+            continue
+        facts = board_view.facts(entry.key)
+        state, witness = _merge_landed_state(facts)
+        if state == entry.state:
+            continue
+        _log.warning(
+            "board-doctor: %s is tagged done but its live merge/issue "
+            "state reads %s (%s) — self-healing for this sweep's "
+            "merged-partial followthrough (#4430); the stored drive-queue "
+            "row stays done until `coord drive-queue tick`'s own #3863 "
+            "pass corrects it",
+            entry.key, state, witness,
+        )
+        reason = f"done ({witness}) — corrected from a stale `done` row (#3863)"
+        healed.append(replace(entry, state=state, last_reason=reason))
+    return healed
+
+
 def merged_partial_rows(entries: Sequence[Any]) -> list[StuckRow]:
     """One :class:`StuckRow` per drive-queue row in
     :data:`coord.drive_queue.STATE_MERGED_PARTIAL` (#3945) — the feed
@@ -7483,6 +7533,26 @@ def _collect_rows_with_board(
         )
     )
 
+    # #3888/#4430: build the live board view BEFORE the `merged-partial`
+    # pass below (moved up from its pre-#4430 spot just ahead of
+    # `no_progress_rows`, which still reuses this same read — never a
+    # second `GET /board` round trip for the same sweep) so
+    # :func:`_done_rows_live_as_merged_partial` has it on hand too. A read
+    # failure here is advisory-only (the same posture
+    # `_fetch_board_view_with_retry`'s own docstring documents for its
+    # *leg_counts* read): both passes below degrade gracefully when this is
+    # `None` rather than take the rest of the sweep down with them.
+    board_view: Any = None
+    try:
+        board_view = _fetch_board_view_with_retry()
+    except Exception:  # noqa: BLE001 — see comment above
+        _log.warning(
+            "board-doctor: could not build a board view this round — "
+            "skipping the done-row merged-partial self-heal (#4430) and the "
+            "no-progress sweep, episode/merge-queue coverage is unaffected",
+            exc_info=True,
+        )
+
     # #3945: a `merged-partial` row carries no open `block_log` episode (it
     # is terminal/done-like, never `blocked`/`parked`) and no merge-queue
     # entry, so neither walk above ever sees it — same "otherwise invisible
@@ -7490,9 +7560,24 @@ def _collect_rows_with_board(
     # `covered_keys` guards the same way every other additive pass here
     # does, though in practice a merged-partial row never collides with an
     # episode/merge-queue cause.
+    #
+    # #4430: a row the board already knows is really `merged-partial` but
+    # whose drive-queue record is still mis-tagged `done` (the #3863 race,
+    # or any cause predating that fix) is otherwise invisible to THIS
+    # pass too, forever, until an independent `coord drive-queue tick` run
+    # happens to self-heal it first — `_done_rows_live_as_merged_partial`
+    # re-derives it here, the same way, so the sweep itself never depends
+    # on that other process having run.
+    healed_done_entries = (
+        _done_rows_live_as_merged_partial(entries, board_view)
+        if board_view is not None
+        else []
+    )
     covered_keys = frozenset(row.key for row in rows)
     rows.extend(
-        row for row in merged_partial_rows(entries) if row.key not in covered_keys
+        row
+        for row in merged_partial_rows([*entries, *healed_done_entries])
+        if row.key not in covered_keys
     )
 
     # #4038: belt-and-braces alongside `_reclassify_branch_merged_guard`
@@ -7510,31 +7595,15 @@ def _collect_rows_with_board(
     # #3888: the episode/merge-queue walk above only ever covers a
     # `blocked`/`parked` transition or a merge-queue row — this is the
     # three-shape sweep over the whole queue that catches everything else.
-    # A read failure here is advisory-only (the same posture
-    # `_fetch_board_view_with_retry`'s own docstring documents for its
-    # *leg_counts* read): this pass is additive on top of an already-
-    # complete sweep, so losing it for one tick must never take the rest
-    # of the sweep down with it. Run BEFORE the reclassifiers below (review
-    # fix) so a no-progress row gets the same second look any other fresh
-    # row does.
+    # This pass is additive on top of an already-complete sweep, so a
+    # missing *board_view* (see above) must never take the rest of the
+    # sweep down with it. Run BEFORE the reclassifiers below (review fix)
+    # so a no-progress row gets the same second look any other fresh row
+    # does.
     #
     # #3901: also the ONE `BoardView` :func:`_reclassify_after_prereqs_
-    # landed` reuses for its own `.facts(dep).landed` reads below — never a
-    # second `GET /board` round trip for the same sweep. ``None`` on the
-    # same advisory failure this comment already documents; that
-    # reclassifier degrades to trusting only still-queued deps in that case
-    # (see its own docstring), never raises.
-    board_view: Any = None
-    try:
-        board_view = _fetch_board_view_with_retry()
-    except Exception:  # noqa: BLE001 — see comment above
-        _log.warning(
-            "board-doctor: could not build a board view for the no-progress "
-            "sweep this round — skipping it, episode/merge-queue coverage "
-            "is unaffected",
-            exc_info=True,
-        )
-    else:
+    # landed` reuses for its own `.facts(dep).landed` reads below.
+    if board_view is not None:
         covered_keys = frozenset(row.key for row in rows)
         rows.extend(
             no_progress_rows(
