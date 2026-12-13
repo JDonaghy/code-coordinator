@@ -96,6 +96,7 @@ happens to land mid-execution.
 from __future__ import annotations
 
 import subprocess
+from enum import Enum
 
 from coord.health.checks.unit_drift import (
     _unit_files,
@@ -104,6 +105,34 @@ from coord.health.checks.unit_drift import (
 )
 from coord.health.models import CheckResult, HealthContext, Severity
 from coord.health.registry import check, is_suppressed, load_suppressions
+
+
+class TimerReason(str, Enum):
+    """Why :func:`grade_timer_state` picked the severity it did.
+
+    `probe_timer_active` used to pick its remediation command by matching a
+    substring ("no next scheduled run") against the free-text headroom
+    message — any wording change to that string silently broke the branch
+    with no type error. This enum is the explicit, call-site-checkable
+    alternative: `grade_timer_state` always returns one of these alongside
+    the human-readable message, and callers branch on the member, never the
+    prose.
+    """
+
+    #: `UnitFileState`/`ActiveState` were both empty — systemd reported
+    #: nothing for this unit at all.
+    NO_STATE = "no_state"
+    #: `UnitFileState` is one of `_INACTIVE_STATES` (disabled, masked, ...).
+    INACTIVE_UNIT_FILE = "inactive_unit_file"
+    #: Enabled, but `ActiveState` is not `active`.
+    NOT_ACTIVE = "not_active"
+    #: Enabled and active, but both `NextElapseUSec*` fields show nothing
+    #: scheduled — systemd will never fire this timer again on its own.
+    NO_NEXT_RUN = "no_next_run"
+    #: Enabled and active (or a `static` unit that is active), with a live
+    #: schedule or a schedule this probe could not grade either way.
+    OK = "ok"
+
 
 # systemctl is fast, but a wedged call must not eat the whole health-tick
 # budget — same rationale/value as spawned_coord._SYSTEMCTL_TIMEOUT.
@@ -217,7 +246,7 @@ def _timer_states(
     return out
 
 
-def grade_timer_state(fields: dict[str, str]) -> tuple[Severity, str]:
+def grade_timer_state(fields: dict[str, str]) -> tuple[Severity, TimerReason, str]:
     """Pure judgement over one timer's ``systemctl --user show`` fields.
 
     The rule is deliberately simple and does not consult
@@ -230,17 +259,27 @@ def grade_timer_state(fields: dict[str, str]) -> tuple[Severity, str]:
     describes. (Contrast ``coord.deploy_units.enable_timers``, the write
     side, which applies the identical rule when it (re)installs a timer's
     content — one invariant, asserted by both the detector and the fixer.)
+
+    Returns ``(severity, reason, headroom)``: *reason* is the
+    :class:`TimerReason` a caller should branch on (e.g. to pick a
+    remediation command); *headroom* is the free-text message for display
+    only — never match against it.
     """
     state = fields.get("UnitFileState", "")
     active = fields.get("ActiveState", "")
     sub = fields.get("SubState", "")
 
     if not state and not active:
-        return Severity.UNKNOWN, "systemd reported no state for this unit"
+        return (
+            Severity.UNKNOWN,
+            TimerReason.NO_STATE,
+            "systemd reported no state for this unit",
+        )
 
     if state in _INACTIVE_STATES:
         return (
             Severity.CRIT,
+            TimerReason.INACTIVE_UNIT_FILE,
             f"installed but {state.upper()} — a copied .timer unit that is "
             "never enabled will not fire on its own; run 'systemctl --user "
             f"enable --now <unit>' (ActiveState={active or '?'})",
@@ -249,6 +288,7 @@ def grade_timer_state(fields: dict[str, str]) -> tuple[Severity, str]:
     if active != "active":
         return (
             Severity.CRIT,
+            TimerReason.NOT_ACTIVE,
             f"enabled but not active (ActiveState={active or '?'}, "
             f"SubState={sub or '?'}) — check 'systemctl --user status <unit>'",
         )
@@ -267,13 +307,14 @@ def grade_timer_state(fields: dict[str, str]) -> tuple[Severity, str]:
     if is_dead_schedule(sub, next_monotonic, next_realtime):
         return (
             Severity.CRIT,
+            TimerReason.NO_NEXT_RUN,
             "enabled and active but has no next scheduled run "
             f"(NextElapseUSecMonotonic={next_monotonic or '?'}, "
             f"NextElapseUSecRealtime={next_realtime or '?'}) — systemd will "
             "never fire this timer again until it is re-armed",
         )
 
-    return Severity.OK, f"enabled and active (state={state or '?'})"
+    return Severity.OK, TimerReason.OK, f"enabled and active (state={state or '?'})"
 
 
 @check(
@@ -371,7 +412,7 @@ def probe_timer_active(ctx: HealthContext) -> list[CheckResult]:
             )
             continue
 
-        severity, headroom = grade_timer_state(fields)
+        severity, reason, headroom = grade_timer_state(fields)
         values.update(
             {
                 "unit_file_state": fields.get("UnitFileState"),
@@ -383,11 +424,14 @@ def probe_timer_active(ctx: HealthContext) -> list[CheckResult]:
             }
         )
         if severity is Severity.CRIT:
-            # "no next scheduled run" needs a kick to re-arm the clock, not
+            # NO_NEXT_RUN needs a kick to re-arm the clock, not
             # (re-)enabling a unit that is already enabled and active.
+            # Branches on the explicit reason code, not the headroom text,
+            # so a wording change to that message cannot silently flip the
+            # remediation command.
             detail = (
                 f"systemctl --user restart {name}"
-                if "no next scheduled run" in headroom
+                if reason is TimerReason.NO_NEXT_RUN
                 else f"systemctl --user enable --now {name}"
             )
         else:
