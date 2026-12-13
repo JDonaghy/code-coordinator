@@ -4785,20 +4785,26 @@ def _episode_stuck_row(
     yet (empty or still :data:`coord.queue_diagnose.CAUSE_UNKNOWN`) — same
     as today's effective behavior for those, just reached without a retry.
 
-    #4135: also returns ``None`` when *entries_by_key* names a LIVE
-    drive-queue row for this episode's key whose :attr:`QueueEntry.state`
-    already reads :data:`coord.drive_queue.STATE_DONE`. `block_log`'s
-    stored diagnosis is a point-in-time snapshot from whenever the episode
-    settled, which can predate the row finishing by any amount — rebuilding
-    a stuck row from it after the live row has moved to `done` reproduces
-    exactly the quadraui#2825 shape (a daemon acting on stale state instead
-    of asking the one thing that changed). The live row wins; the stored
-    episode never overrides it. ``None`` (the default) skips this check
-    entirely — a caller with no live rows on hand gets the pre-#4135
-    behavior, never a crash.
+    Also returns ``None`` when *entries_by_key* names a LIVE drive-queue
+    row for this episode's key whose :attr:`QueueEntry.state` already
+    reads :data:`coord.drive_queue.STATE_DONE` or
+    :data:`coord.drive_queue.STATE_MERGED_PARTIAL`. `block_log`'s stored
+    diagnosis is a point-in-time snapshot from whenever the episode
+    settled, which can predate the row finishing — or merging, partially
+    — by any amount: rebuilding a stuck row from it after the live row
+    has moved on means acting on state that is no longer true. For
+    `merged-partial` specifically this also matters one level up — a
+    stale cause rebuilt here (e.g. `premise-refusal`, latched before the
+    row's PR merged) would permanently shadow `merged_partial_rows`'s own
+    row for the same key in :func:`_collect_rows_with_board`'s
+    ``covered_keys`` fold, so `run_followthrough_sweep` would never see it
+    either. The live row always wins; the stored episode never overrides
+    it. ``None`` (the default) skips this check entirely — a caller with
+    no live rows on hand never crashes, it just never gets this
+    protection.
 
-    Leaves :attr:`StuckRow.fresh` at its default ``False`` (#3777) for
-    every other case: the cause/confidence here are whatever `block_log`
+    Leaves :attr:`StuckRow.fresh` at its default ``False`` for every
+    other case: the cause/confidence here are whatever `block_log`
     persisted from the diagnosis event that concluded the episode, which
     can be arbitrarily old — this never re-confirms them, so nothing
     downstream may treat this row as this-sweep live evidence.
@@ -4810,10 +4816,13 @@ def _episode_stuck_row(
     if not key:
         return None
     if entries_by_key is not None:
-        from coord.drive_queue import STATE_DONE  # noqa: PLC0415
+        from coord.drive_queue import (  # noqa: PLC0415
+            STATE_DONE,
+            STATE_MERGED_PARTIAL,
+        )
 
         live_entry = entries_by_key.get(str(key))
-        if live_entry is not None and live_entry.state == STATE_DONE:
+        if live_entry is not None and live_entry.state in (STATE_DONE, STATE_MERGED_PARTIAL):
             return None
     return StuckRow(
         queue="drive-queue",

@@ -7011,6 +7011,78 @@ class TestMergedPartialRows:
 
         assert any(r.key == "quadraui#2180" and r.cause == CAUSE_MERGED_PARTIAL for r in rows)
 
+    def test_collect_rows_prefers_live_merged_partial_over_a_stale_settled_episode(
+        self, monkeypatch,
+    ) -> None:
+        """A `block_log` episode settled on `CAUSE_PREMISE_REFUSAL` before
+        the row's PR merged with `ISSUE_RESOLUTION: partial` must not
+        permanently shadow the row's own live `merged-partial` state:
+        `_episode_stuck_row` suppresses the stale episode row for a key
+        whose live state has moved to `merged-partial`, so the row
+        surfaces under its real, current cause (and so
+        `run_followthrough_sweep`, gated on
+        `cause == CAUSE_MERGED_PARTIAL`, can see it)."""
+        import coord.board_doctor as board_doctor_mod
+
+        key = "quadraui#2180"
+        entry = QueueEntry(
+            repo="quadraui", issue=2180, state=STATE_MERGED_PARTIAL,
+            last_reason="merged, ISSUE_RESOLUTION: partial",
+        )
+        episode = {
+            "key": key,
+            "state": STATE_PARKED,
+            "diagnosed_cause": queue_diagnose.CAUSE_PREMISE_REFUSAL,
+            "diagnosis_confidence": queue_diagnose.CONFIDENCE_HIGH,
+            "diagnosis_evidence": ("last_reason: premise-refusal park",),
+            "resolved": False,
+            "diagnoses": 1,
+        }
+        monkeypatch.setattr(board_doctor_mod, "merge_queue_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "merged_partial_rows", lambda entries: (
+            merged_partial_rows(entries)
+        ))
+        monkeypatch.setattr(board_doctor_mod, "no_progress_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "smoke_no_verdict_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "stranded_prereq_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "branch_merged_guard_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "config_drift_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod.queue_diagnose, "run_pass", lambda *a, **k: [])
+        monkeypatch.setattr(
+            board_doctor_mod, "_refresh_ceiling_blocked_settled_rows",
+            lambda *a, **k: ([], []),
+        )
+        monkeypatch.setattr("coord.block_log.episodes", lambda *a, **k: [episode])
+        monkeypatch.setattr("coord.block_log.read_events", lambda *a, **k: [])
+        monkeypatch.setattr(
+            "coord.commands.drive_queue._fetch_board_view_with_retry",
+            lambda: (_ for _ in ()).throw(RuntimeError("no board view in this test")),
+        )
+        monkeypatch.setattr("coord.commands.drive_queue._local_host_id", lambda: "host")
+        monkeypatch.setattr("coord.drive.list_drive_sessions", lambda: [])
+        monkeypatch.setattr(
+            "coord.health.aggregate.local_fleet_health_block", lambda *a, **k: {},
+        )
+        monkeypatch.setattr("coord.merge_queue.load_queue", lambda: [])
+        monkeypatch.setattr("coord.state.baseline_red_merge_blocked", lambda *a, **k: False)
+        monkeypatch.setattr("coord.state.baseline_red_streaks", lambda: {})
+        monkeypatch.setattr("coord.state.build_board", lambda: Board())
+        monkeypatch.setattr("coord.state.list_drive_queue", lambda: [entry.__dict__])
+        monkeypatch.setattr(
+            "coord.drive_queue.entries_from_rows", lambda rows: [entry],
+        )
+        monkeypatch.setattr(
+            "coord.drive_queue.read_systemd_max_parallel_flags", lambda: {},
+        )
+
+        config = Config(repos=[Repo(name="quadraui", github="acme/quadraui")], machines=[])
+        rows = board_doctor_mod.collect_rows(config=config)
+
+        matching = [r for r in rows if r.key == key]
+        assert len(matching) == 1
+        assert matching[0].cause == CAUSE_MERGED_PARTIAL
+        assert not any(r.cause == queue_diagnose.CAUSE_PREMISE_REFUSAL for r in rows)
+
 
 class TestCollectRowsOnlySweepsLiveQueueRows:
     """#4039: a row removed from the live drive-queue must stop producing
@@ -7107,6 +7179,21 @@ class TestCollectRowsOnlySweepsLiveQueueRows:
         here is exactly the "acted on state that was already settled"
         shape this issue closes."""
         live_entry = QueueEntry(repo="quadraui", issue=2467, state=STATE_DONE)
+
+        rows = self._collect(monkeypatch, live_entry=live_entry)
+
+        assert rows == []
+
+    def test_a_row_that_went_merged_partial_is_not_rebuilt_from_its_settled_episode(
+        self, monkeypatch,
+    ) -> None:
+        """Same shape as the `STATE_DONE` case above, for a row whose PR
+        merged with `ISSUE_RESOLUTION: partial` after `block_log` settled
+        this episode's stored `premise-refusal` diagnosis: the stale
+        cause is not rebuilt here. A caller that also wires the real
+        `merged_partial_rows` (see `TestMergedPartialRows`) is what then
+        surfaces the row under its own, current cause instead."""
+        live_entry = QueueEntry(repo="quadraui", issue=2467, state=STATE_MERGED_PARTIAL)
 
         rows = self._collect(monkeypatch, live_entry=live_entry)
 
