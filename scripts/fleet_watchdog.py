@@ -115,6 +115,7 @@ class WatchdogContext:
     venv_dir: Path
     local_bin_coord: Path
     rollback_script: Path
+    coord_failure_notify_sh: Path
     worktrees_dir: Path
     suppress_path: Path
     state_path: Path
@@ -141,12 +142,18 @@ def build_context(args: argparse.Namespace) -> WatchdogContext:
         if args.rollback_script
         else Path(__file__).resolve().parent / "coord-venv-rollback.sh"
     )
+    coord_failure_notify_sh = (
+        Path(args.coord_failure_notify_sh)
+        if args.coord_failure_notify_sh
+        else home / ".local" / "bin" / "coord-failure-notify.sh"
+    )
     ctx = WatchdogContext(
         home=home,
         coord_dir=coord_dir,
         venv_dir=venv_dir,
         local_bin_coord=local_bin_coord,
         rollback_script=rollback_script,
+        coord_failure_notify_sh=coord_failure_notify_sh,
         worktrees_dir=coord_dir / "worktrees",
         suppress_path=coord_dir / "watchdog-suppress.json",
         state_path=coord_dir / "watchdog-state.json",
@@ -901,23 +908,17 @@ TIER1_CHECKS: list[Check] = [
 # ---------------------------------------------------------------------------
 
 
-def check_disabled_timers(ctx: WatchdogContext) -> list[Finding]:
-    """Tier 2: a ``coord-*.timer`` that is disabled or masked.
-
-    Never auto-fixed — see #2580's own worked example:
-    ``coord-release-propagate.timer`` reads CRIT/disabled right now, and it
-    is disabled *on purpose* (manual release rolls until the lane
-    stabilises, see ``docs/AGENT_OPERATIONS.md``). Suppress the specific
-    unit in ``watchdog-suppress.json`` to keep this from paging on an
-    intentional operator decision.
-
-    A ``transient`` unit (created via ``systemd-run``, living only in
-    ``/run/user/<uid>/systemd/transient/``) is excluded from this check
-    entirely — it has no on-disk enablement symlink to be "disabled", so
-    the state is normal, not a finding (#2815).
+def _coord_timer_unit_files() -> dict[str, str]:
+    """``{unit_name: unit_file_state}`` for every packaged ``coord-*.timer``
+    this host knows about, via one ``systemctl --user list-unit-files``
+    call. Shared by :func:`check_disabled_timers` and
+    :func:`check_dead_timer_schedule` so there is one enumeration of "which
+    timers exist on this host", not two independent globs that could drift
+    apart on exactly which units they consider (#2096). ``{}`` when there is
+    no systemd on this host, mirroring every other probe's "no data" posture.
     """
     if SYSTEMCTL is None:
-        return []
+        return {}
     try:
         result = subprocess.run(
             [
@@ -934,13 +935,33 @@ def check_disabled_timers(ctx: WatchdogContext) -> list[Finding]:
             env=_systemctl_env(),
         )
     except (OSError, subprocess.SubprocessError):
-        return []
-    findings = []
+        return {}
+    out: dict[str, str] = {}
     for line in result.stdout.splitlines():
         parts = line.split()
         if len(parts) < 2:
             continue
-        unit, state = parts[0], parts[1]
+        out[parts[0]] = parts[1]
+    return out
+
+
+def check_disabled_timers(ctx: WatchdogContext) -> list[Finding]:
+    """Tier 2: a ``coord-*.timer`` that is disabled or masked.
+
+    Never auto-fixed — see #2580's own worked example:
+    ``coord-release-propagate.timer`` reads CRIT/disabled right now, and it
+    is disabled *on purpose* (manual release rolls until the lane
+    stabilises, see ``docs/AGENT_OPERATIONS.md``). Suppress the specific
+    unit in ``watchdog-suppress.json`` to keep this from paging on an
+    intentional operator decision.
+
+    A ``transient`` unit (created via ``systemd-run``, living only in
+    ``/run/user/<uid>/systemd/transient/``) is excluded from this check
+    entirely — it has no on-disk enablement symlink to be "disabled", so
+    the state is normal, not a finding (#2815).
+    """
+    findings = []
+    for unit, state in _coord_timer_unit_files().items():
         if state in ("enabled", "static", "generated", "alias", "transient"):
             continue
         findings.append(
@@ -955,8 +976,120 @@ def check_disabled_timers(ctx: WatchdogContext) -> list[Finding]:
     return findings
 
 
+#: Values `systemctl --user show -p NextElapseUSec{Monotonic,Realtime}`
+#: reports for a trigger type with nothing scheduled. Mirrors
+#: ``coord.health.checks.timer_active._NO_NEXT_RUN`` exactly — this module
+#: cannot ``import coord`` (constraint 2 above), so the two are kept in sync
+#: by ``TestMirroredLogicCrossCheck``-style tests in
+#: ``tests/test_fleet_watchdog.py`` rather than a shared symbol (#2096).
+_TIMER_NO_NEXT_RUN = frozenset({"", "n/a", "infinity"})
+
+
+def _timer_schedule_dead(
+    sub_state: str, next_monotonic: str | None, next_realtime: str | None
+) -> bool:
+    """Mirrors ``coord.health.checks.timer_active.is_dead_schedule``'s body
+    (#4423) — same reasoning there: ``SubState == "running"`` is a
+    normal, recurring trigger window (every packaged timer uses
+    ``OnUnitActiveSec``), not a dead clock, and a caller that never queried
+    one of the elapse fields gets "unverified", not "dead"."""
+    if sub_state == "running":
+        return False
+    if next_monotonic is None or next_realtime is None:
+        return False
+    return next_monotonic in _TIMER_NO_NEXT_RUN and next_realtime in _TIMER_NO_NEXT_RUN
+
+
+def check_dead_timer_schedule(ctx: WatchdogContext) -> list[Finding]:
+    """Tier 2: a ``coord-*.timer`` systemd still reports enabled/active, but
+    whose internal clock has died — ``NextElapseUSecMonotonic`` and
+    ``NextElapseUSecRealtime`` both read "nothing scheduled" while the timer
+    isn't mid-trigger (#4423, following through on #4394's
+    ``coord.health.checks.timer_active`` detection of the same condition).
+
+    #2082's own blind spot was "disabled" vs. "enabled" — a state
+    ``check_disabled_timers`` above already catches via
+    ``list-unit-files``. This is a DIFFERENT, narrower blind spot that
+    probe cannot see at all: a timer that is enabled, IS active, and still
+    never fires again, which is exactly the dellserver repro #4394 found
+    after a reboot left the schedule un-rearmed. Only units
+    ``_coord_timer_unit_files`` already considers "should be running"
+    (``check_disabled_timers``'s own allow-list) are graded here — a
+    disabled/masked unit is already reported by that check, and a
+    transient one has no persistent schedule to go dead in the first
+    place.
+
+    Never auto-fixed, same Tier-2 posture as every other check in this
+    section — see :func:`run_dead_timer_page` for how this condition
+    actually reaches a phone, independent of this script's own schedule.
+    """
+    if SYSTEMCTL is None:
+        return []
+    units = [
+        unit
+        for unit, state in _coord_timer_unit_files().items()
+        if state in ("enabled", "static", "generated", "alias")
+    ]
+    if not units:
+        return []
+    try:
+        result = subprocess.run(
+            [
+                SYSTEMCTL,
+                "--user",
+                "show",
+                "--property=Id",
+                "--property=SubState",
+                "--property=NextElapseUSecMonotonic",
+                "--property=NextElapseUSecRealtime",
+                *units,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=_systemctl_env(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    findings = []
+    for block in result.stdout.split("\n\n"):
+        fields: dict[str, str] = {}
+        for line in block.splitlines():
+            key, sep, value = line.partition("=")
+            if sep:
+                fields[key.strip()] = value.strip()
+        unit = fields.get("Id", "")
+        if not unit:
+            continue
+        sub_state = fields.get("SubState", "")
+        next_monotonic = fields.get("NextElapseUSecMonotonic")
+        next_realtime = fields.get("NextElapseUSecRealtime")
+        if not _timer_schedule_dead(sub_state, next_monotonic, next_realtime):
+            continue
+        findings.append(
+            Finding(
+                condition="timer-dead-schedule",
+                signature=unit,
+                tier=2,
+                summary=(
+                    f"{unit} is enabled/active but has no next scheduled run "
+                    f"(SubState={sub_state or '?'}, "
+                    f"NextElapseUSecMonotonic={next_monotonic or '?'}, "
+                    f"NextElapseUSecRealtime={next_realtime or '?'})"
+                ),
+                # Same suppression keys `timer_active`'s own probe accepts
+                # (bare unit name, plus its own ``timer_active:<name>``
+                # form) — an operator who already sentineled this unit for
+                # that probe does not need a second key for this one too.
+                suppress_keys=(unit, f"timer_active:{unit}"),
+            )
+        )
+    return findings
+
+
 TIER2_CHECKS: list[Check] = [
     Check("timer-disabled", 2, check_disabled_timers),
+    Check("timer-dead-schedule", 2, check_dead_timer_schedule),
     # Deliberately not implemented — see #2580's own reasoning for why each
     # is harder than it looks, ported here as an honest seam rather than a
     # check that would rubber-stamp:
@@ -971,6 +1104,79 @@ TIER2_CHECKS: list[Check] = [
     #     own. Would need "recorded machine == this machine" scoping to be
     #     safe at all.
 ]
+
+
+# ---------------------------------------------------------------------------
+# Independent paging for a dead timer schedule (#4423)
+# ---------------------------------------------------------------------------
+
+
+def page_coord_failure_notify(ctx: WatchdogContext, message: str) -> bool:
+    """Directly invokes ``coord-failure-notify.sh`` — the SAME
+    coord-independent phone/ntfy channel #2572 wired for daemon-unit
+    failures — rather than leaving a Tier-2 finding as a printed line and a
+    process exit code for something else to notice (#4423).
+
+    Returns whether the script was actually launched (``True``), not
+    whether the ntfy push inside it succeeded — that script is itself
+    fail-soft and deliberately never surfaces its own failure (see its own
+    header), so there is nothing further to observe here; launching it IS
+    the action this function is responsible for completing. A missing or
+    non-executable script, a timeout, or any ``OSError`` all return
+    ``False`` rather than raising: this is itself a last-resort channel, so
+    a bug here must degrade to "no page" not "crash the sweep".
+    """
+    if ctx.dry_run:
+        return False
+    script = ctx.coord_failure_notify_sh
+    if not (script.exists() and os.access(script, os.X_OK)):
+        return False
+    env = dict(os.environ)
+    env["COORD_FAILURE_NOTIFY_MESSAGE"] = message
+    try:
+        subprocess.run(
+            [str(script)], env=env, capture_output=True, timeout=30, check=False
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
+def run_dead_timer_page(ctx: WatchdogContext) -> int:
+    """A dedicated, minimal entry point for a scheduling source that is NOT
+    ``coord-fleet-watchdog.timer`` (``deploy/coord-timer-health-check.timer``
+    — see that unit's own header) (#4423).
+
+    ``check_dead_timer_schedule`` above already runs as part of the normal
+    hourly sweep too, so this condition is never missed on a healthy host —
+    but a host where EVERY ``coord-*.timer``, including
+    ``coord-fleet-watchdog.timer`` itself, has gone armed-but-dead together
+    (the dellserver repro #4394 found, after a reboot left every schedule
+    un-rearmed) would never run that hourly sweep again to notice its own
+    silence. This function is the thing that still fires in exactly that
+    case: it is invoked from a separate unit with its own independent
+    schedule, runs ONLY this one check (no board reachability, no Tier-1
+    repairs — "simpler", per #4423's own design note), and pages directly
+    rather than relying on this process's exit code reaching anything.
+    """
+    suppressions = load_suppressions(ctx)
+    unpaged: list[Finding] = []
+    for finding in check_dead_timer_schedule(ctx):
+        suppressed, _entry = is_suppressed(
+            suppressions, finding.suppress_keys, now=ctx.now
+        )
+        finding.suppressed = suppressed
+        if suppressed:
+            continue
+        page_coord_failure_notify(
+            ctx, f"{finding.condition} ({finding.signature}): {finding.summary}"
+        )
+        unpaged.append(finding)
+    for finding in unpaged:
+        print(f"[TIER2] {finding.condition} ({finding.signature}): {finding.summary} — PAGED")
+    if not unpaged:
+        print("fleet watchdog (timer health): clean sweep, nothing to report")
+    return 1 if unpaged else 0
 
 
 # ---------------------------------------------------------------------------
@@ -1057,6 +1263,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--venv-dir", default=None)
     parser.add_argument("--local-bin-coord", default=None)
     parser.add_argument("--rollback-script", default=None)
+    parser.add_argument("--coord-failure-notify-sh", default=None)
     parser.add_argument("--hostname", default=None)
     parser.add_argument("--board-url", default=os.environ.get("COORD_BOARD_URL", "http://localhost:7435"))
     parser.add_argument("--http-timeout", type=float, default=DEFAULT_HTTP_TIMEOUT)
@@ -1064,6 +1271,17 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--now", type=float, default=None)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--json", action="store_true", help="print findings as JSON instead of text")
+    parser.add_argument(
+        "--page-dead-timers",
+        action="store_true",
+        help=(
+            "run ONLY check_dead_timer_schedule and page coord-failure-notify.sh "
+            "directly on an unsuppressed finding (#4423) — the entry point "
+            "deploy/coord-timer-health-check.timer uses, deliberately NOT the "
+            "full Tier-1/Tier-2 sweep, so this stays independent of everything "
+            "coord-fleet-watchdog.timer's own schedule depends on"
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -1094,6 +1312,8 @@ def _print_report(findings: list[Finding], *, as_json: bool) -> None:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     ctx = build_context(args)
+    if args.page_dead_timers:
+        return run_dead_timer_page(ctx)
     findings = run_sweep(ctx)
     _print_report(findings, as_json=args.json)
     # Tier 2 findings are never `repaired` (they're report-only by

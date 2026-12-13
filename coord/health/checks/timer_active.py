@@ -124,6 +124,38 @@ _INACTIVE_STATES = frozenset(
 _NO_NEXT_RUN = frozenset({"", "n/a", "infinity"})
 
 
+def is_dead_schedule(
+    sub_state: str, next_monotonic: str | None, next_realtime: str | None
+) -> bool:
+    """True when a timer's own clock is dead: active, not mid-trigger, and
+    neither elapse field has anything scheduled (#4423, #4394).
+
+    Pulled out of :func:`grade_timer_state` as its own narrow predicate so
+    there is exactly one place this specific judgement lives —
+    ``scripts/fleet_watchdog.py`` cannot import this module at all (its own
+    hard stdlib-only/coord-independent constraint, #2580), so it mirrors
+    this function's body rather than this module's API surface; keeping the
+    rule itself this small and self-contained is what makes
+    ``TestMirroredLogicCrossCheck``-style tests in
+    ``tests/test_fleet_watchdog.py`` able to feed both implementations the
+    same fixtures and catch drift, instead of two formulas quietly
+    disagreeing in production (#2096, #2085).
+
+    ``SubState == "running"`` is excluded for the reason the module
+    docstring's "...except while the triggered service is running" section
+    gives: that state clears both elapse fields on every healthy,
+    recurring timer too. A caller that never queried one of the elapse
+    fields (``None``, not a string) gets ``False`` — "unverified", not
+    "dead" — so a build/fixture that never offered the data cannot
+    false-CRIT on it.
+    """
+    if sub_state == "running":
+        return False
+    if next_monotonic is None or next_realtime is None:
+        return False
+    return next_monotonic in _NO_NEXT_RUN and next_realtime in _NO_NEXT_RUN
+
+
 def _timer_states(
     units: tuple[str, ...], *, runner=None, timeout: float = _SYSTEMCTL_TIMEOUT,
 ) -> dict[str, dict[str, str]]:
@@ -228,28 +260,11 @@ def grade_timer_state(fields: dict[str, str]) -> tuple[Severity, str]:
     # `next_elapse_{monotonic,realtime}` to infinity for *any* move out of
     # `TIMER_WAITING`, including into `TIMER_RUNNING` — so a timer sampled
     # mid-run reports exactly the same "both elapse fields infinity" shape
-    # as a timer whose schedule never got re-armed. The two are
-    # indistinguishable from the elapse fields alone; `SubState` is what
-    # tells them apart. A timer that really will never fire again settles
-    # into `TIMER_ELAPSED` (`SubState=elapsed`) once `timer_enter_waiting`
-    # finds nothing left to arm — `running` is never that state, so it must
-    # be excluded here rather than graded on the elapse fields at all.
-    if sub == "running":
-        return Severity.OK, f"enabled and active (state={state or '?'})"
-
-    # Only a caller that actually queried both elapse fields can reach this
-    # branch — one missing key (an older systemd, or a test fixture built
-    # before this property existed) reads as "unverified", not "dead", so
-    # the check this adds cannot false-CRIT on a build that never offered
-    # the data to grade in the first place.
+    # as a timer whose schedule never got re-armed. `is_dead_schedule`
+    # excludes it for exactly that reason.
     next_monotonic = fields.get("NextElapseUSecMonotonic")
     next_realtime = fields.get("NextElapseUSecRealtime")
-    if (
-        next_monotonic is not None
-        and next_realtime is not None
-        and next_monotonic in _NO_NEXT_RUN
-        and next_realtime in _NO_NEXT_RUN
-    ):
+    if is_dead_schedule(sub, next_monotonic, next_realtime):
         return (
             Severity.CRIT,
             "enabled and active but has no next scheduled run "

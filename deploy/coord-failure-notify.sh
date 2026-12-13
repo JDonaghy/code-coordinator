@@ -25,6 +25,18 @@
 # `systemctl`, `logger`, `wall`, `curl` and (optionally) network reachability
 # to an ntfy server, none of which live inside this repo or its venvs.
 #
+# Invoked two ways: (1) systemd's OnFailure= above, with no arguments and no
+# special environment — the "a daemon unit failed" case this script was
+# originally written for, which still builds its own message from
+# `systemctl --user --failed`; (2) directly, by a caller that already knows
+# exactly what it wants to say (e.g. scripts/fleet_watchdog.py's
+# `page_coord_failure_notify`, #4423 — a periodic timer-health check that is
+# not itself a unit *failure* systemd would ever notice). That caller sets
+# $COORD_FAILURE_NOTIFY_MESSAGE, which — if non-empty — is used verbatim
+# instead of the "failed unit(s)" message below. Every other channel
+# (logger/wall/ntfy) and the debounce are identical either way; only how MSG
+# gets built differs.
+#
 # Channels tried, in order, ALL best-effort (a failure in one must not skip
 # the rest, and this script must never itself exit non-zero — it is the
 # last-resort channel, so nothing it does may end up "failed" and silently
@@ -55,13 +67,16 @@ set -uo pipefail
 HOST="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo unknown-host)"
 NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown-time)"
 
-FAILED="$(systemctl --user --failed --no-legend --plain 2>/dev/null \
-  | awk '{print $1}' | paste -sd, - 2>/dev/null)"
-if [ -z "$FAILED" ]; then
-  FAILED="(systemctl --user --failed reported nothing at the moment this ran)"
+if [ -n "${COORD_FAILURE_NOTIFY_MESSAGE:-}" ]; then
+  MSG="${COORD_FAILURE_NOTIFY_MESSAGE} (${HOST} at ${NOW})"
+else
+  FAILED="$(systemctl --user --failed --no-legend --plain 2>/dev/null \
+    | awk '{print $1}' | paste -sd, - 2>/dev/null)"
+  if [ -z "$FAILED" ]; then
+    FAILED="(systemctl --user --failed reported nothing at the moment this ran)"
+  fi
+  MSG="coord daemon unit failure on ${HOST} at ${NOW} — failed unit(s): ${FAILED}"
 fi
-
-MSG="coord daemon unit failure on ${HOST} at ${NOW} — failed unit(s): ${FAILED}"
 
 # 1. journal — unconditional, cheapest, never skipped.
 logger -t coord-failure-notify -- "$MSG" 2>/dev/null || true
@@ -92,7 +107,12 @@ fi
 
 if [ "$SEND" -eq 1 ] && [ -n "${COORD_FAILURE_NTFY_URL:-}" ] && [ -n "${COORD_FAILURE_NTFY_TOPIC:-}" ]; then
   if command -v curl >/dev/null 2>&1; then
-    HEADERS=(-H "Title: coord daemon unit failed on ${HOST}" -H "Priority: 5" -H "Tags: rotating_light")
+    if [ -n "${COORD_FAILURE_NOTIFY_MESSAGE:-}" ]; then
+      TITLE="coord fleet alert on ${HOST}"
+    else
+      TITLE="coord daemon unit failed on ${HOST}"
+    fi
+    HEADERS=(-H "Title: ${TITLE}" -H "Priority: 5" -H "Tags: rotating_light")
     if [ -n "${COORD_FAILURE_NTFY_TOKEN:-}" ]; then
       HEADERS+=(-H "Authorization: Bearer ${COORD_FAILURE_NTFY_TOKEN}")
     fi
