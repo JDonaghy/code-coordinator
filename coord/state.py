@@ -6415,6 +6415,7 @@ def delete_assignments_for_issue(
     *,
     types: tuple[str, ...],
     review_of_assignment_id: str | None = None,
+    assignment_id: str | None = None,
 ) -> int:
     """Delete assignment rows of the given *types* for an issue.
 
@@ -6437,6 +6438,15 @@ def delete_assignments_for_issue(
     :func:`reset_work_review_state`'s docstring for the sibling bug this
     mirrors. Other *types* are unaffected — only ``type='review'`` rows carry
     a meaningful ``review_of_assignment_id``.
+
+    #4427: ``assignment_id``, when given, instead restricts to the ONE row
+    whose own ``assignment_id`` matches — for a ``type='review'`` dispatch
+    that carries no ``review_of_assignment_id`` FK at all because it never
+    reviewed another assignment (a size-triage leg,
+    :func:`coord.decomposition_chat.dispatch_size_triage_review`). Mutually
+    exclusive with *review_of_assignment_id*; a caller that knows the exact
+    row it means passes this instead of trying to match it via a FK that
+    row was never given.
     """
     if not types:
         return 0
@@ -6444,7 +6454,10 @@ def delete_assignments_for_issue(
     placeholders = ",".join("?" for _ in types)
     params: list[object] = [repo_name, issue_number, *types]
     extra_sql = ""
-    if review_of_assignment_id is not None:
+    if assignment_id is not None:
+        extra_sql = " AND assignment_id = ?"
+        params.append(assignment_id)
+    elif review_of_assignment_id is not None:
         extra_sql = " AND (type != 'review' OR review_of_assignment_id = ?)"
         params.append(review_of_assignment_id)
     cur = sql.execute(conn,
@@ -6457,13 +6470,18 @@ def delete_assignments_for_issue(
 
 
 def count_review_rows_for_reset(
-    repo_name: str, issue_number: int, *, review_of_assignment_id: str
+    repo_name: str,
+    issue_number: int,
+    *,
+    review_of_assignment_id: str | None = None,
+    assignment_id: str | None = None,
 ) -> int:
     """Count ``type='review'`` rows still matching
     :func:`delete_assignments_for_issue`'s own ``review_of_assignment_id``
-    predicate (#3206) — used by ``coord diagnose --reset`` to VERIFY a
-    review-row delete actually persisted before reporting success, rather
-    than trusting the delete call's own rowcount.
+    (or, #4427, ``assignment_id``) predicate (#3206) — used by ``coord
+    diagnose --reset`` to VERIFY a review-row delete actually persisted
+    before reporting success, rather than trusting the delete call's own
+    rowcount.
 
     A ``DELETE`` statement's rowcount only proves the statement was issued
     and committed on its own connection; it is not proof the row is
@@ -6474,16 +6492,30 @@ def count_review_rows_for_reset(
     reported outcome must come from a re-read taken AFTER the write, never
     from the write call's own return value alone). Re-querying with a fresh
     read against the same predicate is that re-read.
+
+    #4427: ``assignment_id``, when given, counts by the row's own id
+    instead — the size-triage reset shape, which has no
+    ``review_of_assignment_id`` FK to re-check against (see
+    :func:`delete_assignments_for_issue`'s matching #4427 note). Mutually
+    exclusive with *review_of_assignment_id*.
     """
-    if not review_of_assignment_id:
+    if not review_of_assignment_id and not assignment_id:
         return 0
     conn = get_connection()
-    row = sql.execute(
-        conn,
-        "SELECT COUNT(*) AS c FROM assignments WHERE repo_name=? AND "
-        "issue_number=? AND type='review' AND review_of_assignment_id=?",
-        (repo_name, issue_number, review_of_assignment_id),
-    ).fetchone()
+    if assignment_id:
+        row = sql.execute(
+            conn,
+            "SELECT COUNT(*) AS c FROM assignments WHERE repo_name=? AND "
+            "issue_number=? AND type='review' AND assignment_id=?",
+            (repo_name, issue_number, assignment_id),
+        ).fetchone()
+    else:
+        row = sql.execute(
+            conn,
+            "SELECT COUNT(*) AS c FROM assignments WHERE repo_name=? AND "
+            "issue_number=? AND type='review' AND review_of_assignment_id=?",
+            (repo_name, issue_number, review_of_assignment_id),
+        ).fetchone()
     return int(row["c"] if hasattr(row, "keys") else row[0])
 
 

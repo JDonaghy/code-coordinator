@@ -37,6 +37,7 @@ def _assign(
     dispatched_at: float | None = None,
     failure_reason: str | None = None,
     review_of: str | None = None,
+    review_target: str | None = None,
 ) -> Assignment:
     return Assignment(
         machine_name="precision",
@@ -52,6 +53,7 @@ def _assign(
         dispatched_at=dispatched_at if dispatched_at is not None else time.time(),
         failure_reason=failure_reason,
         review_of_assignment_id=review_of,
+        review_target=review_target,
     )
 
 
@@ -667,6 +669,37 @@ def test_done_review_without_verdict_dry_run_does_not_write(monkeypatch, config)
     assert res.needs_reset is True
 
 
+# ── #4427: a dead size-triage leg (no SIZE_TRIAGE_VERDICT) is its own shape,
+# not a #812 "no verdict" review ────────────────────────────────────────────
+
+
+def test_size_triage_done_no_verdict_needs_reset_with_own_message(
+    monkeypatch, config
+) -> None:
+    """A size-triage leg finalised `done` with no verdict must be told apart
+    from a real #812 "no verdict" review: it never carries a `review_verdict`
+    at all (its result lives in the raw transcript, parsed by
+    `enforce_preflight_guard`), so transcript recovery can never succeed and
+    must not even be attempted."""
+    calls = _stub(monkeypatch, session="dead", recover_verdict=None)
+    monkeypatch.setattr(
+        "coord.state.load_assignment_review_findings", lambda aid: None
+    )
+    a = _assign(
+        aid="st1", typ="review", status="done", verdict=None,
+        review_target="size-triage-3392", issue=3392,
+    )
+    board = Board(completed=[a])
+    res = diagnose.diagnose_stage(board, config, "api", 3392, "review")
+    assert res.needs_reset is True
+    assert res.recovered is False
+    assert any("SIZE_TRIAGE_VERDICT" in f for f in res.findings), res.findings
+    # Transcript recovery is for a REAL review's REVIEW_VERDICT/END_REVIEW
+    # markers — never attempted for a size-triage leg, which doesn't produce
+    # them.
+    assert "st1" not in calls["recover"]
+
+
 # ── #1180: review stage must see wedged test-author/mock-author rows ────────
 
 
@@ -1101,6 +1134,98 @@ def test_reset_review_wipes_rows_state_and_context(monkeypatch, config) -> None:
     assert calls["delete"] == ("api", 42, ("review",), "w1")
     assert calls["reset_state"] == ("api", 42, "w1")
     assert calls["purge"] == ("api", 42, "review")
+
+
+# ── #4427: --reset must actually clear a dead size-triage leg ───────────────
+
+
+def test_reset_size_triage_deletes_row_by_own_id_not_fk(monkeypatch, config) -> None:
+    """A size-triage row has no `review_of_assignment_id` FK and no
+    corresponding `work`/`plan` row — `_reset_review_stage`'s FK-keyed delete
+    and `reset_work_review_state` call both match zero rows against it (the
+    #4427 incident's "deleted 0 review row(s)" / "reset review_state→pending
+    on 0 work row(s)" no-op). The size-triage reset path must instead delete
+    the row by its OWN assignment_id, and must not touch `reset_work_review_
+    state` or the #603 context store at all."""
+    _stub(monkeypatch, session="dead")
+    delete_calls: list = []
+    monkeypatch.setattr(
+        "coord.state.delete_assignments_for_issue",
+        lambda repo, issue, *, types, review_of_assignment_id=None,
+        assignment_id=None: delete_calls.append(
+            (repo, issue, types, review_of_assignment_id, assignment_id)
+        )
+        or 1,
+    )
+    monkeypatch.setattr("coord.state.count_review_rows_for_reset", lambda *a, **k: 0)
+
+    def _boom(*a, **k):  # noqa: ANN002, ANN003
+        raise AssertionError(
+            "size-triage reset must not touch work review_state or #603 context"
+        )
+
+    monkeypatch.setattr("coord.state.reset_work_review_state", _boom)
+    monkeypatch.setattr("coord.state.clear_issue_context_by_source", _boom)
+    monkeypatch.setattr("coord.state.release_review_dispatch_claim", _boom)
+
+    a = _assign(
+        aid="st1", typ="review", status="done", verdict=None,
+        review_target="size-triage-3392", issue=3392,
+    )
+    board = Board(completed=[a])
+    res = diagnose.diagnose_stage(board, config, "api", 3392, "review", reset=True)
+
+    assert res.reset_performed is True
+    assert res.recovered is True
+    assert res.branch_preserved is True
+    assert delete_calls == [("api", 3392, ("review",), None, "st1")]
+    assert any("deleted 1 size-triage row" in x for x in res.actions_taken)
+
+
+def test_reset_size_triage_stops_live_session_first(monkeypatch, config) -> None:
+    """A live/wedged size-triage session must be stopped before its row is
+    deleted — same #3223 ordering guarantee as a real review's own leg."""
+    calls = _stub(monkeypatch, session="live")
+    monkeypatch.setattr(
+        "coord.state.delete_assignments_for_issue", lambda *a, **k: 1
+    )
+    monkeypatch.setattr("coord.state.count_review_rows_for_reset", lambda *a, **k: 0)
+
+    a = _assign(
+        aid="st2", typ="review", status="running",
+        review_target="size-triage-99", issue=99,
+    )
+    board = Board(active=[a])
+    res = diagnose.diagnose_stage(board, config, "api", 99, "review", reset=True)
+
+    assert calls["kill"] == ["st2"]
+    assert res.reset_performed is True
+
+
+def test_reset_size_triage_failed_stop_leaves_row_intact(monkeypatch, config) -> None:
+    """If the stop can't be confirmed, the row must be left in place — it's
+    the only handle `coord stop` has, same as the real-review path."""
+    calls = _stub(monkeypatch, session="live")
+    monkeypatch.setattr(diagnose, "_kill_session", lambda a, c: (
+        calls["kill"].append(a.assignment_id) or False
+    ))
+
+    def _boom(*a, **k):  # noqa: ANN002, ANN003
+        raise AssertionError("must not delete the row when the stop failed")
+
+    monkeypatch.setattr("coord.state.delete_assignments_for_issue", _boom)
+
+    a = _assign(
+        aid="st3", typ="review", status="running",
+        review_target="size-triage-100", issue=100,
+    )
+    board = Board(active=[a])
+    res = diagnose.diagnose_stage(board, config, "api", 100, "review", reset=True)
+
+    assert calls["kill"] == ["st3"]
+    assert res.reset_performed is False
+    assert res.needs_reset is True
+    assert any("could not stop" in f and "st3" in f for f in res.findings)
 
 
 # ── #3223: review-reset must stop a live/headless leg BEFORE deleting its

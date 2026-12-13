@@ -250,6 +250,26 @@ def _latest(assignments: list["Assignment"]) -> "Assignment | None":
     return assignments[0] if assignments else None
 
 
+def _is_size_triage_row(assignment: "Assignment") -> bool:
+    """#4427: whether *assignment* is a size-triage leg
+    (:func:`coord.decomposition_chat.dispatch_size_triage_review`) rather
+    than an ordinary code review. Both are dispatched with
+    ``type="review"`` (#3975 — purely to reuse the agent's CLI-enforced
+    read-only deny-list for that type), distinguished only by the
+    ``"size-triage-"``-prefixed ``review_target`` sentinel
+    (:func:`coord.decomposition_chat.is_size_triage_review_target`). A
+    size-triage row never reviewed another assignment, so it carries no
+    ``review_of_assignment_id`` FK and has no corresponding ``work``/
+    ``plan`` row — the shape both :func:`_recover_review` and
+    :func:`_do_reset` need to tell apart from a real review before
+    reasoning about FKs or verdicts that don't apply to it."""
+    from coord.decomposition_chat import is_size_triage_review_target  # noqa: PLC0415
+
+    return assignment.type == "review" and is_size_triage_review_target(
+        assignment.review_target
+    )
+
+
 def _flag_contradictory_failed(latest: "Assignment", res: DiagnoseResult) -> None:
     """#1451: flag a ``status='failed'`` work row whose own fields already
     prove it isn't — a passing test verdict and/or an approved review on a
@@ -1302,6 +1322,25 @@ def _recover_review(
         else:
             res.findings.append("findings NOT recoverable from transcript — re-review needed")
             res.needs_reset = True
+    elif _is_size_triage_row(latest) and latest.status == "done":
+        # #4427: a size-triage leg finalised `done` without ever posting a
+        # parseable `SIZE_TRIAGE_VERDICT` block. It never carries a
+        # `review_verdict` at all — `dispatch_size_triage_review`'s own
+        # comment: its result is consumed straight out of the raw
+        # transcript by `enforce_preflight_guard`
+        # (`parse_size_triage_response`), not through this row's
+        # `review_verdict` field — so this branch is the row's ONLY
+        # terminal "done" shape, not a special case of the generic #812
+        # "no verdict" one just below. `_recover_review_findings` expects
+        # the REVIEW_VERDICT/END_REVIEW markers a real review posts, which
+        # this session never produces, so it is never attempted here —
+        # only `--reset` (`_reset_size_triage_stage`) actually clears this.
+        res.findings.append(
+            "size-triage leg finalised as done but never posted a "
+            "SIZE_TRIAGE_VERDICT — re-run with --reset to clear it so the "
+            "next drive-queue tick dispatches a fresh triage review (#4427)"
+        )
+        res.needs_reset = True
     elif latest.status == "done" and verdict is None:
         # #812: review finalised as done but no verdict was ever captured.
         # The session likely failed to start (no session_id, no exit_code) or
@@ -1983,6 +2022,26 @@ def _do_reset(
         return
 
     if stage == "review":
+        # #4427: a size-triage leg is dispatched with `type="review"` (see
+        # `coord.decomposition_chat.dispatch_size_triage_review`'s own
+        # comment) purely to reuse the agent's read-only deny-list — it
+        # never reviewed another assignment, so it carries no
+        # `review_of_assignment_id` FK and there is no corresponding
+        # `work`/`plan` row to reset either. `_reset_review_stage` below is
+        # keyed on exactly that FK (and `reset_work_review_state` is keyed
+        # on a `work`/`plan` row), so both match zero rows against it —
+        # the dead-leg-never-clears incident this closes. Checked BEFORE
+        # the #3668 superseded-leg branch: `_superseded_review_target`
+        # already returns `None` for a size-triage row (no done work leg
+        # exists yet to be superseded), so ordering doesn't matter for
+        # correctness, but checking the narrower, cheaper case first reads
+        # clearer.
+        if _is_size_triage_row(latest):
+            _reset_size_triage_stage(
+                config, repo_name, issue_number, res,
+                dry_run=dry_run, assignment=latest,
+            )
+            return
         # #3668: the latest review judged a superseded leg — the reset
         # target is the NEWEST leg (make it re-dispatchable), not the older
         # leg's review history.
@@ -2242,6 +2301,91 @@ def _reset_review_stage(
     res.actions_taken.append(f"reset review_state→pending on {updated} work row(s) (re-reviewable)")
     purged = state.clear_issue_context_by_source(repo_name, issue_number, "review")
     res.actions_taken.append(f"purged {purged} #603 review note(s)")
+    res.reset_performed = True
+    res.recovered = True
+    res.branch_preserved = True
+
+
+def _reset_size_triage_stage(
+    config, repo_name: str, issue_number: int, res: DiagnoseResult, *,
+    dry_run: bool, assignment: "Assignment",
+) -> None:
+    """``--reset`` for a dead/stuck size-triage leg (#4427).
+
+    Unlike an ordinary ``type='review'`` row, a size-triage dispatch
+    (:func:`coord.decomposition_chat.dispatch_size_triage_review`) never
+    reviewed another assignment — it has no ``review_of_assignment_id`` FK
+    and there is no corresponding ``work``/``plan`` row for the issue
+    either, since the preflight guard dispatches it BEFORE the issue's own
+    work ever starts. ``_reset_review_stage``'s delete (keyed on that FK)
+    and its ``reset_work_review_state`` call (keyed on a ``work``/``plan``
+    row) both silently match zero rows against it — the incident this
+    closes: a dead size-triage leg's row survived ``coord diagnose
+    --reset`` untouched (``actions=4`` with every individual count at 0),
+    repeating the same ``DispatchRefused`` every tick with nothing to ever
+    clear it.
+
+    Deleting the row by its OWN ``assignment_id`` is the whole fix: once
+    it's gone, ``enforce_preflight_guard``'s ``matches``/``in_flight``
+    lookup (keyed on ``review_target``) finds nothing for this issue and
+    dispatches a fresh ``dispatch_size_triage_review`` on the very next
+    drive-queue tick. No review-dispatch claim exists to release either —
+    ``dispatch_size_triage_review`` never calls ``claim_review_dispatch``
+    — and there is no #603 review-context to purge (a size-triage session
+    posts no findings through that store).
+    """
+    from coord import state  # noqa: PLC0415
+
+    assignment_id = assignment.assignment_id or ""
+    if dry_run:
+        tail = "DELETE the size-triage row (box → grey, re-triageable on the next tick)"
+        if _session_may_be_live(assignment, config):
+            msg = (
+                f"(dry-run) would first stop {assignment_id}'s live session, "
+                f"then {tail}"
+            )
+        else:
+            msg = f"(dry-run) would {tail}"
+        res.findings.append(msg)
+        res.needs_reset = True
+        return
+
+    if _session_may_be_live(assignment, config):
+        if _kill_session(assignment, config):
+            res.actions_taken.append(
+                f"stopped the live size-triage session ({assignment_id})"
+            )
+        else:
+            res.findings.append(
+                f"could not stop {assignment_id}'s session — leaving the "
+                "size-triage row in place (it's the only handle `coord "
+                f"stop` has); resolve manually, e.g. `coord stop "
+                f"{assignment_id}`, then re-run --reset"
+            )
+            res.needs_reset = True
+            return
+
+    deleted = state.delete_assignments_for_issue(
+        repo_name, issue_number, types=("review",), assignment_id=assignment_id,
+    )
+    # #3206-class re-read: verify the delete actually persisted rather than
+    # trusting the DELETE statement's own rowcount (see
+    # `_reset_review_stage`'s matching note for why that distinction
+    # matters).
+    still_present = state.count_review_rows_for_reset(
+        repo_name, issue_number, assignment_id=assignment_id,
+    )
+    if still_present:
+        res.actions_taken.append(
+            f"delete requested for {deleted} size-triage row(s), but "
+            f"{still_present} still present on re-read — the row delete did "
+            "NOT persist"
+        )
+    else:
+        res.actions_taken.append(
+            f"deleted {deleted} size-triage row(s) → stage grey, "
+            "re-triageable on the next drive-queue tick"
+        )
     res.reset_performed = True
     res.recovered = True
     res.branch_preserved = True
