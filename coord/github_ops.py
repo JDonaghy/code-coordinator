@@ -4329,6 +4329,31 @@ def search_issues(
     return _gh_json(*args, default=[], caller="github_ops.search_issues")
 
 
+def get_relatedness_candidate_issues(repo: str) -> list[dict]:
+    """Every open issue in *repo*, with ``body``/``createdAt``/``author``/
+    ``labels`` included — the raw read #4435's board-doctor relatedness-
+    cluster discovery sweep (`coord.board_doctor.run_relatedness_cluster_
+    sweep`) feeds through `coord.preflight_size.discover_relatedness_
+    clusters` after building one `CandidateIssue` per entry.
+
+    Unlike :func:`search_issues`, this always lists every open issue (no
+    ``--search``/``--milestone``/``--label`` filter) and always asks for the
+    fields `CandidateIssue` needs that `search_issues`' own callers never
+    do: ``body`` (declared-file overlap, title/body similarity) and
+    ``createdAt``/``author`` (same-author filing proximity). Filtering the
+    result down to unqueued and epic-less is the caller's job, not this
+    read's — this function only knows how to ask GitHub for open issues,
+    never what the local drive-queue or epic-membership state of any of
+    them is.
+    """
+    return _gh_json(
+        "issue", "list", "--repo", repo, "--state", "open",
+        "--json", "number,title,body,createdAt,author,labels",
+        "--limit", "500",
+        default=[], caller="github_ops.get_relatedness_candidate_issues",
+    )
+
+
 def get_milestone_issues(
     repo: str, milestone_title: str, *, state: str = "all"
 ) -> list[dict]:
