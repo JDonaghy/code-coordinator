@@ -8,6 +8,14 @@
 # the `failed` state, which is the single highest-signal fleet alarm
 # available and — before this issue — produced nothing at all.
 #
+# Also invoked directly (not via OnFailure=, and not via this unit at all —
+# straight at the script) by scripts/fleet_watchdog.py's
+# `page_coord_failure_notify`, from deploy/coord-timer-health-check.timer
+# (#4423): a dead timer schedule is not a unit *failure* systemd's own
+# OnFailure= machinery would ever notice, so that caller runs the script
+# itself and sets $COORD_FAILURE_NOTIFY_MESSAGE — see the script's own
+# header for how that changes the message it sends.
+#
 # #2569/#2570 (2026-08-22): BOTH the `agent_venv` health check (already CRIT
 # from 03:43 on an editable ~/.coord-venv) and coord-drive-queue.service's
 # own well-written self-cordon refusal correctly detected the fault, and

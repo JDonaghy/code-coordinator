@@ -1,0 +1,64 @@
+# coord-timer-health-check.service — independent "is any coord-*.timer's
+# schedule dead" page, paired with coord-timer-health-check.timer (#4423).
+#
+# #4394 taught `coord.health.checks.timer_active` to detect a timer systemd
+# still reports enabled+active but whose `NextElapseUSecMonotonic`/
+# `NextElapseUSecRealtime` are both dead (e.g. after a reboot that left the
+# schedule un-rearmed — the dellserver repro). That detection only ever
+# surfaced in `coord doctor`/status, which nobody is paged by, and
+# scripts/fleet_watchdog.py's own equivalent Tier-2 check
+# (`check_dead_timer_schedule`) otherwise only runs from the hourly
+# coord-fleet-watchdog.timer sweep — ONE of the exact units whose schedule
+# this is trying to catch going dark. A host where every coord-*.timer went
+# armed-but-dead together (the same failure class, all at once) would never
+# run that sweep again to notice its own silence.
+#
+# This unit exists SOLELY to not share that fate: its own schedule
+# (coord-timer-health-check.timer) is independent of every other packaged
+# timer's, runs `fleet_watchdog.py --page-dead-timers` — a minimal path that
+# checks ONLY the dead-schedule condition (no board reachability, no Tier-1
+# repairs) and, on an unsuppressed finding, invokes
+# ~/.local/bin/coord-failure-notify.sh DIRECTLY (not via OnFailure=, though
+# that is wired below too as a belt-and-suspenders backstop) — see
+# scripts/fleet_watchdog.py's `run_dead_timer_page`/`page_coord_failure_notify`.
+# An unsuppressed finding also makes this unit itself report `failed` (see
+# the [Unit] section below), the same visibility posture every other check
+# in this directory uses.
+#
+# Runs under **/usr/bin/python3**, never ~/.coord-venv/bin/python — same
+# rationale as coord-fleet-watchdog.service: this must survive the exact
+# venv failure class (#2569/#2570) that broke every coord-dependent path.
+#
+# Install ONLY alongside coord-fleet-watchdog.service/.timer (same hosts —
+# every machine that should notice its own timers going dark):
+#
+#   cp scripts/fleet_watchdog.py ~/.local/bin/
+#   chmod +x ~/.local/bin/fleet_watchdog.py
+#   cp deploy/coord-timer-health-check.service deploy/coord-timer-health-check.timer ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now coord-timer-health-check.timer
+#
+# Type=oneshot, fired BY THE TIMER (and its own OnFailure= below) — do not
+# `systemctl --user enable coord-timer-health-check.service` directly (no
+# [Install] section here; the timer unit is what you enable).
+
+[Unit]
+Description=Independent dead-timer-schedule page (#4423)
+Documentation=https://github.com/JDonaghy/code-coordinator/issues/4423
+# `run_dead_timer_page` already invokes coord-failure-notify.sh directly on
+# every unsuppressed finding — this does NOT depend on that; it is a
+# belt-and-suspenders backstop in case the direct call path itself has a
+# bug. `run_dead_timer_page` returns 1 on an unsuppressed finding (same
+# "operator can see it via systemctl --user status" posture as
+# coord-fleet-watchdog.service), which makes THIS unit `failed` too and
+# fires this line — the debounce inside coord-failure-notify.sh is what
+# keeps that from doubling the actual phone push.
+OnFailure=coord-failure-notify.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.local/bin/fleet_watchdog.py --page-dead-timers
+# A handful of subprocess calls (systemctl show/list-unit-files) plus, at
+# most, one coord-failure-notify.sh invocation (bounded at 30s by its own
+# TimeoutStartSec) — generous but well below this timer's own cadence.
+TimeoutStartSec=60

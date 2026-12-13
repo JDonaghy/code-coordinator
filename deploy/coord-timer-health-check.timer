@@ -1,0 +1,30 @@
+# Fires coord-timer-health-check.service every 15 minutes — a SEPARATE
+# schedule from every other packaged timer, deliberately (#4423). See
+# deploy/coord-timer-health-check.service's header for the full rationale:
+# this exists because the thing it watches for (a coord-*.timer whose
+# schedule died, e.g. after a reboot) could take out coord-fleet-watchdog.
+# timer's own hourly sweep right along with it, so this must not be that
+# same sweep running tighter — it is a second, independent clock.
+#
+# Tighter than the hourly fleet-watchdog cadence on purpose: the condition
+# this detects (every schedule on the host gone dark) is the single
+# highest-severity thing in this file, and there is no OnFailure= tripwire
+# for it the way coord-drive-queue.service/coord-notify.service get one —
+# this timer firing IS the only tripwire.
+#
+# Persistent=true: if the host was down/rebooted when a fire was missed,
+# the next boot catches it up immediately rather than waiting up to 15min.
+#
+# Install: see deploy/coord-timer-health-check.service's header.
+
+[Unit]
+Description=Independent dead-timer-schedule check cadence (#4423)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=15min
+AccuracySec=1min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
