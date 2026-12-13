@@ -57,6 +57,7 @@ from coord.board_doctor import (
     _ceiling_blocked_ci_pending_candidates,
     _ceiling_blocked_integration_red_candidates,
     _dispatch_base_sync_fix,
+    _done_rows_live_as_merged_partial,
     _episode_stuck_row,
     _issue_carries_epic_label,
     _reclassify_blocked_never_nothing_blocking,
@@ -7087,6 +7088,107 @@ class TestMergedPartialRows:
         assert len(matching) == 1
         assert matching[0].cause == CAUSE_MERGED_PARTIAL
         assert not any(r.cause == queue_diagnose.CAUSE_PREMISE_REFUSAL for r in rows)
+
+
+# ── #4430: a `done` row mis-tagged before the #3863 self-heal caught it ────
+
+
+class TestDoneRowsLiveAsMergedPartial:
+    """:func:`_done_rows_live_as_merged_partial` — the sweep-time
+    re-derivation that closes the #4430 gap: a row the #3863 race (or any
+    earlier cause) wrote ``done`` instead of ``merged-partial`` stayed
+    invisible to `merged_partial_rows` forever unless `coord drive-queue
+    tick`'s own `#3863` self-heal happened to run first."""
+
+    def test_a_done_row_whose_board_reads_merged_partial_is_healed(self) -> None:
+        entry = QueueEntry(repo="quadraui", issue=2262, state=STATE_DONE)
+        board_view = BoardView(
+            issues={
+                "quadraui#2262": IssueFacts(
+                    known=True, merged=True, merge_resolution="partial",
+                ),
+            },
+        )
+        [healed] = _done_rows_live_as_merged_partial([entry], board_view)
+        assert healed.state == STATE_MERGED_PARTIAL
+        assert "corrected from a stale `done` row" in healed.last_reason
+
+    def test_a_done_row_that_is_cleanly_resolved_is_left_alone(self) -> None:
+        entry = QueueEntry(repo="quadraui", issue=1650, state=STATE_DONE)
+        board_view = BoardView(
+            issues={"quadraui#1650": IssueFacts(known=True, merged=True)},
+        )
+        assert _done_rows_live_as_merged_partial([entry], board_view) == []
+
+    def test_a_non_done_row_is_never_considered(self) -> None:
+        waiting = QueueEntry(repo="quadraui", issue=2, state=STATE_WAITING)
+        board_view = BoardView(
+            issues={
+                "quadraui#2": IssueFacts(
+                    known=True, merged=True, merge_resolution="partial",
+                ),
+            },
+        )
+        assert _done_rows_live_as_merged_partial([waiting], board_view) == []
+
+    def test_collect_rows_surfaces_a_done_row_the_board_knows_is_merged_partial(
+        self, monkeypatch,
+    ) -> None:
+        """The incident this closes (#4430, vimcode#2262): a drive-queue
+        row stuck mis-tagged `done` must become visible to the
+        `merged-partial` followthrough feed the moment `collect_rows`
+        looks at it, independent of whether `coord drive-queue tick` has
+        run."""
+        import coord.board_doctor as board_doctor_mod
+
+        key = "quadraui#2262"
+        entry = QueueEntry(repo="quadraui", issue=2262, state=STATE_DONE)
+        board_view = BoardView(
+            issues={
+                key: IssueFacts(known=True, merged=True, merge_resolution="partial"),
+            },
+        )
+        monkeypatch.setattr(board_doctor_mod, "merge_queue_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "merged_partial_rows", lambda entries: (
+            merged_partial_rows(entries)
+        ))
+        monkeypatch.setattr(board_doctor_mod, "no_progress_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "smoke_no_verdict_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "stranded_prereq_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod.queue_diagnose, "run_pass", lambda *a, **k: [])
+        monkeypatch.setattr(
+            board_doctor_mod, "_refresh_ceiling_blocked_settled_rows",
+            lambda *a, **k: ([], []),
+        )
+        monkeypatch.setattr("coord.block_log.episodes", lambda *a, **k: [])
+        monkeypatch.setattr("coord.block_log.read_events", lambda *a, **k: [])
+        monkeypatch.setattr(
+            "coord.commands.drive_queue._fetch_board_view_with_retry",
+            lambda: board_view,
+        )
+        monkeypatch.setattr("coord.commands.drive_queue._local_host_id", lambda: "host")
+        monkeypatch.setattr("coord.drive.list_drive_sessions", lambda: [])
+        monkeypatch.setattr(
+            "coord.health.aggregate.local_fleet_health_block", lambda *a, **k: {},
+        )
+        monkeypatch.setattr("coord.merge_queue.load_queue", lambda: [])
+        monkeypatch.setattr("coord.state.baseline_red_merge_blocked", lambda *a, **k: False)
+        monkeypatch.setattr("coord.state.baseline_red_streaks", lambda: {})
+        monkeypatch.setattr("coord.state.build_board", lambda: Board())
+        monkeypatch.setattr("coord.state.list_drive_queue", lambda: [entry.__dict__])
+        monkeypatch.setattr(
+            "coord.drive_queue.entries_from_rows", lambda rows: [entry],
+        )
+        monkeypatch.setattr(
+            "coord.drive_queue.read_systemd_max_parallel_flags", lambda: {},
+        )
+
+        config = Config(repos=[Repo(name="quadraui", github="acme/quadraui")], machines=[])
+        rows = board_doctor_mod.collect_rows(config=config)
+
+        matching = [r for r in rows if r.key == key]
+        assert len(matching) == 1
+        assert matching[0].cause == CAUSE_MERGED_PARTIAL
 
 
 class TestCollectRowsOnlySweepsLiveQueueRows:
