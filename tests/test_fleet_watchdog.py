@@ -975,3 +975,60 @@ class TestFleetWatchdogUnitOwnOnFailure:
         OnFailure= line rather than a generic byte-diff assertion."""
         assert WATCHDOG_UNIT_PACKAGED_PATH.exists(), "coord/deploy/coord-fleet-watchdog.service is missing"
         assert WATCHDOG_UNIT_PACKAGED_PATH.read_text() == WATCHDOG_UNIT_PATH.read_text()
+
+
+# ---------------------------------------------------------------------------
+# claude-version-drift: headless workers never trigger claude's auto-updater.
+# ---------------------------------------------------------------------------
+
+
+class TestClaudeVersionDrift:
+    def _fake_claude(self, tmp_path: Path, version: str) -> Path:
+        binary = tmp_path / ".local" / "bin" / "claude"
+        binary.parent.mkdir(parents=True)
+        ver = tmp_path / "ver"
+        ver.write_text(version)
+        binary.write_text(
+            "#!/bin/sh\n"
+            f'if [ "$1" = update ]; then echo "$NEWVER" > {ver}; exit 0; fi\n'
+            f'echo "$(cat {ver}) (Claude Code)"\n'
+        )
+        binary.chmod(0o755)
+        return ver
+
+    def _registry(self, monkeypatch, tags: dict):
+        import io
+
+        monkeypatch.setattr(
+            fleet_watchdog.urllib.request, "urlopen",
+            lambda *_a, **_k: io.StringIO(json.dumps(tags)),
+        )
+
+    def test_behind_own_channel_is_updated(self, tmp_path, monkeypatch):
+        ver = self._fake_claude(tmp_path, "2.1.319")
+        monkeypatch.setenv("NEWVER", "2.1.332")
+        (tmp_path / ".claude").mkdir()
+        (tmp_path / ".claude" / "settings.json").write_text('{"autoUpdatesChannel": "stable"}')
+        self._registry(monkeypatch, {"stable": "2.1.332", "latest": "2.1.346"})
+        findings = run_sweep(_ctx(tmp_path))
+        [f] = [f for f in findings if f.condition == "claude-version-drift"]
+        assert f.repaired is True
+        assert ver.read_text().strip() == "2.1.332"  # stable, not latest
+
+    def test_current_or_ahead_is_left_alone(self, tmp_path, monkeypatch):
+        self._fake_claude(tmp_path, "2.1.346")
+        (tmp_path / ".claude").mkdir()
+        (tmp_path / ".claude" / "settings.json").write_text('{"autoUpdatesChannel": "stable"}')
+        self._registry(monkeypatch, {"stable": "2.1.332", "latest": "2.1.346"})
+        findings = run_sweep(_ctx(tmp_path))
+        assert not any(f.condition == "claude-version-drift" for f in findings)
+
+    def test_registry_unreachable_is_silent(self, tmp_path, monkeypatch):
+        self._fake_claude(tmp_path, "2.1.100")
+
+        def boom(*_a, **_k):
+            raise OSError("offline")
+
+        monkeypatch.setattr(fleet_watchdog.urllib.request, "urlopen", boom)
+        findings = run_sweep(_ctx(tmp_path))
+        assert not any(f.condition == "claude-version-drift" for f in findings)
