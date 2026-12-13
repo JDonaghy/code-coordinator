@@ -4361,12 +4361,22 @@ def get_relatedness_candidate_issues(repo: str) -> list[dict]:
     never what the local drive-queue or epic-membership state of any of
     them is.
     """
-    return _gh_json(
+    limit = 500
+    issues = _gh_json(
         "issue", "list", "--repo", repo, "--state", "open",
         "--json", "number,title,body,createdAt,author,labels",
-        "--limit", "500",
+        "--limit", str(limit),
         default=[], caller="github_ops.get_relatedness_candidate_issues",
     )
+    if len(issues) >= limit:
+        import logging  # noqa: PLC0415
+
+        logging.getLogger(__name__).warning(
+            "get_relatedness_candidate_issues: %s returned %d open issues "
+            "(the --limit cap); older open issues are not considered",
+            repo, len(issues),
+        )
+    return issues
 
 
 def get_milestone_issues(

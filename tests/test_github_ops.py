@@ -1171,6 +1171,22 @@ class TestLabelsIncludeEpic:
         assert github_ops.labels_include_epic([{"name": "bug"}]) is False
 
 
+class TestGetRelatednessCandidateIssuesTruncation:
+    def test_warns_when_the_listing_hits_the_limit(self, caplog) -> None:
+        full = [{"number": n} for n in range(500)]
+        with patch("coord.github_ops._gh_json", return_value=full):
+            with caplog.at_level("WARNING", logger="coord.github_ops"):
+                out = github_ops.get_relatedness_candidate_issues("o/r")
+        assert len(out) == 500
+        assert "--limit cap" in caplog.text
+
+    def test_no_warning_below_the_limit(self, caplog) -> None:
+        with patch("coord.github_ops._gh_json", return_value=[{"number": 1}]):
+            with caplog.at_level("WARNING", logger="coord.github_ops"):
+                github_ops.get_relatedness_candidate_issues("o/r")
+        assert "--limit cap" not in caplog.text
+
+
 class TestIsEpicIssue:
     def test_true_for_epic_labelled_issue(self) -> None:
         with patch("coord.github_ops._gh", return_value=_EPIC_ISSUE):
