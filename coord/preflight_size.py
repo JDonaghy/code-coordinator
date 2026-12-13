@@ -103,6 +103,14 @@ __all__ = [
     "RideAlongProposal",
     "propose_ride_along",
     "render_ride_along_advisory",
+    "CandidateIssue",
+    "RelatednessClusterMember",
+    "RelatednessCluster",
+    "DEFAULT_TITLE_SIMILARITY_THRESHOLD",
+    "DEFAULT_PROXIMITY_HOURS",
+    "DEFAULT_EDGE_CONFIDENCE_THRESHOLD",
+    "discover_relatedness_clusters",
+    "render_relatedness_cluster_advisory",
 ]
 
 #: #4175: `coord.audit.record_audit`'s `category=`/`event_type=` for every
@@ -2323,4 +2331,385 @@ def render_ride_along_advisory(proposal: RideAlongProposal) -> str:
             lines.append(f"- #{number} — {rider.title}: {rider.reason}")
     lines.append("")
     lines.append(f"Combined size score: {proposal.combined_score:g}")
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
+# Relatedness-cluster discovery (#4434)
+# --------------------------------------------------------------------------
+#
+# Everything above this point groups siblings that are ALREADY declared
+# members of one epic's `## Work order`. This section is the layer
+# underneath that: given a flat list of standalone, independently-filed
+# candidate issues the caller has already filtered to open/unqueued/
+# epic-less (#4434's own scope note — this module has no GitHub access of
+# its own to re-derive any of those three filters), find the ones that
+# merely LOOK related to each other, with no pre-existing epic or
+# `## Work order` naming them as siblings at all. #4435 (a sibling slice,
+# out of scope here) is what turns a discovered cluster into a
+# board-doctor alert; this module only ever returns pure data.
+
+
+@dataclass(frozen=True)
+class CandidateIssue:
+    """One caller-supplied issue :func:`discover_relatedness_clusters` may
+    group into a cluster with others.
+
+    ``created_at`` is a unix timestamp, the same convention this codebase
+    already uses elsewhere (e.g. `coord.release_cordon.Cordon.created_at`)
+    — left at the default ``0.0`` when the caller doesn't have it, in
+    which case the same-author proximity signal simply never fires for
+    this candidate (an absent fact contributes no signal, never a false
+    one). ``author`` is similarly left blank when unknown, with the same
+    effect.
+    """
+
+    issue_number: int
+    title: str = ""
+    body: str | None = None
+    created_at: float = 0.0
+    author: str = ""
+
+
+@dataclass(frozen=True)
+class RelatednessClusterMember:
+    """One issue :func:`discover_relatedness_clusters` placed in a
+    cluster — carrying WHY, the same free-text ``reason`` convention
+    :class:`RideAlongMember.reason` uses. Unlike a ride-along rider, a
+    relatedness cluster has no anchor to be relative to: ``reason`` names
+    the specific OTHER cluster member whose edge pulled this one in (the
+    strongest one, when more than one fired), not a fixed anchor issue.
+
+    ``reason`` is empty only when this member is the sole survivor of a
+    cluster that otherwise failed to form — :func:`discover_relatedness_
+    clusters` never actually returns a cluster that small, so in practice
+    every member returned has a non-empty reason.
+    """
+
+    issue_number: int
+    title: str = ""
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class RelatednessCluster:
+    """One connected component :func:`discover_relatedness_clusters`
+    found — two or more candidates linked, possibly transitively, by
+    declared-file overlap, title/body word similarity, or same-author
+    filing proximity.
+
+    ``confidence`` is the average combined (noisy-or across whichever of
+    the three signals fired) pairwise confidence of every edge that
+    actually caused a union in this cluster — not every pair's raw
+    similarity, only the ones :func:`discover_relatedness_clusters` found
+    strong enough to matter
+    (:data:`DEFAULT_EDGE_CONFIDENCE_THRESHOLD`). ``members`` is sorted by
+    issue number, ascending, for deterministic rendering and testing.
+    """
+
+    members: tuple[RelatednessClusterMember, ...]
+    confidence: float
+    rationale: str
+
+    @property
+    def issue_numbers(self) -> tuple[int, ...]:
+        return tuple(m.issue_number for m in self.members)
+
+
+#: A Jaccard title/body word-overlap at or above this counts as a
+#: "title/body similarity" signal. 0.35 is deliberately conservative — two
+#: issues sharing only a couple of generic words (e.g. both mentioning
+#: "widget") must not cluster; this is tuned for the #4421 motivating case
+#: (four issues each titled "no inter-item spacing primitive: <widget>"),
+#: which shares most of its title tokens.
+DEFAULT_TITLE_SIMILARITY_THRESHOLD = 0.35
+
+#: Same-author candidates filed within this many hours of each other count
+#: as a "same-author proximity" signal — #4421's motivating case was one
+#: afternoon session filing six issues back to back.
+DEFAULT_PROXIMITY_HOURS = 24.0
+
+#: A pair's combined (noisy-or) confidence must reach at least this before
+#: the pair counts as related at all — below this, whichever of the three
+#: signals fired was each too weak on its own to be worth surfacing.
+DEFAULT_EDGE_CONFIDENCE_THRESHOLD = 0.3
+
+#: Same-author proximity alone is the weakest of the three signals (lots of
+#: unrelated issues get filed back-to-back in one triage session) — this
+#: caps its contribution to a pair's combined confidence even at zero
+#: hours apart, below :data:`DEFAULT_EDGE_CONFIDENCE_THRESHOLD`, so
+#: proximity alone (with neither of the other two signals firing) never
+#: forms a cluster — it only ever corroborates a file or title/body match.
+_PROXIMITY_SIGNAL_WEIGHT = 0.25
+
+#: Declared-file overlap's contribution to a pair's combined confidence:
+#: one shared file is already fairly strong evidence (0.5), each
+#: additional shared file adds a bit more, capped short of certainty since
+#: a single shared file can still be coincidental (e.g. both touching a
+#: large shared module for unrelated reasons).
+_FILE_OVERLAP_BASE_STRENGTH = 0.5
+_FILE_OVERLAP_PER_FILE_STRENGTH = 0.15
+_FILE_OVERLAP_MAX_STRENGTH = 0.95
+
+_STOPWORDS = frozenset(
+    {
+        "the", "a", "an", "and", "or", "but", "of", "to", "in", "on", "for",
+        "with", "is", "are", "was", "were", "be", "been", "being", "this",
+        "that", "it", "as", "at", "by", "from", "into", "when", "than",
+        "then", "so", "not", "no", "nor", "can", "if", "we", "i", "do",
+        "does", "did", "has", "have", "had", "will", "would", "should",
+        "could", "its", "their", "our", "your", "my", "these", "those",
+        "there", "here", "what", "which", "who", "whom", "all", "each",
+        "some", "any", "more", "most", "other", "such", "only", "own",
+        "same", "very", "just", "also", "out", "up", "down", "over",
+        "under", "again", "once", "about", "issue", "issues",
+    }
+)
+
+_WORD_RE = re.compile(r"[a-z][a-z0-9_-]{2,}")
+
+
+def _word_set(text: str) -> frozenset[str]:
+    return frozenset(w for w in _WORD_RE.findall(text.lower()) if w not in _STOPWORDS)
+
+
+def _title_similarity(a: CandidateIssue, b: CandidateIssue) -> float:
+    """Jaccard similarity of ``a`` and ``b``'s title+body word sets."""
+    words_a = _word_set(f"{a.title}\n{a.body or ''}")
+    words_b = _word_set(f"{b.title}\n{b.body or ''}")
+    if not words_a or not words_b:
+        return 0.0
+    intersection = words_a & words_b
+    if not intersection:
+        return 0.0
+    return len(intersection) / len(words_a | words_b)
+
+
+def _file_overlap_strength(
+    overlap_files: Sequence[str],
+) -> float:
+    return min(
+        _FILE_OVERLAP_MAX_STRENGTH,
+        _FILE_OVERLAP_BASE_STRENGTH + _FILE_OVERLAP_PER_FILE_STRENGTH * len(overlap_files),
+    )
+
+
+def _proximity_strength_hours(
+    a: CandidateIssue, b: CandidateIssue, *, proximity_hours: float
+) -> tuple[float, float] | None:
+    """``(strength, hours_apart)`` when ``a``/``b`` share an author and were
+    filed within *proximity_hours* of each other, else ``None``.
+
+    ``None`` (not a zero strength) when either side is missing an author or
+    a ``created_at`` — those are "no signal available" states, distinct
+    from "checked and it's too far apart".
+    """
+    if not a.author or not b.author or a.author != b.author:
+        return None
+    if not a.created_at or not b.created_at:
+        return None
+    hours = abs(a.created_at - b.created_at) / 3600.0
+    if proximity_hours <= 0 or hours > proximity_hours:
+        return None
+    return (1.0 - hours / proximity_hours) * _PROXIMITY_SIGNAL_WEIGHT, hours
+
+
+class _UnionFind:
+    """Minimal union-find keyed by issue number — scoped to this function,
+    not shared with anything else in the module; nothing elsewhere in this
+    codebase has needed one yet (checked: no existing union-find/
+    disjoint-set helper to reuse, per #2096's "one question, one answer"
+    rule — this would be the first implementation, not a second one).
+    """
+
+    def __init__(self, items: Sequence[int]) -> None:
+        self._parent = {item: item for item in items}
+
+    def find(self, x: int) -> int:
+        while self._parent[x] != x:
+            self._parent[x] = self._parent[self._parent[x]]
+            x = self._parent[x]
+        return x
+
+    def union(self, a: int, b: int) -> None:
+        root_a, root_b = self.find(a), self.find(b)
+        if root_a != root_b:
+            self._parent[root_a] = root_b
+
+
+def discover_relatedness_clusters(
+    candidates: Sequence[CandidateIssue],
+    *,
+    surface_paths: Sequence[str] = (),
+    title_similarity_threshold: float = DEFAULT_TITLE_SIMILARITY_THRESHOLD,
+    proximity_hours: float = DEFAULT_PROXIMITY_HOURS,
+    edge_confidence_threshold: float = DEFAULT_EDGE_CONFIDENCE_THRESHOLD,
+) -> tuple[RelatednessCluster, ...]:
+    """Cluster *candidates* by relatedness, purely from the data already on
+    each :class:`CandidateIssue` — no GitHub I/O, no board-doctor wiring
+    (#4435, a sibling slice, is what alerts on the result).
+
+    *candidates* is assumed caller-filtered to one repo's open, unqueued,
+    epic-less issues (#4434's own scope note) — ``issue_number`` is this
+    function's union-find key, which would collide across repos.
+
+    For every pair, three independent signals are checked:
+
+    1. **Declared-file overlap** — each side's own `## Files` declaration
+       (:func:`~coord.overlap_predict.parse_declared_files`), compared via
+       :func:`~coord.overlap_predict.predict_overlap`, the same call
+       :func:`propose_tranche`/:func:`propose_ride_along` make for their
+       own file-coupling checks.
+    2. **Title/body word similarity** — Jaccard overlap of the two issues'
+       title+body word sets (:func:`_title_similarity`), at or above
+       *title_similarity_threshold*.
+    3. **Same-author proximity** — both filed by the same non-empty
+       ``author`` within *proximity_hours* of each other
+       (:func:`_proximity_strength_hours`).
+
+    A pair's combined confidence is a noisy-or across whichever signals
+    fired (``1 - product(1 - strength)`` over each fired signal's
+    strength) — multiple corroborating signals push a pair's confidence
+    higher than any one alone, the same posture :func:`score_issue_size`
+    takes toward combining its own independent signals. A pair only
+    becomes an edge (and is only unioned into a shared cluster) once its
+    combined confidence reaches *edge_confidence_threshold*.
+
+    Clusters of fewer than two members (no edge reached any other
+    candidate) are dropped — a singleton is not a cluster. Returned
+    clusters are sorted strongest-confidence-first, then by ascending
+    issue numbers for a stable tie-break.
+    """
+    by_number = {c.issue_number: c for c in candidates}
+    if len(by_number) < 2:
+        return ()
+
+    footprints: dict[int, Footprint] = {}
+    files_by_number: dict[int, tuple[str, ...]] = {}
+    for number, candidate in by_number.items():
+        files = tuple(parse_declared_files(candidate.body))
+        files_by_number[number] = files
+        footprints[number] = Footprint(key=f"#{number}", issue_number=number, files=files)
+
+    numbers = sorted(by_number)
+    uf = _UnionFind(numbers)
+    edges: dict[tuple[int, int], tuple[float, tuple[str, ...]]] = {}
+
+    for idx, a_number in enumerate(numbers):
+        a = by_number[a_number]
+        for b_number in numbers[idx + 1 :]:
+            b = by_number[b_number]
+            strengths: list[float] = []
+            reasons: list[str] = []
+
+            prediction = predict_overlap(
+                files_by_number[a_number], (footprints[b_number],), surface_paths=surface_paths
+            )
+            overlap_files = prediction.overlaps[0].files if prediction.overlaps else ()
+            if overlap_files:
+                strengths.append(_file_overlap_strength(overlap_files))
+                shown = ", ".join(f"`{f}`" for f in overlap_files[:3])
+                if len(overlap_files) > 3:
+                    shown += f" (+{len(overlap_files) - 3} more)"
+                reasons.append(f"files: {shown}")
+
+            similarity = _title_similarity(a, b)
+            if similarity >= title_similarity_threshold:
+                strengths.append(similarity)
+                reasons.append(f"title/body overlap {similarity:.2f}")
+
+            proximity = _proximity_strength_hours(a, b, proximity_hours=proximity_hours)
+            if proximity is not None:
+                strength, hours = proximity
+                strengths.append(strength)
+                reasons.append(f"same author @{a.author} within {hours:.1f}h")
+
+            if not strengths:
+                continue
+            combined = 1.0
+            for strength in strengths:
+                combined *= 1.0 - strength
+            combined = 1.0 - combined
+            if combined < edge_confidence_threshold:
+                continue
+            edges[(a_number, b_number)] = (combined, tuple(reasons))
+            uf.union(a_number, b_number)
+
+    if not edges:
+        return ()
+
+    groups: dict[int, list[int]] = {}
+    for number in numbers:
+        groups.setdefault(uf.find(number), []).append(number)
+
+    clusters: list[RelatednessCluster] = []
+    for member_numbers in groups.values():
+        if len(member_numbers) < 2:
+            continue
+        member_numbers = sorted(member_numbers)
+        member_set = set(member_numbers)
+        cluster_edges = [
+            (pair, data) for pair, data in edges.items() if pair[0] in member_set
+        ]
+        if not cluster_edges:
+            continue
+
+        confidence = sum(data[0] for _, data in cluster_edges) / len(cluster_edges)
+
+        best_edge_for: dict[int, tuple[float, int, tuple[str, ...]]] = {}
+        for (a_number, b_number), (conf, edge_reasons) in cluster_edges:
+            for this, other in ((a_number, b_number), (b_number, a_number)):
+                current = best_edge_for.get(this)
+                if current is None or conf > current[0]:
+                    best_edge_for[this] = (conf, other, edge_reasons)
+
+        members = tuple(
+            RelatednessClusterMember(
+                issue_number=number,
+                title=by_number[number].title,
+                reason=(
+                    f"{'; '.join(best_edge_for[number][2])} (with #{best_edge_for[number][1]})"
+                    if number in best_edge_for
+                    else ""
+                ),
+            )
+            for number in member_numbers
+        )
+        rationale = (
+            f"{len(member_numbers)} issues cluster together "
+            f"({', '.join(f'#{n}' for n in member_numbers)}) via "
+            f"{len(cluster_edges)} relatedness edge(s); average confidence "
+            f"{confidence:.2f}."
+        )
+        clusters.append(
+            RelatednessCluster(members=members, confidence=confidence, rationale=rationale)
+        )
+
+    clusters.sort(key=lambda cluster: (-cluster.confidence, cluster.issue_numbers))
+    return tuple(clusters)
+
+
+def render_relatedness_cluster_advisory(cluster: RelatednessCluster) -> str:
+    """Markdown comment body for a :class:`RelatednessCluster` — the
+    discovery-layer counterpart to :func:`render_ride_along_advisory`.
+
+    Deliberately prose, same posture as that renderer: nothing reads this
+    comment back, it exists for a human (or, per #4435's sibling slice, a
+    board-doctor alert) deciding whether to file an epic grouping these
+    issues so :func:`propose_ride_along`'s existing bundling machinery can
+    pick them up once they are epic siblings.
+    """
+    lines = [
+        f"**Relatedness cluster found: {len(cluster.members)} issues** "
+        f"(confidence {cluster.confidence:.2f})",
+        "",
+        cluster.rationale,
+        "",
+        "Members:",
+    ]
+    for member in cluster.members:
+        if member.reason:
+            lines.append(f"- #{member.issue_number} — {member.title}: {member.reason}")
+        else:
+            lines.append(f"- #{member.issue_number} — {member.title}")
     return "\n".join(lines)
