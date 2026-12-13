@@ -613,6 +613,33 @@ class TestDeadTimerPaging:
         assert rc == 1
         assert "coord-drive-queue.timer" in out_file.read_text()
 
+    def test_run_dead_timer_page_reports_page_failed_when_script_is_missing(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """A dead-schedule finding that was NOT actually paged (missing/non-
+        executable script, dry-run, timeout, OSError — anything
+        ``page_coord_failure_notify`` returns ``False`` for) must never be
+        reported as ``PAGED``: that would claim a phone push happened when
+        it did not (epic #2096's "unconfirmed success is reported as
+        success" rule)."""
+        fake_systemctl = _fake_timer_schedule_systemctl(
+            tmp_path,
+            unit="coord-drive-queue.timer",
+            enabled_state="enabled",
+            sub_state="waiting",
+            next_monotonic="infinity",
+            next_realtime="infinity",
+        )
+        monkeypatch.setattr(fleet_watchdog, "SYSTEMCTL", str(fake_systemctl))
+        ctx = _ctx(tmp_path, coord_failure_notify_sh=tmp_path / "does-not-exist.sh")
+
+        rc = fleet_watchdog.run_dead_timer_page(ctx)
+
+        assert rc == 1
+        out = capsys.readouterr().out
+        assert "PAGED" not in out
+        assert "PAGE FAILED" in out
+
     def test_run_dead_timer_page_is_clean_when_nothing_is_dead(self, tmp_path, monkeypatch):
         out_file = tmp_path / "notified.txt"
         script = self._fake_notify_script(tmp_path, out_file)

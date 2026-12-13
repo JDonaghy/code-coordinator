@@ -57,6 +57,12 @@ OnFailure=coord-failure-notify.service
 
 [Service]
 Type=oneshot
+# Same file `coord-failure-notify.service` sources — `page_coord_failure_notify`
+# runs `coord-failure-notify.sh` directly (not via that unit), so this process's
+# own environment must carry COORD_FAILURE_NTFY_URL/_TOPIC/_TOKEN itself or the
+# ntfy push inside the script silently no-ops on its own env-var guard. `-`
+# prefix: a missing env file is not an error (see coord-failure-notify.service).
+EnvironmentFile=-%h/.config/coord/failure-notify.env
 ExecStart=/usr/bin/python3 %h/.local/bin/fleet_watchdog.py --page-dead-timers
 # A handful of subprocess calls (systemctl show/list-unit-files) plus, at
 # most, one coord-failure-notify.sh invocation (bounded at 30s by its own
