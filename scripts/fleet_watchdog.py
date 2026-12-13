@@ -1160,7 +1160,7 @@ def run_dead_timer_page(ctx: WatchdogContext) -> int:
     rather than relying on this process's exit code reaching anything.
     """
     suppressions = load_suppressions(ctx)
-    unpaged: list[Finding] = []
+    unpaged: list[tuple[Finding, bool]] = []
     for finding in check_dead_timer_schedule(ctx):
         suppressed, _entry = is_suppressed(
             suppressions, finding.suppress_keys, now=ctx.now
@@ -1168,12 +1168,13 @@ def run_dead_timer_page(ctx: WatchdogContext) -> int:
         finding.suppressed = suppressed
         if suppressed:
             continue
-        page_coord_failure_notify(
+        paged = page_coord_failure_notify(
             ctx, f"{finding.condition} ({finding.signature}): {finding.summary}"
         )
-        unpaged.append(finding)
-    for finding in unpaged:
-        print(f"[TIER2] {finding.condition} ({finding.signature}): {finding.summary} — PAGED")
+        unpaged.append((finding, paged))
+    for finding, paged in unpaged:
+        status = "PAGED" if paged else "PAGE FAILED (notify script missing, not executable, dry-run, or timed out)"
+        print(f"[TIER2] {finding.condition} ({finding.signature}): {finding.summary} — {status}")
     if not unpaged:
         print("fleet watchdog (timer health): clean sweep, nothing to report")
     return 1 if unpaged else 0
