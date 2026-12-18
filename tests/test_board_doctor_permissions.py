@@ -2209,6 +2209,7 @@ class TestInvestigatorRestage:
         config = _fixit_config(repo)
         board = Board()
         work = _fixit_work_assignment()
+        work.test_state = "passed"
         board.completed.append(work)
 
         class _Dispatched:
@@ -2249,6 +2250,7 @@ class TestSweepRestageRoutesStaleApprovalsToScopedReview:
         board = Board()
         work = _fixit_work_assignment()
         work.review_verdict = "approve"
+        work.test_state = "passed"
         board.completed.append(work)
 
         scoped_review = Assignment(
@@ -2282,6 +2284,7 @@ class TestSweepRestageRoutesStaleApprovalsToScopedReview:
         board = Board()
         work = _fixit_work_assignment()
         work.review_verdict = "approve"
+        work.test_state = "passed"
         board.completed.append(work)
 
         monkeypatch.setattr(
@@ -2306,6 +2309,7 @@ class TestSweepRestageRoutesStaleApprovalsToScopedReview:
         config = _fixit_config(repo)
         board = Board()
         work = _fixit_work_assignment()
+        work.test_state = "passed"
         board.completed.append(work)
 
         class _Dispatched:
@@ -2326,6 +2330,124 @@ class TestSweepRestageRoutesStaleApprovalsToScopedReview:
 
         assert result["restaged"] is True
         assert "review-fresh" in result["detail"]
+
+
+class TestSweepRestageRefusesReviewWithoutAPassingTest:
+    """The quadraui#3487 incident (2026-12-18): an investigator `restage`
+    found the row's newest `status="done"` work leg still carrying an
+    already-`approve`d review from an earlier round, and routed it through
+    the #1476 scoped-review primitive — which, unlike
+    `bulk_review_eligibility_blockers` (coord/review.py), never checks
+    `test_state`. That work leg's test had since failed (a base-move
+    re-test, after a separate ci-fix leg crashed without producing a new
+    work row), so the scoped review re-approved already-failing content
+    with no rework in between. `sweep_restage(stage="review")` must refuse
+    — for both the scoped AND the plain-dispatch path — whenever Test
+    precedes Review and the target work leg's test_state isn't
+    passed/skipped, exactly like the ordinary bulk pass already does."""
+
+    def test_refuses_the_scoped_path_when_the_target_leg_s_test_has_failed(
+        self, monkeypatch,
+    ) -> None:
+        from coord.board_doctor_permissions import sweep_restage
+
+        repo = _fixit_repo()
+        config = _fixit_config(repo)
+        board = Board()
+        work = _fixit_work_assignment()
+        work.review_verdict = "approve"
+        work.test_state = "failed"
+        board.completed.append(work)
+
+        def _must_not_be_called(*a, **k):
+            raise AssertionError("must not dispatch any review while test_state is failed")
+
+        monkeypatch.setattr(
+            "coord.review.dispatch_scoped_reviews_for_queue", _must_not_be_called,
+        )
+
+        result = sweep_restage("api", 1, board, config, stage="review")
+
+        assert result["restaged"] is False
+        assert "test_state='failed'" in result["detail"]
+        assert "stage='test'" in result["detail"]
+
+    def test_refuses_the_plain_dispatch_path_when_the_test_never_ran(
+        self, monkeypatch,
+    ) -> None:
+        """No terminal review verdict yet (plain `dispatch_review` path),
+        but also no test verdict — the row needs its Test stage restaged
+        first, not a review dispatched against untested content."""
+        from coord.board_doctor_permissions import sweep_restage
+
+        repo = _fixit_repo()
+        config = _fixit_config(repo)
+        board = Board()
+        work = _fixit_work_assignment()
+        board.completed.append(work)
+
+        def _must_not_be_called(*a, **k):
+            raise AssertionError("must not dispatch a review before a test verdict exists")
+
+        monkeypatch.setattr("coord.review.dispatch_review", _must_not_be_called)
+
+        result = sweep_restage("api", 1, board, config, stage="review")
+
+        assert result["restaged"] is False
+        assert "test_state='none'" in result["detail"]
+
+    def test_a_skipped_test_verdict_is_still_eligible(self, monkeypatch) -> None:
+        """`skipped` is as clear-to-review as `passed` (mock-author/
+        test-author diffs with nothing to smoke-test, #1076/#1152) — the
+        new gate must not over-tighten into "only passed counts"."""
+        from coord.board_doctor_permissions import sweep_restage
+
+        repo = _fixit_repo()
+        config = _fixit_config(repo)
+        board = Board()
+        work = _fixit_work_assignment()
+        work.test_state = "skipped"
+        board.completed.append(work)
+
+        class _Dispatched:
+            assignment_id = "review-fresh"
+
+        monkeypatch.setattr(
+            "coord.review.dispatch_review", lambda w, b, c: _Dispatched(),
+        )
+
+        result = sweep_restage("api", 1, board, config, stage="review")
+
+        assert result["restaged"] is True
+
+    def test_does_not_gate_when_the_pipeline_orders_review_before_test(
+        self, monkeypatch,
+    ) -> None:
+        """`test_precedes_review()` is False for a pipeline whose
+        `default_gates` puts review ahead of test (or omits one of them) —
+        the new gate must defer entirely to that policy, matching
+        `bulk_review_eligibility_blockers`'s own `gate_test` computation."""
+        from coord.board_doctor_permissions import sweep_restage
+        from coord.config import PipelineConfig
+
+        repo = _fixit_repo()
+        config = _fixit_config(repo)
+        config.pipeline = PipelineConfig(default_gates=["review", "test", "merge"])
+        board = Board()
+        work = _fixit_work_assignment()
+        work.test_state = "failed"
+        board.completed.append(work)
+
+        class _Dispatched:
+            assignment_id = "review-fresh"
+
+        monkeypatch.setattr(
+            "coord.review.dispatch_review", lambda w, b, c: _Dispatched(),
+        )
+
+        result = sweep_restage("api", 1, board, config, stage="review")
+
+        assert result["restaged"] is True
 
 
 class TestInvestigatorIntegrationFix:

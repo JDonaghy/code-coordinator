@@ -3358,6 +3358,34 @@ def sweep_restage(
             ),
         )
 
+    # Mirror `bulk_review_eligibility_blockers`'s own Test-precedes-Review
+    # gate (coord/review.py): a stuck/needs-attention row being restaged
+    # here must not get a review dispatched — plain OR scoped — against a
+    # work leg whose own test_state isn't passed/skipped. Neither
+    # `dispatch_review` nor `dispatch_scoped_reviews_for_queue` applies
+    # this check itself (the scoped path is reused verbatim by ordinary
+    # reconcile/notify ticks, where the Test gate has already run earlier
+    # in the same pass); only THIS restage entry point can be reached with
+    # *work* still carrying a `failed`/unset test verdict — e.g. a crashed
+    # ci-fix leg that never produced a new `done` work row to retest, so
+    # `work` here is still the older leg a stale base-move later failed.
+    # Restage the Test stage instead in that case.
+    gate_test = (
+        getattr(config, "pipeline", None) is not None
+        and config.pipeline.test_precedes_review()
+    )
+    if gate_test and work.test_state not in ("passed", "skipped"):
+        return RestageResult(
+            restaged=False,
+            detail=(
+                f"{repo_name}#{issue_number}: refusing to restage a review "
+                f"for {work.assignment_id!r} — Test precedes Review and its "
+                f"test_state={work.test_state or 'none'!r} is not "
+                "passed/skipped; restage the Test stage instead "
+                "(stage='test')"
+            ),
+        )
+
     if work.review_verdict is not None:
         return _sweep_scoped_review_restage(repo_name, issue_number, board, config, work)
 
