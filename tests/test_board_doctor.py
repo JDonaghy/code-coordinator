@@ -5986,7 +5986,7 @@ class TestNextActionUnperformedDispatcher:
         fix = Assignment(
             machine_name="m1", repo_name="acme/widgets", issue_number=2744,
             issue_title="t", assignment_id="fix", type="work", status="done",
-            branch="issue-2744-fix", dispatched_at=3.0,
+            branch="issue-2744-fix", dispatched_at=3.0, test_state="passed",
         )
         board = Board(active=[], completed=[root, root_review, fix])
         config = self._config()
