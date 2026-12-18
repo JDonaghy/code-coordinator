@@ -13427,14 +13427,19 @@ class TestProcessCiStuckCheck:
         assert items[0].state == PENDING
         kinds = [e.kind for e in events]
         assert "merged" not in kinds
-        # #4071: an all-stuck reading is no longer a bare `checks_pending`
-        # label — the live path auto-heals (one bounded `rerun_job`
-        # attempt; this fixture predates that capability, so it reports
-        # "failed to trigger" rather than raising). See
-        # `TestProcessCiStuckAutoHeal` for the full auto-heal coverage.
-        assert "ci_stuck_rerun" in kinds
+        # #4254: a single read of an all-stuck state is not yet
+        # confirmed — the live path labels it CI_STUCK_PREFIX but defers
+        # the auto-heal rerun to a second, confirming tick rather than
+        # spending the budget on one snapshot (a completed-job/
+        # in_progress-check disagreement is equally consistent with
+        # ordinary Checks-API lag just behind an already-updated Jobs
+        # API). See `TestProcessCiStuckAutoHeal` for the full two-tick
+        # confirm-then-auto-heal coverage.
+        assert "checks_pending" in kinds
+        assert "ci_stuck_rerun" not in kinds
         assert items[0].error == (
-            "CI stuck: e2e — auto-rerun 1/1 failed to trigger (#4071)"
+            "CI stuck: e2e — awaiting confirmation on the next tick "
+            "before an auto-rerun (#4254)"
         )
         assert mq.is_ci_stuck_reason(items[0].error) is True
         # #4070: still recognized as pending — nothing downstream
@@ -13521,7 +13526,16 @@ class TestProcessCiStuckAutoHeal:
     rerun_job` (#4069's single-job primitive), bounded by `ci_stuck_reruns`/
     `MAX_CI_STUCK_RERUNS`, writes one `ci_stuck_rerun` audit row, and
     escalates with the literal manual `coord ci rerun ... --stuck` command
-    on a second consecutive all-stuck reading instead of rerunning again."""
+    on a THIRD consecutive all-stuck reading instead of rerunning again.
+
+    #4254: the first all-stuck reading no longer spends the budget by
+    itself — it only records `ci_stuck_pending_token` and reports as plain
+    `checks_pending`. The rerun fires only once the SAME sha reads as
+    all-stuck on a SECOND, confirming tick (the 2026-12-18 quadraui#3488
+    incident: a single snapshot landed in the few-second gap between a
+    Windows job finishing green in the Jobs API and the Checks API
+    catching up, and wasted a real ~55-minute rerun on a job that had
+    already passed)."""
 
     class _Ci:
         is_available = True
@@ -13576,9 +13590,12 @@ class TestProcessCiStuckAutoHeal:
             "SELECT * FROM audit_log WHERE event_type = ?", (event_type,)
         ).fetchall()
 
-    def test_first_all_stuck_reading_triggers_exactly_one_rerun_job_call(
+    def test_first_all_stuck_reading_defers_and_triggers_no_rerun(
         self, coord_db,
     ) -> None:
+        """#4254: the first read of an all-stuck state for a given sha
+        only records it as pending confirmation — it must not spend the
+        rerun budget or call `rerun_job` on a single snapshot."""
         now = 10_000.0
         check, jobs = self._stuck_check(now)
         ci = self._Ci(checks=[check], jobs_by_run=jobs)
@@ -13589,7 +13606,41 @@ class TestProcessCiStuckAutoHeal:
             events = process(items, gh, ci_store=ci)
 
         assert items[0].state == PENDING
+        assert items[0].ci_stuck_reruns == 0
+        # Keyed on (sha, run_id, job_id), not bare sha — this fixture's
+        # `branch_head_sha` is unset, so a bare-sha token would have
+        # collided with the field's own '' "never observed" default.
+        assert items[0].ci_stuck_pending_token == ":999:456"
+        assert ci.rerun_job_calls == []
+        kinds = [e.kind for e in events]
+        assert "checks_pending" in kinds
+        assert "ci_stuck_rerun" not in kinds
+        assert items[0].error == (
+            "CI stuck: e2e — awaiting confirmation on the next tick "
+            "before an auto-rerun (#4254)"
+        )
+        assert self._audit_rows(coord_db) == []
+
+    def test_second_confirming_reading_on_the_same_sha_triggers_the_rerun(
+        self, coord_db,
+    ) -> None:
+        now = 10_000.0
+        check, jobs = self._stuck_check(now)
+        ci = self._Ci(checks=[check], jobs_by_run=jobs)
+        items = [_q("w1", pr=99)]
+        gh = FakeGh()
+
+        with _patched_time(now):
+            process(items, gh, ci_store=ci)  # tick 1: deferred, not confirmed
+            events = process(items, gh, ci_store=ci)  # tick 2: confirmed
+
+        assert items[0].state == PENDING
         assert items[0].ci_stuck_reruns == 1
+        # Deliberately NOT cleared — it stays set so a later all-stuck
+        # reading against this SAME token (e.g. the escalation path one
+        # tick later) is recognized as already-confirmed rather than
+        # looking unconfirmed again.
+        assert items[0].ci_stuck_pending_token == ":999:456"
         assert ci.rerun_job_calls == [("acme/api", "999", "456")]
         kinds = [e.kind for e in events]
         assert "ci_stuck_rerun" in kinds
@@ -13609,7 +13660,7 @@ class TestProcessCiStuckAutoHeal:
         assert details["stuck_names"] == ["e2e"]
         assert details["triggered"] is True
 
-    def test_second_consecutive_all_stuck_reading_escalates_with_literal_command(
+    def test_third_consecutive_all_stuck_reading_escalates_with_literal_command(
         self, coord_db,
     ) -> None:
         now = 10_000.0
@@ -13619,8 +13670,9 @@ class TestProcessCiStuckAutoHeal:
         gh = FakeGh()
 
         with _patched_time(now):
-            process(items, gh, ci_store=ci)  # tick 1: rerun spent
-            events = process(items, gh, ci_store=ci)  # tick 2: still stuck
+            process(items, gh, ci_store=ci)  # tick 1: deferred, not confirmed
+            process(items, gh, ci_store=ci)  # tick 2: confirmed, rerun spent
+            events = process(items, gh, ci_store=ci)  # tick 3: still stuck
 
         assert items[0].ci_stuck_reruns == 1  # unchanged — no 2nd rerun
         assert ci.rerun_job_calls == [("acme/api", "999", "456")]  # unchanged
@@ -13631,8 +13683,9 @@ class TestProcessCiStuckAutoHeal:
             "CI stuck: e2e — auto-rerun budget exhausted (1/1); needs a "
             "human — `coord ci rerun api 99 --run 999 --job 456 --stuck`"
         )
-        # Only the first tick's rerun wrote an audit row — the escalation
-        # itself issues no further automatic remedy to record.
+        # Only the confirmed tick's rerun wrote an audit row — the
+        # deferred first tick and the escalation itself issue no further
+        # automatic remedy to record.
         assert len(self._audit_rows(coord_db)) == 1
 
     def test_mixed_stuck_and_running_never_triggers_a_rerun(self) -> None:
@@ -13672,7 +13725,8 @@ class TestProcessCiStuckAutoHeal:
         gh = FakeGh()
 
         with _patched_time(now):
-            process(items, gh, ci_store=ci)
+            process(items, gh, ci_store=ci)  # tick 1: deferred, not confirmed
+            process(items, gh, ci_store=ci)  # tick 2: confirmed, rerun spent
         assert items[0].ci_stuck_reruns == 1
 
         # Recovers: still pending, but no longer stuck (an honest
@@ -13688,11 +13742,13 @@ class TestProcessCiStuckAutoHeal:
         with _patched_time(now + 5.0):
             process(items, gh, ci_store=ci)
         assert items[0].ci_stuck_reruns == 0
+        assert items[0].ci_stuck_pending_token == ""
 
     def test_no_rerun_job_capability_degrades_to_failed_to_trigger(self) -> None:
         """Duck-typed like #2252's `rerun_failed_for_pr` — a `CiStore` stand-in
         predating #4069's single-job primitive must never raise, just report
-        the rerun as not triggered while still spending the budget."""
+        the rerun as not triggered while still spending the budget, once the
+        second, confirming tick actually spends it (#4254)."""
         now = 10_000.0
         check, jobs = self._stuck_check(now)
         ci = self._CiPredatingTheFeature(checks=[check], jobs_by_run=jobs)
@@ -13700,7 +13756,8 @@ class TestProcessCiStuckAutoHeal:
         gh = FakeGh()
 
         with _patched_time(now):
-            events = process(items, gh, ci_store=ci)
+            process(items, gh, ci_store=ci)  # tick 1: deferred, not confirmed
+            events = process(items, gh, ci_store=ci)  # tick 2: confirmed
 
         assert items[0].ci_stuck_reruns == 1
         kinds = [e.kind for e in events]
