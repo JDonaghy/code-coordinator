@@ -3531,6 +3531,26 @@ def is_ci_stuck_reason(reason: str | None) -> bool:
 MAX_CI_STUCK_RERUNS = 1
 
 
+def _ci_stuck_confirmation_token(
+    entry: "QueuedMerge", target: "CheckRun"
+) -> str:
+    """Identifier for the specific all-stuck reading *target* represents on
+    *entry*'s current commit (#4254), compared against
+    :attr:`QueuedMerge.ci_stuck_pending_token` to decide whether this tick's
+    reading CONFIRMS a prior one rather than being the first.
+
+    Keyed on ``(branch_head_sha, run_id, job_id)`` rather than bare
+    ``branch_head_sha`` alone: a fixture or a real entry can have an empty
+    or unset ``branch_head_sha`` (``None``/``""``), which would otherwise
+    collide with the field's own ``""`` "never observed" default and make
+    the very first reading look pre-confirmed. ``run_id``/``job_id`` are
+    always non-empty here — :func:`_ci_stuck_names` only classifies a check
+    as stuck when both are present — so this token is non-empty, and
+    therefore distinguishable from the default, even when the sha is not.
+    """
+    return f"{entry.branch_head_sha or ''}:{target.run_id}:{target.job_id}"
+
+
 # #3536: floor/cap for `ci_pending_poll_interval_s`'s exponential growth.
 # `CI_PENDING_POLL_BASE_S` matches the fastest fixed poll cadence #2809's own
 # incident narrative already named (15s); `CI_PENDING_POLL_CAP_S` keeps a
@@ -5929,6 +5949,29 @@ class QueuedMerge:
     # every entry that has never hit an all-stuck reading, and for rows
     # predating this column.
     ci_stuck_reruns: int = 0
+    # #4254: identifies the specific (branch_head_sha, run_id, job_id) an
+    # all-stuck reading was first OBSERVED against for the current streak,
+    # distinct from `ci_stuck_reruns` (the SPEND of the rerun budget). A
+    # single live read finding "every pending check's job already
+    # completed" is not by itself trustworthy evidence of a genuine #4070
+    # desync — it is equally consistent with ordinary eventual-consistency
+    # lag between GitHub's Jobs API (which updates first) and its Checks
+    # API (which a sweep tick landing in that few-second gap can catch
+    # still mid-update). Acting on one such read cost a real ~55-minute
+    # rerun of an already-green Windows job (the 2026-12-18
+    # quadraui#3488/PR#3523 incident this field exists to prevent): that
+    # job is one of this fleet's slowest required checks, so a false
+    # "stuck" reading is maximally expensive to act on wrongly.
+    # `process()` now requires the SAME (sha, run_id, job_id) to read as
+    # all-stuck on two separate ticks before spending `ci_stuck_reruns` —
+    # the first such read only records itself here and reports as
+    # ordinary `CI_STUCK_PREFIX` pending, firing no rerun. Keyed on the
+    # run/job, not bare sha alone, so a fixture or a real entry with an
+    # empty/unset `branch_head_sha` still gets a non-empty token to compare
+    # against the '' default — see `_ci_stuck_confirmation_token`. '' for
+    # every entry that has never hit an all-stuck reading, and for rows
+    # predating this column.
+    ci_stuck_pending_token: str = ""
 
 
 class GhOps(Protocol):
@@ -6364,6 +6407,9 @@ def load_queue() -> list[QueuedMerge]:
             # #4071: same NULL-to-0 decoding as ci_infra_reruns above, for
             # rows predating this column.
             ci_stuck_reruns=row["ci_stuck_reruns"] or 0,
+            # #4254: same NULL-to-'' decoding as ci_rerun_budget_sha above,
+            # for rows predating this column.
+            ci_stuck_pending_token=row["ci_stuck_pending_token"] or "",
         )
         for row in rows
     ]
@@ -6379,7 +6425,7 @@ _MERGE_QUEUE_UPSERT_COLUMNS = (
     "ci_fix_head_sha", "ci_fix_noop_streak",
     "ci_fix_detail_sha", "ci_fix_detail_json",
     "ci_seen_checks_sha", "ci_seen_check_names_json",
-    "ci_rerun_budget_sha", "ci_stuck_reruns",
+    "ci_rerun_budget_sha", "ci_stuck_reruns", "ci_stuck_pending_token",
 )
 
 
@@ -6397,6 +6443,7 @@ def _merge_queue_upsert_params(item: QueuedMerge) -> tuple:
         item.ci_fix_detail_sha, item.ci_fix_detail_json,
         item.ci_seen_checks_sha, item.ci_seen_check_names_json,
         item.ci_rerun_budget_sha, item.ci_stuck_reruns,
+        item.ci_stuck_pending_token,
     )
 
 
@@ -11702,6 +11749,10 @@ def process(
                         # unrelated desync starts its own bounded-rerun
                         # budget fresh rather than inheriting a stale count.
                         entry.ci_stuck_reruns = 0
+                        # #4254: same reset, for the same reason — a fresh
+                        # streak must re-confirm from scratch rather than
+                        # inherit a stale "already observed once" marker.
+                        entry.ci_stuck_pending_token = ""
                     elif not running_names:
                         # #4071: EVERY non-green check is stuck — nothing
                         # left to honestly wait out, only a checks/jobs
@@ -11715,8 +11766,59 @@ def process(
                             key=lambda c: c.name,
                         )
                         target = stuck_checks[0]
+                        token = _ci_stuck_confirmation_token(entry, target)
+                        if entry.ci_stuck_pending_token != token:
+                            # #4254: first read of this all-stuck state —
+                            # don't spend the rerun budget on a single
+                            # snapshot. A completed-job/in_progress check
+                            # disagreement is equally consistent with
+                            # GitHub's Checks API lagging a few seconds
+                            # behind its own already-updated Jobs API (the
+                            # 2026-12-18 quadraui#3488 incident: the sweep
+                            # tick landed 6 seconds after the Windows job
+                            # had already finished green, read the stale
+                            # "still in_progress" check, and burned a real
+                            # ~55-minute rerun of a job that had nothing
+                            # wrong with it) as it is with a genuine,
+                            # persistent #4070 desync. Record the token and
+                            # report as ordinary pending; the very next
+                            # tick re-reads live state and either finds it
+                            # recovered (the branch above resets this) or
+                            # finds the SAME (sha, run_id, job_id) still
+                            # all-stuck, which is what actually confirms a
+                            # desync worth a rerun.
+                            entry.ci_stuck_pending_token = token
+                            _log.info(
+                                "#4254 stuck reading for %s#%d (PR #%s) "
+                                "not yet confirmed (first read): "
+                                "%s — waiting one more tick before "
+                                "spending the auto-heal budget",
+                                entry.repo_name, entry.issue_number,
+                                entry.pr_number, sorted(stuck_names),
+                            )
+                            msg = (
+                                f"{CI_STUCK_PREFIX} {', '.join(sorted(stuck_names))} "
+                                "— awaiting confirmation on the next tick "
+                                "before an auto-rerun (#4254)"
+                            )
+                            entry.error = msg
+                            events.append(
+                                MergeEvent(entry, "checks_pending", msg)
+                            )
+                            continue  # #292: skip, don't halt the group
                         if entry.ci_stuck_reruns < MAX_CI_STUCK_RERUNS:
                             entry.ci_stuck_reruns += 1
+                            # #4254: deliberately NOT cleared here — this
+                            # token is what already CONFIRMED the desync,
+                            # and the escalation branch below (reached once
+                            # `ci_stuck_reruns` is exhausted, as it already
+                            # is with `MAX_CI_STUCK_RERUNS == 1`) needs no
+                            # confirmation of its own. Clearing it now would
+                            # make the very next all-stuck reading against
+                            # this SAME token look unconfirmed again,
+                            # deferring forever instead of ever reaching
+                            # the escalation a genuinely-exhausted budget
+                            # is supposed to produce.
                             rerun_job = getattr(ci, "rerun_job", None)
                             triggered = False
                             if (
@@ -11845,6 +11947,9 @@ def process(
                 # failed -> resolved transition), so reset explicitly here
                 # too rather than rely on that branch alone.
                 entry.ci_stuck_reruns = 0
+                # #4254: same "genuinely resolved" reset as ci_stuck_reruns
+                # immediately above, for the identical reason.
+                entry.ci_stuck_pending_token = ""
                 # #3754: keep `ci_rerun_budget_sha` in lockstep with the
                 # three counters above — harmless if it's already current
                 # (the `if failed:` guard above is idempotent), but keeps a

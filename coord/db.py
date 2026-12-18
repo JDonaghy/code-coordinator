@@ -1214,7 +1214,7 @@ def retry_on_locked(
 # #4245: bumped 34 -> 35 for the new `ride_along_members` TABLE below (not a
 # column -- same table-only shape as #3113/#3333/#2468/#3889/#3992/#4077/
 # #4199 above).
-_DB_SCHEMA_VERSION = 35
+_DB_SCHEMA_VERSION = 36
 
 
 def _read_schema_version(conn: sqlite3.Connection) -> int:
@@ -1569,7 +1569,8 @@ _SCHEMA_SQL = """
             ci_seen_checks_sha TEXT NOT NULL DEFAULT '',
             ci_seen_check_names_json TEXT,
             ci_rerun_budget_sha TEXT NOT NULL DEFAULT '',
-            ci_stuck_reruns INTEGER NOT NULL DEFAULT 0
+            ci_stuck_reruns INTEGER NOT NULL DEFAULT 0,
+            ci_stuck_pending_token TEXT NOT NULL DEFAULT ''
         );
 
         CREATE TABLE IF NOT EXISTS plans (
@@ -2998,6 +2999,15 @@ _MIGRATE_ADD_COLUMNS: list[str] = [
     # recorded"/"no phases recorded" by coord.models.derive_leg_mode.
     "ALTER TABLE assignments ADD COLUMN mode_degraded_reason TEXT",
     "ALTER TABLE assignments ADD COLUMN phases_json TEXT DEFAULT '[]'",
+    # #4254: the `branch_head_sha` a checks/jobs desync (#4070) was first
+    # OBSERVED on, for the current streak — see
+    # `coord.merge_queue.QueuedMerge.ci_stuck_pending_token`'s docstring. A
+    # single live read is no longer enough to spend the `ci_stuck_reruns`
+    # budget; this is what the next read is compared against to confirm the
+    # desync actually persists rather than being GitHub's Checks API lagging
+    # a few seconds behind its own Jobs API. '' for every row predating this
+    # migration, which reads identically to "nothing observed yet".
+    "ALTER TABLE merge_queue ADD COLUMN ci_stuck_pending_token TEXT NOT NULL DEFAULT ''",
 ]
 
 
