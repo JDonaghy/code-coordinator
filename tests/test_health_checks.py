@@ -1536,3 +1536,32 @@ def test_gui_lane_preflight_gtk_unrecognized_reason_echoes_rather_than_fabricate
     assert result.severity is Severity.CRIT
     assert "Xvfb" not in result.detail
     assert "some unrelated GTK init failure" in result.detail
+
+
+def test_cargo_targets_reports_bytes_reclaimed_by_new_tiers(tmp_path) -> None:
+    coord_dir = tmp_path / ".coord"
+    _write_bytes(coord_dir / "cargo-target" / "quadraui" / "blob", 4096)
+    _gc_status(
+        coord_dir,
+        cargo_over_cap=False,
+        cargo_prune_blocked=[],
+        cargo_pruned=[
+            {"repo": "quadraui", "tier": "superseded", "path": "/x", "bytes": 3 * 1024**3},
+            {"repo": "quadraui", "tier": "fanout-leg", "path": "/y", "bytes": 2 * 1024**3},
+            {"repo": "quadraui", "tier": "incremental", "path": "/z", "bytes": 1024**3},
+        ],
+        cargo_pruned_by_tier={
+            "superseded": 3 * 1024**3,
+            "fanout-leg": 2 * 1024**3,
+            "incremental": 1024**3,
+        },
+    )
+
+    result = cargo_targets.probe_cargo_targets(make_ctx(tmp_path, coord_dir=coord_dir))
+
+    assert result.values["gc_reclaimed_by_tier"] == {
+        "superseded": 3 * 1024**3,
+        "fanout-leg": 2 * 1024**3,
+    }
+    assert "superseded 3.0G" in result.headroom
+    assert "fanout-leg 2.0G" in result.headroom

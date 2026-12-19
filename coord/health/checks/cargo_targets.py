@@ -357,6 +357,17 @@ def probe_cargo_targets(ctx: HealthContext) -> CheckResult | None:
                 f"; pruning blocked by a live build in {', '.join(map(str, blocked))}"
             )
 
+    # The GC's reclamation by the two tiers that act inside a live cache.
+    # Only a fresh verdict is reported: a stale one describes a sweep that
+    # may be hours old.
+    reclaimed_by_tier: dict[str, int] = {}
+    if gc_fresh and gc_status:
+        by_tier = gc_status.get("cargo_pruned_by_tier") or {}
+        for tier in ("superseded", "fanout-leg"):
+            nbytes = int(by_tier.get(tier) or 0)
+            if nbytes > 0:
+                reclaimed_by_tier[tier] = nbytes
+
     biggest = sorted(sizes, key=lambda pair: pair[1], reverse=True)[:3]
     breakdown = ", ".join(
         f"{shorten_path(str(p), str(ctx.home))} {human_bytes(s)}" for p, s in biggest if s > 0
@@ -364,6 +375,11 @@ def probe_cargo_targets(ctx: HealthContext) -> CheckResult | None:
     headroom = human_bytes(total)
     if breakdown:
         headroom = f"{headroom}  ({breakdown})"
+    if reclaimed_by_tier:
+        reclaimed = ", ".join(
+            f"{tier} {human_bytes(n)}" for tier, n in reclaimed_by_tier.items()
+        )
+        headroom = f"{headroom} [GC reclaimed {reclaimed}]"
     if not complete:
         headroom = f"{headroom} [partial scan — {th.cargo_scan_budget_secs}s budget hit]"
     if gc_fresh and (gc_over_cap or gc_floor_unreachable):
@@ -427,6 +443,7 @@ def probe_cargo_targets(ctx: HealthContext) -> CheckResult | None:
             "gc_floor_unreachable": gc_floor_unreachable,
             "gc_stale": bool(gc_status) and not gc_fresh,
             "gc": gc_status or {},
+            "gc_reclaimed_by_tier": reclaimed_by_tier,
             "total_gb": round(total_gb, 2),
             "complete": complete,
             "dirs": [
