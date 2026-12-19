@@ -1316,7 +1316,7 @@ def _sweep(tmp_path: Path, **kw):
 def test_superseded_keeps_newest_and_in_grace_copies(tmp_path: Path) -> None:
     repo = tmp_path / "cargo-target" / "quadraui"
     deps = _profile(repo) / "deps"
-    hours = [1, 3, 10, 20, 30]
+    hours = [0.2, 0.8, 10, 20, 30]
     copies = [_art(deps, "conformance", i + 1, h) for i, h in enumerate(hours)]
 
     r = _sweep(tmp_path, protect_repos={"quadraui"})
@@ -1646,7 +1646,7 @@ def test_freshly_regrown_cache_is_pruned_with_the_default_grace(tmp_path: Path) 
     }
 
     r = cargo_cache.sweep(
-        tmp_path, cap=300, stale_after_secs=7 * 86400.0, protect_repos={"quadraui"}
+        tmp_path, cap=200, stale_after_secs=7 * 86400.0, protect_repos={"quadraui"}
     )
 
     for n in names:
