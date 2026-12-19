@@ -25,6 +25,7 @@ import time
 
 import pytest
 
+from coord import win_native_driver
 from coord.key_spec import UnsupportedKey
 from coord.win_native_driver import (
     IMAGE_SUBSYSTEM_WINDOWS_CUI,
@@ -971,6 +972,24 @@ class TestNativeRunnerExpectClosed:
         assert "did not actually close" in results[1]["message"]
 
 
+class _FakeClock:
+    """Stands in for the ``time`` module inside ``coord.win_native_driver``:
+    ``sleep`` advances ``monotonic`` by exactly the slept amount and returns at
+    once. Every other attribute is the real module's."""
+
+    def __init__(self) -> None:
+        self._now = 1000.0
+
+    def monotonic(self) -> float:
+        return self._now
+
+    def sleep(self, seconds: float) -> None:
+        self._now += seconds
+
+    def __getattr__(self, name: str):
+        return getattr(time, name)
+
+
 class TestNativeRunnerExpectIdleStable:
     """vimcode#1634's idle-flicker oracle."""
 
@@ -983,7 +1002,14 @@ class TestNativeRunnerExpectIdleStable:
         ]))
         assert results[1]["status"] == "pass"
 
-    def test_differing_capture_fails_and_attaches_the_differing_frame(self) -> None:
+    def test_differing_capture_fails_and_attaches_the_differing_frame(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The oracle loops on real time; a loaded runner that oversleeps the
+        # two 30ms sleeps would pass the 150ms window before the third
+        # capture. A clock where sleep() advances monotonic() by exactly the
+        # slept amount makes the loop take the same three captures every run.
+        monkeypatch.setattr(win_native_driver, "time", _FakeClock())
         calls = FakeWinCalls(capture_script=[b"frame-a", b"frame-a", b"frame-b"])
         runner = _runner(calls)
         results = runner.run(_spec([
