@@ -1396,7 +1396,7 @@ The shared-cache GC (`coord/cargo_cache.py`) reclaims in tiers, cheapest first:
 whole-repo eviction. The superseded tier works inside live profile dirs (and
 `fanout-leg/<leg>/` target dirs): per `(name, kind)` in `deps/` and `examples/`
 it keeps the newest hashed copy plus anything newer than
-`COORD_CARGO_SUPERSEDED_GRACE_HOURS` (default 6; `<= 0` disables), deletes the
+`COORD_CARGO_SUPERSEDED_GRACE_HOURS` (default 1; `<= 0` disables), deletes the
 rest oldest first, and drops the matching `.fingerprint/` dirs. A leg dir
 untouched for `COORD_CARGO_STALE_DAYS` is reclaimed whole. Nothing is deleted
 from a target dir with a live build (`build_active`; the repo root and each leg

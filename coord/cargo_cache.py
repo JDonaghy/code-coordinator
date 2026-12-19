@@ -49,7 +49,7 @@ rlib per rebuild (``name-<16hex>``), and a hot repo rewrites ``debug/`` every
 hour so tier 2 never fires.  :func:`superseded_artifacts` groups those files by
 name with the hash stripped and, per ``(name, kind)``, keeps the newest copy
 plus anything modified within ``COORD_CARGO_SUPERSEDED_GRACE_HOURS`` (default
-6, ``<= 0`` disables the tier); the rest go oldest first until the total fits,
+1, ``<= 0`` disables the tier); the rest go oldest first until the total fits,
 together with the ``.fingerprint/<name>-<hash>`` dir once no output carries that
 hash.  Cargo rebuilds a unit whose output is missing, so this is safe.  The same
 tier reclaims a whole ``fanout-leg/<leg>/`` dir that has been untouched for the
@@ -148,9 +148,11 @@ DEFAULT_STALE_DAYS = 7.0
 DEFAULT_CHECKOUT_STALE_DAYS = 30.0
 
 # A superseded artifact (an older hashed copy of an output a newer build
-# replaced) younger than this is kept: a build in flight, or one that just
-# finished, may still link against it.
-DEFAULT_SUPERSEDED_GRACE_HOURS = 6.0
+# replaced) younger than this is kept.  Only a build that just finished needs
+# covering — a build in progress is guarded by build_active — and a hot repo
+# regrows its whole cache within a few hours, so a longer grace would exempt
+# every file.
+DEFAULT_SUPERSEDED_GRACE_HOURS = 1.0
 
 CAP_ENV = "COORD_CARGO_CACHE_CAP_GB"
 SUPERSEDED_GRACE_ENV = "COORD_CARGO_SUPERSEDED_GRACE_HOURS"
@@ -924,7 +926,7 @@ def sweep(
     dry_run: bool = False,
     free_floor: int | None = None,
     stale_after_secs: float | None = -1.0,
-    superseded_grace_secs: "float | None" = -1.0,
+    superseded_grace: "float | None" = -1.0,
     checkout_target_dirs: "list[Path] | tuple[Path, ...] | None" = None,
     checkout_stale_after_secs: float | None = -1.0,
     now: float | None = None,
@@ -959,7 +961,7 @@ def sweep(
 
     *stale_after_secs* defaults to the sentinel ``-1`` meaning "read it from
     the environment" (:func:`stale_secs`); ``None`` disables tier 2.
-    *superseded_grace_secs* is the analogous sentinel for
+    *superseded_grace* is the analogous sentinel for
     :func:`superseded_grace_secs`; ``None`` disables the superseded-artifact
     tier (but not ``fanout-leg`` reclamation, which follows *stale_after_secs*).
 
@@ -999,11 +1001,7 @@ def sweep(
     """
     limit = cap_bytes() if cap == -1 else cap
     stale_cutoff = stale_secs() if stale_after_secs == -1.0 else stale_after_secs
-    grace = (
-        globals()["superseded_grace_secs"]()
-        if superseded_grace_secs == -1.0
-        else superseded_grace_secs
-    )
+    grace = superseded_grace_secs() if superseded_grace == -1.0 else superseded_grace
     clock = time.time() if now is None else now
     protected = set(protect_repos or ())
     result: dict = {

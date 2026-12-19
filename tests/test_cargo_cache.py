@@ -1413,11 +1413,11 @@ def test_superseded_runs_before_stale_profile_tier(tmp_path: Path) -> None:
 
 
 def test_superseded_grace_env_knob(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert cargo_cache.superseded_grace_secs({}) == 6 * HOUR
+    assert cargo_cache.superseded_grace_secs({}) == 1 * HOUR
     env = {cargo_cache.SUPERSEDED_GRACE_ENV: "12"}
     assert cargo_cache.superseded_grace_secs(env) == 12 * HOUR
     assert cargo_cache.superseded_grace_secs({cargo_cache.SUPERSEDED_GRACE_ENV: "0"}) is None
-    assert cargo_cache.superseded_grace_secs({cargo_cache.SUPERSEDED_GRACE_ENV: "junk"}) == 6 * HOUR
+    assert cargo_cache.superseded_grace_secs({cargo_cache.SUPERSEDED_GRACE_ENV: "junk"}) == 1 * HOUR
 
 
 def test_superseded_grace_is_read_from_the_environment(
@@ -1441,7 +1441,7 @@ def test_superseded_disabled_with_nonpositive_grace(tmp_path: Path) -> None:
     _art(deps, "t", 1, 10)
     old = _art(deps, "t", 2, 30)
 
-    _sweep(tmp_path, superseded_grace_secs=None)
+    _sweep(tmp_path, superseded_grace=None)
 
     assert old.exists()
 
@@ -1631,3 +1631,26 @@ def test_superseded_tier_reaches_status_file_with_bytes(tmp_path: Path) -> None:
     assert status["cargo_pruned"][0]["tier"] == "superseded"
     assert status["cargo_pruned"][0]["bytes"] == 400
     assert status["cargo_pruned_by_tier"] == {"superseded": 400}
+
+
+def test_freshly_regrown_cache_is_pruned_with_the_default_grace(tmp_path: Path) -> None:
+    """A hot repo regrows its whole cache within hours, so every copy is
+    recent; the default grace must still let the non-newest ones go."""
+    repo = tmp_path / "cargo-target" / "quadraui"
+    deps = _profile(repo) / "deps"
+    ages = [1.5, 1.8, 2.2, 2.6, 3.0]
+    names = ["conformance", "form_demo_pins"]
+    copies = {
+        n: [_art(deps, n, 100 * k + i + 1, h) for i, h in enumerate(ages)]
+        for k, n in enumerate(names)
+    }
+
+    r = cargo_cache.sweep(
+        tmp_path, cap=300, stale_after_secs=7 * 86400.0, protect_repos={"quadraui"}
+    )
+
+    for n in names:
+        assert [p.exists() for p in copies[n]] == [True, False, False, False, False]
+    assert r["cargo_prune_blocked"] == []
+    assert r["cargo_over_cap"] is False
+    assert {p["tier"] for p in r["cargo_pruned"]} == {"superseded"}
