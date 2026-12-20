@@ -37,6 +37,8 @@ from coord.board_doctor import (
     CAUSE_NEXT_ACTION_UNPERFORMED,
     CAUSE_OPEN_PR_STALL_CI_RERUN,
     CAUSE_OPEN_PR_STALL_CI_RERUN_EXHAUSTED,
+    CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT,
+    CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT_UNADOPTABLE,
     CAUSE_OPEN_PR_STALL_NO_REASON,
     CAUSE_OPEN_PR_STALL_REDISPATCH_EXHAUSTED,
     CAUSE_OPEN_PR_STALL_REVIEW_INFRA_ERROR,
@@ -15619,9 +15621,21 @@ class TestOpenPrStallRows:
 
         assert rows == []
 
-    def test_a_pr_with_no_drive_queue_row_is_skipped(self) -> None:
-        """No `coord` assignment at all is a different sweep's job (#4455),
-        not this one's to classify or act on."""
+    def test_a_pr_with_no_drive_queue_row_but_an_existing_assignment_is_skipped(
+        self,
+    ) -> None:
+        """A drive-queue row can go missing (pruned, or removed by hand)
+        while a real `coord` board assignment for the issue still exists
+        somewhere (active or completed) — that is a DIFFERENT fact from
+        #4455's "opened outside `coord` entirely" shape, so this sweep
+        leaves it alone rather than adopting on top of an existing row."""
+        existing = Assignment(
+            machine_name="m1", repo_name="acme/widgets", issue_number=504,
+            issue_title="t", assignment_id="work-504", type="work",
+            status="done", branch="issue-504-fix", dispatched_at=1.0,
+        )
+        board = Board(active=[], completed=[existing])
+
         rows = open_pr_stall_rows(
             self._config(),
             list_open_prs=lambda repo: [
@@ -15629,9 +15643,63 @@ class TestOpenPrStallRows:
             ],
             get_drive_queue_entry=lambda repo, issue: None,
             queue_items=[],
+            board=board,
         )
 
         assert rows == []
+
+    def test_a_pr_with_no_drive_queue_row_and_no_assignment_is_adoptable(
+        self,
+    ) -> None:
+        """#4455: a PR on an `issue-{N}-*` branch with NO `coord` board
+        assignment at all (the claude-coordinator #4446/#4448 shape) is
+        classified as mechanically adoptable once a configured machine can
+        work on the repo."""
+        config = self._config(
+            Repo(name="acme/widgets", github="acme/widgets"),
+        )
+        config.machines.append(
+            Machine(name="laptop", host="laptop.tail", repos=["acme/widgets"]),
+        )
+
+        rows = open_pr_stall_rows(
+            config,
+            list_open_prs=lambda repo: [
+                {"number": 13, "title": "fix the thing", "headRefName": "issue-504-fix"},
+            ],
+            get_drive_queue_entry=lambda repo, issue: None,
+            queue_items=[],
+            board=Board(active=[], completed=[]),
+        )
+
+        assert len(rows) == 1
+        assert rows[0].key == "acme/widgets#504"
+        assert rows[0].state == "unassigned"
+        assert rows[0].cause == CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT
+        assert rows[0].evidence[0] == "pr=#13"
+        assert "branch=issue-504-fix" in rows[0].evidence
+        assert "title=fix the thing" in rows[0].evidence
+
+    def test_a_pr_with_no_drive_queue_row_and_no_capable_machine_is_unadoptable(
+        self,
+    ) -> None:
+        """The SAME no-assignment shape, but no configured machine declares
+        the repo in its own `repos` — adoption is not mechanically possible,
+        so this reads straight to the paged, not auto-actionable, cause."""
+        rows = open_pr_stall_rows(
+            self._config(),  # no machines configured at all
+            list_open_prs=lambda repo: [
+                {"number": 14, "title": "x", "headRefName": "issue-505-fix"},
+            ],
+            get_drive_queue_entry=lambda repo, issue: None,
+            queue_items=[],
+            board=Board(active=[], completed=[]),
+        )
+
+        assert len(rows) == 1
+        assert rows[0].cause == CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT_UNADOPTABLE
+        assert rows[0].evidence[0] == "pr=#14"
+        assert "no configured machine" in rows[0].evidence[1]
 
     def test_a_non_failed_row_is_not_yet_classified_by_this_sweep(self) -> None:
         rows = open_pr_stall_rows(
@@ -16601,6 +16669,168 @@ class TestRunOpenPrStallSweep:
             event_type="open_pr_stall_ci_reran", repo="acme/widgets", issue=644,
         )
         assert result["entries"] == []
+
+    def test_no_assignment_cause_is_auto_dispatched_once(self) -> None:
+        row = _row("acme/widgets#650", CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT, fresh=True)
+        adopted: list[str] = []
+
+        report = run_open_pr_stall_sweep(
+            [row],
+            auto_dispatchers={
+                CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT: (
+                    lambda r: adopted.append(r.key) or True
+                ),
+            },
+            alert_dispatcher=lambda r: (_ for _ in ()).throw(
+                AssertionError("must not page on the first occurrence")
+            ),
+        )
+
+        assert adopted == ["acme/widgets#650"]
+        assert [d.action for d in report.decisions] == ["auto-dispatch"]
+
+    def test_no_assignment_unadoptable_cause_is_paged_not_adopted(self) -> None:
+        row = StuckRow(
+            queue="drive-queue", key="acme/widgets#651", state="unassigned",
+            cause=CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT_UNADOPTABLE, confidence="high",
+            evidence=(
+                "pr=#103",
+                "no configured machine declares 'acme/widgets' in its repos "
+                "— cannot adopt it automatically",
+                "branch=issue-651-fix", "title=x",
+            ),
+            fresh=True,
+        )
+        paged: list[str] = []
+
+        report = run_open_pr_stall_sweep(
+            [row],
+            auto_dispatchers={
+                CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT: lambda r: (_ for _ in ()).throw(
+                    AssertionError("must never try to adopt an unadoptable row")
+                ),
+            },
+            alert_dispatcher=lambda r: paged.append(r.key) or True,
+        )
+
+        assert paged == ["acme/widgets#651"]
+        assert [d.action for d in report.decisions] == ["alert"]
+
+    @staticmethod
+    def _stub_mechanical_config_with_capable_machine(monkeypatch) -> None:
+        """Like :func:`_stub_mechanical_config_with_repo` above, but with a
+        machine declaring the repo — :func:`coord.board_doctor.
+        _default_open_pr_stall_adopt` needs a real, configured machine name
+        to build the adopted assignment (#4455)."""
+        import coord.commands._common as common
+
+        monkeypatch.setattr(
+            common, "resolve_and_load_config",
+            lambda *a, **k: Config(
+                repos=[Repo(name="acme/widgets", github="acme/widgets")],
+                machines=[
+                    Machine(name="laptop", host="laptop.tail", repos=["acme/widgets"]),
+                ],
+            ),
+        )
+
+    @staticmethod
+    def _no_assignment_row(key: str, pr_number: int, branch: str, title: str) -> StuckRow:
+        return StuckRow(
+            queue="drive-queue", key=key, state="unassigned",
+            cause=CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT, confidence="high",
+            evidence=(
+                f"pr=#{pr_number}", "no coord board assignment exists for this PR",
+                f"branch={branch}", f"title={title}",
+            ),
+            fresh=True,
+        )
+
+    def test_default_adopt_dispatcher_adopts_the_branch_as_a_done_work_assignment(
+        self, monkeypatch,
+    ) -> None:
+        from coord.gates import assignments_for_issue
+        from coord.state import build_board
+
+        self._stub_mechanical_config_with_capable_machine(monkeypatch)
+        row = self._no_assignment_row(
+            "acme/widgets#660", 104, "issue-660-fix", "fix the thing",
+        )
+
+        report = run_open_pr_stall_sweep([row])
+
+        assert [d.action for d in report.decisions] == ["auto-dispatch"]
+        adopted = assignments_for_issue(build_board(), "acme/widgets", 660)
+        assert len(adopted) == 1
+        assert adopted[0].assignment_id == "adopted-acme/widgets-660"
+        assert adopted[0].status == "done"
+        assert adopted[0].branch == "issue-660-fix"
+        assert adopted[0].issue_title == "fix the thing"
+        assert adopted[0].review_state == "pending"
+
+        from coord.audit import query_audit_log
+
+        result = query_audit_log(
+            event_type="open_pr_stall_adopted", repo="acme/widgets", issue=660,
+        )
+        assert len(result["entries"]) == 1
+
+    def test_default_adopt_dispatcher_reports_a_noop_when_no_capable_machine(
+        self, monkeypatch,
+    ) -> None:
+        """A row classified adoptable at collect time, but a fresh config
+        at dispatch time has no capable machine after all — the dispatcher
+        re-checks rather than trusting the classify-time snapshot, and
+        degrades to a no-op rather than raising or writing a broken row."""
+        import coord.commands._common as common
+
+        monkeypatch.setattr(
+            common, "resolve_and_load_config",
+            lambda *a, **k: Config(
+                repos=[Repo(name="acme/widgets", github="acme/widgets")], machines=[],
+            ),
+        )
+        row = self._no_assignment_row(
+            "acme/widgets#661", 105, "issue-661-fix", "x",
+        )
+
+        report = run_open_pr_stall_sweep([row])
+
+        assert [d.action for d in report.decisions] == ["auto-dispatch-noop"]
+
+        from coord.gates import assignments_for_issue
+        from coord.state import build_board
+
+        assert assignments_for_issue(build_board(), "acme/widgets", 661) == []
+
+    def test_default_adopt_dispatcher_reports_a_noop_when_already_assigned(
+        self, monkeypatch,
+    ) -> None:
+        """A real assignment appears for this (repo, issue) between
+        collect and dispatch (e.g. a concurrent ``coord assign`` adopted it
+        first) — never write a second, phantom completed row on top."""
+        from coord.state import save_board
+
+        self._stub_mechanical_config_with_capable_machine(monkeypatch)
+        existing = Assignment(
+            machine_name="laptop", repo_name="acme/widgets", issue_number=662,
+            issue_title="t", assignment_id="work-662", type="work",
+            status="done", branch="issue-662-fix", dispatched_at=1.0,
+        )
+        save_board(Board(active=[], completed=[existing]))
+        row = self._no_assignment_row(
+            "acme/widgets#662", 106, "issue-662-fix", "x",
+        )
+
+        report = run_open_pr_stall_sweep([row])
+
+        assert [d.action for d in report.decisions] == ["auto-dispatch-noop"]
+
+        from coord.gates import assignments_for_issue
+        from coord.state import build_board
+
+        assignments = assignments_for_issue(build_board(), "acme/widgets", 662)
+        assert [a.assignment_id for a in assignments] == ["work-662"]
 
 
 class TestOpenPrStallRedispatchSurvivesHourlyClear:

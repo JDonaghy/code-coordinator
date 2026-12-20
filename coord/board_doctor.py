@@ -10290,6 +10290,49 @@ CAUSE_OPEN_PR_STALL_CI_RERUN_EXHAUSTED = "open-pr-stall-ci-rerun-exhausted"
 #: chance budgets for the same issue never share one.
 OPEN_PR_STALL_CI_RERUN_EVENT = "open_pr_stall_ci_reran"
 
+#: The cause minted for an open PR on an ``issue-{N}-*`` branch with NO
+#: `coord` board assignment at all — neither ``board.active`` nor
+#: ``board.completed`` (:func:`coord.gates.assignments_for_issue`'s union,
+#: the SAME check ``coord assign``'s own #3347 remote-branch-claim path
+#: already uses) names this (repo, issue) (#4455). This is the
+#: claude-coordinator #4446/#4448 shape the parent issue names: a PR opened
+#: outside `coord` entirely, so nothing ever enqueued it and the merge
+#: queue never sees it. Mapped to :data:`TIER_AUTO` by
+#: :func:`_open_pr_stall_tier_of` — :func:`_default_open_pr_stall_adopt`
+#: adopts the branch as a `done` work assignment (the SAME
+#: :func:`coord.claim.adopt_remote_branch_claim` primitive that call site
+#: already uses), so the ordinary review/smoke/merge-queue auto-dispatch
+#: loop picks it up from there with no new pipeline machinery downstream of
+#: that one write. Minted only when :data:`CAUSE_OPEN_PR_STALL_NO_
+#: ASSIGNMENT_UNADOPTABLE`'s own precondition does NOT hold — see that
+#: constant.
+CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT = "open-pr-stall-no-assignment"
+
+#: :data:`CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT`'s exact shape, EXCEPT no
+#: configured machine declares this repo in its own ``repos``
+#: (:meth:`coord.models.Machine.can_work_on`) — adoption needs a real,
+#: configured machine name to satisfy the schema
+#: :func:`coord.claim.adopt_remote_branch_claim`'s own docstring describes
+#: as a fiction (nothing actually dispatches there), and re-sweeping
+#: changes nothing about the fleet's own machine roster. Mapped to
+#: :data:`TIER_ALERT`: a cause :func:`_default_open_pr_stall_adopt` could
+#: never complete is paged immediately rather than spun against
+#: *convergence_limit* for no reason.
+CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT_UNADOPTABLE = "open-pr-stall-no-assignment-unadoptable"
+
+#: :func:`_default_open_pr_stall_adopt`'s own durable marker, recorded only
+#: once the adopted row is CONFIRMED present on a post-write re-read
+#: (#2096: a reported success must come from an observation taken after
+#: the action, never the mere absence of an exception) — purely for
+#: operator visibility in ``coord audit``. Never read back by any
+#: ``already_*`` check: unlike the redispatch/CI-rerun causes, a confirmed
+#: adopt gives the issue a real board assignment, so the very next sweep's
+#: own :func:`coord.gates.assignments_for_issue` lookup stops minting
+#: :data:`CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT` for it at all — there is
+#: nothing here for the hourly sweep's ``clear_absent_rows`` walk to wipe
+#: that this sweep's own correctness depends on.
+OPEN_PR_STALL_NO_ASSIGNMENT_ADOPTED_EVENT = "open_pr_stall_adopted"
+
 #: :func:`sweep`'s *counter_namespace* for :func:`run_open_pr_stall_sweep` —
 #: its own independent convergence budget, isolated from the hourly
 #: :func:`run_sweep` call and every other namespaced caller, so this
@@ -10666,6 +10709,100 @@ def _open_pr_stall_ci_rerun_row(
     )
 
 
+def _open_pr_stall_capable_machine(repo_name: str, config: Any) -> Any | None:
+    """The first configured machine whose own ``repos`` names *repo_name*
+    (:meth:`coord.models.Machine.can_work_on`), in :attr:`Config.machines`'
+    declared order — ``None`` when no machine is capable at all.
+
+    Deliberately the SAME predicate :func:`coord.board_doctor_permissions.
+    _select_mechanic_machine`'s own repo-capability fallback already uses,
+    rather than inventing a second notion of "which machine can touch this
+    repo" (#2085/#2096: one question, one answer). Both
+    :func:`_open_pr_stall_no_assignment_row` (classify time) and
+    :func:`_default_open_pr_stall_adopt` (dispatch time) share this one
+    helper so the two can never disagree about whether a given repo has an
+    adoptable machine.
+    """
+    return next(
+        (m for m in getattr(config, "machines", None) or [] if m.can_work_on(repo_name)),
+        None,
+    )
+
+
+def _open_pr_stall_no_assignment_row(
+    repo_name: str,
+    issue_number: int,
+    *,
+    pr_number: Any,
+    branch: str,
+    title: str,
+    key: str,
+    config: Any,
+    board: Board,
+) -> StuckRow | None:
+    """The no-board-assignment branch of :func:`open_pr_stall_rows`'s
+    per-PR walk — see :data:`CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT` and
+    :data:`CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT_UNADOPTABLE` (#4455).
+
+    Only ever asked about a PR :func:`open_pr_stall_rows` already knows has
+    NO drive-queue row (``get_drive_queue_entry`` returned ``None`` for
+    it) — this function's own job is deciding whether that also means no
+    `coord` board assignment exists anywhere (:func:`coord.gates.
+    assignments_for_issue`'s active+completed union), which is a DIFFERENT
+    (and much rarer) fact: a drive-queue row can go missing while a real
+    assignment still exists (the row was pruned, or an operator removed it
+    by hand) without this being the #4455 "opened outside `coord`
+    entirely" shape at all. Returns ``None`` for that case, exactly like
+    the pre-#4455 behaviour — a different sweep's job (or none at all; the
+    existing pipeline may already be handling it from the assignment side).
+
+    When an assignment genuinely does not exist, mints
+    :data:`CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT` (adoption is mechanically
+    possible — :func:`_open_pr_stall_capable_machine` finds a configured
+    machine for *repo_name*) or :data:`CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT_
+    UNADOPTABLE` (it doesn't) — the evidence's first non-``pr=`` entry is
+    always a human-readable summary of which, so
+    :func:`_default_open_pr_stall_pager` surfaces something meaningful for
+    the unadoptable, paged shape; ``branch=``/``title=`` entries carry what
+    :func:`_default_open_pr_stall_adopt` needs to actually adopt, parsed
+    back out via :func:`_open_pr_stall_row_branch`/
+    :func:`_open_pr_stall_row_title`.
+    """
+    from coord.gates import assignments_for_issue  # noqa: PLC0415
+
+    if assignments_for_issue(board, repo_name, issue_number):
+        return None
+
+    adoptable = _open_pr_stall_capable_machine(repo_name, config) is not None
+    cause = (
+        CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT
+        if adoptable
+        else CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT_UNADOPTABLE
+    )
+    reason = (
+        "no coord board assignment exists for this PR — adopting it as a "
+        "done work assignment so review/smoke/merge-queue can pick it up"
+        if adoptable
+        else (
+            f"no coord board assignment exists for this PR, and no "
+            f"configured machine declares {repo_name!r} in its repos — "
+            "cannot adopt it automatically"
+        )
+    )
+    evidence = (
+        f"pr=#{pr_number}", reason, f"branch={branch}", f"title={title}",
+    )
+    return StuckRow(
+        queue="drive-queue",
+        key=key,
+        state="unassigned",
+        cause=cause,
+        confidence=queue_diagnose.CONFIDENCE_HIGH,
+        evidence=evidence,
+        fresh=True,
+    )
+
+
 def _default_open_pr_stall_already_redispatched_check(
     event_type: str = OPEN_PR_STALL_REDISPATCH_EVENT,
 ) -> Callable[[str, int], bool]:
@@ -10721,11 +10858,17 @@ def open_pr_stall_rows(
       :data:`CAUSE_OPEN_PR_STALL_REVIEW_INFRA_ERROR` and
       :func:`_open_pr_stall_review_infra_row`.
 
-    A PR with no drive-queue row at all is left out entirely: it has no
-    `coord` assignment to classify or act on, which is a different sweep's
-    job. Likewise a drive-queue row in ``STATE_DONE``, or one with neither
-    a terminal failure nor a dead review behind it — this sweep adds
-    classifications incrementally, one shape at a time.
+    A PR with no drive-queue row at all is checked against the board's own
+    assignment history instead (#4455 — see :func:`_open_pr_stall_no_
+    assignment_row`, :data:`CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT` and
+    :data:`CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT_UNADOPTABLE`): one with a real
+    `coord` assignment somewhere (a pruned/hand-removed drive-queue row,
+    not this sweep's job) is still left out entirely, but one with NO
+    assignment at all — opened outside `coord`, the claude-coordinator
+    #4446/#4448 shape — is classified as adoptable or not. Likewise a
+    drive-queue row in ``STATE_DONE``, or one with neither a terminal
+    failure nor a dead review behind it — this sweep adds classifications
+    incrementally, one shape at a time.
 
     A reason-less terminal failure that *already_redispatched* reports as
     already having spent its one bounded re-dispatch (see
@@ -10815,6 +10958,18 @@ def open_pr_stall_rows(
                 continue
             raw = _get_entry(repo_name, issue_number)
             if raw is None:
+                no_assignment_row = _open_pr_stall_no_assignment_row(
+                    repo_name,
+                    issue_number,
+                    pr_number=pr_number,
+                    branch=branch,
+                    title=pr.get("title") or "",
+                    key=entry_key(repo_name, issue_number),
+                    config=config,
+                    board=_board,
+                )
+                if no_assignment_row is not None:
+                    rows.append(no_assignment_row)
                 continue
             entry = QueueEntry.from_row(raw)
             key = entry_key(repo_name, issue_number)
@@ -10887,18 +11042,20 @@ _OPEN_PR_STALL_AUTO_CAUSES = frozenset(
         CAUSE_OPEN_PR_STALL_NO_REASON,
         CAUSE_OPEN_PR_STALL_REVIEW_INFRA_ERROR,
         CAUSE_OPEN_PR_STALL_CI_RERUN,
+        CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT,
     }
 )
 
 
 def _open_pr_stall_tier_of(cause: str) -> str:
     """The tier decision :func:`run_open_pr_stall_sweep` needs: a
-    reason-less terminal failure, a review-infra-error, or a CI-rerun
-    candidate is auto-actionable, UNLESS :func:`open_pr_stall_rows`
-    already reclassified it to its cause's own ``-exhausted`` sibling (its
-    one bounded re-dispatch already spent) — that, and any of those three
-    causes WITH a recorded/matched reason that failed to match instead,
-    are both a human's to read.
+    reason-less terminal failure, a review-infra-error, a CI-rerun
+    candidate, or an adoptable no-board-assignment PR (#4455) is
+    auto-actionable, UNLESS :func:`open_pr_stall_rows` already reclassified
+    it to its cause's own ``-exhausted``/``-unadoptable`` sibling (its one
+    bounded re-dispatch already spent, or adoption was never mechanically
+    possible) — that, and any of those causes WITH a recorded/matched
+    reason that failed to match instead, are both a human's to read.
     """
     return TIER_AUTO if cause in _OPEN_PR_STALL_AUTO_CAUSES else TIER_ALERT
 
@@ -11060,6 +11217,36 @@ def _open_pr_stall_row_pr_number(row: StuckRow) -> int | None:
     return None
 
 
+def _open_pr_stall_row_evidence_field(row: StuckRow, prefix: str) -> str | None:
+    """The value :func:`_open_pr_stall_no_assignment_row` stamped into
+    *row.evidence* under *prefix* (e.g. ``"branch="``/``"title="``) —
+    ``None`` when no such entry is present. Shared by
+    :func:`_open_pr_stall_row_branch`/:func:`_open_pr_stall_row_title`
+    rather than two near-identical scans, the same reason
+    :func:`_open_pr_stall_row_pr_number` is its own single helper.
+    """
+    for entry in row.evidence:
+        if entry.startswith(prefix):
+            return entry[len(prefix):]
+    return None
+
+
+def _open_pr_stall_row_branch(row: StuckRow) -> str | None:
+    """The branch :func:`_open_pr_stall_no_assignment_row` stamped into
+    *row.evidence* as ``"branch={branch}"`` — what
+    :func:`_default_open_pr_stall_adopt` needs to build the
+    :class:`coord.claim.Claim` it adopts."""
+    return _open_pr_stall_row_evidence_field(row, "branch=")
+
+
+def _open_pr_stall_row_title(row: StuckRow) -> str | None:
+    """The PR title :func:`_open_pr_stall_no_assignment_row` stamped into
+    *row.evidence* as ``"title={title}"`` — what
+    :func:`_default_open_pr_stall_adopt` passes through as the adopted
+    assignment's ``issue_title``."""
+    return _open_pr_stall_row_evidence_field(row, "title=")
+
+
 def _default_open_pr_stall_ci_rerun(row: StuckRow) -> bool:
     """Bounded one-shot `rerun --failed`-equivalent for
     :data:`CAUSE_OPEN_PR_STALL_CI_RERUN` (#4454): re-run only the
@@ -11176,6 +11363,130 @@ def _default_open_pr_stall_ci_rerun(row: StuckRow) -> bool:
     return True
 
 
+def _default_open_pr_stall_adopt(row: StuckRow) -> bool:
+    """Mechanical action for :data:`CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT`
+    (#4455): adopt the open PR's branch as a `done` work assignment via
+    :func:`coord.claim.adopt_remote_branch_claim` — the SAME primitive
+    ``coord assign``'s own #3347 remote-branch-claim path already uses for
+    the identical shape (no *active* board row, but an unmerged
+    ``issue-{N}-*`` branch already exists) — rather than a bespoke adopt
+    write of its own.
+
+    *config*/*board* are resolved fresh here via
+    :func:`coord.board_doctor_policy._resolve_board_and_config_for_
+    mechanical_action` — the SAME deferred-import, fail-soft resolution
+    every other mechanical action in this module already uses, for the
+    identical reason: :func:`run_open_pr_stall_sweep`'s dispatcher
+    signature (``Callable[[StuckRow], bool]``) carries neither.
+
+    Re-checks, against that FRESH board, that no assignment has appeared
+    for this (repo, issue) since :func:`_open_pr_stall_no_assignment_row`
+    classified it (the same "completed row already exists" race
+    :func:`coord.commands.dispatch_workers`'s own adopt call site guards
+    against via :func:`coord.gates.assignments_for_issue`) — adopting on
+    top of one would write a second, phantom row — and re-resolves a
+    capable machine (:func:`_open_pr_stall_capable_machine`) against the
+    fresh config rather than trusting the classify-time snapshot still
+    holds. Either race losing, a row with no parseable branch/repo/issue,
+    or an unresolvable config/board is a no-op (``False``), never a raised
+    exception propagated into the sweep harness.
+
+    On a write, the board is re-read and the adopted assignment is
+    confirmed present by id before this returns ``True`` — #2096: a
+    reported success must come from an observation taken AFTER the
+    action, never the mere absence of an exception from ``write_board``
+    itself. An unconfirmed write is reported as a no-op so the next sweep
+    retries rather than this call claiming an action that may not have
+    landed. On confirmation, records :data:`OPEN_PR_STALL_NO_ASSIGNMENT_
+    ADOPTED_EVENT` to the audit log for operator visibility — the adopted
+    row itself (not a durable marker here) is what stops this cause from
+    being minted again, so unlike the redispatch/CI-rerun causes this
+    event is never read back by an ``already_*`` check.
+    """
+    from coord.board_doctor_policy import (  # noqa: PLC0415
+        _resolve_board_and_config_for_mechanical_action,
+    )
+    from coord.board_service import read_board, write_board  # noqa: PLC0415
+    from coord.claim import Claim, adopt_remote_branch_claim  # noqa: PLC0415
+    from coord.drive_queue import parse_key  # noqa: PLC0415
+    from coord.gates import assignments_for_issue  # noqa: PLC0415
+
+    parsed = parse_key(row.key)
+    if parsed is None:
+        return False
+    repo_name, issue_number = parsed
+    branch = _open_pr_stall_row_branch(row)
+    if not branch:
+        return False
+    title = _open_pr_stall_row_title(row) or f"issue #{issue_number}"
+
+    resolved = _resolve_board_and_config_for_mechanical_action(
+        repo_name, issue_number, action="adopt",
+    )
+    if resolved is None:
+        return False
+    board, config = resolved
+
+    if assignments_for_issue(board, repo_name, issue_number):
+        return False
+    machine = _open_pr_stall_capable_machine(repo_name, config)
+    if machine is None:
+        return False
+
+    claim = Claim(
+        issue_number=issue_number, repo_name=repo_name,
+        source="remote_branch", branch=branch,
+    )
+    try:
+        adopted = adopt_remote_branch_claim(
+            claim,
+            machine_name=machine.name,
+            repo_name=repo_name,
+            issue_number=issue_number,
+            issue_title=title,
+            required_gates=list(config.pipeline.default_gates),
+            driven_by="board-doctor",
+        )
+        board.completed.append(adopted)
+        write_board(board)
+    except Exception:  # noqa: BLE001 — unconfirmed write, not a sweep crash
+        _log.warning(
+            "open-pr-stall: adopt failed for %s#%s", repo_name, issue_number,
+            exc_info=True,
+        )
+        return False
+
+    confirmed = any(
+        a.assignment_id == adopted.assignment_id
+        for a in assignments_for_issue(read_board(), repo_name, issue_number)
+    )
+    if not confirmed:
+        _log.warning(
+            "open-pr-stall: adopt for %s#%s did not confirm on a re-read "
+            "after the write",
+            repo_name, issue_number,
+        )
+        return False
+
+    from coord.audit import record_audit  # noqa: PLC0415
+
+    record_audit(
+        tier="operational",
+        category="merge",
+        event_type=OPEN_PR_STALL_NO_ASSIGNMENT_ADOPTED_EVENT,
+        actor="board-doctor",
+        summary=(
+            f"open PR stall: adopted {row.key} ({branch}) as a done work "
+            f"assignment {adopted.assignment_id} — no coord assignment "
+            "existed for it"
+        ),
+        repo=repo_name,
+        issue=issue_number,
+        details={"cause": row.cause, "evidence": list(row.evidence)},
+    )
+    return True
+
+
 def _default_open_pr_stall_pager(row: StuckRow) -> bool:
     """Default *alert_dispatcher* for :func:`run_open_pr_stall_sweep`:
     one operational audit row per paged stall, naming the recorded reason
@@ -11250,10 +11561,12 @@ def run_open_pr_stall_sweep(
     :func:`_default_open_pr_stall_review_redispatch` (keyed to
     :data:`CAUSE_OPEN_PR_STALL_REVIEW_INFRA_ERROR`),
     :func:`_default_open_pr_stall_ci_rerun` (keyed to
-    :data:`CAUSE_OPEN_PR_STALL_CI_RERUN`), and
-    :func:`_default_open_pr_stall_pager`; all four injectable for a test
+    :data:`CAUSE_OPEN_PR_STALL_CI_RERUN`),
+    :func:`_default_open_pr_stall_adopt` (keyed to
+    :data:`CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT`), and
+    :func:`_default_open_pr_stall_pager`; all five injectable for a test
     that wants to assert on calls rather than real requeue/restage/rerun/
-    audit I/O.
+    adopt/audit I/O.
 
     ``clear_absent_rows=False`` and :data:`OPEN_PR_STALL_COUNTER_NAMESPACE`
     are forced, the same reasons :func:`run_test_failure_edge_sweep` forces
@@ -11274,6 +11587,7 @@ def run_open_pr_stall_sweep(
                     _default_open_pr_stall_review_redispatch
                 ),
                 CAUSE_OPEN_PR_STALL_CI_RERUN: _default_open_pr_stall_ci_rerun,
+                CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT: _default_open_pr_stall_adopt,
             }
         ),
         alert_dispatcher=(
