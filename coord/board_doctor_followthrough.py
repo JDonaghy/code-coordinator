@@ -688,8 +688,21 @@ _PLAN_SCHEMA = """\
 }"""
 
 
-def build_plan_leg_prompt(partial: PartialMerge) -> str:
-    """The read-only plan leg's prompt for *partial*."""
+def build_plan_leg_prompt(
+    partial: PartialMerge, *, upstream_after_refs: Sequence[str] = (),
+) -> str:
+    """The read-only plan leg's prompt for *partial*.
+
+    *upstream_after_refs* (#4457) names every ``"repo#N"`` upstream issue
+    :func:`run_followthrough` already confirmed filed/linked for a
+    `BLOCKED_ON_UPSTREAM` marker in *partial*'s resolution text, before
+    this prompt is even built. When non-empty, the plan leg is told the
+    remainder is NOT landed and must propose a real follow-up for it —
+    `run_followthrough` injects these refs into every follow-up's own
+    `after` regardless of what the plan leg writes there itself, but a
+    plan that claims `all_landed` files no follow-ups at all, so the
+    upstream wait would have nothing left to attach to.
+    """
     sections = [
         "You are a READ-ONLY follow-through planner. Do not edit, commit or push "
         "anything. You are checked out at the base branch HEAD, after the PR "
@@ -722,6 +735,15 @@ def build_plan_leg_prompt(partial: PartialMerge) -> str:
         sections.append(f"## Parent epic #{partial.epic_number}\n\n{partial.epic_body}")
     if partial.claude_md:
         sections.append(f"## Target repo CLAUDE.md\n\n{partial.claude_md}")
+    if upstream_after_refs:
+        sections.append(
+            "## Confirmed upstream blocker\n\n"
+            f"{', '.join(upstream_after_refs)} — already filed/linked as the "
+            "cause of this remainder. The remainder is NOT fully landed: do "
+            "not report `all_landed` for it, and propose a real follow-up "
+            "issue for it (it will automatically wait on the upstream "
+            "issue(s) above regardless of what you put in its `after`)."
+        )
     return "\n\n".join(sections)
 
 
@@ -1141,6 +1163,7 @@ def validate_plan(
     milestone_exists: Callable[[str], bool] = lambda _m: True,
     covering_issue_open: Callable[[int], bool] = lambda _n: True,
     coordinator_owned_docs: Sequence[str] = (),
+    upstream_after_refs: Sequence[str] = (),
 ) -> list[str]:
     """Every reason *plan* must not be written; empty means it is valid.
 
@@ -1160,6 +1183,15 @@ def validate_plan(
     it would silently lose the remainder exactly the way a self-pointing
     `already_covered_by` does (below) — reject instead, so the row stays
     open for an operator to resolve by hand.
+
+    *upstream_after_refs* (#4457) names every ``"repo#N"`` upstream issue
+    :func:`run_followthrough` just confirmed filed/linked for a
+    `BLOCKED_ON_UPSTREAM` marker. A confirmed upstream gap means the
+    remainder is NOT fully landed — if the plan still claims
+    `all_landed`, nothing in it would carry the upstream ref forward (an
+    `all_landed` plan files no follow-ups, see below), so the gap would
+    have nothing waiting on it the moment this disposition closes the
+    parent. That is rejected here rather than silently closing.
     """
     reasons: list[str] = []
     if not plan.items:
@@ -1199,6 +1231,13 @@ def validate_plan(
         if plan.follow_ups:
             reasons.append(
                 "plan proposes follow-ups but verifies every item already landed"
+            )
+        if upstream_after_refs:
+            reasons.append(
+                "a BLOCKED_ON_UPSTREAM gap was just confirmed filed/linked "
+                f"({', '.join(upstream_after_refs)}) but the plan verifies every "
+                "item already landed and files no follow-up to carry the wait — "
+                "closing the parent now would drop the upstream dependency"
             )
         return reasons
     if not plan.follow_ups:
@@ -1359,7 +1398,15 @@ def render_plan(plan: FollowThroughPlan) -> str:
     return "\n".join(lines)
 
 
-def _follow_up_body(fu: FollowUp, original: int) -> str:
+def _follow_up_body(fu: FollowUp, original: int, *, own_repo: str = "") -> str:
+    """*own_repo* (#4457) is only needed to tell a cross-repo ``after``
+    target (one naming an upstream issue :func:`run_followthrough` just
+    injected) apart from a same-repo one — the latter is already spliced
+    into the epic's own checklist, visible there, so it is not repeated
+    here. A cross-repo ref carries no such checklist entry, so it is named
+    in the body directly: with `followthrough_auto_queue` off, nothing
+    else records it anywhere this follow-up's own issue page shows.
+    """
     parts = [fu.body.rstrip()]
     if fu.files and "## Files" not in fu.body:
         parts.append("## Files\n" + "\n".join(f"- `{f}`" for f in fu.files))
@@ -1370,12 +1417,20 @@ def _follow_up_body(fu: FollowUp, original: int) -> str:
         if fu.machine:
             routing.append(f"machine: {fu.machine}")
         parts.append("## Routing\n" + "\n".join(f"- {r}" for r in routing))
+    cross_repo_after = [t for t in fu.after if _cross_repo_after_ref(t, own_repo) is not None]
+    if cross_repo_after:
+        parts.append("Waits on: " + ", ".join(cross_repo_after))
     parts.append(f"Follow-through of #{original}.")
     parts.append(FOLLOWTHROUGH_MARKER.format(issue=original))
     return "\n\n".join(p for p in parts if p)
 
 
-def _close_comment(plan: FollowThroughPlan, successors: Sequence[tuple[int, str]]) -> str:
+def _close_comment(
+    plan: FollowThroughPlan,
+    successors: Sequence[tuple[int, str]],
+    *,
+    upstream_gap_outcomes: Sequence[Any] = (),
+) -> str:
     landed = [i for i in plan.items if not i.verified_still_missing]
     lines = ["Board-doctor follow-through: closing this merged-partial issue."]
     if landed:
@@ -1385,6 +1440,14 @@ def _close_comment(plan: FollowThroughPlan, successors: Sequence[tuple[int, str]
     if successors:
         lines.append("\n**Remaining work moved to:**")
         lines.extend(f"- #{n} — {title}" for n, title in successors)
+    if upstream_gap_outcomes:
+        # Folded in here (#4457), not posted as its own comment the moment
+        # the gap is filed/linked — this only renders once the parent
+        # actually closes, so it never re-posts on a sweep that leaves the
+        # row open, and never claims the follow-up/close happened before
+        # they are observed to.
+        lines.append("\n**Blocked on an upstream gap:**")
+        lines.append(_upstream_gap_comment(upstream_gap_outcomes))
     return "\n".join(lines)
 
 
@@ -1593,12 +1656,14 @@ def _default_process_upstream_gaps(
 
 
 def _upstream_gap_comment(outcomes: Sequence[Any]) -> str:
+    """Rendered as part of :func:`_close_comment` (#4457) — this is the
+    remainder's own wait, carried forward by the follow-up this closing
+    comment already names above, not the parent being closed right now."""
     lines = [
-        "Board-doctor follow-through: this merged-partial issue's "
-        "remainder is blocked on an upstream gap. Filing a follow-up "
-        "after= the upstream issue(s) below, then closing this one — the "
-        "follow-up (and its own release, where the upstream repo is only "
-        "consumed as a package) is what carries the wait forward.",
+        "This remainder was blocked on an upstream gap. The follow-up "
+        "above waits `after=` the upstream issue(s) below — and, where "
+        "the upstream repo is only consumed as a package, on a release "
+        "of it too.",
     ]
     for outcome in outcomes:
         gap = outcome.gap
@@ -1792,24 +1857,37 @@ def run_followthrough(
     after the depth limit, before any plan leg runs: when
     `partial.resolution_text` itself carries a `BLOCKED_ON_UPSTREAM`
     marker, this disposition files/links the upstream gap (the same way a
-    work leg's own transition does, idempotently) and comments the link on
-    the parent ONLY once every named gap comes back confirmed filed/linked
-    — `process_upstream_gaps` catches per-gap failures and returns them
-    rather than raising, so the absence of an exception is not proof of
-    success (see :data:`ACTION_UPSTREAM_PARK_FAILED`). Once confirmed, this
-    does NOT park the parent open forever: it falls through into the same
+    work leg's own transition does, idempotently) — `process_upstream_gaps`
+    catches per-gap failures and returns them rather than raising, so the
+    absence of an exception is not proof of success (see
+    :data:`ACTION_UPSTREAM_PARK_FAILED`). Once every named gap comes back
+    confirmed filed/linked, this does NOT park the parent open forever and
+    does NOT comment on it yet either: it falls through into the same
     plan-leg/validate/write flow as any other remainder, with each
     follow-up's own `after` list additionally carrying a cross-repo
     ``"repo#N"`` ref per gap actually filed — so the follow-up (and,
     transitively through `coord.drive_queue.is_release_gated_upstream_gap`
     for a configured `release_dependencies` repo, a real release of it)
-    gates the follow-up, not the now-closed parent. This is also the
-    safety net for the gap where the transition-time capture never ran (or
-    the parent otherwise sat merged-partial with its blocker never acted
-    on), and — since nothing here special-cases a row whose LATEST
-    decision-log entry already reads :data:`ACTION_UPSTREAM_PARKED` from
-    before this rework — the migration path for one: the very next sweep
-    that reaches it runs this same flow and retires the row.
+    gates the follow-up, not the now-closed parent. The plan leg is told
+    about the confirmed ref(s) too (:func:`build_plan_leg_prompt`), and
+    :func:`validate_plan` REJECTS a plan that claims every item already
+    landed while a confirmed upstream ref exists — that shape would close
+    the parent with nothing left to carry the wait, and is cached by
+    *already_rejected_unchanged* the same as any other rejection (the
+    upstream gap itself is still filed/linked and not re-filed — it is
+    idempotent either way). Only once a plan that actually carries the
+    ref(s) forward is written does the upstream-gap note get folded into
+    the SAME close comment :func:`_close_comment` renders — so it is
+    posted exactly once, when the parent actually closes, never on a
+    sweep that leaves the row open for some other reason (an open PR
+    already covering it, a plan the leg failed to produce, a write that
+    failed partway). This is also the safety net for the gap where the
+    transition-time capture never ran (or the parent otherwise sat
+    merged-partial with its blocker never acted on), and — since nothing
+    here special-cases a row whose LATEST decision-log entry already reads
+    :data:`ACTION_UPSTREAM_PARKED` from before this rework — the migration
+    path for one: the very next sweep that reaches it runs this same flow
+    and retires the row.
 
     *already_rejected_unchanged* (seeded by the caller from
     `coord.board_doctor._load_rejected_followthrough_signature` compared
@@ -1865,6 +1943,13 @@ def run_followthrough(
     # `after` list further down (#4457), so each follow-up (not the parent,
     # which this still closes) is what waits on the upstream remedy.
     upstream_after_refs: list[str] = []
+    # Carried to the eventual close comment (`_close_comment`) rather than
+    # posted to the issue right away — this disposition does not yet know
+    # whether the parent will actually close this run (the plan leg,
+    # validation and the write can each still fail below), so posting here
+    # would both re-post on every sweep that leaves the row open AND claim
+    # "then closing this one" before anything downstream is observed.
+    upstream_gap_outcomes: Sequence[Any] = ()
     if upstream_gaps:
         if dry_run:
             disposition.reasons.append(
@@ -1905,15 +1990,7 @@ def run_followthrough(
                 f"for {key}:\n{detail}",
             )
             return _finish(ACTION_UPSTREAM_PARK_FAILED)
-        try:
-            writer.comment_issue(
-                partial.github_slug, partial.issue_number,
-                body=_upstream_gap_comment(outcomes),
-            )
-        except Exception as exc:  # noqa: BLE001 — every write failure must alert
-            disposition.reasons.append(f"upstream gap comment failed: {exc}")
-            alert(f"{key}: follow-through upstream filing failed", str(exc))
-            return _finish(ACTION_WRITE_FAILED)
+        upstream_gap_outcomes = outcomes
         disposition.reasons.append(
             f"{len(upstream_gaps)} BLOCKED_ON_UPSTREAM marker(s) filed/linked; "
             "planning a follow-up after= them rather than parking the parent"
@@ -1947,7 +2024,9 @@ def run_followthrough(
     if pending is not None:
         plan = pending.plan
     else:
-        result = plan_leg(build_plan_leg_prompt(partial))
+        result = plan_leg(
+            build_plan_leg_prompt(partial, upstream_after_refs=upstream_after_refs),
+        )
         disposition.plan_leg_assignment_id = result.assignment_id
         try:
             plan = parse_plan(result.output)
@@ -1979,6 +2058,7 @@ def run_followthrough(
         epic_exists=epic_exists, milestone_exists=milestone_exists,
         covering_issue_open=covering_issue_open,
         coordinator_owned_docs=coordinator_owned_docs,
+        upstream_after_refs=upstream_after_refs,
     )
     if reasons:
         disposition.reasons.extend(reasons)
@@ -2000,7 +2080,9 @@ def run_followthrough(
         )
         writer.close_issue(
             partial.github_slug, partial.issue_number,
-            comment=_close_comment(plan, successors),
+            comment=_close_comment(
+                plan, successors, upstream_gap_outcomes=upstream_gap_outcomes,
+            ),
         )
     except Exception as exc:  # noqa: BLE001 — every write failure must alert
         disposition.reasons.append(f"write failed: {exc}")
@@ -2069,7 +2151,7 @@ def _write_follow_ups(
         else:
             number = writer.create_issue(
                 repo, title=fu.title,
-                body=_follow_up_body(fu, partial.issue_number),
+                body=_follow_up_body(fu, partial.issue_number, own_repo=partial.repo_name),
                 milestone=fu.milestone or partial.milestone,
             )
             disposition.follow_ups.append(number)

@@ -1590,17 +1590,59 @@ def test_upstream_blocked_partial_files_followup_after_upstream_and_closes() -> 
     assert disp.action == ft.ACTION_FILED
     assert len(calls) == 1
     assert calls[0][1:] == ("claude-coordinator", 101)
-    [(number, comment)] = writer.comments
-    assert number == 101
-    assert "quadraui#9001" in comment
+    # #4457: the upstream-gap note is folded into the SAME close comment,
+    # not posted as its own `comment_issue` call — it is only true once
+    # the parent actually closes, and must not re-post on a sweep that
+    # leaves the row open.
+    assert writer.comments == []
     assert sinks.prompts  # the plan leg WAS dispatched this time
+    # #4457: the plan leg is told about the confirmed upstream ref before
+    # it ever runs, so it knows not to report the remainder `all_landed`.
+    assert "quadraui#9001" in sinks.prompts[0]
     [closed_number, close_comment] = writer.closed[0]
     assert closed_number == 101
+    assert "quadraui#9001" in close_comment
     [created] = writer.created
     assert disp.plan is not None
     [fu] = disp.plan.follow_ups
     assert fu.after == ("quadraui#9001",)
     assert f"#{created['number']} —" in close_comment
+    # Non-blocking review concern: with `followthrough_auto_queue` off (as
+    # here — no `auto_queue` kwarg), nothing else records the cross-repo
+    # `after` edge anywhere the filed follow-up's own issue page shows —
+    # the body names it directly.
+    assert "Waits on: quadraui#9001" in created["body"]
+
+
+def test_upstream_blocked_partial_all_landed_plan_is_rejected_not_closed() -> None:
+    """#4457 review: a confirmed `BLOCKED_ON_UPSTREAM` gap means the
+    remainder is NOT fully landed. A plan leg that nonetheless reports
+    every item landed (so files no follow-up at all) must not be allowed
+    to close the parent — that would drop the just-confirmed upstream
+    dependency on the floor, with nothing left waiting on it. The upstream
+    gap itself still gets filed/linked (idempotent either way), but the
+    parent stays open, rejected, for the next sweep (or an operator) to
+    resolve."""
+    def fake_process(final_message, *, repo_name, issue_number):
+        return [_fake_upstream_outcome()]
+
+    all_landed_plan = {
+        "items": [{"item": "f32 scroll offset", "verified_still_missing": False,
+                   "evidence": "coord/x.py:1"}],
+        "follow_ups": [],
+    }
+
+    disp, writer, sinks = _run(
+        _partial(resolution_text=_UPSTREAM_RESOLUTION),
+        plan=all_landed_plan,
+        process_upstream_gaps=fake_process,
+    )
+
+    assert disp.action == ft.ACTION_REJECTED
+    assert any("quadraui#9001" in r for r in disp.reasons)
+    assert writer.closed == []
+    assert writer.comments == []
+    assert sinks.alerts
 
 
 def test_upstream_blocked_partial_dry_run_does_not_write() -> None:
@@ -1618,17 +1660,21 @@ def test_upstream_blocked_partial_dry_run_does_not_write() -> None:
 
 
 def test_upstream_blocked_partial_write_failure_alerts() -> None:
+    """The write failure this covers is now downstream of the upstream-gap
+    filing (#4457, comment folded into the close) — a `close_issue` that
+    fails still alerts and reports `ACTION_WRITE_FAILED`, the same as any
+    other follow-through write failure."""
     def fake_process(final_message, *, repo_name, issue_number):
         return [_fake_upstream_outcome()]
 
-    class BrokenCommentWriter(FakeWriter):
-        def comment_issue(self, repo_name, number, *, body):
+    class BrokenCloseWriter(FakeWriter):
+        def close_issue(self, repo_name, number, *, comment):
             raise RuntimeError("boom")
 
     disp, writer, sinks = _run(
         _partial(resolution_text=_UPSTREAM_RESOLUTION),
-        plan={},
-        writer=BrokenCommentWriter(),
+        plan=_UPSTREAM_PLAN,
+        writer=BrokenCloseWriter(),
         process_upstream_gaps=fake_process,
     )
     assert disp.action == ft.ACTION_WRITE_FAILED
@@ -1686,13 +1732,13 @@ def test_upstream_gap_not_a_gap_parked_counts_as_resolved() -> None:
         process_upstream_gaps=fake_process,
     )
     assert disp.action == ft.ACTION_FILED
-    [(number, comment)] = writer.comments
+    assert writer.comments == []
+    [(number, close_comment)] = writer.closed
     assert number == 101
-    assert "not-a-gap" in comment
+    assert "not-a-gap" in close_comment
     assert disp.plan is not None
     [fu] = disp.plan.follow_ups
     assert fu.after == ()
-    assert writer.closed
 
 
 def test_upstream_gap_not_a_gap_unparked_still_counts_as_resolved() -> None:
@@ -1718,10 +1764,10 @@ def test_upstream_gap_not_a_gap_unparked_still_counts_as_resolved() -> None:
         process_upstream_gaps=fake_process,
     )
     assert disp.action == ft.ACTION_FILED
-    assert writer.closed
-    [(number, comment)] = writer.comments
+    assert writer.comments == []
+    [(number, close_comment)] = writer.closed
     assert number == 101
-    assert "not-a-gap" in comment
+    assert "not-a-gap" in close_comment
     assert sinks.records and sinks.records[0]["action"] == ft.ACTION_FILED
 
 
@@ -1747,9 +1793,10 @@ def test_upstream_blocked_partial_already_filed_injects_parked_ref_into_followup
     assert disp.plan is not None
     [fu] = disp.plan.follow_ups
     assert fu.after == ("quadraui#3536",)
-    [(number, comment)] = writer.comments
+    assert writer.comments == []
+    [(number, close_comment)] = writer.closed
     assert number == 101
-    assert "quadraui#3536" in comment and "already-filed" in comment
+    assert "quadraui#3536" in close_comment and "already-filed" in close_comment
 
 
 class TestUpstreamParkedKeys:
