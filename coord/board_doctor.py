@@ -1299,6 +1299,7 @@ def merged_partial_dependent_holds(
     record: Callable[[Any, str, tuple[str, ...]], None] | None = None,
     is_ordering_only_after: Callable[[str, int, str], bool] | None = None,
     is_remainder_upstream_parked: Callable[[str, int], bool] | None = None,
+    remainder_upstream_park_ref: Callable[[str, int], str | None] | None = None,
 ) -> list[str]:
     """Hold every ``waiting`` dependent of an unresolved ``merged-partial``
     prerequisite, and release every entry THIS function previously held
@@ -1339,7 +1340,15 @@ def merged_partial_dependent_holds(
     takes, defaulting to the same real implementations
     (:func:`~coord.drive_queue.is_ordering_only_after_edge`/
     :func:`~coord.drive_queue.is_merged_partial_remainder_upstream_parked`)
-    — #2096's "one question, one answer". A dep whose own issue is still
+    — #2096's "one question, one answer". *remainder_upstream_park_ref*
+    (#4450) is the matching seam for :func:`~coord.drive_queue.
+    merged_partial_remainder_upstream_park_ref`, read for every dep that
+    STAYS held (including a hard, non-order-only edge) purely to name the
+    parked ref and the ``--order-only`` remedy in the hold reason
+    (:func:`coord.queue_diagnose.partial_remainder_hold_reason`'s own
+    *parked_refs*) — never consulted for the hold/release decision itself,
+    which stays exactly *is_remainder_upstream_parked*'s boolean. A dep
+    whose own issue is still
     open normally keeps a dependent held; this is the one exception: an
     edge that is purely ordering (predicted, #2247, or declared
     ``--order-only``, #4263) needs nothing from the dep's remainder beyond
@@ -1373,6 +1382,7 @@ def merged_partial_dependent_holds(
         STATE_WAITING,
         is_merged_partial_remainder_upstream_parked,
         is_ordering_only_after_edge,
+        merged_partial_remainder_upstream_park_ref,
     )
     from coord.drive_queue import parse_key as _parse_row_key  # noqa: PLC0415
 
@@ -1382,7 +1392,26 @@ def merged_partial_dependent_holds(
     parked_checker = (
         is_remainder_upstream_parked or is_merged_partial_remainder_upstream_parked
     )
+    ref_getter = (
+        remainder_upstream_park_ref or merged_partial_remainder_upstream_park_ref
+    )
     notes: list[str] = []
+
+    def _dep_park_ref(dep_key: str) -> str | None:
+        """The upstream ref to name in the hold reason for *dep_key*, if any
+        (#4450) — read regardless of whether *dep_key*'s own edge is
+        order-only, since a HARD edge that stays held still deserves the
+        parked-upstream text instead of the misleading "not yet filed" one.
+        An exception reads as "nothing nameable", the same fail-closed
+        posture *ordering_checker*/*parked_checker* already take above.
+        """
+        parsed = _parse_row_key(dep_key)
+        if parsed is None:
+            return None
+        try:
+            return ref_getter(*parsed)
+        except Exception:  # noqa: BLE001 — uncertain reads as nothing nameable
+            return None
 
     def _dep_unresolved(dependent: Any, dep_key: str) -> bool:
         dep_entry = entries_by_key.get(dep_key)
@@ -1424,7 +1453,12 @@ def merged_partial_dependent_holds(
             continue
         unresolved = tuple(dep for dep in entry.after if _dep_unresolved(entry, dep))
         if unresolved and entry.state == STATE_WAITING:
-            reason = queue_diagnose.partial_remainder_hold_reason(unresolved)
+            parked_refs = {
+                dep: ref for dep in unresolved if (ref := _dep_park_ref(dep))
+            }
+            reason = queue_diagnose.partial_remainder_hold_reason(
+                unresolved, entry_key=entry.key, parked_refs=parked_refs
+            )
             if hold is not None:
                 hold(entry, reason)
             if record is not None:

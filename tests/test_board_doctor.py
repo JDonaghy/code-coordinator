@@ -10267,6 +10267,39 @@ class TestMergedPartialDependentHolds:
         assert notes == [f"{dependent.key}: held: waiting on {prereq.key}"]
         assert held == [dependent.key]
 
+    def test_a_plain_declared_edge_to_a_parked_remainder_names_the_ref_and_remedy(
+        self,
+    ) -> None:
+        """(#4450) A hard edge that stays held because the remainder is
+        parked upstream — not durably recorded as 'not yet filed' — must
+        still name the upstream ref and the `--order-only` remedy, rather
+        than the plain #4177 text that implies nothing happened yet."""
+        prereq = QueueEntry(
+            repo="quadrafiles", issue=66, state=STATE_MERGED_PARTIAL,
+        )
+        dependent = QueueEntry(
+            repo="quadrafiles", issue=70, state=STATE_WAITING,
+            after=(prereq.key,),
+        )
+        held_reasons: dict[str, str] = {}
+
+        notes = merged_partial_dependent_holds(
+            [prereq, dependent],
+            issue_open=lambda repo, issue: True,
+            hold=lambda e, reason: held_reasons.__setitem__(e.key, reason),
+            is_ordering_only_after=lambda repo, issue, dep: False,
+            is_remainder_upstream_parked=lambda repo, issue: True,
+            remainder_upstream_park_ref=lambda repo, issue: "quadraui#3536",
+        )
+
+        assert notes == [f"{dependent.key}: held: waiting on {prereq.key}"]
+        reason = held_reasons[dependent.key]
+        assert "parked on upstream quadraui#3536" in reason
+        assert "--order-only" in reason
+        assert dependent.key in reason
+        assert "not been filed yet" not in reason
+        assert queue_diagnose.is_partial_remainder_hold_reason(reason)
+
     def test_an_order_only_edge_whose_remainder_is_not_yet_tracked_still_holds(
         self,
     ) -> None:
