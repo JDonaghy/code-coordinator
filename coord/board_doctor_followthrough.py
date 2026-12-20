@@ -1191,7 +1191,10 @@ def validate_plan(
     `all_landed`, nothing in it would carry the upstream ref forward (an
     `all_landed` plan files no follow-ups, see below), so the gap would
     have nothing waiting on it the moment this disposition closes the
-    parent. That is rejected here rather than silently closing.
+    parent. That is rejected here rather than silently closing — and so is
+    a plan whose every follow-up is `already_covered_by` an existing
+    issue, since such a follow-up is neither filed nor queued and the
+    injected upstream refs would be recorded nowhere either.
     """
     reasons: list[str] = []
     if not plan.items:
@@ -1242,6 +1245,17 @@ def validate_plan(
         return reasons
     if not plan.follow_ups:
         reasons.append("plan verifies items still missing but proposes no follow-up")
+    elif upstream_after_refs and all(fu.already_covered_by for fu in plan.follow_ups):
+        # An `already_covered_by` follow-up files nothing and is never
+        # queued, so the upstream refs injected into its `after` would be
+        # recorded nowhere once the parent closes.
+        reasons.append(
+            "a BLOCKED_ON_UPSTREAM gap was just confirmed filed/linked "
+            f"({', '.join(upstream_after_refs)}) but every follow-up is "
+            "`already_covered_by` an existing issue, so none would carry the "
+            "upstream wait — closing the parent now would drop the upstream "
+            "dependency"
+        )
     if len(plan.follow_ups) > cap:
         reasons.append(
             f"plan proposes {len(plan.follow_ups)} follow-ups, over the per-issue cap of {cap}"
