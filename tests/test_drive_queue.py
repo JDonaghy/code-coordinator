@@ -3924,6 +3924,84 @@ def test_a_plain_declared_edge_to_an_upstream_parked_remainder_still_defers(
     assert "ISSUE_RESOLUTION: partial" in deferral.reason
 
 
+def test_a_plain_declared_edge_names_the_parked_upstream_ref_and_remedy(
+    monkeypatch,
+):
+    """#4450: a HARD edge still defers (unchanged #4268 behaviour), but the
+    deferral reason now names the upstream issue the remainder was parked
+    on and the `--order-only` remedy, instead of the misleading "remainder
+    not yet filed" text — that remainder WAS filed, just upstream."""
+    monkeypatch.setattr(
+        "coord.drive_queue.is_ordering_only_after_edge", lambda repo, issue, dep: False,
+    )
+    monkeypatch.setattr(
+        "coord.drive_queue.is_merged_partial_remainder_upstream_parked",
+        lambda repo, issue: True,
+    )
+    monkeypatch.setattr(
+        "coord.drive_queue.merged_partial_remainder_upstream_park_ref",
+        lambda repo, issue: "quadraui#3536",
+    )
+    entries = [
+        entry(69, position=0, after=()),
+        entry(70, position=1, after=(entry_key(REPO, 69),)),
+    ]
+    plan = plan_tick(
+        entries, board(merged=(69,), open_=(69,), partial=(69,)), capacity=1,
+    )
+    assert plan.launch is None
+    [deferral] = plan.deferrals
+    assert deferral.key == entry_key(REPO, 70)
+    assert "quadraui#3536" in deferral.reason
+    assert "--order-only" in deferral.reason
+    assert "not yet filed" not in deferral.reason
+
+
+def test_an_order_only_edge_to_an_already_filed_upstream_gap_launches_via_real_log(
+    monkeypatch, coord_db,
+):
+    """#4450's own round-trip, through the REAL decision-log read — not a
+    monkeypatched `is_merged_partial_remainder_upstream_parked` — covering
+    the exact gap `is_ordering_only_after_edge`/`is_merged_partial_
+    remainder_upstream_parked` being individually correct left open: that
+    `coord.board_doctor_followthrough.run_followthrough`'s own durable
+    write for an `"already-filed"` gap outcome is what the dispatcher's
+    live read actually sees. :func:`coord.state.record_board_doctor_decision`
+    seeds the same row :func:`coord.board_doctor_followthrough.
+    run_followthrough` would have written for quadpad#32's own repro."""
+    from coord.board_doctor_followthrough import (
+        ACTION_UPSTREAM_PARKED,
+        UPSTREAM_PARKED_REF_PREFIX,
+    )
+    from coord.state import record_board_doctor_decision
+
+    record_board_doctor_decision({
+        "queue": "drive-queue",
+        "key": entry_key(REPO, 69),
+        "cause": "merged-partial",
+        "action": ACTION_UPSTREAM_PARKED,
+        "reasons": [],
+        "evidence": [
+            "1 BLOCKED_ON_UPSTREAM marker(s) filed/linked; parent left "
+            "open as the tracker",
+            f"{UPSTREAM_PARKED_REF_PREFIX}quadraui#3536",
+        ],
+    })
+
+    monkeypatch.setattr(
+        "coord.drive_queue.is_ordering_only_after_edge", lambda repo, issue, dep: True,
+    )
+    entries = [
+        entry(69, position=0, after=()),
+        entry(70, position=1, after=(entry_key(REPO, 69),)),
+    ]
+    plan = plan_tick(
+        entries, board(merged=(69,), open_=(69,), partial=(69,)), capacity=1,
+    )
+    assert plan.launch is not None
+    assert plan.launch.issue == 70
+
+
 def test_an_order_only_edge_whose_remainder_is_not_parked_still_defers(monkeypatch):
     # An order-only edge alone is not enough — the remainder must ALSO be
     # confirmed parked; a still-pending (or filed-elsewhere) follow-through

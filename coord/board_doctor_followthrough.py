@@ -156,6 +156,18 @@ PENDING_FOLLOWTHROUGH_EVIDENCE_PREFIX = "pending-followthrough-json="
 #: `_load_pending_followthrough` reads the pending-write payload.
 REJECTED_SIGNATURE_EVIDENCE_PREFIX = "rejected-signature="
 
+#: Prefix for the one ``reasons``/``evidence`` string a
+#: :data:`ACTION_UPSTREAM_PARKED` disposition appends per gap that actually
+#: named a real upstream issue (#4450) — a ``not-a-gap`` outcome has none,
+#: so no such string is appended for it. :func:`upstream_parked_refs` reads
+#: it back the same way :func:`upstream_parked_keys` reads the durable
+#: ``action`` column: `coord.drive_queue.merged_partial_remainder_upstream_
+#: park_ref` is the one place that needs the REF, not just the boolean
+#: `upstream_parked_keys` already answers, so the dispatcher's own hold
+#: message can name the remedy instead of just "not yet filed" (#4268
+#: review).
+UPSTREAM_PARKED_REF_PREFIX = "parked on upstream "
+
 
 class PlanError(ValueError):
     """The plan leg's output could not be read as a follow-through plan."""
@@ -1592,6 +1604,27 @@ def _upstream_gap_resolved(outcome: Any) -> bool:
     return False
 
 
+def _latest_decisions_by_key(
+    decisions: Sequence[Mapping[str, Any]],
+) -> dict[str, Mapping[str, Any]]:
+    """*decisions* (the FULL decision log, oldest first — same order
+    :func:`coord.state.board_doctor_decisions` returns) collapsed to one
+    entry per ``key``: the LAST one seen, i.e. the most recently recorded.
+
+    Shared by :func:`upstream_parked_keys` and :func:`upstream_parked_refs`
+    (#4450) so the two can never disagree about which entry is "latest" for
+    a key — #2096's "one question, one answer" — mirroring
+    :func:`pending_refiles`'s own identical "latest entry overall, not
+    latest filtered by action" rule.
+    """
+    latest: dict[str, Mapping[str, Any]] = {}
+    for entry in decisions:
+        key = entry.get("key")
+        if key:
+            latest[str(key)] = entry
+    return latest
+
+
 def upstream_parked_keys(decisions: Sequence[Mapping[str, Any]]) -> set[str]:
     """``key`` for every row whose LATEST decision-log entry recorded
     :data:`ACTION_UPSTREAM_PARKED` (#4079c).
@@ -1612,15 +1645,41 @@ def upstream_parked_keys(decisions: Sequence[Mapping[str, Any]]) -> set[str]:
     ``after=`` edge to it needs this specific read, not a bare
     ``facts.open``, to ever release.
     """
-    latest: dict[str, Mapping[str, Any]] = {}
-    for entry in decisions:
-        key = entry.get("key")
-        if key:
-            latest[str(key)] = entry
+    latest = _latest_decisions_by_key(decisions)
     return {
         key for key, entry in latest.items()
         if entry.get("action") == ACTION_UPSTREAM_PARKED
     }
+
+
+def upstream_parked_refs(decisions: Sequence[Mapping[str, Any]]) -> dict[str, str]:
+    """``key`` -> the upstream issue ref (``"repo#N"``) it was parked on
+    (#4450), for every key in :func:`upstream_parked_keys` whose parking
+    actually named a real upstream issue.
+
+    A strict subset of :func:`upstream_parked_keys`'s own result: a
+    ``"not-a-gap"`` park (#3930/#3977 — the gap was verified not real, so
+    there is nothing filed to name) sets no :data:`UPSTREAM_PARKED_REF_
+    PREFIX` string, and a key absent here but present in
+    :func:`upstream_parked_keys` is exactly that shape. The one consumer,
+    `coord.drive_queue.merged_partial_remainder_upstream_park_ref`, treats
+    that absence as "parked, but nothing nameable" rather than "not
+    parked" — it never re-derives :func:`upstream_parked_keys`'s own
+    boolean from this.
+    """
+    latest = _latest_decisions_by_key(decisions)
+    refs: dict[str, str] = {}
+    for key, entry in latest.items():
+        if entry.get("action") != ACTION_UPSTREAM_PARKED:
+            continue
+        named = [
+            reason[len(UPSTREAM_PARKED_REF_PREFIX):]
+            for reason in entry.get("evidence") or ()
+            if isinstance(reason, str) and reason.startswith(UPSTREAM_PARKED_REF_PREFIX)
+        ]
+        if named:
+            refs[key] = ", ".join(named)
+    return refs
 
 
 def run_followthrough(
@@ -1810,6 +1869,17 @@ def run_followthrough(
             f"{len(upstream_gaps)} BLOCKED_ON_UPSTREAM marker(s) filed/linked; "
             "parent left open as the tracker"
         )
+        # #4450: name the real upstream issue(s) this parked on, so
+        # `coord.drive_queue.merged_partial_remainder_upstream_park_ref` can
+        # read it back and the dispatcher's own hold message can name the
+        # remedy instead of just "not yet filed" — see
+        # `UPSTREAM_PARKED_REF_PREFIX`'s own docstring. A `"not-a-gap"`
+        # outcome names no real issue, so it contributes nothing here.
+        for outcome in outcomes:
+            if outcome.number is not None:
+                disposition.reasons.append(
+                    f"{UPSTREAM_PARKED_REF_PREFIX}{outcome.gap.repo}#{outcome.number}"
+                )
         return _finish(ACTION_UPSTREAM_PARKED)
 
     if coverage is not None and coverage.covering_pr is not None:
