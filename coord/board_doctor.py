@@ -1398,20 +1398,26 @@ def merged_partial_dependent_holds(
     notes: list[str] = []
 
     def _dep_park_ref(dep_key: str) -> str | None:
-        """The upstream ref to name in the hold reason for *dep_key*, if any
-        (#4450) — read regardless of whether *dep_key*'s own edge is
-        order-only, since a HARD edge that stays held still deserves the
-        parked-upstream text instead of the misleading "not yet filed" one.
-        An exception reads as "nothing nameable", the same fail-closed
-        posture *ordering_checker*/*parked_checker* already take above.
+        """The upstream ref to name in the hold reason for *dep_key* (#4450):
+        ``None`` when *dep_key* does not read as upstream-parked, the
+        recorded ref when it does, or ``""`` for a park that recorded no
+        ref. Read regardless of whether the edge is order-only, since a
+        HARD edge that stays held still deserves the parked-upstream text.
+        An exception reads as "not parked", the same fail-closed posture
+        *ordering_checker*/*parked_checker* take above.
         """
         parsed = _parse_row_key(dep_key)
         if parsed is None:
             return None
         try:
-            return ref_getter(*parsed)
-        except Exception:  # noqa: BLE001 — uncertain reads as nothing nameable
+            if not parked_checker(*parsed):
+                return None
+        except Exception:  # noqa: BLE001 — uncertain reads as not parked
             return None
+        try:
+            return ref_getter(*parsed) or ""
+        except Exception:  # noqa: BLE001 — the ref is cosmetic
+            return ""
 
     def _dep_unresolved(dependent: Any, dep_key: str) -> bool:
         dep_entry = entries_by_key.get(dep_key)
@@ -1454,7 +1460,8 @@ def merged_partial_dependent_holds(
         unresolved = tuple(dep for dep in entry.after if _dep_unresolved(entry, dep))
         if unresolved and entry.state == STATE_WAITING:
             parked_refs = {
-                dep: ref for dep in unresolved if (ref := _dep_park_ref(dep))
+                dep: ref for dep in unresolved
+                if (ref := _dep_park_ref(dep)) is not None
             }
             reason = queue_diagnose.partial_remainder_hold_reason(
                 unresolved, entry_key=entry.key, parked_refs=parked_refs
