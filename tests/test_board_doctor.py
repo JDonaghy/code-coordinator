@@ -37,6 +37,8 @@ from coord.board_doctor import (
     CAUSE_NEXT_ACTION_UNPERFORMED,
     CAUSE_OPEN_PR_STALL_NO_REASON,
     CAUSE_OPEN_PR_STALL_REDISPATCH_EXHAUSTED,
+    CAUSE_OPEN_PR_STALL_REVIEW_INFRA_ERROR,
+    CAUSE_OPEN_PR_STALL_REVIEW_REDISPATCH_EXHAUSTED,
     CAUSE_OPEN_PR_STALL_WITH_REASON,
     CAUSE_PR_CLOSED_WITHOUT_MERGING,
     CAUSE_SMOKE_NO_VERDICT,
@@ -15500,6 +15502,174 @@ class TestOpenPrStallRows:
         assert len(rows) == 1
         assert rows[0].key == "acme/widgets#506"
 
+    @staticmethod
+    def _work_and_dead_review(
+        issue_number: int, *, failure_reason: str, review_verdict: str | None = None,
+    ) -> tuple[Assignment, Assignment]:
+        work = Assignment(
+            machine_name="m1", repo_name="acme/widgets", issue_number=issue_number,
+            issue_title="t", assignment_id=f"work-{issue_number}", type="work",
+            status="done", branch=f"issue-{issue_number}-fix", dispatched_at=1.0,
+        )
+        review = Assignment(
+            machine_name="m2", repo_name="acme/widgets", issue_number=issue_number,
+            issue_title="t", assignment_id=f"review-{issue_number}", type="review",
+            status="failed", review_of_assignment_id=work.assignment_id,
+            failure_reason=failure_reason, review_verdict=review_verdict,
+            dispatched_at=2.0,
+        )
+        return work, review
+
+    def test_a_done_row_with_a_review_killed_by_infra_is_classified_review_infra_error(
+        self,
+    ) -> None:
+        work, review = self._work_and_dead_review(
+            701, failure_reason="No space left on device",
+        )
+        board = Board(active=[], completed=[work, review])
+
+        rows = open_pr_stall_rows(
+            self._config(),
+            list_open_prs=lambda repo: [
+                {"number": 19, "title": "x", "headRefName": "issue-701-fix"},
+            ],
+            get_drive_queue_entry=lambda repo, issue: {
+                "repo_name": repo, "issue_number": issue,
+                "state": STATE_DONE, "last_reason": "",
+            },
+            queue_items=[],
+            board=board,
+        )
+
+        assert len(rows) == 1
+        assert rows[0].key == "acme/widgets#701"
+        assert rows[0].cause == CAUSE_OPEN_PR_STALL_REVIEW_INFRA_ERROR
+        assert rows[0].evidence[0] == "pr=#19"
+        assert "review-701 failed" in rows[0].evidence[1]
+
+    def test_a_review_infra_error_already_redispatched_is_classified_exhausted(
+        self,
+    ) -> None:
+        work, review = self._work_and_dead_review(
+            702, failure_reason="ENOSPC",
+        )
+        board = Board(active=[], completed=[work, review])
+
+        rows = open_pr_stall_rows(
+            self._config(),
+            list_open_prs=lambda repo: [
+                {"number": 20, "title": "x", "headRefName": "issue-702-fix"},
+            ],
+            get_drive_queue_entry=lambda repo, issue: {
+                "repo_name": repo, "issue_number": issue,
+                "state": STATE_DONE, "last_reason": "",
+            },
+            queue_items=[],
+            board=board,
+            review_already_redispatched=lambda repo, issue: True,
+        )
+
+        assert len(rows) == 1
+        assert rows[0].cause == CAUSE_OPEN_PR_STALL_REVIEW_REDISPATCH_EXHAUSTED
+        assert "already auto-redispatched this review once" in rows[0].evidence[-1]
+
+    def test_a_dead_review_that_failed_for_a_work_reason_is_not_classified(self) -> None:
+        """A review that died with a plain work-failure summary (no
+        environmental signal `coord.failure_class.classify_failure`
+        recognises) is a human's content problem, not this sweep's."""
+        work, review = self._work_and_dead_review(
+            703, failure_reason="the reviewer posted substantive findings "
+            "then the connection to github.com timed out before it could "
+            "record REVIEW_VERDICT",
+        )
+        board = Board(active=[], completed=[work, review])
+
+        rows = open_pr_stall_rows(
+            self._config(),
+            list_open_prs=lambda repo: [
+                {"number": 21, "title": "x", "headRefName": "issue-703-fix"},
+            ],
+            get_drive_queue_entry=lambda repo, issue: {
+                "repo_name": repo, "issue_number": issue,
+                "state": STATE_DONE, "last_reason": "",
+            },
+            queue_items=[],
+            board=board,
+        )
+
+        assert rows == []
+
+    def test_a_review_already_carrying_a_verdict_is_not_classified(self) -> None:
+        """The MOST RECENT review for the issue already reached a verdict
+        -- even though its own `status` happens to be `"failed"` (a stale
+        row shape this sweep must not misread) -- so there is nothing dead
+        to re-dispatch."""
+        work, review = self._work_and_dead_review(
+            704, failure_reason="No space left on device",
+            review_verdict="request-changes",
+        )
+        board = Board(active=[], completed=[work, review])
+
+        rows = open_pr_stall_rows(
+            self._config(),
+            list_open_prs=lambda repo: [
+                {"number": 22, "title": "x", "headRefName": "issue-704-fix"},
+            ],
+            get_drive_queue_entry=lambda repo, issue: {
+                "repo_name": repo, "issue_number": issue,
+                "state": STATE_DONE, "last_reason": "",
+            },
+            queue_items=[],
+            board=board,
+        )
+
+        assert rows == []
+
+    def test_an_older_dead_review_superseded_by_a_newer_one_is_not_reclassified(
+        self,
+    ) -> None:
+        work, dead_review = self._work_and_dead_review(
+            705, failure_reason="No space left on device",
+        )
+        newer_review = Assignment(
+            machine_name="m3", repo_name="acme/widgets", issue_number=705,
+            issue_title="t", assignment_id="review-705-retry", type="review",
+            status="done", review_of_assignment_id=work.assignment_id,
+            review_verdict="approve", dispatched_at=5.0,
+        )
+        board = Board(active=[], completed=[work, dead_review, newer_review])
+
+        rows = open_pr_stall_rows(
+            self._config(),
+            list_open_prs=lambda repo: [
+                {"number": 23, "title": "x", "headRefName": "issue-705-fix"},
+            ],
+            get_drive_queue_entry=lambda repo, issue: {
+                "repo_name": repo, "issue_number": issue,
+                "state": STATE_DONE, "last_reason": "",
+            },
+            queue_items=[],
+            board=board,
+        )
+
+        assert rows == []
+
+    def test_a_done_row_with_no_review_assignment_at_all_is_not_classified(self) -> None:
+        rows = open_pr_stall_rows(
+            self._config(),
+            list_open_prs=lambda repo: [
+                {"number": 24, "title": "x", "headRefName": "issue-706-fix"},
+            ],
+            get_drive_queue_entry=lambda repo, issue: {
+                "repo_name": repo, "issue_number": issue,
+                "state": STATE_DONE, "last_reason": "",
+            },
+            queue_items=[],
+            board=Board(active=[], completed=[]),
+        )
+
+        assert rows == []
+
 
 class TestRunOpenPrStallSweep:
     """coord.board_doctor.run_open_pr_stall_sweep -- the dispatch half:
@@ -15682,6 +15852,164 @@ class TestRunOpenPrStallSweep:
             event_type="open_pr_stall_redispatched", repo="acme/widgets", issue=609,
         )
         assert result["entries"] == []
+
+    @staticmethod
+    def _stub_mechanical_config(monkeypatch) -> None:
+        """Stand in for :func:`coord.board_doctor_policy.
+        _resolve_board_and_config_for_mechanical_action`'s own
+        ``resolve_and_load_config`` call, so
+        :func:`coord.board_doctor._default_open_pr_stall_review_redispatch`
+        can resolve a ``(board, config)`` pair in a test sandbox with no
+        real ``coordinator.yml`` on disk."""
+        import coord.commands._common as common
+
+        monkeypatch.setattr(
+            common, "resolve_and_load_config",
+            lambda *a, **k: Config(repos=[], machines=[]),
+        )
+
+    def test_review_infra_error_cause_is_auto_dispatched_once(self) -> None:
+        row = _row("acme/widgets#620", CAUSE_OPEN_PR_STALL_REVIEW_INFRA_ERROR, fresh=True)
+        redispatched: list[str] = []
+
+        report = run_open_pr_stall_sweep(
+            [row],
+            auto_dispatchers={
+                CAUSE_OPEN_PR_STALL_REVIEW_INFRA_ERROR: (
+                    lambda r: redispatched.append(r.key) or True
+                ),
+            },
+            alert_dispatcher=lambda r: (_ for _ in ()).throw(
+                AssertionError("must not page on the first occurrence")
+            ),
+        )
+
+        assert redispatched == ["acme/widgets#620"]
+        assert [d.action for d in report.decisions] == ["auto-dispatch"]
+
+    def test_review_exhausted_cause_is_paged_not_redispatched(self) -> None:
+        row = StuckRow(
+            queue="drive-queue", key="acme/widgets#621", state=STATE_DONE,
+            cause=CAUSE_OPEN_PR_STALL_REVIEW_REDISPATCH_EXHAUSTED, confidence="high",
+            evidence=("pr=#25", "review review-621 failed: environmental (disk)"),
+            fresh=True,
+        )
+        paged: list[str] = []
+
+        report = run_open_pr_stall_sweep(
+            [row],
+            auto_dispatchers={
+                CAUSE_OPEN_PR_STALL_REVIEW_INFRA_ERROR: lambda r: (_ for _ in ()).throw(
+                    AssertionError("must never auto-dispatch an exhausted row")
+                ),
+            },
+            alert_dispatcher=lambda r: paged.append(r.key) or True,
+        )
+
+        assert paged == ["acme/widgets#621"]
+        assert [d.action for d in report.decisions] == ["alert"]
+
+    def test_default_review_redispatcher_delegates_to_sweep_restage(
+        self, monkeypatch,
+    ) -> None:
+        from coord import board_doctor_permissions
+
+        self._stub_mechanical_config(monkeypatch)
+        calls: list[tuple[str, int, str]] = []
+
+        def _fake_restage(repo_name, issue_number, board, config, *, stage):
+            calls.append((repo_name, issue_number, stage))
+            return {"restaged": True, "detail": "ok"}
+
+        monkeypatch.setattr(board_doctor_permissions, "sweep_restage", _fake_restage)
+        row = _row("acme/widgets#622", CAUSE_OPEN_PR_STALL_REVIEW_INFRA_ERROR, fresh=True)
+
+        report = run_open_pr_stall_sweep([row])
+
+        assert calls == [("acme/widgets", 622, "review")]
+        assert [d.action for d in report.decisions] == ["auto-dispatch"]
+
+    def test_default_review_redispatcher_reports_a_noop_when_restage_declines(
+        self, monkeypatch,
+    ) -> None:
+        from coord import board_doctor_permissions
+
+        self._stub_mechanical_config(monkeypatch)
+        monkeypatch.setattr(
+            board_doctor_permissions, "sweep_restage",
+            lambda *a, **k: {
+                "restaged": False, "detail": "no completed work assignment",
+            },
+        )
+        row = _row("acme/widgets#623", CAUSE_OPEN_PR_STALL_REVIEW_INFRA_ERROR, fresh=True)
+
+        report = run_open_pr_stall_sweep([row])
+
+        assert [d.action for d in report.decisions] == ["auto-dispatch-noop"]
+
+    def test_default_review_redispatch_records_a_durable_audit_marker_on_success(
+        self, monkeypatch,
+    ) -> None:
+        from coord import board_doctor_permissions
+
+        self._stub_mechanical_config(monkeypatch)
+        monkeypatch.setattr(
+            board_doctor_permissions, "sweep_restage",
+            lambda *a, **k: {"restaged": True, "detail": "ok"},
+        )
+        row = _row("acme/widgets#624", CAUSE_OPEN_PR_STALL_REVIEW_INFRA_ERROR, fresh=True)
+
+        run_open_pr_stall_sweep([row])
+
+        from coord.audit import query_audit_log
+
+        result = query_audit_log(
+            event_type="open_pr_stall_review_redispatched",
+            repo="acme/widgets", issue=624,
+        )
+        assert len(result["entries"]) == 1
+
+    def test_default_review_redispatch_records_nothing_on_a_noop(
+        self, monkeypatch,
+    ) -> None:
+        from coord import board_doctor_permissions
+
+        self._stub_mechanical_config(monkeypatch)
+        monkeypatch.setattr(
+            board_doctor_permissions, "sweep_restage",
+            lambda *a, **k: {
+                "restaged": False, "detail": "no completed work assignment",
+            },
+        )
+        row = _row("acme/widgets#625", CAUSE_OPEN_PR_STALL_REVIEW_INFRA_ERROR, fresh=True)
+
+        run_open_pr_stall_sweep([row])
+
+        from coord.audit import query_audit_log
+
+        result = query_audit_log(
+            event_type="open_pr_stall_review_redispatched",
+            repo="acme/widgets", issue=625,
+        )
+        assert result["entries"] == []
+
+    def test_default_review_redispatcher_returns_false_when_config_unresolvable(
+        self, monkeypatch,
+    ) -> None:
+        """A config/board load failure (no ``coordinator.yml`` reachable,
+        a board read error) must degrade to a no-op, exactly like a
+        refused restage — never propagate and crash the sweep tick."""
+        import coord.commands._common as common
+
+        monkeypatch.setattr(
+            common, "resolve_and_load_config",
+            lambda *a, **k: (_ for _ in ()).throw(ConfigError("no coordinator.yml")),
+        )
+        row = _row("acme/widgets#626", CAUSE_OPEN_PR_STALL_REVIEW_INFRA_ERROR, fresh=True)
+
+        report = run_open_pr_stall_sweep([row])
+
+        assert [d.action for d in report.decisions] == ["auto-dispatch-noop"]
 
 
 class TestOpenPrStallRedispatchSurvivesHourlyClear:
