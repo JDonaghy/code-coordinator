@@ -35,6 +35,8 @@ from coord.board_doctor import (
     CAUSE_MERGE_PENDING_STUCK,
     CAUSE_MERGED_PARTIAL,
     CAUSE_NEXT_ACTION_UNPERFORMED,
+    CAUSE_OPEN_PR_STALL_CI_RERUN,
+    CAUSE_OPEN_PR_STALL_CI_RERUN_EXHAUSTED,
     CAUSE_OPEN_PR_STALL_NO_REASON,
     CAUSE_OPEN_PR_STALL_REDISPATCH_EXHAUSTED,
     CAUSE_OPEN_PR_STALL_REVIEW_INFRA_ERROR,
@@ -15464,6 +15466,80 @@ class TestOpenPrStallRows:
         assert rows[0].evidence[0] == "pr=#18"
         assert "already auto-redispatched" in rows[0].evidence[1]
 
+    def test_a_terminal_failure_with_a_verdictless_ci_reason_is_classified_ci_rerun(
+        self,
+    ) -> None:
+        """#4454: a `CI infra:` reading (every failing check verdictless
+        — says nothing about the code, i.e. unrelated to the diff) is a
+        CI-rerun candidate, not a plain human-paged
+        ``CAUSE_OPEN_PR_STALL_WITH_REASON``."""
+        from coord.merge_queue import CI_INFRA_PREFIX
+
+        reason = f"{CI_INFRA_PREFIX} windows (cancelled) — no verdict about the code"
+        rows = open_pr_stall_rows(
+            self._config(),
+            list_open_prs=lambda repo: [
+                {"number": 30, "title": "x", "headRefName": "issue-901-fix"},
+            ],
+            get_drive_queue_entry=lambda repo, issue: {
+                "repo_name": repo, "issue_number": issue,
+                "state": STATE_FAILED, "last_reason": reason,
+            },
+            queue_items=[],
+        )
+
+        assert len(rows) == 1
+        assert rows[0].cause == CAUSE_OPEN_PR_STALL_CI_RERUN
+        assert rows[0].evidence == ("pr=#30", reason)
+
+    def test_a_terminal_failure_with_a_plain_ci_failed_reason_is_classified_ci_rerun(
+        self,
+    ) -> None:
+        """#4454: a plain terminal `CI failed:` reading — the quadraui#1942
+        release-ordering shape, where the failing job ran but for a reason
+        outside the diff entirely — is the SAME CI-rerun candidate as the
+        verdictless shape above."""
+        from coord.merge_queue import CI_FAILED_PREFIX
+
+        reason = f"{CI_FAILED_PREFIX} cargo publish --dry-run (failure)"
+        rows = open_pr_stall_rows(
+            self._config(),
+            list_open_prs=lambda repo: [
+                {"number": 31, "title": "x", "headRefName": "issue-902-fix"},
+            ],
+            get_drive_queue_entry=lambda repo, issue: {
+                "repo_name": repo, "issue_number": issue,
+                "state": STATE_FAILED, "last_reason": reason,
+            },
+            queue_items=[],
+        )
+
+        assert len(rows) == 1
+        assert rows[0].cause == CAUSE_OPEN_PR_STALL_CI_RERUN
+        assert rows[0].evidence == ("pr=#31", reason)
+
+    def test_a_ci_rerun_already_redispatched_is_classified_exhausted(self) -> None:
+        from coord.merge_queue import CI_FAILED_PREFIX
+
+        reason = f"{CI_FAILED_PREFIX} checks failed: windows"
+        rows = open_pr_stall_rows(
+            self._config(),
+            list_open_prs=lambda repo: [
+                {"number": 32, "title": "x", "headRefName": "issue-903-fix"},
+            ],
+            get_drive_queue_entry=lambda repo, issue: {
+                "repo_name": repo, "issue_number": issue,
+                "state": STATE_FAILED, "last_reason": reason,
+            },
+            queue_items=[],
+            ci_already_redispatched=lambda repo, issue: True,
+        )
+
+        assert len(rows) == 1
+        assert rows[0].cause == CAUSE_OPEN_PR_STALL_CI_RERUN_EXHAUSTED
+        assert rows[0].evidence[0] == "pr=#32"
+        assert "already auto-reran CI once" in rows[0].evidence[-1]
+
     def test_a_row_already_live_in_the_merge_queue_is_skipped(self) -> None:
         rows = open_pr_stall_rows(
             self._config(),
@@ -16247,6 +16323,222 @@ class TestRunOpenPrStallSweep:
         report = run_open_pr_stall_sweep([row])
 
         assert [d.action for d in report.decisions] == ["auto-dispatch-noop"]
+
+    def test_ci_rerun_cause_is_auto_dispatched_once(self) -> None:
+        row = _row("acme/widgets#640", CAUSE_OPEN_PR_STALL_CI_RERUN, fresh=True)
+        reran: list[str] = []
+
+        report = run_open_pr_stall_sweep(
+            [row],
+            auto_dispatchers={
+                CAUSE_OPEN_PR_STALL_CI_RERUN: lambda r: reran.append(r.key) or True,
+            },
+            alert_dispatcher=lambda r: (_ for _ in ()).throw(
+                AssertionError("must not page on the first occurrence")
+            ),
+        )
+
+        assert reran == ["acme/widgets#640"]
+        assert [d.action for d in report.decisions] == ["auto-dispatch"]
+
+    def test_ci_rerun_exhausted_cause_is_paged_not_redispatched(self) -> None:
+        row = StuckRow(
+            queue="drive-queue", key="acme/widgets#639", state=STATE_FAILED,
+            cause=CAUSE_OPEN_PR_STALL_CI_RERUN_EXHAUSTED, confidence="high",
+            evidence=("pr=#29", "CI failed: checks failed: windows"),
+            fresh=True,
+        )
+        paged: list[str] = []
+
+        report = run_open_pr_stall_sweep(
+            [row],
+            auto_dispatchers={
+                CAUSE_OPEN_PR_STALL_CI_RERUN: lambda r: (_ for _ in ()).throw(
+                    AssertionError("must never auto-dispatch an exhausted row")
+                ),
+            },
+            alert_dispatcher=lambda r: paged.append(r.key) or True,
+        )
+
+        assert paged == ["acme/widgets#639"]
+        assert [d.action for d in report.decisions] == ["alert"]
+
+    @staticmethod
+    def _stub_mechanical_config_with_repo(monkeypatch) -> None:
+        """Like :func:`_stub_mechanical_config` above, but with a real repo
+        declared — :func:`coord.board_doctor._default_open_pr_stall_ci_rerun`
+        needs ``config.repos`` to resolve the repo's own ``github`` slug for
+        the `CiStore` call, unlike the review redispatcher above (which
+        never needs a repo lookup at all)."""
+        import coord.commands._common as common
+
+        monkeypatch.setattr(
+            common, "resolve_and_load_config",
+            lambda *a, **k: Config(
+                repos=[Repo(name="acme/widgets", github="acme/widgets")], machines=[],
+            ),
+        )
+
+    def test_default_ci_rerun_dispatcher_delegates_to_rerun_failed_for_pr(
+        self, monkeypatch,
+    ) -> None:
+        from coord import board_doctor_permissions
+        from coord import ci_store as ci_store_mod
+
+        self._stub_mechanical_config_with_repo(monkeypatch)
+        calls: list[tuple[str, int]] = []
+
+        class _FakeCi:
+            def rerun_failed_for_pr(self, repo, number):
+                calls.append((repo, number))
+                return True
+
+        monkeypatch.setattr(ci_store_mod, "build_ci_store", lambda *a, **k: _FakeCi())
+        monkeypatch.setattr(
+            board_doctor_permissions, "sweep_drive_queue_requeue",
+            lambda *a, **k: {"requeued": True, "entry_id": 1, "removal": None, "detail": "ok"},
+        )
+        row = StuckRow(
+            queue="drive-queue", key="acme/widgets#641", state=STATE_FAILED,
+            cause=CAUSE_OPEN_PR_STALL_CI_RERUN, confidence="high",
+            evidence=("pr=#99", "CI failed: checks failed: windows"), fresh=True,
+        )
+
+        report = run_open_pr_stall_sweep([row])
+
+        assert calls == [("acme/widgets", 99)]
+        assert [d.action for d in report.decisions] == ["auto-dispatch"]
+
+    def test_default_ci_rerun_dispatcher_reports_a_noop_when_rerun_declines(
+        self, monkeypatch,
+    ) -> None:
+        from coord import ci_store as ci_store_mod
+
+        self._stub_mechanical_config_with_repo(monkeypatch)
+
+        class _FakeCi:
+            def rerun_failed_for_pr(self, repo, number):
+                return False
+
+        monkeypatch.setattr(ci_store_mod, "build_ci_store", lambda *a, **k: _FakeCi())
+        row = StuckRow(
+            queue="drive-queue", key="acme/widgets#642", state=STATE_FAILED,
+            cause=CAUSE_OPEN_PR_STALL_CI_RERUN, confidence="high",
+            evidence=("pr=#100", "CI failed: checks failed: windows"), fresh=True,
+        )
+
+        report = run_open_pr_stall_sweep([row])
+
+        assert [d.action for d in report.decisions] == ["auto-dispatch-noop"]
+
+    def test_default_ci_rerun_returns_false_when_pr_number_missing(self) -> None:
+        row = StuckRow(
+            queue="drive-queue", key="acme/widgets#645", state=STATE_FAILED,
+            cause=CAUSE_OPEN_PR_STALL_CI_RERUN, confidence="high",
+            evidence=("CI failed: checks failed: windows",), fresh=True,
+        )
+
+        report = run_open_pr_stall_sweep([row])
+
+        assert [d.action for d in report.decisions] == ["auto-dispatch-noop"]
+
+    def test_default_ci_rerun_returns_false_when_backend_lacks_rerun_failed_for_pr(
+        self, monkeypatch,
+    ) -> None:
+        from coord import ci_store as ci_store_mod
+
+        self._stub_mechanical_config_with_repo(monkeypatch)
+
+        class _NoRerunCi:
+            """Stand-in for a `CiStore` that predates #2252 (`rerun_failed_
+            for_pr` is duck-typed — see that method's own docstring)."""
+
+        monkeypatch.setattr(ci_store_mod, "build_ci_store", lambda *a, **k: _NoRerunCi())
+        row = StuckRow(
+            queue="drive-queue", key="acme/widgets#646", state=STATE_FAILED,
+            cause=CAUSE_OPEN_PR_STALL_CI_RERUN, confidence="high",
+            evidence=("pr=#103", "CI failed: checks failed: windows"), fresh=True,
+        )
+
+        report = run_open_pr_stall_sweep([row])
+
+        assert [d.action for d in report.decisions] == ["auto-dispatch-noop"]
+
+    def test_default_ci_rerun_returns_false_when_config_unresolvable(
+        self, monkeypatch,
+    ) -> None:
+        import coord.commands._common as common
+
+        monkeypatch.setattr(
+            common, "resolve_and_load_config",
+            lambda *a, **k: (_ for _ in ()).throw(ConfigError("no coordinator.yml")),
+        )
+        row = StuckRow(
+            queue="drive-queue", key="acme/widgets#647", state=STATE_FAILED,
+            cause=CAUSE_OPEN_PR_STALL_CI_RERUN, confidence="high",
+            evidence=("pr=#104", "CI failed: checks failed: windows"), fresh=True,
+        )
+
+        report = run_open_pr_stall_sweep([row])
+
+        assert [d.action for d in report.decisions] == ["auto-dispatch-noop"]
+
+    def test_default_ci_rerun_records_a_durable_audit_marker_on_success(
+        self, monkeypatch,
+    ) -> None:
+        from coord import board_doctor_permissions
+        from coord import ci_store as ci_store_mod
+
+        self._stub_mechanical_config_with_repo(monkeypatch)
+
+        class _FakeCi:
+            def rerun_failed_for_pr(self, repo, number):
+                return True
+
+        monkeypatch.setattr(ci_store_mod, "build_ci_store", lambda *a, **k: _FakeCi())
+        monkeypatch.setattr(
+            board_doctor_permissions, "sweep_drive_queue_requeue",
+            lambda *a, **k: {"requeued": True, "entry_id": 1, "removal": None, "detail": "ok"},
+        )
+        row = StuckRow(
+            queue="drive-queue", key="acme/widgets#643", state=STATE_FAILED,
+            cause=CAUSE_OPEN_PR_STALL_CI_RERUN, confidence="high",
+            evidence=("pr=#101", "CI failed: checks failed: windows"), fresh=True,
+        )
+
+        run_open_pr_stall_sweep([row])
+
+        from coord.audit import query_audit_log
+
+        result = query_audit_log(
+            event_type="open_pr_stall_ci_reran", repo="acme/widgets", issue=643,
+        )
+        assert len(result["entries"]) == 1
+
+    def test_default_ci_rerun_records_nothing_on_a_noop(self, monkeypatch) -> None:
+        from coord import ci_store as ci_store_mod
+
+        self._stub_mechanical_config_with_repo(monkeypatch)
+
+        class _FakeCi:
+            def rerun_failed_for_pr(self, repo, number):
+                return False
+
+        monkeypatch.setattr(ci_store_mod, "build_ci_store", lambda *a, **k: _FakeCi())
+        row = StuckRow(
+            queue="drive-queue", key="acme/widgets#644", state=STATE_FAILED,
+            cause=CAUSE_OPEN_PR_STALL_CI_RERUN, confidence="high",
+            evidence=("pr=#102", "CI failed: checks failed: windows"), fresh=True,
+        )
+
+        run_open_pr_stall_sweep([row])
+
+        from coord.audit import query_audit_log
+
+        result = query_audit_log(
+            event_type="open_pr_stall_ci_reran", repo="acme/widgets", issue=644,
+        )
+        assert result["entries"] == []
 
 
 class TestOpenPrStallRedispatchSurvivesHourlyClear:

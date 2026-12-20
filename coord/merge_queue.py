@@ -3709,6 +3709,27 @@ def is_ci_infra_reason(reason: str | None) -> bool:
     return (reason or "").startswith(CI_INFRA_PREFIX)
 
 
+def is_ci_rerun_candidate_reason(reason: str | None) -> bool:
+    """True when *reason* is a reading this module's OWN bounded in-queue
+    retries have already exhausted — a verdictless :func:`is_ci_infra_
+    reason` reading stuck past #1892's own rerun bound, or a plain
+    terminal :func:`is_ci_failed_reason` reading — rather than anything
+    about a work/test leg (#4454).
+
+    The single implementation of "is this a CI-gate reason a fresh `gh run
+    rerun --failed` might still be worth spending once more on", for
+    :mod:`coord.board_doctor`'s open-PR-stall sweep
+    (``_open_pr_stall_ci_rerun_row``) to reuse rather than re-deriving the
+    same two-prefix disjunction locally (#2096: one question, one
+    answer). Both readings name a check that is either unrelated to the
+    diff (verdictless — never said anything about the code) or failed for
+    a reason the diff itself cannot fix (e.g. quadraui#1942's release-
+    ordering failure, resolved by nothing but a later CI attempt) — the
+    two shapes #4454 names as this sweep's CI-rerun candidates.
+    """
+    return is_ci_infra_reason(reason) or is_ci_failed_reason(reason)
+
+
 # #2252: the reason string prefix for a `checks_failed` entry whose failing
 # check(s) carry a REAL verdict about the code — unlike `CI_INFRA_PREFIX`
 # above — but have only been observed failing ONCE so far. `process()` has
