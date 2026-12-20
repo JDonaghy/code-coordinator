@@ -1500,6 +1500,34 @@ def _reap_stale_interactive_sessions_tick(config: Config) -> list[str]:
     return reaped
 
 
+def _open_pr_stall_tick(config: Config) -> "list":  # noqa: ANN201 — list[board_doctor.Decision]
+    """Sweep every open coord PR for the one stall shape the open-PR-stall
+    sweep currently knows: a drive-queue row that is terminally ``failed``
+    on an open PR's branch.
+
+    Thin wrapper around :func:`coord.board_doctor.open_pr_stall_rows` /
+    :func:`coord.board_doctor.run_open_pr_stall_sweep` — extracted as a
+    module-level function, mirroring ``_phantom_heal_tick``/
+    ``_auto_drain_tick``, so tests can call it directly without wiring up
+    the async loop.
+
+    Runs on its own loop (``_open_pr_stall_loop`` below), never inline in
+    ``_tick_loop``: it fans out one ``gh pr list`` per configured repo,
+    which must never hold up (or be held up by) the reconcile/enqueue/
+    drain steps that loop runs every ``interval`` seconds.
+
+    Never races ``_auto_drain_tick``: ``open_pr_stall_rows`` itself skips
+    any row with a LIVE merge-queue entry (pending/merging/conflict) —
+    the exact set ``_auto_drain_tick`` reads and mutates — so the two
+    ticks act on disjoint rows even though neither holds the other's lock.
+    """
+    from coord import board_doctor  # noqa: PLC0415
+
+    rows = board_doctor.open_pr_stall_rows(config)
+    report = board_doctor.run_open_pr_stall_sweep(rows)
+    return report.decisions
+
+
 def _auto_drain_tick(config: Config) -> "list":
     """Drain READY merge-queue entries — the opt-in daemon auto-merge (#781).
 
@@ -11678,6 +11706,43 @@ def build_app(
                 except Exception:  # noqa: BLE001 — a tick must never crash the daemon
                     log.warning("auto-revalidate tick failed", exc_info=True)
 
+        # Own loop/task, same isolation as `_auto_revalidate_loop`/
+        # `_phantom_heal_loop` above: this fans out one `gh pr list` per
+        # configured repo, which must never hold up — or be held up by —
+        # the reconcile/enqueue/drain steps `_tick_loop` runs every
+        # `interval` seconds.
+        #
+        # Own cadence via COORD_OPEN_PR_STALL_INTERVAL (default 900s —
+        # a PR sitting in this one known stall shape for up to 15 extra
+        # minutes is no worse than the hourly board-doctor sweep it
+        # complements, and this walk costs one `gh` call per repo on every
+        # firing). Unconditional, no `coordinator.yml` kill switch: unlike
+        # auto-drain/auto-revalidate this never mutates anything beyond the
+        # bounded one-shot requeue `coord.board_doctor.
+        # _default_open_pr_stall_redispatch` itself already limits via
+        # `run_open_pr_stall_sweep`'s own convergence budget, so there is
+        # no separate opt-in to gate on. `COORD_OPEN_PR_STALL_INTERVAL=0`
+        # disables it, same convention as every other env-tunable loop here.
+        try:
+            open_pr_stall_interval = float(
+                os.environ.get("COORD_OPEN_PR_STALL_INTERVAL", "900")
+            )
+        except ValueError:
+            open_pr_stall_interval = 900.0
+
+        async def _open_pr_stall_loop() -> None:
+            while True:
+                await asyncio.sleep(open_pr_stall_interval)
+                try:
+                    decisions = await run_in_threadpool(_open_pr_stall_tick, config)
+                    for decision in decisions:
+                        log.info(
+                            "open-pr-stall: %s %s — %s",
+                            decision.key, decision.cause, decision.action,
+                        )
+                except Exception:  # noqa: BLE001 — a tick must never crash the daemon
+                    log.warning("open-pr-stall tick failed", exc_info=True)
+
         async def _tick_loop() -> None:
             nonlocal last_housekeeping, last_merge_reconcile, last_worktree_clean, last_wal_checkpoint
             nonlocal last_notify_drain, last_notifier, last_portal_sync
@@ -12408,13 +12473,19 @@ def build_app(
                 else None,
                 "drive-sessions-refresh",
             )
+            open_pr_stall_task = _watch(
+                asyncio.create_task(_open_pr_stall_loop())
+                if interval > 0 and open_pr_stall_interval > 0
+                else None,
+                "open-pr-stall",
+            )
             try:
                 yield
             finally:
                 for t in (
                     task, gate_task, health_task, phantom_heal_task,
                     auto_revalidate_task, machine_metrics_task,
-                    drive_sessions_task,
+                    drive_sessions_task, open_pr_stall_task,
                 ):
                     if t is not None:
                         t.cancel()
