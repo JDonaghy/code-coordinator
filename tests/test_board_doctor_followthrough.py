@@ -1645,6 +1645,34 @@ def test_upstream_blocked_partial_all_landed_plan_is_rejected_not_closed() -> No
     assert sinks.alerts
 
 
+def test_upstream_blocked_partial_fully_deduped_plan_is_rejected_not_closed() -> None:
+    """A confirmed upstream gap plus a plan whose every follow-up is
+    `already_covered_by` an existing issue: nothing is filed or queued, so
+    the upstream wait would be recorded nowhere. The parent must stay open."""
+    def fake_process(final_message, *, repo_name, issue_number):
+        return [_fake_upstream_outcome()]
+
+    deduped_plan = {
+        "items": [{"item": "f32 scroll offset", "verified_still_missing": True}],
+        "follow_ups": [
+            {"key": "a", "title": "t", "body": "", "already_covered_by": "#2440"},
+        ],
+    }
+
+    disp, writer, sinks = _run(
+        _partial(resolution_text=_UPSTREAM_RESOLUTION),
+        plan=deduped_plan,
+        process_upstream_gaps=fake_process,
+    )
+
+    assert disp.action == ft.ACTION_REJECTED
+    assert any("quadraui#9001" in r and "already_covered_by" in r for r in disp.reasons)
+    assert writer.closed == []
+    assert writer.created == []
+    assert writer.comments == []
+    assert sinks.alerts
+
+
 def test_upstream_blocked_partial_dry_run_does_not_write() -> None:
     disp, writer, sinks = _run(
         _partial(resolution_text=_UPSTREAM_RESOLUTION),
