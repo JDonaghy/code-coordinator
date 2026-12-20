@@ -81,23 +81,20 @@ ACTION_PLAN_FAILED = "followthrough-plan-failed"
 #: Nothing was filed because an already-open PR carries a GitHub closing
 #: keyword for the parent — remediation is already in flight.
 ACTION_ALREADY_COVERED = "followthrough-already-covered"
-#: The parent's own resolution text carries a `BLOCKED_ON_UPSTREAM` marker
-#: (#4079c): no plan leg is dispatched at all — every gap named was
-#: confirmed filed/linked (idempotently — see
-#: `coord.upstream_gaps.process_upstream_gaps`) and the parent is left open
-#: as the tracker.
+#: A dry-run PREVIEW only (#4079c, reworked #4457): *partial*'s resolution
+#: text carries a `BLOCKED_ON_UPSTREAM` marker and the gap(s) would be
+#: filed/linked, but `dry_run` never calls `process_upstream_gaps` (a
+#: write) to get the real upstream issue number(s) to inject, so there is
+#: nothing to validate a real plan against either. A real (non-dry-run)
+#: run never returns this: once every gap is confirmed filed/linked it
+#: falls through into the ordinary plan-leg/validate/write flow and
+#: resolves as :data:`ACTION_FILED` (or whatever that flow itself
+#: produces) like any other remainder — the parent is no longer left open
+#: forever as a tracker. A row whose LATEST decision-log entry already
+#: reads this action from before that rework (see :func:`upstream_parked_
+#: keys`) is not special-cased either: the next sweep that reaches it
+#: just runs the same flow and retires the row.
 ACTION_UPSTREAM_PARKED = "followthrough-upstream-parked"
-#: Minted when `run_followthrough`'s own *already_upstream_parked* argument
-#: is ``True`` (seeded by the caller, `coord.board_doctor.
-#: run_followthrough_sweep`, from :func:`upstream_parked_keys`'s durable
-#: decision-log read-back): this row's key already reports parked, so it is
-#: not re-commented or re-filed — same "already filed → reuse, don't
-#: rewrite" shape as :data:`ACTION_REFILE_ALREADY_FILED` (see its own
-#: docstring). Never recorded to the durable decision log — doing so would
-#: overwrite the :data:`ACTION_UPSTREAM_PARKED` entry
-#: :func:`upstream_parked_keys` itself reads back, making this key
-#: invisible to it on the next sweep.
-ACTION_UPSTREAM_ALREADY_PARKED = "followthrough-upstream-already-parked"
 #: At least one `BLOCKED_ON_UPSTREAM` marker in the resolution text was NOT
 #: confirmed filed/linked (or confirmed not real, #4367) by
 #: `process_upstream_gaps` — a per-gap failure (`status in {"error",
@@ -120,9 +117,9 @@ ACTION_UPSTREAM_PARK_FAILED = "followthrough-upstream-park-failed"
 #: (#4215: every hourly sweep re-running a full
 #: ~20-minute plan leg for a row nothing about has changed, each producing
 #: the identical rejection, is pure waste). Never recorded to the durable
-#: decision log — same reason as :data:`ACTION_UPSTREAM_ALREADY_PARKED`:
-#: doing so would overwrite the :data:`ACTION_REJECTED` entry this check
-#: itself reads back, making the row invisible to it on the next sweep.
+#: decision log — doing so would overwrite the :data:`ACTION_REJECTED`
+#: entry this check itself reads back, making the row invisible to it on
+#: the next sweep.
 ACTION_REJECTED_UNCHANGED = "followthrough-rejected-unchanged"
 
 _ISSUE_REF_RE = re.compile(r"^#?(\d+)$")
@@ -315,9 +312,14 @@ class RemainingItem:
 class FollowUp:
     """One proposed successor issue.
 
-    ``after`` entries are either ``"#N"`` (an issue already declared in the
-    epic's ``## Work order``) or the ``key`` of an EARLIER follow-up in the
-    same plan — the ordering requirement keeps the new edges acyclic.
+    ``after`` entries are ``"#N"`` (an issue already declared in the epic's
+    ``## Work order``), the ``key`` of an EARLIER follow-up in the same
+    plan — the ordering requirement keeps the new edges acyclic — or a
+    cross-repo ``"repo#N"`` ref (never plan-leg authored; `run_followthrough`
+    injects one per confirmed `BLOCKED_ON_UPSTREAM` gap after parsing the
+    plan, see its own `process_upstream_gaps` paragraph) naming an upstream
+    issue this follow-up must wait on. The three are told apart by shape —
+    see `_cross_repo_after_ref`.
     """
 
     key: str
@@ -853,6 +855,30 @@ def _issue_ref_to_int(ref: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _cross_repo_after_ref(target: str, own_repo: str) -> tuple[str, int] | None:
+    """*target*'s ``(repo, number)`` when it names an issue in a repo OTHER
+    than *own_repo* — ``None`` for a same-repo ``"#N"`` ref or the bare
+    ``key`` of an earlier follow-up, which resolve through
+    :func:`validate_plan`'s/:func:`_write_follow_ups`'s own paths instead.
+
+    Reuses :func:`coord.drive_queue.parse_key` — the one parser for the
+    ``"repo#N"`` on-disk key shape (#2096: one question, one answer) —
+    rather than a second regex that could drift from it. :data:`
+    _ISSUE_REF_RE` never matches this shape (it requires an optional
+    leading ``#`` then ONLY digits), so the two are already mutually
+    exclusive; this still re-checks ``target.startswith("#")`` first as a
+    cheap short-circuit before the deferred import.
+    """
+    if target.startswith("#"):
+        return None
+    from coord.drive_queue import parse_key  # noqa: PLC0415
+
+    parsed = parse_key(target)
+    if parsed is None or parsed[0] == own_repo:
+        return None
+    return parsed
+
+
 # ── Validation ───────────────────────────────────────────────────────────────
 
 #: Dropped when matching a leftover phrase against a plan item's own text —
@@ -1212,7 +1238,18 @@ def validate_plan(
         label = f"follow-up {fu.key!r} ({fu.title})"
         if fu.key in seen_keys:
             reasons.append(f"{label}: duplicate key")
+        same_repo_after_count = 0
         for target in fu.after:
+            # A cross-repo `"repo#N"` ref — `run_followthrough` injects one
+            # per confirmed `BLOCKED_ON_UPSTREAM` gap (#4457) — names an
+            # already-confirmed-real external issue, not a same-repo epic
+            # Work order entry, so it needs no declaration check here; it
+            # also never gets spliced into the epic's checklists (see
+            # `_write_follow_ups`), so it does not count toward the
+            # "needs an epic to record `after` in" check below either.
+            if _cross_repo_after_ref(target, partial.repo_name) is not None:
+                continue
+            same_repo_after_count += 1
             ref = _ISSUE_REF_RE.match(target)
             # An edge naming the parent issue itself is dropped before this
             # validator ever runs — see `run_followthrough`'s own
@@ -1239,7 +1276,7 @@ def validate_plan(
                 )
         seen_keys.add(fu.key)
         epic = fu.epic if fu.epic is not None else partial.epic_number
-        if fu.after and epic is None:
+        if same_repo_after_count and epic is None:
             reasons.append(f"{label}: declares `after` edges but has no epic to record them in")
         if fu.epic is not None and not epic_exists(fu.epic):
             reasons.append(f"{label}: epic #{fu.epic} does not exist")
@@ -1500,8 +1537,14 @@ def auto_queue_follow_ups(
         else:
             machine = fu.machine if fu.machine in known_machines else None
         after = [
-            entry_key(repo, int(t[1:]) if t.startswith("#")
-                      else disposition.follow_up_keys[t])
+            # A cross-repo ref (#4457) is already a fully-qualified
+            # `entry_key` string (`run_followthrough` injects it in that
+            # exact shape) — kept as-is rather than resolved against this
+            # repo's own `follow_up_keys`, which only ever holds THIS
+            # plan's same-repo follow-ups.
+            t if _cross_repo_after_ref(t, repo) is not None
+            else entry_key(repo, int(t[1:]) if t.startswith("#")
+                           else disposition.follow_up_keys[t])
             for t in fu.after
         ]
         try:
@@ -1549,11 +1592,13 @@ def _default_process_upstream_gaps(
     )
 
 
-def _upstream_parked_comment(outcomes: Sequence[Any]) -> str:
+def _upstream_gap_comment(outcomes: Sequence[Any]) -> str:
     lines = [
         "Board-doctor follow-through: this merged-partial issue's "
-        "remainder is blocked on an upstream gap. Staying open as the "
-        "tracker for the upstream issue(s) below.",
+        "remainder is blocked on an upstream gap. Filing a follow-up "
+        "after= the upstream issue(s) below, then closing this one — the "
+        "follow-up (and its own release, where the upstream repo is only "
+        "consumed as a package) is what carries the wait forward.",
     ]
     for outcome in outcomes:
         gap = outcome.gap
@@ -1638,12 +1683,16 @@ def upstream_parked_keys(decisions: Sequence[Mapping[str, Any]]) -> set[str]:
     with a fresh resolution, for instance).
 
     Also the one disposition :func:`coord.drive_queue.
-    is_merged_partial_remainder_upstream_parked` (#4268) reads: a key
-    here is the ONE merged-partial shape that leaves its own issue open
-    FOREVER (every other disposition closes it once the remainder has
-    somewhere to live), which is exactly why a predicted/order-only
-    ``after=`` edge to it needs this specific read, not a bare
-    ``facts.open``, to ever release.
+    is_merged_partial_remainder_upstream_parked` (#4268) reads. Before
+    #4457's rework this was the ONE merged-partial shape that left its own
+    issue open FOREVER, which is exactly why a predicted/order-only
+    ``after=`` edge to it needed this specific read instead of a bare
+    ``facts.open`` to ever release. `run_followthrough` no longer produces
+    :data:`ACTION_UPSTREAM_PARKED` as a terminal (non-dry-run) outcome —
+    a key can only appear here now during the migration window for a row
+    recorded by a sweep that ran before that rework, until the next sweep
+    reaches it, resolves it through the ordinary flow, and records
+    something else instead.
     """
     latest = _latest_decisions_by_key(decisions)
     return {
@@ -1698,7 +1747,6 @@ def run_followthrough(
     coordinator_owned_docs: Sequence[str] = (),
     process_upstream_gaps: Callable[..., Sequence[Any]] = _default_process_upstream_gaps,
     issue_closed: Callable[[int], bool] = lambda _n: False,
-    already_upstream_parked: bool = False,
     already_rejected_unchanged: bool = False,
     dry_run: bool = False,
     auto_queue: AutoQueueContext | None = None,
@@ -1740,25 +1788,28 @@ def run_followthrough(
     the same way. Every dropped edge is logged on the disposition's own
     `reasons`, win or lose.
 
-    *process_upstream_gaps* (#4079c) is checked right after the depth
-    limit, before any plan leg runs: when `partial.resolution_text` itself
-    carries a `BLOCKED_ON_UPSTREAM` marker, this disposition never plans or
-    files a follow-up at all — it files/links the upstream gap (the same
-    way a work leg's own transition does, idempotently), comments the link
-    on the parent, and leaves the parent OPEN as the tracker
-    (:data:`ACTION_UPSTREAM_PARKED`) ONLY once every named gap comes back
-    confirmed filed/linked — `process_upstream_gaps` catches per-gap
-    failures and returns them rather than raising, so the absence of an
-    exception is not proof of success (see :data:`ACTION_UPSTREAM_PARK_
-    FAILED`). This is the safety net for the gap where the transition-time
-    capture never ran (or the parent otherwise sat merged-partial with its
-    blocker never acted on).
-
-    *already_upstream_parked* (seeded by the caller from
-    :func:`upstream_parked_keys`, the durable decision-log read-back) is
-    checked before any of that: once a key has been successfully parked,
-    a repeat sweep must not re-comment or re-file for it, forever — see
-    :data:`ACTION_UPSTREAM_ALREADY_PARKED`.
+    *process_upstream_gaps* (#4079c, reworked #4457) is checked right
+    after the depth limit, before any plan leg runs: when
+    `partial.resolution_text` itself carries a `BLOCKED_ON_UPSTREAM`
+    marker, this disposition files/links the upstream gap (the same way a
+    work leg's own transition does, idempotently) and comments the link on
+    the parent ONLY once every named gap comes back confirmed filed/linked
+    — `process_upstream_gaps` catches per-gap failures and returns them
+    rather than raising, so the absence of an exception is not proof of
+    success (see :data:`ACTION_UPSTREAM_PARK_FAILED`). Once confirmed, this
+    does NOT park the parent open forever: it falls through into the same
+    plan-leg/validate/write flow as any other remainder, with each
+    follow-up's own `after` list additionally carrying a cross-repo
+    ``"repo#N"`` ref per gap actually filed — so the follow-up (and,
+    transitively through `coord.drive_queue.is_release_gated_upstream_gap`
+    for a configured `release_dependencies` repo, a real release of it)
+    gates the follow-up, not the now-closed parent. This is also the
+    safety net for the gap where the transition-time capture never ran (or
+    the parent otherwise sat merged-partial with its blocker never acted
+    on), and — since nothing here special-cases a row whose LATEST
+    decision-log entry already reads :data:`ACTION_UPSTREAM_PARKED` from
+    before this rework — the migration path for one: the very next sweep
+    that reaches it runs this same flow and retires the row.
 
     *already_rejected_unchanged* (seeded by the caller from
     `coord.board_doctor._load_rejected_followthrough_signature` compared
@@ -1808,20 +1859,18 @@ def run_followthrough(
         if partial.resolution_text and UPSTREAM_GAP_MARKER in partial.resolution_text
         else []
     )
+    # Fully-qualified (`coord.drive_queue.entry_key` shape) refs to every
+    # upstream issue a `BLOCKED_ON_UPSTREAM` marker below actually names a
+    # real filed/linked issue for — injected into every follow-up's own
+    # `after` list further down (#4457), so each follow-up (not the parent,
+    # which this still closes) is what waits on the upstream remedy.
+    upstream_after_refs: list[str] = []
     if upstream_gaps:
-        if already_upstream_parked:
-            # Already resolved by a previous sweep — do not re-comment or
-            # re-record. See `ACTION_UPSTREAM_ALREADY_PARKED`'s own docstring.
-            disposition.reasons.append(
-                f"{len(upstream_gaps)} BLOCKED_ON_UPSTREAM marker(s) already "
-                "parked by a previous sweep; not re-commenting"
-            )
-            disposition.action = ACTION_UPSTREAM_ALREADY_PARKED
-            return disposition
         if dry_run:
             disposition.reasons.append(
                 f"{len(upstream_gaps)} BLOCKED_ON_UPSTREAM marker(s) in the "
-                "resolution text — would file/link upstream and leave open"
+                "resolution text — would file/link upstream, then plan and "
+                "file a follow-up after= it and close"
             )
             disposition.action = ACTION_UPSTREAM_PARKED
             return disposition
@@ -1859,7 +1908,7 @@ def run_followthrough(
         try:
             writer.comment_issue(
                 partial.github_slug, partial.issue_number,
-                body=_upstream_parked_comment(outcomes),
+                body=_upstream_gap_comment(outcomes),
             )
         except Exception as exc:  # noqa: BLE001 — every write failure must alert
             disposition.reasons.append(f"upstream gap comment failed: {exc}")
@@ -1867,20 +1916,24 @@ def run_followthrough(
             return _finish(ACTION_WRITE_FAILED)
         disposition.reasons.append(
             f"{len(upstream_gaps)} BLOCKED_ON_UPSTREAM marker(s) filed/linked; "
-            "parent left open as the tracker"
+            "planning a follow-up after= them rather than parking the parent"
         )
-        # #4450: name the real upstream issue(s) this parked on, so
-        # `coord.drive_queue.merged_partial_remainder_upstream_park_ref` can
-        # read it back and the dispatcher's own hold message can name the
-        # remedy instead of just "not yet filed" — see
-        # `UPSTREAM_PARKED_REF_PREFIX`'s own docstring. A `"not-a-gap"`
-        # outcome names no real issue, so it contributes nothing here.
+        # `outcome.upstream_repo` (not `outcome.gap.repo`, which is merely
+        # "as written by the worker" — a slug or a coord name either way)
+        # is `process_upstream_gaps`'s own RESOLVED coord repo name — the
+        # one `coord.drive_queue.entry_key`/`parse_key` and
+        # `_release_dependencies` all key on. A `"not-a-gap"` outcome names
+        # no real issue, so it contributes no ref — nothing to wait on.
         for outcome in outcomes:
-            if outcome.number is not None:
+            if outcome.number is not None and outcome.upstream_repo is not None:
+                upstream_after_refs.append(f"{outcome.upstream_repo}#{outcome.number}")
                 disposition.reasons.append(
-                    f"{UPSTREAM_PARKED_REF_PREFIX}{outcome.gap.repo}#{outcome.number}"
+                    f"{UPSTREAM_PARKED_REF_PREFIX}{outcome.upstream_repo}#{outcome.number}"
                 )
-        return _finish(ACTION_UPSTREAM_PARKED)
+        # Falls through to the ordinary plan-leg/validate/write flow below
+        # — this is also what migrates a row whose LATEST decision-log
+        # entry already reads `ACTION_UPSTREAM_PARKED` from before this
+        # rework: there is no "already parked, skip" check left to trip.
 
     if coverage is not None and coverage.covering_pr is not None:
         disposition.reasons.append(
@@ -1903,6 +1956,17 @@ def run_followthrough(
             if not dry_run:
                 alert(f"{key}: follow-through plan unreadable", str(exc))
             return _finish(ACTION_PLAN_FAILED)
+
+    if upstream_after_refs:
+        # Every follow-up waits on every upstream ref actually filed/linked
+        # above (#4457) — `dict.fromkeys` dedupes while keeping the plan
+        # leg's own `after` entries first, in case a resumed `pending.plan`
+        # (whose JSON already carries a previous pass's injected refs) is
+        # being re-validated rather than a fresh one.
+        plan = replace(plan, follow_ups=tuple(
+            replace(fu, after=tuple(dict.fromkeys((*fu.after, *upstream_after_refs))))
+            for fu in plan.follow_ups
+        ))
 
     plan, dropped_after_edges = drop_satisfied_after_edges(
         plan, parent_issue_number=partial.issue_number, issue_closed=issue_closed,
@@ -2012,8 +2076,15 @@ def _write_follow_ups(
         disposition.follow_up_keys[fu.key] = number
         by_key[fu.key] = number
         successors.append((number, fu.title))
+        # A cross-repo `after` ref (#4457) names an external issue, never
+        # one of *this* epic's own Work order/Sub-issues rows — it is
+        # excluded here and carried only into the drive-queue `after=` list
+        # `auto_queue_follow_ups` builds, never into `add_child`/the
+        # `WorkOrderNode` this epic-checklist splice below records.
         after = tuple(
-            int(t[1:]) if t.startswith("#") else by_key[t] for t in fu.after
+            int(t[1:]) if t.startswith("#") else by_key[t]
+            for t in fu.after
+            if _cross_repo_after_ref(t, partial.repo_name) is None
         )
         epic = fu.epic if fu.epic is not None else partial.epic_number
         if epic is not None:
