@@ -338,17 +338,52 @@ MAX_DIAGNOSES_PER_PASS = 4
 PARTIAL_REMAINDER_HOLD_MARKER = "(#4177)"
 
 
-def partial_remainder_hold_reason(dep_keys: Sequence[str]) -> str:
+def partial_remainder_hold_reason(
+    dep_keys: Sequence[str],
+    *,
+    entry_key: str | None = None,
+    parked_refs: Mapping[str, str] | None = None,
+) -> str:
     """The canonical `last_reason` text for a dependent held because every
     key in *dep_keys* (``"repo#issue"``) merged `ISSUE_RESOLUTION: partial`
-    and its remainder issue has not been filed yet (#4177, #3862).
+    and its remainder has not closed the dep's own issue (#4177, #3862).
 
     *dep_keys* is rendered verbatim, in the order given, so the reason names
     every unresolved prerequisite at once rather than only the first —
     useful when an entry declares more than one `after=` edge and more than
     one of them is still an unresolved partial merge.
+
+    *parked_refs* (#4450) maps a subset of *dep_keys* to the upstream issue
+    ref (``"repo#N"``) their follow-through durably parked the remainder on
+    instead of filing it as *dep*'s own follow-up
+    (:func:`coord.drive_queue.merged_partial_remainder_upstream_park_ref`)
+    — the same fact :func:`coord.board_doctor.merged_partial_dependent_
+    holds` otherwise lets release an ``--order-only`` edge early. For a dep
+    present in *parked_refs* this names that ref and the ``--order-only``
+    remedy (*entry_key*'s own key, when given) instead of the plain "has not
+    been filed yet" text, so a HARD edge — one that still legitimately
+    stays held — does not read as if nothing happened when the remainder
+    was, in fact, filed upstream. A dep absent from *parked_refs* (not
+    parked at all, or parked on a ``"not-a-gap"`` outcome with nothing
+    nameable) keeps the original #4177 text unchanged.
     """
     names = ", ".join(dep_keys)
+    parked = {dep: parked_refs[dep] for dep in dep_keys if (parked_refs or {}).get(dep)}
+    if parked:
+        parked_clause = "; ".join(
+            f"{dep} parked on upstream {ref}" for dep, ref in parked.items()
+        )
+        remedy = (
+            f" — add --order-only to {entry_key}'s edge(s) if they don't "
+            "need the remainder itself, #4268"
+            if entry_key
+            else " — #4268's --order-only may release this early"
+        )
+        return (
+            f"held {PARTIAL_REMAINDER_HOLD_MARKER}: prerequisite(s) {names} "
+            f"merged ISSUE_RESOLUTION: partial; remainder {parked_clause} "
+            f"rather than filed as its own follow-up{remedy}"
+        )
     return (
         f"held {PARTIAL_REMAINDER_HOLD_MARKER}: prerequisite(s) {names} "
         "merged ISSUE_RESOLUTION: partial and the remainder issue has not "
