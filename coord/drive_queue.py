@@ -5084,6 +5084,27 @@ def is_merged_partial_remainder_upstream_parked(dep_repo: str, dep_issue: int) -
     return entry_key(dep_repo, dep_issue) in upstream_parked_keys(decisions)
 
 
+def merged_partial_remainder_upstream_park_ref(dep_repo: str, dep_issue: int) -> str | None:
+    """The upstream issue ref (``"repo#N"``, #4450) *dep*'s merged-partial
+    remainder was parked on, if :func:`is_merged_partial_remainder_
+    upstream_parked` is ``True`` for it AND the park actually named a real
+    upstream issue (:func:`coord.board_doctor_followthrough.
+    upstream_parked_refs`) — ``None`` for a ``not-a-gap`` park (nothing
+    filed to name) or a *dep* that is not parked at all.
+
+    Purely cosmetic: read ONLY by `_resolve_prereqs`'s own deferral message,
+    to name the remedy instead of the bare "remainder not yet filed" text —
+    never consulted for the release decision itself, which stays exactly
+    `is_merged_partial_remainder_upstream_parked`'s own boolean (#2096: one
+    question, one answer — this is not a second one).
+    """
+    from coord.board_doctor_followthrough import upstream_parked_refs  # noqa: PLC0415
+    from coord.state import board_doctor_decisions  # noqa: PLC0415
+
+    decisions = board_doctor_decisions(repo=dep_repo, issue=dep_issue)
+    return upstream_parked_refs(decisions).get(entry_key(dep_repo, dep_issue))
+
+
 _RELEASE_DEPS_CACHE: dict[tuple[str, int], dict[str, frozenset[str]]] = {}
 
 
@@ -5411,6 +5432,39 @@ def _resolve_prereqs(
         except Exception:  # noqa: BLE001 — uncertain reads as unresolved
             return False
 
+    def _merged_partial_wait_reason(dep: str, merged_phrase: str) -> str:
+        """The deferral text for a HARD (non-order-only, or order-only but
+        not upstream-parked — `_ordering_only_release` already returned
+        ``False``) ``after=`` edge to a still-open merged-partial *dep*
+        (#4450).
+
+        Names *dep*'s own durably-parked upstream issue
+        (:func:`merged_partial_remainder_upstream_park_ref`) and the
+        remedy (``--order-only``) when one exists — the pre-#4450 "remainder
+        not yet filed, #4177" text is actively misleading for a remainder
+        that WAS filed, just upstream rather than as *dep*'s own follow-up.
+        A *dep* not parked at all, or parked on a ``"not-a-gap"`` outcome
+        with nothing nameable, keeps the original #4177 text unchanged — an
+        exception from the lookup itself reads the same way, the same
+        fail-closed-on-uncertainty posture `_ordering_only_release` takes
+        for its own DB reads.
+        """
+        parsed = parse_key(dep)
+        ref = None
+        if parsed is not None:
+            try:
+                ref = merged_partial_remainder_upstream_park_ref(*parsed)
+            except Exception:  # noqa: BLE001 — uncertain reads as unresolved
+                ref = None
+        if ref:
+            return (
+                f"waiting on {dep} ({merged_phrase} — remainder parked on "
+                f"upstream {ref} rather than filed as its own follow-up; "
+                f"add --order-only to {entry.key}'s edge if it doesn't need "
+                "the remainder itself, #4268)"
+            )
+        return f"waiting on {dep} ({merged_phrase} — remainder not yet filed, #4177)"
+
     for dep in entry.after:
         hold = (held_gates or {}).get(dep)
         if hold is not None:
@@ -5439,9 +5493,11 @@ def _resolve_prereqs(
             return _Verdict(
                 False,
                 False,
-                f"waiting on {dep} (merged, but ISSUE_RESOLUTION: partial "
-                "and its own issue is still open — remainder not yet "
-                "filed, #4177)",
+                _merged_partial_wait_reason(
+                    dep,
+                    "merged, but ISSUE_RESOLUTION: partial and its own "
+                    "issue is still open",
+                ),
             )
         if facts.landed or (facts.already_done and not facts.reopened):
             # #3931: `already_done` — *dep* parked `refused_premise` on the
@@ -5487,10 +5543,7 @@ def _resolve_prereqs(
             if _ordering_only_release(dep):
                 continue
             return _Verdict(
-                False,
-                False,
-                f"waiting on {dep} (merged-partial, remainder not yet "
-                "filed, #4177)",
+                False, False, _merged_partial_wait_reason(dep, "merged-partial"),
             )
         if dep_state in STATE_DONE_LIKE:
             # #2715: the queue's OWN row for *dep* already knows it

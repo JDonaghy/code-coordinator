@@ -1656,6 +1656,29 @@ def test_upstream_gap_not_a_gap_unparked_still_counts_as_resolved() -> None:
     assert sinks.records and sinks.records[0]["action"] == ft.ACTION_UPSTREAM_PARKED
 
 
+def test_upstream_blocked_partial_already_filed_records_parked_ref() -> None:
+    """#4450's own repro shape: `process_upstream_gaps` reports the gap
+    `"already-filed"` (a previous pass, or the transition-time capture,
+    already filed it) rather than `"filed"` fresh — this must still record
+    :data:`ft.ACTION_UPSTREAM_PARKED` durably, carrying the upstream ref in
+    its own evidence, exactly like a fresh `"filed"` outcome does."""
+    def fake_process(final_message, *, repo_name, issue_number):
+        return [_fake_upstream_outcome(status="already-filed", number=3536,
+                                        repo="quadraui")]
+
+    disp, writer, sinks = _run(
+        _partial(resolution_text=_UPSTREAM_RESOLUTION),
+        plan={},
+        process_upstream_gaps=fake_process,
+    )
+    assert disp.action == ft.ACTION_UPSTREAM_PARKED
+    assert sinks.records and sinks.records[0]["action"] == ft.ACTION_UPSTREAM_PARKED
+    assert f"{ft.UPSTREAM_PARKED_REF_PREFIX}quadraui#3536" in sinks.records[0]["evidence"]
+    [(number, comment)] = writer.comments
+    assert number == 101
+    assert "quadraui#3536" in comment and "already-filed" in comment
+
+
 class TestUpstreamParkedKeys:
     """:func:`coord.board_doctor_followthrough.upstream_parked_keys`."""
 
@@ -1678,6 +1701,45 @@ class TestUpstreamParkedKeys:
     def test_unrelated_action_is_not_a_key(self) -> None:
         decisions = [{"key": "quadraui#48", "action": ft.ACTION_ALREADY_COVERED}]
         assert ft.upstream_parked_keys(decisions) == set()
+
+
+class TestUpstreamParkedRefs:
+    """:func:`coord.board_doctor_followthrough.upstream_parked_refs` (#4450)."""
+
+    def test_named_ref_is_read_back(self) -> None:
+        decisions = [{
+            "key": "quadpad#32",
+            "action": ft.ACTION_UPSTREAM_PARKED,
+            "evidence": [
+                "1 BLOCKED_ON_UPSTREAM marker(s) filed/linked; parent left "
+                "open as the tracker",
+                f"{ft.UPSTREAM_PARKED_REF_PREFIX}quadraui#3536",
+            ],
+        }]
+        assert ft.upstream_parked_refs(decisions) == {"quadpad#32": "quadraui#3536"}
+
+    def test_not_a_gap_park_names_nothing(self) -> None:
+        """A `"not-a-gap"` park has no real upstream issue to name — the
+        key is parked (`upstream_parked_keys`) but absent here."""
+        decisions = [{
+            "key": "quadpad#32",
+            "action": ft.ACTION_UPSTREAM_PARKED,
+            "evidence": ["1 BLOCKED_ON_UPSTREAM marker(s) filed/linked; "
+                         "parent left open as the tracker"],
+        }]
+        assert ft.upstream_parked_keys(decisions) == {"quadpad#32"}
+        assert ft.upstream_parked_refs(decisions) == {}
+
+    def test_a_later_non_parked_entry_for_the_same_key_wins(self) -> None:
+        decisions = [
+            {
+                "key": "quadpad#32",
+                "action": ft.ACTION_UPSTREAM_PARKED,
+                "evidence": [f"{ft.UPSTREAM_PARKED_REF_PREFIX}quadraui#3536"],
+            },
+            {"key": "quadpad#32", "action": ft.ACTION_FILED, "evidence": []},
+        ]
+        assert ft.upstream_parked_refs(decisions) == {}
 
 
 class TestFollowthroughSignature:
