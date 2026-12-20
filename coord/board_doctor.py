@@ -10320,6 +10320,21 @@ CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT = "open-pr-stall-no-assignment"
 #: *convergence_limit* for no reason.
 CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT_UNADOPTABLE = "open-pr-stall-no-assignment-unadoptable"
 
+#: :data:`CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT`'s exact shape, EXCEPT the PR's
+#: head branch does not live on this repo's own remote at all —
+#: ``github_ops.list_open_prs``'s ``isCrossRepository`` is ``true`` (a fork
+#: PR), so ``headRefName`` matching ``issue-{N}-*`` is coincidence, not
+#: evidence of a `coord`-shaped branch on *this* repo. Adoption must NEVER
+#: run here: :func:`coord.claim.adopt_remote_branch_claim`'s own contract
+#: assumes ``issue-{N}-*`` "already exists on the remote" (this repo's
+#: remote), and feeding an outside contributor's diff to fleet review/test
+#: legs (`claude -p` with tool access) with no human in the loop is a
+#: prompt-injection and code-execution surface, not a mechanical action to
+#: ever auto-run (#4455 review). Mapped to :data:`TIER_ALERT`, same as
+#: :data:`CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT_UNADOPTABLE` — this is paged,
+#: never auto-actioned, regardless of whether a capable machine exists.
+CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT_CROSS_REPO = "open-pr-stall-no-assignment-cross-repo"
+
 #: :func:`_default_open_pr_stall_adopt`'s own durable marker, recorded only
 #: once the adopted row is CONFIRMED present on a post-write re-read
 #: (#2096: a reported success must come from an observation taken after
@@ -10739,10 +10754,12 @@ def _open_pr_stall_no_assignment_row(
     key: str,
     config: Any,
     board: Board,
+    is_cross_repo: bool = False,
 ) -> StuckRow | None:
     """The no-board-assignment branch of :func:`open_pr_stall_rows`'s
-    per-PR walk — see :data:`CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT` and
-    :data:`CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT_UNADOPTABLE` (#4455).
+    per-PR walk — see :data:`CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT`,
+    :data:`CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT_UNADOPTABLE` and
+    :data:`CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT_CROSS_REPO` (#4455).
 
     Only ever asked about a PR :func:`open_pr_stall_rows` already knows has
     NO drive-queue row (``get_drive_queue_entry`` returned ``None`` for
@@ -10756,16 +10773,24 @@ def _open_pr_stall_no_assignment_row(
     the pre-#4455 behaviour — a different sweep's job (or none at all; the
     existing pipeline may already be handling it from the assignment side).
 
-    When an assignment genuinely does not exist, mints
+    *is_cross_repo* is the PR's own ``isCrossRepository`` flag (from
+    :func:`coord.github_ops.list_open_prs`) — a fork PR whose head branch
+    happens to be named ``issue-{N}-*`` is NOT this repo's own branch, so
+    it is always classified :data:`CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT_
+    CROSS_REPO` and paged, REGARDLESS of whether a capable machine exists:
+    adoption must never be even mechanically attempted for a PR whose
+    branch does not live on this repo's remote.
+
+    Otherwise, when an assignment genuinely does not exist, mints
     :data:`CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT` (adoption is mechanically
     possible — :func:`_open_pr_stall_capable_machine` finds a configured
     machine for *repo_name*) or :data:`CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT_
     UNADOPTABLE` (it doesn't) — the evidence's first non-``pr=`` entry is
     always a human-readable summary of which, so
     :func:`_default_open_pr_stall_pager` surfaces something meaningful for
-    the unadoptable, paged shape; ``branch=``/``title=`` entries carry what
-    :func:`_default_open_pr_stall_adopt` needs to actually adopt, parsed
-    back out via :func:`_open_pr_stall_row_branch`/
+    the unadoptable/cross-repo, paged shapes; ``branch=``/``title=``
+    entries carry what :func:`_default_open_pr_stall_adopt` needs to
+    actually adopt, parsed back out via :func:`_open_pr_stall_row_branch`/
     :func:`_open_pr_stall_row_title`.
     """
     from coord.gates import assignments_for_issue  # noqa: PLC0415
@@ -10773,22 +10798,30 @@ def _open_pr_stall_no_assignment_row(
     if assignments_for_issue(board, repo_name, issue_number):
         return None
 
-    adoptable = _open_pr_stall_capable_machine(repo_name, config) is not None
-    cause = (
-        CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT
-        if adoptable
-        else CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT_UNADOPTABLE
-    )
-    reason = (
-        "no coord board assignment exists for this PR — adopting it as a "
-        "done work assignment so review/smoke/merge-queue can pick it up"
-        if adoptable
-        else (
-            f"no coord board assignment exists for this PR, and no "
-            f"configured machine declares {repo_name!r} in its repos — "
-            "cannot adopt it automatically"
+    if is_cross_repo:
+        cause = CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT_CROSS_REPO
+        reason = (
+            "no coord board assignment exists for this PR, and its head "
+            "branch is on a fork (isCrossRepository) rather than this "
+            "repo's own remote — cannot adopt it automatically"
         )
-    )
+    else:
+        adoptable = _open_pr_stall_capable_machine(repo_name, config) is not None
+        cause = (
+            CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT
+            if adoptable
+            else CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT_UNADOPTABLE
+        )
+        reason = (
+            "no coord board assignment exists for this PR — adopting it as a "
+            "done work assignment so review/smoke/merge-queue can pick it up"
+            if adoptable
+            else (
+                f"no coord board assignment exists for this PR, and no "
+                f"configured machine declares {repo_name!r} in its repos — "
+                "cannot adopt it automatically"
+            )
+        )
     evidence = (
         f"pr=#{pr_number}", reason, f"branch={branch}", f"title={title}",
     )
@@ -10860,12 +10893,15 @@ def open_pr_stall_rows(
 
     A PR with no drive-queue row at all is checked against the board's own
     assignment history instead (#4455 — see :func:`_open_pr_stall_no_
-    assignment_row`, :data:`CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT` and
-    :data:`CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT_UNADOPTABLE`): one with a real
+    assignment_row`, :data:`CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT`,
+    :data:`CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT_UNADOPTABLE` and
+    :data:`CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT_CROSS_REPO`): one with a real
     `coord` assignment somewhere (a pruned/hand-removed drive-queue row,
     not this sweep's job) is still left out entirely, but one with NO
     assignment at all — opened outside `coord`, the claude-coordinator
-    #4446/#4448 shape — is classified as adoptable or not. Likewise a
+    #4446/#4448 shape — is classified as adoptable, unadoptable, or (a
+    fork PR whose branch does not even live on this repo) always paged.
+    Likewise a
     drive-queue row in ``STATE_DONE``, or one with neither a terminal
     failure nor a dead review behind it — this sweep adds classifications
     incrementally, one shape at a time.
@@ -10967,6 +11003,7 @@ def open_pr_stall_rows(
                     key=entry_key(repo_name, issue_number),
                     config=config,
                     board=_board,
+                    is_cross_repo=bool(pr.get("isCrossRepository")),
                 )
                 if no_assignment_row is not None:
                     rows.append(no_assignment_row)

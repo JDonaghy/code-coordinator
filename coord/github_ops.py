@@ -4141,9 +4141,21 @@ def merge_pr(
 
 
 def list_open_prs(repo: str) -> list[dict]:
+    """Every open PR on *repo*, with enough metadata for a caller to tell
+    whether its head branch actually lives on *repo* itself.
+
+    ``isCrossRepository`` is ``true`` for a PR opened from a fork — the
+    head branch then lives on the fork, not on *repo*'s own remote, even
+    though ``headRefName`` (bare branch name, no owner) can still happen
+    to match a same-repo naming convention like ``issue-{N}-*``. Callers
+    that treat an ``issue-{N}-*`` head as "this repo's own branch" (e.g.
+    :func:`coord.board_doctor.open_pr_stall_rows`) must check this field
+    before doing anything that assumes the branch exists on *repo*'s
+    remote (#4455).
+    """
     return _gh_json(
         "pr", "list", "--repo", repo, "--state", "open",
-        "--json", "number,title,headRefName",
+        "--json", "number,title,headRefName,isCrossRepository",
         default=[], caller="github_ops.list_open_prs")
 
 

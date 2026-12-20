@@ -38,6 +38,7 @@ from coord.board_doctor import (
     CAUSE_OPEN_PR_STALL_CI_RERUN,
     CAUSE_OPEN_PR_STALL_CI_RERUN_EXHAUSTED,
     CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT,
+    CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT_CROSS_REPO,
     CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT_UNADOPTABLE,
     CAUSE_OPEN_PR_STALL_NO_REASON,
     CAUSE_OPEN_PR_STALL_REDISPATCH_EXHAUSTED,
@@ -15701,6 +15702,39 @@ class TestOpenPrStallRows:
         assert rows[0].evidence[0] == "pr=#14"
         assert "no configured machine" in rows[0].evidence[1]
 
+    def test_a_fork_pr_is_never_classified_as_adoptable(self) -> None:
+        """#4455 review: `headRefName` is just the bare branch name — a PR
+        from a fork can still be named `issue-{N}-*` by coincidence, but
+        its branch lives on the fork, not this repo's own remote. Even
+        with a capable machine configured, `isCrossRepository=true` must
+        route this to the paged, cross-repo cause, never the adoptable
+        one — adoption must never run against an outside contributor's
+        diff."""
+        config = self._config(
+            Repo(name="acme/widgets", github="acme/widgets"),
+        )
+        config.machines.append(
+            Machine(name="laptop", host="laptop.tail", repos=["acme/widgets"]),
+        )
+
+        rows = open_pr_stall_rows(
+            config,
+            list_open_prs=lambda repo: [
+                {
+                    "number": 15, "title": "fork fix",
+                    "headRefName": "issue-506-fix", "isCrossRepository": True,
+                },
+            ],
+            get_drive_queue_entry=lambda repo, issue: None,
+            queue_items=[],
+            board=Board(active=[], completed=[]),
+        )
+
+        assert len(rows) == 1
+        assert rows[0].cause == CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT_CROSS_REPO
+        assert rows[0].evidence[0] == "pr=#15"
+        assert "fork" in rows[0].evidence[1]
+
     def test_a_non_failed_row_is_not_yet_classified_by_this_sweep(self) -> None:
         rows = open_pr_stall_rows(
             self._config(),
@@ -16716,6 +16750,39 @@ class TestRunOpenPrStallSweep:
         assert paged == ["acme/widgets#651"]
         assert [d.action for d in report.decisions] == ["alert"]
 
+    def test_no_assignment_cross_repo_cause_is_paged_not_adopted(self) -> None:
+        """#4455 review: a fork PR is classified
+        `CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT_CROSS_REPO`, never the adoptable
+        cause — proving the sweep's own dispatch map never hands a
+        cross-repo row to the adopt action, regardless of a capable
+        machine being configured."""
+        row = StuckRow(
+            queue="drive-queue", key="acme/widgets#652", state="unassigned",
+            cause=CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT_CROSS_REPO, confidence="high",
+            evidence=(
+                "pr=#104",
+                "no coord board assignment exists for this PR, and its head "
+                "branch is on a fork (isCrossRepository) rather than this "
+                "repo's own remote — cannot adopt it automatically",
+                "branch=issue-652-fix", "title=x",
+            ),
+            fresh=True,
+        )
+        paged: list[str] = []
+
+        report = run_open_pr_stall_sweep(
+            [row],
+            auto_dispatchers={
+                CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT: lambda r: (_ for _ in ()).throw(
+                    AssertionError("must never try to adopt a cross-repo row")
+                ),
+            },
+            alert_dispatcher=lambda r: paged.append(r.key) or True,
+        )
+
+        assert paged == ["acme/widgets#652"]
+        assert [d.action for d in report.decisions] == ["alert"]
+
     @staticmethod
     def _stub_mechanical_config_with_capable_machine(monkeypatch) -> None:
         """Like :func:`_stub_mechanical_config_with_repo` above, but with a
@@ -16831,6 +16898,40 @@ class TestRunOpenPrStallSweep:
 
         assignments = assignments_for_issue(build_board(), "acme/widgets", 662)
         assert [a.assignment_id for a in assignments] == ["work-662"]
+
+    def test_default_adopt_dispatcher_reports_a_noop_when_write_does_not_confirm(
+        self, monkeypatch,
+    ) -> None:
+        """#2096: a reported success must come from an observation taken
+        AFTER the write, never the mere absence of an exception from
+        `write_board` itself. When the post-write re-read
+        (`_default_open_pr_stall_adopt`'s own `read_board()` call) does
+        NOT show the adopted row — the write raced with something else,
+        or landed on a different copy of the board than this re-read sees
+        — this must report `auto-dispatch-noop`, with NO audit row for
+        the adopt, rather than claiming a confirmed adopt that may not
+        have actually landed."""
+        import coord.board_service as board_service_mod
+        from coord.models import Board as _Board
+
+        self._stub_mechanical_config_with_capable_machine(monkeypatch)
+        monkeypatch.setattr(
+            board_service_mod, "read_board", lambda: _Board(active=[], completed=[]),
+        )
+        row = self._no_assignment_row(
+            "acme/widgets#663", 107, "issue-663-fix", "x",
+        )
+
+        report = run_open_pr_stall_sweep([row])
+
+        assert [d.action for d in report.decisions] == ["auto-dispatch-noop"]
+
+        from coord.audit import query_audit_log
+
+        result = query_audit_log(
+            event_type="open_pr_stall_adopted", repo="acme/widgets", issue=663,
+        )
+        assert result["entries"] == []
 
 
 class TestOpenPrStallRedispatchSurvivesHourlyClear:
