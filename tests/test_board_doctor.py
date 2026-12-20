@@ -8036,6 +8036,15 @@ class TestRunFollowthroughSweep:
         "follow_ups": [],
     }
 
+    #: #4457: a confirmed `BLOCKED_ON_UPSTREAM` gap means the remainder is
+    #: NOT landed — `validate_plan` rejects `ALL_LANDED_PLAN` for one, so
+    #: the upstream-blocked tests below need a plan that actually files a
+    #: follow-up instead.
+    UPSTREAM_FOLLOWUP_PLAN = {
+        "items": [{"item": "B", "verified_still_missing": True, "evidence": "needs upstream"}],
+        "follow_ups": [{"key": "a", "title": "t1", "body": ""}],
+    }
+
     def _row(self, issue: int = 2180) -> StuckRow:
         return StuckRow(
             queue="drive-queue", key=f"quadraui#{issue}", state=STATE_MERGED_PARTIAL,
@@ -8188,7 +8197,7 @@ class TestRunFollowthroughSweep:
 
         dispositions = run_followthrough_sweep(
             rows, config=self._config(),
-            plan_leg_dispatcher=self._fake_plan_leg(self.ALL_LANDED_PLAN),
+            plan_leg_dispatcher=self._fake_plan_leg(self.UPSTREAM_FOLLOWUP_PLAN),
             writer=writer, issue_open=lambda repo, number: True,
             max_rows=1,
         )
@@ -8198,9 +8207,11 @@ class TestRunFollowthroughSweep:
         # _per_sweep` for an ordinary row.
         assert len(dispositions) == 1
         assert dispositions[0].issue_number == 2180
-        assert dispositions[0].action == ft.ACTION_ALL_LANDED
+        assert dispositions[0].action == ft.ACTION_FILED
         assert writer.closed == [2180]
-        assert len(writer.comments) == 1
+        # The upstream-gap note is folded into the close comment, not
+        # posted as its own comment (#4457).
+        assert writer.comments == []
 
     def test_upstream_blocked_row_recorded_before_the_rework_is_migrated(
         self, monkeypatch,
@@ -8231,14 +8242,40 @@ class TestRunFollowthroughSweep:
 
         dispositions = run_followthrough_sweep(
             [self._row(2180)], config=self._config(),
+            plan_leg_dispatcher=self._fake_plan_leg(self.UPSTREAM_FOLLOWUP_PLAN),
+            writer=writer, issue_open=lambda repo, number: True,
+        )
+
+        assert len(dispositions) == 1
+        assert dispositions[0].action == ft.ACTION_FILED
+        assert writer.closed == [2180]
+        # The upstream-gap note is folded into the close comment, not
+        # posted as its own comment (#4457).
+        assert writer.comments == []
+
+    def test_upstream_blocked_row_all_landed_plan_does_not_close_the_parent(
+        self, monkeypatch,
+    ) -> None:
+        """#4457 review: a confirmed `BLOCKED_ON_UPSTREAM` gap must never
+        close the parent on the strength of a plan that reports everything
+        already landed — that plan files no follow-up, so the just-
+        confirmed upstream dependency would have nothing left waiting on
+        it. Rejected instead, same as any other invalid plan."""
+        self._stub_build_partial_merge_upstream(monkeypatch)
+        monkeypatch.setattr("coord.state.build_board", lambda: Board())
+        self._stub_process_upstream_gaps_filed(monkeypatch)
+        writer = _FakeFollowThroughWriter()
+
+        dispositions = run_followthrough_sweep(
+            [self._row(2180)], config=self._config(),
             plan_leg_dispatcher=self._fake_plan_leg(self.ALL_LANDED_PLAN),
             writer=writer, issue_open=lambda repo, number: True,
         )
 
         assert len(dispositions) == 1
-        assert dispositions[0].action == ft.ACTION_ALL_LANDED
-        assert writer.closed == [2180]
-        assert len(writer.comments) == 1
+        assert dispositions[0].action == ft.ACTION_REJECTED
+        assert writer.closed == []
+        assert writer.comments == []
 
     # ── #3945 review: the #3864 acceptance cases through the WIRED path,
     # exercising `run_followthrough_sweep`'s own `cap`/`backends`/
