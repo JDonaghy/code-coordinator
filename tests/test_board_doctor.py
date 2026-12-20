@@ -15520,7 +15520,7 @@ class TestOpenPrStallRows:
         )
         return work, review
 
-    def test_a_done_row_with_a_review_killed_by_infra_is_classified_review_infra_error(
+    def test_a_non_terminal_row_with_a_review_killed_by_infra_is_classified_review_infra_error(
         self,
     ) -> None:
         work, review = self._work_and_dead_review(
@@ -15535,7 +15535,7 @@ class TestOpenPrStallRows:
             ],
             get_drive_queue_entry=lambda repo, issue: {
                 "repo_name": repo, "issue_number": issue,
-                "state": STATE_DONE, "last_reason": "",
+                "state": STATE_WAITING, "last_reason": "",
             },
             queue_items=[],
             board=board,
@@ -15562,7 +15562,7 @@ class TestOpenPrStallRows:
             ],
             get_drive_queue_entry=lambda repo, issue: {
                 "repo_name": repo, "issue_number": issue,
-                "state": STATE_DONE, "last_reason": "",
+                "state": STATE_WAITING, "last_reason": "",
             },
             queue_items=[],
             board=board,
@@ -15591,7 +15591,7 @@ class TestOpenPrStallRows:
             ],
             get_drive_queue_entry=lambda repo, issue: {
                 "repo_name": repo, "issue_number": issue,
-                "state": STATE_DONE, "last_reason": "",
+                "state": STATE_WAITING, "last_reason": "",
             },
             queue_items=[],
             board=board,
@@ -15617,7 +15617,7 @@ class TestOpenPrStallRows:
             ],
             get_drive_queue_entry=lambda repo, issue: {
                 "repo_name": repo, "issue_number": issue,
-                "state": STATE_DONE, "last_reason": "",
+                "state": STATE_WAITING, "last_reason": "",
             },
             queue_items=[],
             board=board,
@@ -15646,6 +15646,51 @@ class TestOpenPrStallRows:
             ],
             get_drive_queue_entry=lambda repo, issue: {
                 "repo_name": repo, "issue_number": issue,
+                "state": STATE_WAITING, "last_reason": "",
+            },
+            queue_items=[],
+            board=board,
+        )
+
+        assert rows == []
+
+    def test_a_row_with_no_review_assignment_at_all_is_not_classified(self) -> None:
+        rows = open_pr_stall_rows(
+            self._config(),
+            list_open_prs=lambda repo: [
+                {"number": 24, "title": "x", "headRefName": "issue-706-fix"},
+            ],
+            get_drive_queue_entry=lambda repo, issue: {
+                "repo_name": repo, "issue_number": issue,
+                "state": STATE_WAITING, "last_reason": "",
+            },
+            queue_items=[],
+            board=Board(active=[], completed=[]),
+        )
+
+        assert rows == []
+
+    def test_a_done_row_is_never_classified_review_infra_even_with_a_dead_review(
+        self,
+    ) -> None:
+        """#4453 review (blocking): ``STATE_DONE`` means merged or
+        issue-closed, not "the work leg itself finished" -- a row already
+        in that state is excluded exactly like
+        :func:`coord.drive_queue.may_dispatch_rework` excludes it, even
+        when the board shape underneath (an unresolved work leg behind a
+        dead review) would otherwise match."""
+        work, review = self._work_and_dead_review(
+            707, failure_reason="No space left on device",
+        )
+        board = Board(active=[], completed=[work, review])
+
+        rows = open_pr_stall_rows(
+            self._config(),
+            list_open_prs=lambda repo: [
+                {"number": 26, "title": "x", "headRefName": "issue-707-fix"},
+            ],
+            get_drive_queue_entry=lambda repo, issue: {
+                "repo_name": repo, "issue_number": issue,
                 "state": STATE_DONE, "last_reason": "",
             },
             queue_items=[],
@@ -15654,21 +15699,167 @@ class TestOpenPrStallRows:
 
         assert rows == []
 
-    def test_a_done_row_with_no_review_assignment_at_all_is_not_classified(self) -> None:
+    def test_a_row_whose_latest_work_leg_already_has_a_verdict_is_not_classified(
+        self,
+    ) -> None:
+        """A stale `failed` review row behind a work leg that already
+        carries a propagated verdict (a later, successful review round)
+        must not resurrect the dead one -- the pipeline has already moved
+        on."""
+        work, review = self._work_and_dead_review(
+            708, failure_reason="No space left on device",
+        )
+        work.review_verdict = "approve"
+        board = Board(active=[], completed=[work, review])
+
         rows = open_pr_stall_rows(
             self._config(),
             list_open_prs=lambda repo: [
-                {"number": 24, "title": "x", "headRefName": "issue-706-fix"},
+                {"number": 27, "title": "x", "headRefName": "issue-708-fix"},
             ],
             get_drive_queue_entry=lambda repo, issue: {
                 "repo_name": repo, "issue_number": issue,
-                "state": STATE_DONE, "last_reason": "",
+                "state": STATE_WAITING, "last_reason": "",
             },
             queue_items=[],
-            board=Board(active=[], completed=[]),
+            board=board,
         )
 
         assert rows == []
+
+
+class _FakeReviewDispatchHTTPResponse:
+    def __init__(self, payload: dict) -> None:
+        self._payload = payload
+
+    def raise_for_status(self) -> None:
+        return None
+
+    def json(self) -> dict:
+        return self._payload
+
+
+class _FakeReviewDispatchHTTPClient:
+    """Stands in for the `httpx.Client` :func:`coord.review.dispatch_review`
+    would otherwise use for its real agent `/assign` POST — the ONE live
+    network call left once every other optional fetcher is given an
+    in-memory stub, matching the recipe `tests/test_review.py` already
+    uses for its own non-refusal `dispatch_review` coverage."""
+
+    def __init__(self, payload: dict) -> None:
+        self._payload = payload
+        self.calls: list[tuple[str, dict]] = []
+
+    def post(self, url: str, *, json: dict, timeout: float):
+        self.calls.append((url, json))
+        return _FakeReviewDispatchHTTPResponse(self._payload)
+
+
+class TestOpenPrStallReviewRedispatchRealDispatchChain:
+    """#4453 review (blocking): the review-infra-error classification must
+    never disagree with the REAL refusal gate the actual dispatch path
+    consults — :func:`coord.drive_queue.may_dispatch_rework`, reached via
+    :func:`coord.board_doctor_permissions.sweep_restage` ->
+    :func:`coord.review.dispatch_review`. Every other test in this module
+    covering :data:`CAUSE_OPEN_PR_STALL_REVIEW_INFRA_ERROR`'s dispatch
+    side monkeypatches `sweep_restage`/`dispatch_review` wholesale, which
+    would have passed unchanged even with the old `STATE_DONE`-gated,
+    permanently-self-defeating classifier this class guards against
+    regressing to. These two tests run the REAL chain end to end,
+    stubbing only the drive-queue DB read and (for the dispatching case)
+    the final agent HTTP POST."""
+
+    @staticmethod
+    def _config() -> Config:
+        return Config(
+            repos=[Repo(name="acme/widgets", github="acme/widgets", default_branch="main")],
+            machines=[
+                Machine(
+                    name="laptop", host="laptop.tail", capabilities=["python"],
+                    repos=["acme/widgets"], repo_paths={"acme/widgets": "/work/widgets"},
+                ),
+                Machine(
+                    name="server", host="server.tail", capabilities=["python"],
+                    repos=["acme/widgets"], repo_paths={"acme/widgets": "/srv/widgets"},
+                ),
+            ],
+        )
+
+    @staticmethod
+    def _work(issue_number: int) -> Assignment:
+        return Assignment(
+            machine_name="laptop", repo_name="acme/widgets", issue_number=issue_number,
+            issue_title="t", assignment_id=f"work-{issue_number}", type="work",
+            status="done", branch=f"issue-{issue_number}-fix", test_state="passed",
+            dispatched_at=1.0, finished_at=2.0,
+        )
+
+    def test_a_merged_done_row_is_refused_by_the_real_dispatch_chain(
+        self, monkeypatch,
+    ) -> None:
+        """A drive-queue row already `STATE_DONE` (merged/issue-closed)
+        must refuse all the way through `sweep_restage` -> the real
+        `dispatch_review` -> the real `may_dispatch_rework` -- never
+        reaching the atomic dispatch claim, let alone an agent POST."""
+        from coord.board_doctor_permissions import sweep_restage
+        from coord.drive_queue import STATE_DONE
+
+        config = self._config()
+        work = self._work(740)
+        board = Board(active=[], completed=[work])
+
+        monkeypatch.setattr(
+            "coord.state.get_drive_queue_entry",
+            lambda repo, issue: {
+                "repo_name": repo, "issue_number": issue, "state": STATE_DONE,
+            },
+        )
+
+        result = sweep_restage("acme/widgets", 740, board, config, stage="review")
+
+        assert result["restaged"] is False
+        assert "made no dispatch" in result["detail"]
+        assert "done" in (work.review_dispatch_reason or "")
+
+    def test_a_non_done_row_actually_dispatches_through_the_real_chain(
+        self, monkeypatch,
+    ) -> None:
+        """The SAME shape, but with a drive-queue row that is NOT
+        `STATE_DONE` (the actual open-PR-stall shape this sweep exists
+        for) -- `may_dispatch_rework` must let it through, and a review
+        assignment actually gets dispatched."""
+        from coord.drive_queue import STATE_WAITING
+        from coord.review import dispatch_review
+
+        config = self._config()
+        work = self._work(741)
+        board = Board(active=[], completed=[work])
+
+        monkeypatch.setattr(
+            "coord.state.get_drive_queue_entry",
+            lambda repo, issue: {
+                "repo_name": repo, "issue_number": issue, "state": STATE_WAITING,
+            },
+        )
+
+        client = _FakeReviewDispatchHTTPClient({"id": "review-id-741"})
+        result = dispatch_review(
+            work, board, config,
+            http_client=client,
+            pr_lookup=lambda repo_github, **kw: {
+                "number": 42, "url": "https://github.com/acme/widgets/pull/42",
+                "existed": True,
+            },
+            claude_md_reader=lambda p: "# Project rules\n",
+            issue_body_fetcher=lambda repo, num: "issue body text",
+            now=123.0,
+            remote_branch_checker=lambda repo, branch: True,
+        )
+
+        assert result is not None
+        assert result.type == "review"
+        assert result.assignment_id == "review-id-741"
+        assert len(client.calls) == 1
 
 
 class TestRunOpenPrStallSweep:

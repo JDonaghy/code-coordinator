@@ -10216,14 +10216,18 @@ CAUSE_OPEN_PR_STALL_WITH_REASON = "open-pr-stall-terminal-with-reason"
 #: is paged rather than redispatched a second time.
 CAUSE_OPEN_PR_STALL_REDISPATCH_EXHAUSTED = "open-pr-stall-redispatch-exhausted"
 
-#: The cause minted when an open PR's drive-queue row is ``done`` (the work
-#: leg itself finished cleanly) but the MOST RECENT ``type="review"``
-#: assignment for that issue finished ``status="failed"`` with no verdict
-#: ever captured, AND its recorded ``failure_reason`` classifies as an
-#: infra failure — disk exhaustion, a runner/worker killed before it could
-#: report, a rate limit — rather than anything about the diff under review.
-#: See :func:`_open_pr_stall_review_infra_failure` for the classification
-#: and :func:`_open_pr_stall_dead_review` for "most recent." Mapped to
+#: The cause minted when an open PR's drive-queue row is NOT already
+#: terminally ``done`` (merged or issue-closed — see
+#: :func:`_open_pr_stall_review_infra_row`), the issue's latest ``type=
+#: "work"`` assignment finished ``status="done"`` with no verdict ever
+#: propagated onto it (see :func:`_open_pr_stall_unresolved_work`), and the
+#: MOST RECENT ``type="review"`` assignment for that issue finished
+#: ``status="failed"`` with no verdict ever captured, AND its recorded
+#: ``failure_reason`` classifies as an infra failure — disk exhaustion, a
+#: runner/worker killed before it could report, a rate limit — rather than
+#: anything about the diff under review. See
+#: :func:`_open_pr_stall_review_infra_failure` for the classification and
+#: :func:`_open_pr_stall_dead_review` for "most recent." Mapped to
 #: :data:`TIER_AUTO` by :func:`_open_pr_stall_tier_of`, exactly like
 #: :data:`CAUSE_OPEN_PR_STALL_NO_REASON`: a review that never reached a
 #: human-meaningful verdict has nothing a retry could make worse.
@@ -10417,6 +10421,46 @@ def _open_pr_stall_dead_review(
     return latest
 
 
+def _open_pr_stall_unresolved_work(
+    repo_name: str, issue_number: int, *, board: Board,
+) -> Assignment | None:
+    """The MOST RECENTLY dispatched ``type="work"`` assignment for
+    (*repo_name*, *issue_number*), when it is still UNRESOLVED: finished
+    ``status="done"`` with no verdict ever propagated onto it
+    (``review_verdict is None`` — :func:`coord.auto_loop.
+    propagate_review_verdict` is what stamps this field onto the work row
+    once ANY review for it actually reaches a verdict, approve or
+    request-changes).
+
+    :func:`_open_pr_stall_review_infra_row` needs this as a SEPARATE
+    precondition from :func:`_open_pr_stall_dead_review` — the dead review
+    alone only proves the most recent review attempt died; this proves the
+    pipeline's current head is still sitting on that unresolved work leg,
+    rather than having already moved on (a later fix round's own work leg
+    superseding it, or a verdict landing by some other path while an older
+    review assignment's row still reads ``failed``).
+
+    Taking the most recent work assignment (by ``dispatched_at``) matters
+    for the same reason :func:`_open_pr_stall_dead_review` takes the most
+    recent review — only the newest reflects the pipeline's CURRENT
+    position. ``None`` for an issue with no work assignment at all, one
+    whose latest is not yet ``done``, or one a review has already resolved.
+    """
+    candidates = [
+        a
+        for a in (*board.active, *board.completed)
+        if a.repo_name == repo_name
+        and a.issue_number == issue_number
+        and a.type == "work"
+    ]
+    if not candidates:
+        return None
+    latest = max(candidates, key=lambda a: a.dispatched_at or 0.0)
+    if latest.status != "done" or latest.review_verdict is not None:
+        return None
+    return latest
+
+
 def _open_pr_stall_review_infra_failure(reason: str | None) -> FailureClassification | None:
     """Whether *reason* — a dead review assignment's own ``failure_reason``
     — names an infra failure (disk exhaustion, a runner/worker killed
@@ -10464,17 +10508,31 @@ def _open_pr_stall_review_infra_row(
     """The review-infra-error branch of :func:`open_pr_stall_rows`'s
     per-PR walk — see :data:`CAUSE_OPEN_PR_STALL_REVIEW_INFRA_ERROR`.
 
-    Gated on ``entry.state == STATE_DONE``: the work leg itself finished
-    cleanly, so nothing else on the fleet is actively rewriting this
-    branch. Any other entry state (``running``, ``blocked``, ``failed``,
-    ...) is either a different shape this sweep's other branches own, or
-    none at all — never this one. Returns ``None`` for anything that
-    doesn't match, so the caller falls through to its existing checks
-    unchanged.
+    Excludes only ``entry.state == STATE_DONE`` — the SAME terminal
+    exclusion :func:`coord.drive_queue.may_dispatch_rework` applies before
+    any rework dispatch. ``STATE_DONE`` is written exclusively by
+    :mod:`coord.drive_queue`'s merge-landed path (a PR actually merged, or
+    its issue closed) — never by a work leg merely finishing — so a row
+    this sweep enumerates at all (every candidate here already has an
+    OPEN PR, from :func:`open_pr_stall_rows`'s own ``list_open_prs`` walk)
+    is essentially never ``STATE_DONE`` in practice; excluding it anyway
+    keeps this classifier's own notion of "terminal" aligned with the
+    dispatch path's, so the two can never disagree about whether a given
+    row is reachable. Every OTHER entry state (``waiting``, ``running``,
+    ``blocked``, ``failed``, ...) is eligible: the actual signal this
+    branch classifies on comes from the board's own assignment history
+    (:func:`_open_pr_stall_unresolved_work` and
+    :func:`_open_pr_stall_dead_review`), not from this row's own ``state``
+    column, which the work/test/review pipeline can leave sitting
+    anywhere while the dead review itself is what is actually stuck.
+    Returns ``None`` for anything that doesn't match, so the caller falls
+    through to its existing checks unchanged.
     """
     from coord.drive_queue import STATE_DONE  # noqa: PLC0415
 
-    if entry.state != STATE_DONE:
+    if entry.state == STATE_DONE:
+        return None
+    if _open_pr_stall_unresolved_work(repo_name, issue_number, board=board) is None:
         return None
     dead_review = _open_pr_stall_dead_review(repo_name, issue_number, board=board)
     if dead_review is None:
@@ -10553,15 +10611,18 @@ def open_pr_stall_rows(
     this sweep's two known shapes:
 
     * a terminally ``failed`` row, with or without a recorded reason;
-    * a ``done`` row whose most recent review died to an infra failure
-      rather than a real verdict — see
-      :data:`CAUSE_OPEN_PR_STALL_REVIEW_INFRA_ERROR`.
+    * a row that is NOT already terminally ``done`` (merged/issue-closed),
+      whose latest completed ``type="work"`` leg has no verdict ever
+      propagated onto it, and whose most recent review died to an infra
+      failure rather than a real verdict — see
+      :data:`CAUSE_OPEN_PR_STALL_REVIEW_INFRA_ERROR` and
+      :func:`_open_pr_stall_review_infra_row`.
 
     A PR with no drive-queue row at all is left out entirely: it has no
     `coord` assignment to classify or act on, which is a different sweep's
-    job. Likewise a drive-queue row in any state other than ``failed``/
-    ``done`` (as the two shapes above respectively require) — this sweep
-    adds classifications incrementally, one shape at a time.
+    job. Likewise a drive-queue row in ``STATE_DONE``, or one with neither
+    a terminal failure nor a dead review behind it — this sweep adds
+    classifications incrementally, one shape at a time.
 
     A reason-less terminal failure that *already_redispatched* reports as
     already having spent its one bounded re-dispatch (see
