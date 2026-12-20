@@ -10300,6 +10300,40 @@ class TestMergedPartialDependentHolds:
         assert "not been filed yet" not in reason
         assert queue_diagnose.is_partial_remainder_hold_reason(reason)
 
+    def test_a_plain_edge_to_a_park_with_no_recorded_ref_still_names_the_remedy(
+        self,
+    ) -> None:
+        """A park that recorded no ref still releases an order-only edge, so
+        the hard-edge hold reason names `--order-only` rather than "not been
+        filed yet"; a dep that is not parked keeps the plain #4177 text."""
+        parked = QueueEntry(repo="quadrafiles", issue=66, state=STATE_MERGED_PARTIAL)
+        unparked = QueueEntry(repo="quadrafiles", issue=67, state=STATE_MERGED_PARTIAL)
+        dependent = QueueEntry(
+            repo="quadrafiles", issue=70, state=STATE_WAITING,
+            after=(parked.key,),
+        )
+        other = QueueEntry(
+            repo="quadrafiles", issue=71, state=STATE_WAITING,
+            after=(unparked.key,),
+        )
+        held_reasons: dict[str, str] = {}
+
+        merged_partial_dependent_holds(
+            [parked, unparked, dependent, other],
+            issue_open=lambda repo, issue: True,
+            hold=lambda e, reason: held_reasons.__setitem__(e.key, reason),
+            is_ordering_only_after=lambda repo, issue, dep: False,
+            is_remainder_upstream_parked=lambda repo, issue: issue == 66,
+            remainder_upstream_park_ref=lambda repo, issue: None,
+        )
+
+        reason = held_reasons[dependent.key]
+        assert "parked on upstream an upstream issue" in reason
+        assert f"add --order-only to {dependent.key}'s edge(s)" in reason
+        assert "not been filed yet" not in reason
+        assert queue_diagnose.is_partial_remainder_hold_reason(reason)
+        assert "not been filed yet" in held_reasons[other.key]
+
     def test_an_order_only_edge_whose_remainder_is_not_yet_tracked_still_holds(
         self,
     ) -> None:

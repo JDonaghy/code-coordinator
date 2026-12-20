@@ -342,7 +342,7 @@ def partial_remainder_hold_reason(
     dep_keys: Sequence[str],
     *,
     entry_key: str | None = None,
-    parked_refs: Mapping[str, str] | None = None,
+    parked_refs: Mapping[str, str | None] | None = None,
 ) -> str:
     """The canonical `last_reason` text for a dependent held because every
     key in *dep_keys* (``"repo#issue"``) merged `ISSUE_RESOLUTION: partial`
@@ -363,15 +363,18 @@ def partial_remainder_hold_reason(
     remedy (*entry_key*'s own key, when given) instead of the plain "has not
     been filed yet" text, so a HARD edge — one that still legitimately
     stays held — does not read as if nothing happened when the remainder
-    was, in fact, filed upstream. A dep absent from *parked_refs* (not
-    parked at all, or parked on a ``"not-a-gap"`` outcome with nothing
-    nameable) keeps the original #4177 text unchanged.
+    was, in fact, filed upstream. A dep present with an empty or ``None``
+    ref (parked, e.g. on a ``"not-a-gap"`` outcome, with nothing nameable)
+    reads "an upstream issue"; a dep absent from *parked_refs* (not parked
+    at all) keeps the original #4177 text unchanged.
     """
     names = ", ".join(dep_keys)
-    parked = {dep: parked_refs[dep] for dep in dep_keys if (parked_refs or {}).get(dep)}
+    refs = parked_refs or {}
+    parked = {dep: refs[dep] for dep in dep_keys if dep in refs}
     if parked:
         parked_clause = "; ".join(
-            f"{dep} parked on upstream {ref}" for dep, ref in parked.items()
+            f"{dep} parked on upstream {ref or 'an upstream issue'}"
+            for dep, ref in parked.items()
         )
         remedy = (
             f" — add --order-only to {entry_key}'s edge(s) if they don't "

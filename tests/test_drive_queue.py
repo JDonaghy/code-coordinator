@@ -4023,6 +4023,61 @@ def test_an_order_only_edge_whose_remainder_is_not_parked_still_defers(monkeypat
     assert plan.launch is None
     [deferral] = plan.deferrals
     assert deferral.key == entry_key(REPO, 70)
+    # The deferral says the order-only edge WAS seen, so an operator can
+    # tell a missing park record apart from a missing order-only record.
+    assert "order-only" in deferral.reason
+    assert "no upstream-park record" in deferral.reason
+    assert "add --order-only" not in deferral.reason
+
+
+def test_a_hard_edge_to_a_park_with_no_recorded_ref_still_names_the_remedy(
+    monkeypatch,
+):
+    # A park that recorded no ref (written before refs were recorded, or a
+    # `not-a-gap` outcome) still releases an order-only edge, so a hard
+    # edge to it must name `--order-only`, not "remainder not yet filed".
+    monkeypatch.setattr(
+        "coord.drive_queue.is_ordering_only_after_edge", lambda repo, issue, dep: False,
+    )
+    monkeypatch.setattr(
+        "coord.drive_queue.is_merged_partial_remainder_upstream_parked",
+        lambda repo, issue: True,
+    )
+    monkeypatch.setattr(
+        "coord.drive_queue.merged_partial_remainder_upstream_park_ref",
+        lambda repo, issue: None,
+    )
+    entries = [
+        entry(69, position=0, after=()),
+        entry(70, position=1, after=(entry_key(REPO, 69),)),
+    ]
+    plan = plan_tick(
+        entries, board(merged=(69,), open_=(69,), partial=(69,)), capacity=1,
+    )
+    assert plan.launch is None
+    [deferral] = plan.deferrals
+    assert "parked on upstream an upstream issue" in deferral.reason
+    assert f"add --order-only to {entry_key(REPO, 70)}'s edge" in deferral.reason
+    assert "not yet filed" not in deferral.reason
+
+
+def test_a_plain_edge_to_an_unparked_remainder_keeps_the_4177_text(monkeypatch):
+    monkeypatch.setattr(
+        "coord.drive_queue.is_ordering_only_after_edge", lambda repo, issue, dep: False,
+    )
+    monkeypatch.setattr(
+        "coord.drive_queue.is_merged_partial_remainder_upstream_parked",
+        lambda repo, issue: False,
+    )
+    entries = [
+        entry(69, position=0, after=()),
+        entry(70, position=1, after=(entry_key(REPO, 69),)),
+    ]
+    plan = plan_tick(
+        entries, board(merged=(69,), open_=(69,), partial=(69,)), capacity=1,
+    )
+    [deferral] = plan.deferrals
+    assert deferral.reason.endswith("remainder not yet filed, #4177)")
 
 
 def test_an_ordering_only_check_that_raises_still_defers(monkeypatch):
