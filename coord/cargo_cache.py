@@ -43,6 +43,20 @@ are now
    artifacts that are no longer there.
 3. only then today's whole-directory eviction.
 
+Between 1 and 2 sits the *superseded* tier: inside a live profile dir,
+``deps/`` and ``examples/`` accumulate one copy of every test executable /
+rlib per rebuild (``name-<16hex>``), and a hot repo rewrites ``debug/`` every
+hour so tier 2 never fires.  :func:`superseded_artifacts` groups those files by
+name with the hash stripped and, per ``(name, kind)``, keeps the newest copy
+plus anything modified within ``COORD_CARGO_SUPERSEDED_GRACE_HOURS`` (default
+1, ``<= 0`` disables the tier); the rest go oldest first until the total fits,
+together with the ``.fingerprint/<name>-<hash>`` dir once no output carries that
+hash.  Cargo rebuilds a unit whose output is missing, so this is safe.  The same
+tier reclaims a whole ``fanout-leg/<leg>/`` dir that has been untouched for the
+stale window with no build against it.  Both are gated per target dir by
+:func:`build_active` (the repo root and each leg are probed separately) and
+reported as ``cargo_pruned[].tier`` ``"superseded"`` / ``"fanout-leg"``.
+
 A repo with a live assignment is still never *evicted*, but it may be *pruned*
 (tiers 1-2) when nothing is actually compiling against it — protection exists
 to stop deleting a target dir out from under ``rustc``, which is much narrower
@@ -85,6 +99,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import time
 from pathlib import Path
 
@@ -132,7 +147,15 @@ DEFAULT_STALE_DAYS = 7.0
 # reclaiming one defaults well above a shared-cache profile dir's.
 DEFAULT_CHECKOUT_STALE_DAYS = 30.0
 
+# A superseded artifact (an older hashed copy of an output a newer build
+# replaced) younger than this is kept.  Only a build that just finished needs
+# covering — a build in progress is guarded by build_active — and a hot repo
+# regrows its whole cache within a few hours, so a longer grace would exempt
+# every file.
+DEFAULT_SUPERSEDED_GRACE_HOURS = 1.0
+
 CAP_ENV = "COORD_CARGO_CACHE_CAP_GB"
+SUPERSEDED_GRACE_ENV = "COORD_CARGO_SUPERSEDED_GRACE_HOURS"
 FREE_FLOOR_ENV = "COORD_CARGO_FREE_FLOOR_GB"
 STALE_DAYS_ENV = "COORD_CARGO_STALE_DAYS"
 CHECKOUT_STALE_DAYS_ENV = "COORD_CARGO_CHECKOUT_STALE_DAYS"
@@ -317,6 +340,15 @@ def stale_secs(env: dict[str, str] | None = None) -> float | None:
     return days * 86400.0
 
 
+def superseded_grace_secs(env: dict[str, str] | None = None) -> float | None:
+    """Grace window for the superseded-artifact tier, or ``None`` when the
+    tier is disabled (``COORD_CARGO_SUPERSEDED_GRACE_HOURS`` <= 0)."""
+    hours = _float_env(env, SUPERSEDED_GRACE_ENV, DEFAULT_SUPERSEDED_GRACE_HOURS)
+    if hours <= 0:
+        return None
+    return hours * 3600.0
+
+
 def checkout_stale_secs(env: dict[str, str] | None = None) -> float | None:
     """Age at which a per-checkout ``target/`` dir counts as stale enough to
     reclaim (#2919), or ``None`` when disabled.
@@ -483,6 +515,134 @@ def incremental_dirs(repo_dir: Path) -> list[Path]:
         except OSError:
             continue
     return out
+
+
+# A cargo output name: ``<stem>-<16 hex metadata hash><suffix>``.  The suffix
+# is the artifact *kind*: empty for an executable, ``.rlib``, ``.rmeta``,
+# ``.d``, ``.o``, ``.so`` ...
+_ARTIFACT_NAME = re.compile(r"^(?P<stem>.+)-(?P<hash>[0-9a-f]{16})(?P<kind>(?:\.[A-Za-z0-9_]+)*)\Z")
+
+# Profile subdirectories holding hashed outputs.
+_ARTIFACT_DIRS = ("deps", "examples")
+
+
+def fanout_leg_dirs(repo_dir: Path) -> list[Path]:
+    """Each ``<repo>/fanout-leg/<leg>/`` dir, symlinks excluded."""
+    return _real_subdirs(repo_dir / FANOUT_LEG_DIRNAME)
+
+
+def _own_profile_dirs(unit_root: Path) -> list[Path]:
+    """Profile dirs belonging to the target dir *unit_root* itself — for a repo
+    root that excludes the nested ``fanout-leg/`` target dirs, which are their
+    own units."""
+    leg_root = unit_root / FANOUT_LEG_DIRNAME
+    return [p for p in profile_dirs(unit_root) if leg_root not in p.parents]
+
+
+def _iter_artifacts(profile: Path):
+    """``(path, stem, hash, kind, mtime, nbytes)`` for every regular hashed
+    output under ``<profile>/deps`` and ``<profile>/examples``."""
+    for sub in _ARTIFACT_DIRS:
+        d = profile / sub
+        try:
+            if d.is_symlink() or not d.is_dir():
+                continue
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for fname in names:
+            m = _ARTIFACT_NAME.match(fname)
+            if not m:
+                continue
+            path = d / fname
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            yield (path, m["stem"], m["hash"], m["kind"], st.st_mtime, st)
+
+
+def superseded_artifacts(
+    profile: Path, grace_secs: float, now: float
+) -> list[tuple[Path, str, float, int]]:
+    """Superseded output files in *profile*, oldest first: ``(path, hash,
+    mtime, bytes_freed)``.
+
+    Files are grouped by ``(directory, name-without-hash, kind)``.  Each group
+    keeps its most recently modified copy, and any copy modified within
+    *grace_secs*; everything else is superseded.  A file with other hard links
+    frees nothing when removed, so it reports 0 bytes.
+    """
+    groups: dict[tuple[Path, str, str], list[tuple[Path, str, float, int]]] = {}
+    for path, stem, h, kind, mtime, st in _iter_artifacts(profile):
+        freed = st.st_size if st.st_nlink <= 1 else 0
+        groups.setdefault((path.parent, stem, kind), []).append((path, h, mtime, freed))
+    out: list[tuple[Path, str, float, int]] = []
+    for copies in groups.values():
+        newest = max(copies, key=lambda c: (c[2], c[0].name))
+        for c in copies:
+            if c is newest or (now - c[2]) < grace_secs:
+                continue
+            out.append(c)
+    out.sort(key=lambda c: (c[2], str(c[0])))
+    return out
+
+
+def prune_superseded(
+    profile: Path,
+    *,
+    grace_secs: float,
+    now: float,
+    need_bytes: int,
+    dry_run: bool = False,
+) -> tuple[int, int]:
+    """Delete superseded outputs in *profile*, oldest first, until *need_bytes*
+    have been freed.  Returns ``(bytes_freed, files_removed)``.
+
+    A ``.fingerprint/<name>-<hash>`` dir is removed once no output carrying
+    that hash remains under ``deps/`` or ``examples/``, so fingerprints never
+    describe artifacts that are gone.  The caller must have established that
+    nothing is building against *profile*.
+    """
+    candidates = superseded_artifacts(profile, grace_secs, now)
+    if not candidates:
+        return 0, 0
+    freed = 0
+    removed: list[tuple[Path, str]] = []
+    for path, h, _mtime, nbytes in candidates:
+        if freed >= need_bytes:
+            break
+        if not dry_run:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                continue
+        freed += nbytes
+        removed.append((path, h))
+    if not removed:
+        return 0, 0
+
+    gone = {p for p, _h in removed}
+    live_hashes = {
+        h for path, _s, h, _k, _m, _st in _iter_artifacts(profile) if path not in gone
+    }
+    fp_root = profile / ".fingerprint"
+    for h in {h for _p, h in removed} - live_hashes:
+        try:
+            fps = [
+                fp for fp in fp_root.iterdir()
+                if fp.name.endswith("-" + h) and fp.is_dir() and not fp.is_symlink()
+            ]
+        except OSError:
+            continue
+        for fp in fps:
+            if not dry_run:
+                shutil.rmtree(fp, ignore_errors=True)
+    return freed, len(removed)
 
 
 def stale_profile_dirs(repo_dir: Path, older_than_secs: float, now: float) -> list[Path]:
@@ -766,6 +926,7 @@ def sweep(
     dry_run: bool = False,
     free_floor: int | None = None,
     stale_after_secs: float | None = -1.0,
+    superseded_grace: "float | None" = -1.0,
     checkout_target_dirs: "list[Path] | tuple[Path, ...] | None" = None,
     checkout_stale_after_secs: float | None = -1.0,
     now: float | None = None,
@@ -800,6 +961,9 @@ def sweep(
 
     *stale_after_secs* defaults to the sentinel ``-1`` meaning "read it from
     the environment" (:func:`stale_secs`); ``None`` disables tier 2.
+    *superseded_grace* is the analogous sentinel for
+    :func:`superseded_grace_secs`; ``None`` disables the superseded-artifact
+    tier (but not ``fanout-leg`` reclamation, which follows *stale_after_secs*).
 
     *checkout_target_dirs* (#2919, default ``None``) names per-checkout
     ``target/`` paths on this machine, outside the cache root — the thing the
@@ -831,10 +995,13 @@ def sweep(
     ``cargo_checkout_scanned`` (every candidate seen, with size/age/staleness),
     ``cargo_checkout_pruned``, ``cargo_checkout_pruned_bytes``,
     ``cargo_checkout_prune_blocked`` (a live build) and
-    ``cargo_floor_unreachable``.
+    ``cargo_floor_unreachable``.  ``cargo_pruned_by_tier`` maps each tier
+    (``incremental``, ``superseded``, ``fanout-leg``, ``stale``) to the bytes it
+    reclaimed.
     """
     limit = cap_bytes() if cap == -1 else cap
     stale_cutoff = stale_secs() if stale_after_secs == -1.0 else stale_after_secs
+    grace = superseded_grace_secs() if superseded_grace == -1.0 else superseded_grace
     clock = time.time() if now is None else now
     protected = set(protect_repos or ())
     result: dict = {
@@ -852,6 +1019,7 @@ def sweep(
         "cargo_pruned_bytes": 0,
         "cargo_pruned_repos": [],
         "cargo_pruned": [],
+        "cargo_pruned_by_tier": {},
         "cargo_prune_blocked": [],
         "cargo_over_cap_reason": None,
         "cargo_disk_free_bytes": None,
@@ -986,6 +1154,60 @@ def sweep(
         )
         return size
 
+    def _reclaim_superseded(name: str, repo: Path, need: int) -> int:
+        """The superseded-artifact tier for one repo: stale idle fan-out legs
+        whole, then superseded outputs inside every profile of the repo root
+        and of each remaining leg.  Each target dir is probed with
+        :func:`build_active` on its own, so a leg that is compiling blocks only
+        itself."""
+        freed_total = 0
+        legs = fanout_leg_dirs(repo)
+        leg_keys = {leg: f"{name}/{FANOUT_LEG_DIRNAME}/{leg.name}" for leg in legs}
+
+        if stale_cutoff is not None:
+            for leg in legs:
+                if freed_total >= need:
+                    return freed_total
+                if (clock - _last_used(leg)) < stale_cutoff:
+                    continue
+                if not _may_touch(leg_keys[leg], leg):
+                    continue
+                freed_total += _reclaim(name, leg, "fanout-leg")
+
+        if grace is None:
+            return freed_total
+        units = [(name, repo, _own_profile_dirs(repo))]
+        for leg in legs:
+            if leg.exists():
+                units.append((leg_keys[leg], leg, profile_dirs(leg)))
+        for key, unit_root, profiles in units:
+            for profile in profiles:
+                if freed_total >= need:
+                    return freed_total
+                if not profile.exists() or not _may_touch(key, unit_root):
+                    continue
+                freed, files = prune_superseded(
+                    profile,
+                    grace_secs=grace,
+                    now=clock,
+                    need_bytes=need - freed_total,
+                    dry_run=dry_run,
+                )
+                if freed <= 0:
+                    continue
+                remaining[name] = max(0, remaining[name] - freed)
+                pruned.append(
+                    {
+                        "repo": name,
+                        "tier": "superseded",
+                        "path": str(profile),
+                        "bytes": freed,
+                        "files": files,
+                    }
+                )
+                freed_total += freed
+        return freed_total
+
     # Everything below is the reclaim work itself, skipped outright when the
     # cache is already at/under the limit (including the common post-#2919
     # case of a prior sweep having already drained it to 0) — but the
@@ -999,10 +1221,13 @@ def sweep(
         # escalates — "cheapest to recreate first" is a property of the whole
         # cache, not of one repo, so an incremental dir on a hot repo goes
         # before a stale profile dir on a cold one.
-        for tier in ("incremental", "stale"):
+        for tier in ("incremental", "superseded", "stale"):
             for _mtime, name, path, _size in entries:
                 if total <= limit:
                     break
+                if tier == "superseded":
+                    total -= _reclaim_superseded(name, path, total - limit)
+                    continue
                 if not _may_touch(name, path):
                     continue
                 if tier == "incremental":
@@ -1051,6 +1276,10 @@ def sweep(
     result["cargo_evicted_repos"] = evicted
     result["cargo_pruned"] = pruned
     result["cargo_pruned_bytes"] = pruned_bytes
+    by_tier: dict[str, int] = {}
+    for p in pruned:
+        by_tier[str(p["tier"])] = by_tier.get(str(p["tier"]), 0) + int(p["bytes"])
+    result["cargo_pruned_by_tier"] = by_tier
     result["cargo_pruned_repos"] = sorted({str(p["repo"]) for p in pruned})
     result["cargo_prune_blocked"] = blocked
     result["cargo_over_cap"] = total > limit

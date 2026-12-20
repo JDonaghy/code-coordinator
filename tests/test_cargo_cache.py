@@ -1266,3 +1266,391 @@ def test_stash_still_reports_a_real_miss(tmp_path: Path) -> None:
 
     assert copied == 0
     assert unmatched == ["tui/target/debug/coord-tui"]
+
+
+# ── superseded-artifact tier + fanout-leg pruning ───────────────────────────
+
+HOUR = 3600.0
+
+
+def _hx(n: int) -> str:
+    """A 16-hex cargo metadata hash."""
+    return f"{n:016x}"
+
+
+def _art(
+    d: Path, stem: str, h: int, hours_ago: float, nbytes: int = 100, ext: str = ""
+) -> Path:
+    """One hashed cargo output ``<stem>-<hash><ext>`` with a controlled mtime."""
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / f"{stem}-{_hx(h)}{ext}"
+    p.write_bytes(b"x" * nbytes)
+    ts = time.time() - hours_ago * HOUR
+    os.utime(p, (ts, ts))
+    return p
+
+
+def _fp(profile: Path, name: str, h: int) -> Path:
+    fp = profile / ".fingerprint" / f"{name}-{_hx(h)}"
+    fp.mkdir(parents=True, exist_ok=True)
+    (fp / "invoked.timestamp").write_text("")
+    return fp
+
+
+def _profile(repo: Path, name: str = "debug") -> Path:
+    prof = repo / name
+    (prof / ".fingerprint").mkdir(parents=True, exist_ok=True)
+    (prof / "deps").mkdir(parents=True, exist_ok=True)
+    return prof
+
+
+def _sweep(tmp_path: Path, **kw):
+    kw.setdefault("cap", 1)
+    kw.setdefault("stale_after_secs", None)
+    # Protected, so a cap this small cannot fall through to whole-repo
+    # eviction and hide what the tier under test did.
+    kw.setdefault("protect_repos", {"r", "quadraui"})
+    return cargo_cache.sweep(tmp_path, **kw)
+
+
+def test_superseded_keeps_newest_and_in_grace_copies(tmp_path: Path) -> None:
+    repo = tmp_path / "cargo-target" / "quadraui"
+    deps = _profile(repo) / "deps"
+    hours = [0.2, 0.8, 10, 20, 30]
+    copies = [_art(deps, "conformance", i + 1, h) for i, h in enumerate(hours)]
+
+    r = _sweep(tmp_path, protect_repos={"quadraui"})
+
+    assert [p.exists() for p in copies] == [True, True, False, False, False]
+    assert [p["tier"] for p in r["cargo_pruned"]] == ["superseded"]
+    assert r["cargo_pruned_bytes"] == 300
+    assert r["cargo_cache_bytes"] == 200
+
+
+def test_superseded_keeps_newest_even_when_outside_grace(tmp_path: Path) -> None:
+    repo = tmp_path / "cargo-target" / "quadraui"
+    deps = _profile(repo) / "deps"
+    copies = [_art(deps, "conformance", i + 1, h) for i, h in enumerate([8, 12, 40])]
+
+    _sweep(tmp_path)
+
+    assert [p.exists() for p in copies] == [True, False, False]
+
+
+def test_superseded_newest_is_kept_per_kind(tmp_path: Path) -> None:
+    repo = tmp_path / "cargo-target" / "r"
+    deps = _profile(repo) / "deps"
+    keep = [
+        _art(deps, "libfoo", 1, 20, ext=".rlib"),
+        _art(deps, "libfoo", 1, 20, ext=".rmeta"),
+        _art(deps, "foo", 1, 20, ext=".d"),
+        _art(deps, "foo", 1, 20),
+        _art(deps, "foo", 1, 20, ext=".o"),
+    ]
+    drop = [
+        _art(deps, "libfoo", 2, 30, ext=".rlib"),
+        _art(deps, "libfoo", 2, 30, ext=".rmeta"),
+        _art(deps, "foo", 2, 30, ext=".d"),
+        _art(deps, "foo", 2, 30),
+        _art(deps, "foo", 2, 30, ext=".o"),
+    ]
+
+    _sweep(tmp_path)
+
+    assert all(p.exists() for p in keep)
+    assert not any(p.exists() for p in drop)
+
+
+def test_superseded_names_do_not_cross_groups(tmp_path: Path) -> None:
+    repo = tmp_path / "cargo-target" / "r"
+    deps = _profile(repo) / "deps"
+    a = _art(deps, "alpha", 1, 50)
+    b = _art(deps, "beta", 2, 50)
+    # Not a hashed artifact name: never grouped, never touched.
+    other = deps / "libwarm.rlib"
+    other.write_bytes(b"x" * 10)
+    os.utime(other, (time.time() - 500 * HOUR,) * 2)
+
+    _sweep(tmp_path)
+
+    assert a.exists() and b.exists() and other.exists()
+
+
+def test_superseded_covers_examples_dir(tmp_path: Path) -> None:
+    repo = tmp_path / "cargo-target" / "r"
+    ex = _profile(repo) / "examples"
+    old = _art(ex, "gallery", 1, 40)
+    new = _art(ex, "gallery", 2, 20)
+
+    _sweep(tmp_path)
+
+    assert new.exists() and not old.exists()
+
+
+def test_superseded_deletes_oldest_first_and_stops_under_cap(tmp_path: Path) -> None:
+    repo = tmp_path / "cargo-target" / "r"
+    deps = _profile(repo) / "deps"
+    newest = _art(deps, "t", 1, 10)
+    mid = _art(deps, "t", 2, 20)
+    oldest = _art(deps, "t", 3, 30)
+
+    r = _sweep(tmp_path, cap=200)
+
+    assert newest.exists() and mid.exists() and not oldest.exists()
+    assert r["cargo_over_cap"] is False
+
+
+def test_superseded_runs_before_stale_profile_tier(tmp_path: Path) -> None:
+    repo = tmp_path / "cargo-target" / "r"
+    prof = _profile(repo)
+    _art(prof / "deps", "t", 1, 10)
+    _art(prof / "deps", "t", 2, 30)
+
+    r = cargo_cache.sweep(tmp_path, cap=100, stale_after_secs=3600.0)
+
+    assert [p["tier"] for p in r["cargo_pruned"]] == ["superseded"]
+    assert prof.exists()
+
+
+def test_superseded_grace_env_knob(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert cargo_cache.superseded_grace_secs({}) == 1 * HOUR
+    env = {cargo_cache.SUPERSEDED_GRACE_ENV: "12"}
+    assert cargo_cache.superseded_grace_secs(env) == 12 * HOUR
+    assert cargo_cache.superseded_grace_secs({cargo_cache.SUPERSEDED_GRACE_ENV: "0"}) is None
+    assert cargo_cache.superseded_grace_secs({cargo_cache.SUPERSEDED_GRACE_ENV: "junk"}) == 1 * HOUR
+
+
+def test_superseded_grace_is_read_from_the_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(cargo_cache.SUPERSEDED_GRACE_ENV, "24")
+    repo = tmp_path / "cargo-target" / "r"
+    deps = _profile(repo) / "deps"
+    a = _art(deps, "t", 1, 1)
+    b = _art(deps, "t", 2, 20)
+    c = _art(deps, "t", 3, 30)
+
+    _sweep(tmp_path)
+
+    assert a.exists() and b.exists() and not c.exists()
+
+
+def test_superseded_disabled_with_nonpositive_grace(tmp_path: Path) -> None:
+    repo = tmp_path / "cargo-target" / "r"
+    deps = _profile(repo) / "deps"
+    _art(deps, "t", 1, 10)
+    old = _art(deps, "t", 2, 30)
+
+    _sweep(tmp_path, superseded_grace=None)
+
+    assert old.exists()
+
+
+def test_superseded_never_prunes_while_a_build_is_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cargo_cache, "fcntl", _FakeFcntlHeld())
+    repo = tmp_path / "cargo-target" / "quadraui"
+    prof = _profile(repo)
+    (prof / cargo_cache.BUILD_LOCK_NAME).write_text("")
+    deps = prof / "deps"
+    _art(deps, "t", 1, 10)
+    old = _art(deps, "t", 2, 30)
+    fp = _fp(prof, "t", 2)
+
+    r = _sweep(tmp_path, protect_repos={"quadraui"})
+
+    assert old.exists() and fp.exists()
+    assert r["cargo_pruned"] == []
+    assert r["cargo_prune_blocked"] == ["quadraui"]
+    assert r["cargo_over_cap"] is True
+
+
+def test_superseded_never_prunes_while_a_compiler_targets_the_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cargo_cache, "_compiler_process_against", lambda _p: True)
+    repo = tmp_path / "cargo-target" / "quadraui"
+    deps = _profile(repo) / "deps"
+    _art(deps, "t", 1, 10)
+    old = _art(deps, "t", 2, 30)
+
+    r = _sweep(tmp_path)
+
+    assert old.exists()
+    assert r["cargo_prune_blocked"] == ["quadraui"]
+
+
+def test_superseded_prunes_a_protected_repo_with_no_compiler(tmp_path: Path) -> None:
+    repo = tmp_path / "cargo-target" / "quadraui"
+    deps = _profile(repo) / "deps"
+    _art(deps, "t", 1, 10)
+    old = _art(deps, "t", 2, 30)
+
+    r = _sweep(tmp_path, protect_repos={"quadraui"})
+
+    assert not old.exists()
+    assert r["cargo_prune_blocked"] == []
+    assert r["cargo_evicted_repos"] == []
+    assert repo.exists()
+
+
+def test_superseded_removes_fingerprint_with_its_outputs(tmp_path: Path) -> None:
+    repo = tmp_path / "cargo-target" / "r"
+    prof = _profile(repo)
+    deps = prof / "deps"
+    _art(deps, "t", 1, 10)
+    _art(deps, "t", 1, 10, ext=".d")
+    _art(deps, "libt", 1, 10, ext=".rlib")
+    _art(deps, "t", 2, 30)
+    _art(deps, "t", 2, 30, ext=".d")
+    _art(deps, "libt", 2, 30, ext=".rlib")
+    keep_fp = _fp(prof, "t", 1)
+    gone_fp = _fp(prof, "t", 2)
+    untouched_fp = _fp(prof, "other", 9)
+
+    _sweep(tmp_path)
+
+    assert keep_fp.exists() and untouched_fp.exists()
+    assert not gone_fp.exists()
+
+
+def test_superseded_keeps_fingerprint_while_an_output_survives(tmp_path: Path) -> None:
+    repo = tmp_path / "cargo-target" / "r"
+    prof = _profile(repo)
+    deps = prof / "deps"
+    _art(deps, "t", 1, 10)
+    _art(deps, "t", 2, 30)
+    # The only .rmeta of hash 2 is the newest of its kind, so it survives.
+    _art(deps, "libt", 2, 30, ext=".rmeta")
+    fp = _fp(prof, "t", 2)
+
+    _sweep(tmp_path)
+
+    assert fp.exists()
+
+
+def test_superseded_dry_run_reports_but_deletes_nothing(tmp_path: Path) -> None:
+    repo = tmp_path / "cargo-target" / "r"
+    prof = _profile(repo)
+    _art(prof / "deps", "t", 1, 10)
+    old = _art(prof / "deps", "t", 2, 30)
+    fp = _fp(prof, "t", 2)
+
+    r = _sweep(tmp_path, dry_run=True, cap=150)
+
+    assert old.exists() and fp.exists()
+    assert r["cargo_dry_run"] is True
+    assert [p["tier"] for p in r["cargo_pruned"]] == ["superseded"]
+    assert r["cargo_pruned_bytes"] == 100
+    assert r["cargo_over_cap"] is False
+
+
+def _leg(repo: Path, tag: str) -> Path:
+    return repo / "fanout-leg" / tag
+
+
+def test_fanout_leg_stale_and_idle_is_reclaimed_whole(tmp_path: Path) -> None:
+    repo = tmp_path / "cargo-target" / "quadraui"
+    stale = _leg(repo, "gtk-aaaa")
+    fresh = _leg(repo, "gtk-bbbb")
+    for leg, hours in ((stale, 24 * 10), (fresh, 1)):
+        _art(_profile(leg) / "deps", "t", 1, hours)
+    _age(stale, 10 * 86400)
+
+    r = cargo_cache.sweep(
+        tmp_path, cap=50, stale_after_secs=7 * 86400.0, protect_repos={"quadraui"}
+    )
+
+    assert not stale.exists()
+    assert fresh.exists()
+    assert [(p["tier"], p["path"]) for p in r["cargo_pruned"]] == [
+        ("fanout-leg", str(stale))
+    ]
+
+
+def test_fanout_leg_stale_but_building_is_left_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "cargo-target" / "quadraui"
+    leg = _leg(repo, "gtk-aaaa")
+    _art(_profile(leg) / "deps", "t", 1, 24 * 10)
+    _age(leg, 10 * 86400)
+    real = cargo_cache.build_active
+    monkeypatch.setattr(
+        cargo_cache, "build_active", lambda p: Path(p) == leg or real(p)
+    )
+
+    r = cargo_cache.sweep(tmp_path, cap=1, stale_after_secs=7 * 86400.0)
+
+    assert leg.exists()
+    assert str(leg) not in [p["path"] for p in r["cargo_pruned"]]
+    assert any("gtk-aaaa" in b for b in r["cargo_prune_blocked"])
+
+
+def test_fanout_leg_not_stale_gets_superseded_pruning_inside(tmp_path: Path) -> None:
+    repo = tmp_path / "cargo-target" / "quadraui"
+    leg = _leg(repo, "gtk-aaaa")
+    deps = _profile(leg) / "deps"
+    new = _art(deps, "t", 1, 10)
+    old = _art(deps, "t", 2, 30)
+
+    r = cargo_cache.sweep(tmp_path, cap=100, stale_after_secs=7 * 86400.0)
+
+    assert new.exists() and not old.exists()
+    assert [p["tier"] for p in r["cargo_pruned"]] == ["superseded"]
+
+
+def test_fanout_leg_building_does_not_block_pruning_a_sibling_leg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "cargo-target" / "quadraui"
+    busy = _leg(repo, "gtk-aaaa")
+    idle = _leg(repo, "gtk-bbbb")
+    _art(_profile(busy) / "deps", "t", 2, 30)
+    _art(_profile(busy) / "deps", "t", 1, 10)
+    _art(_profile(idle) / "deps", "t", 1, 10)
+    old_idle = _art(_profile(idle) / "deps", "t", 2, 30)
+    monkeypatch.setattr(cargo_cache, "build_active", lambda p: Path(p) == busy)
+
+    _sweep(tmp_path)
+
+    assert not old_idle.exists()
+    assert (busy / "debug" / "deps" / f"t-{_hx(2)}").exists()
+
+
+def test_superseded_tier_reaches_status_file_with_bytes(tmp_path: Path) -> None:
+    repo = tmp_path / "cargo-target" / "r"
+    _art(_profile(repo) / "deps", "t", 1, 10)
+    _art(_profile(repo) / "deps", "t", 2, 30, nbytes=400)
+
+    r = _sweep(tmp_path)
+    cargo_cache.write_gc_status(tmp_path, r)
+
+    status = cargo_cache.read_gc_status(tmp_path)
+    assert status["cargo_pruned"][0]["tier"] == "superseded"
+    assert status["cargo_pruned"][0]["bytes"] == 400
+    assert status["cargo_pruned_by_tier"] == {"superseded": 400}
+
+
+def test_freshly_regrown_cache_is_pruned_with_the_default_grace(tmp_path: Path) -> None:
+    """A hot repo regrows its whole cache within hours, so every copy is
+    recent; the default grace must still let the non-newest ones go."""
+    repo = tmp_path / "cargo-target" / "quadraui"
+    deps = _profile(repo) / "deps"
+    ages = [1.5, 1.8, 2.2, 2.6, 3.0]
+    names = ["conformance", "form_demo_pins"]
+    copies = {
+        n: [_art(deps, n, 100 * k + i + 1, h) for i, h in enumerate(ages)]
+        for k, n in enumerate(names)
+    }
+
+    r = cargo_cache.sweep(
+        tmp_path, cap=200, stale_after_secs=7 * 86400.0, protect_repos={"quadraui"}
+    )
+
+    for n in names:
+        assert [p.exists() for p in copies[n]] == [True, False, False, False, False]
+    assert r["cargo_prune_blocked"] == []
+    assert r["cargo_over_cap"] is False
+    assert {p["tier"] for p in r["cargo_pruned"]} == {"superseded"}

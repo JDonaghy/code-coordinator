@@ -1391,6 +1391,19 @@ assignment) is left alone and reported `no_action`, never guessed at.
 automatically after every worktree clean — and never touches a per-checkout
 `target/` a human may be building in.
 
+The shared-cache GC (`coord/cargo_cache.py`) reclaims in tiers, cheapest first:
+`incremental/`, then **superseded artifacts**, then stale profile dirs, then
+whole-repo eviction. The superseded tier works inside live profile dirs (and
+`fanout-leg/<leg>/` target dirs): per `(name, kind)` in `deps/` and `examples/`
+it keeps the newest hashed copy plus anything newer than
+`COORD_CARGO_SUPERSEDED_GRACE_HOURS` (default 1; `<= 0` disables), deletes the
+rest oldest first, and drops the matching `.fingerprint/` dirs. A leg dir
+untouched for `COORD_CARGO_STALE_DAYS` is reclaimed whole. Nothing is deleted
+from a target dir with a live build (`build_active`; the repo root and each leg
+are probed separately), and a repo with a live assignment but no running
+compiler is pruned. Bytes per tier land in `cargo-gc-status.json`
+(`cargo_pruned[].tier`, `cargo_pruned_by_tier`) and in the `cargo_targets` row.
+
 ## Daemon-host unit inventory — what dellserver runs
 
 > **If the daemon host is gone rather than misconfigured, you want
