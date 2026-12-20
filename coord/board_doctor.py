@@ -10896,8 +10896,9 @@ def _open_pr_stall_tier_of(cause: str) -> str:
     reason-less terminal failure, a review-infra-error, or a CI-rerun
     candidate is auto-actionable, UNLESS :func:`open_pr_stall_rows`
     already reclassified it to its cause's own ``-exhausted`` sibling (its
-    one bounded re-dispatch already spent) — that, and either cause WITH a
-    recorded/matched reason, are both a human's to read.
+    one bounded re-dispatch already spent) — that, and any of those three
+    causes WITH a recorded/matched reason that failed to match instead,
+    are both a human's to read.
     """
     return TIER_AUTO if cause in _OPEN_PR_STALL_AUTO_CAUSES else TIER_ALERT
 

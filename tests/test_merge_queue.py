@@ -12617,6 +12617,50 @@ class TestIsCiFailedReason:
         assert not mq.is_ci_failed_reason("")
 
 
+class TestIsCiRerunCandidateReason:
+    """#4454 review round 1: `is_ci_rerun_candidate_reason`'s only real
+    caller (`coord.board_doctor._open_pr_stall_ci_rerun_row`) never hands
+    it a bare `CI_INFRA_PREFIX`/`CI_FAILED_PREFIX` string — it hands it a
+    drive-queue entry's `last_reason`, which `Driver._drive_exit_summary`
+    has already wrapped as `f"drive exited for {ident}
+    (exit_code=...): {message}"`, so the prefix sits mid-string. This
+    must match that wrapped shape, not just a bare-prefixed one."""
+
+    def test_matches_a_wrapped_ci_failed_reason(self) -> None:
+        wrapped = (
+            "drive exited for acme/widgets#901 (exit_code=4): "
+            f"{mq.CI_FAILED_PREFIX} cargo publish --dry-run (failure)"
+        )
+        assert not wrapped.startswith(mq.CI_FAILED_PREFIX)
+        assert mq.is_ci_rerun_candidate_reason(wrapped)
+
+    def test_matches_a_wrapped_ci_infra_reason(self) -> None:
+        wrapped = (
+            "drive exited for acme/widgets#901 (exit_code=4): "
+            f"{mq.CI_INFRA_PREFIX} windows (cancelled) — no verdict about the code"
+        )
+        assert not wrapped.startswith(mq.CI_INFRA_PREFIX)
+        assert mq.is_ci_rerun_candidate_reason(wrapped)
+
+    def test_still_matches_the_bare_unwrapped_prefix(self) -> None:
+        assert mq.is_ci_rerun_candidate_reason(
+            f"{mq.CI_FAILED_PREFIX} wheel (macos-latest) (cancelled)"
+        )
+        assert mq.is_ci_rerun_candidate_reason(
+            f"{mq.CI_INFRA_PREFIX} windows (cancelled)"
+        )
+
+    def test_does_not_match_a_work_leg_failure(self) -> None:
+        assert not mq.is_ci_rerun_candidate_reason(
+            "drive exited for acme/widgets#901 (exit_code=1): "
+            "work 76c31c718688 failed 1 retr(ies) in: no reason recorded"
+        )
+
+    def test_none_and_empty_are_false(self) -> None:
+        assert not mq.is_ci_rerun_candidate_reason(None)
+        assert not mq.is_ci_rerun_candidate_reason("")
+
+
 class TestCiStuckNames:
     """#4070: `_ci_stuck_names` — the classification helper, isolated from
     `process()`'s I/O. Mirrors `TestCiInfraReason`'s shape, but matches
