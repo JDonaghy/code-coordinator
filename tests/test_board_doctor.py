@@ -8158,48 +8158,59 @@ class TestRunFollowthroughSweep:
             ),
         )
 
-    def test_upstream_blocked_row_does_not_consume_a_dispatch_slot(self, monkeypatch) -> None:
-        """#4079c review: `ACTION_UPSTREAM_PARKED` never resolves on its own
-        (the parent stays open as the tracker) — counting it toward
-        `max_rows` would starve every OTHER merged-partial row's follow-up
-        the same way an uncounted `ACTION_ALREADY_COVERED` would."""
-        self._stub_build_partial_merge_upstream(monkeypatch)
-        monkeypatch.setattr("coord.state.build_board", lambda: Board())
+    def _stub_process_upstream_gaps_filed(self, monkeypatch, *, number: int = 9100) -> None:
         monkeypatch.setattr(
             "coord.board_doctor._process_upstream_gaps_for_followthrough",
             lambda final_message, *, config, repo_name, issue_number: [
                 SimpleNamespace(
                     gap=SimpleNamespace(repo="quadracalc", title="some gap"),
-                    status="filed", number=9100, detail="",
+                    status="filed", number=number, detail="", parked=False,
+                    upstream_repo="quadracalc",
                 ),
             ],
         )
+
+    def test_upstream_blocked_row_counts_as_a_dispatch_slot_once_filed(
+        self, monkeypatch,
+    ) -> None:
+        """#4457: an upstream-blocked row no longer short-circuits before
+        the plan leg forever — once its gap is filed/linked it falls
+        through into the ordinary plan-leg flow and resolves, so it counts
+        toward `max_rows` exactly like any other dispatched row (unlike
+        `ACTION_ALREADY_COVERED`, which truly never resolves on its own)."""
+        self._stub_build_partial_merge_upstream(monkeypatch)
+        monkeypatch.setattr("coord.state.build_board", lambda: Board())
+        self._stub_process_upstream_gaps_filed(monkeypatch)
         writer = _FakeFollowThroughWriter()
         rows = [self._row(2180), self._row(2181)]
 
         dispositions = run_followthrough_sweep(
             rows, config=self._config(),
-            plan_leg_dispatcher=lambda *a, **k: (_ for _ in ()).throw(
-                AssertionError("an upstream-blocked row must never dispatch a plan leg")
-            ),
+            plan_leg_dispatcher=self._fake_plan_leg(self.ALL_LANDED_PLAN),
             writer=writer, issue_open=lambda repo, number: True,
             max_rows=1,
         )
 
-        assert len(dispositions) == 2
-        assert {d.issue_number for d in dispositions} == {2180, 2181}
-        assert all(d.action == ft.ACTION_UPSTREAM_PARKED for d in dispositions)
-        assert len(writer.comments) == 2
+        # The cap stopped the sweep after the first row — the second is
+        # left for the next sweep, same as `test_max_rows_bounds_dispatches
+        # _per_sweep` for an ordinary row.
+        assert len(dispositions) == 1
+        assert dispositions[0].issue_number == 2180
+        assert dispositions[0].action == ft.ACTION_ALL_LANDED
+        assert writer.closed == [2180]
+        assert len(writer.comments) == 1
 
-    def test_upstream_blocked_row_is_not_re_commented_on_a_repeat_sweep(
+    def test_upstream_blocked_row_recorded_before_the_rework_is_migrated(
         self, monkeypatch,
     ) -> None:
-        """Re-entry guard (#4079c review): a row already parked by an
-        earlier sweep must not be re-commented on, or re-recorded, by a
-        later sweep that re-selects the same still-open, still-eligible
-        row."""
+        """Migration (#4457): a row whose LATEST decision-log entry already
+        reads `ACTION_UPSTREAM_PARKED` from before this rework is not
+        skipped forever — the very next sweep that re-selects the same
+        still-open, still-eligible row just runs the ordinary flow again
+        and resolves it, same as a row with no such history."""
         self._stub_build_partial_merge_upstream(monkeypatch)
         monkeypatch.setattr("coord.state.build_board", lambda: Board())
+        self._stub_process_upstream_gaps_filed(monkeypatch)
         state.record_board_doctor_decision({
             "queue": "drive-queue",
             "key": "quadraui#2180",
@@ -8218,16 +8229,14 @@ class TestRunFollowthroughSweep:
 
         dispositions = run_followthrough_sweep(
             [self._row(2180)], config=self._config(),
-            plan_leg_dispatcher=lambda *a, **k: (_ for _ in ()).throw(
-                AssertionError("an already-parked row must never dispatch a plan leg")
-            ),
+            plan_leg_dispatcher=self._fake_plan_leg(self.ALL_LANDED_PLAN),
             writer=writer, issue_open=lambda repo, number: True,
         )
 
         assert len(dispositions) == 1
-        assert dispositions[0].action == ft.ACTION_UPSTREAM_ALREADY_PARKED
-        assert writer.comments == []
-        assert writer.closed == []
+        assert dispositions[0].action == ft.ACTION_ALL_LANDED
+        assert writer.closed == [2180]
+        assert len(writer.comments) == 1
 
     # ── #3945 review: the #3864 acceptance cases through the WIRED path,
     # exercising `run_followthrough_sweep`'s own `cap`/`backends`/

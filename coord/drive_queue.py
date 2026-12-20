@@ -5057,9 +5057,20 @@ def is_merged_partial_remainder_upstream_parked(dep_repo: str, dep_issue: int) -
     """Real seam for #4268: whether *dep*'s merged-partial remainder is
     durably parked as an upstream tracker
     (:func:`coord.board_doctor_followthrough.upstream_parked_keys`,
-    #4079c) — the one follow-through disposition that leaves *dep*'s own
-    issue open FOREVER, so a predicted/order-only edge to it would
-    otherwise never release without an operator's manual remove+add.
+    #4079c).
+
+    Before #4457's rework this was the one follow-through disposition
+    that left *dep*'s own issue open FOREVER, so a predicted/order-only
+    edge to it would otherwise never release without an operator's manual
+    remove+add. `run_followthrough` no longer produces that disposition as
+    a terminal (non-dry-run) outcome — a `BLOCKED_ON_UPSTREAM` remainder
+    now gets filed as its own follow-up issue, with its own `after=` edge
+    onto the upstream ref, same as any other remainder — so *dep* stays
+    parked only for the MIGRATION window: a row a sweep recorded before
+    that rework, until the next sweep that reaches it resolves it through
+    the ordinary flow and records something else instead. Kept rather than
+    deleted so a predicted/order-only edge into that window still defers
+    instead of reading the still-open parent as unsatisfiable.
 
     A remainder that instead gets filed as its own follow-up issue
     (:data:`~coord.board_doctor_followthrough.ACTION_FILED`) closes *dep*
@@ -5378,7 +5389,7 @@ def _resolve_prereqs(
     parked as an upstream tracker needs nothing from that remainder
     beyond the code already on the default branch, which the merge
     already put there — so THAT edge satisfies, even though *dep*'s own
-    issue stays open forever. A plain operator ``--after``/epic
+    issue stays open for now. A plain operator ``--after``/epic
     ``{after:}`` edge is unaffected: it keeps the pre-#4268 deferral,
     waiting for *dep*'s issue to actually close. Both default to real
     reads (an audit-log query and a decision-log query) rather than a
@@ -5386,6 +5397,15 @@ def _resolve_prereqs(
     branch they guard is rare (only a dep that is BOTH merged-partial AND
     still open) — unlike the common-case checks this function runs for
     every ``waiting`` entry on every tick.
+
+    #4457 narrowed how long "still open" can last: `dep`'s own follow-
+    through no longer parks it open forever once its `BLOCKED_ON_UPSTREAM`
+    gap is filed/linked — it closes `dep` and moves the remainder to its
+    own follow-up issue instead, same as any other merged-partial row. A
+    `dep` this branch actually finds parked is therefore only ever one a
+    sweep recorded before that rework, waiting for the next sweep to reach
+    and migrate it — this order-only short-circuit still matters for that
+    window, just not permanently.
 
     #4346: EVERY place below that would otherwise treat *dep* as landed
     purely off a close/merge witness — never an actual-release one — first

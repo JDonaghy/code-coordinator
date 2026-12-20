@@ -1360,6 +1360,15 @@ def merged_partial_dependent_holds(
     own issue. A plain operator/epic declared edge is unaffected and
     keeps waiting for the dep's issue to actually close.
 
+    Since #4457, a dep only reads parked here during the MIGRATION window
+    for a row a sweep recorded before that rework — `run_followthrough`
+    no longer leaves a `BLOCKED_ON_UPSTREAM` remainder's own issue open
+    forever; it closes it and files the remainder as its own follow-up,
+    same as any other remainder, on the very next sweep that reaches the
+    row. This order-only exception is not deleted because that migration
+    window still needs it, but a dep found parked here is expected to
+    resolve on its own shortly, not persist indefinitely.
+
     *hold* is called once per newly-held entry with the
     :func:`coord.queue_diagnose.partial_remainder_hold_reason` text
     (``coord.state.update_drive_queue_entry(..., state=STATE_BLOCKED,
@@ -3141,10 +3150,11 @@ def run_followthrough_sweep(
     rather than aborting the whole sweep.
 
     A row resolved as :data:`~coord.board_doctor_followthrough.
-    ACTION_ALREADY_COVERED`, :data:`~coord.board_doctor_followthrough.
-    ACTION_UPSTREAM_PARKED` or :data:`~coord.board_doctor_followthrough.
-    ACTION_UPSTREAM_ALREADY_PARKED` does not consume one of *max_rows*'
-    slots — see the loop's own comment for why.
+    ACTION_ALREADY_COVERED` does not consume one of *max_rows*' slots —
+    see the loop's own comment for why. A `BLOCKED_ON_UPSTREAM` row
+    (#4457) no longer gets a slot-free pass of its own once its gap is
+    filed/linked: it falls through into the ordinary plan-leg flow, same
+    as any other remainder, and so counts toward the cap exactly like one.
 
     *coordinator_owned_docs* (#4079a, :func:`coord.models.coordinator_owned_docs`)
     and *process_upstream_gaps* (#4079c,
@@ -3152,13 +3162,7 @@ def run_followthrough_sweep(
     :func:`~coord.board_doctor_followthrough.run_followthrough` so a plan
     naming a coordinator-owned doc, or a parent whose resolution text
     itself carries a `BLOCKED_ON_UPSTREAM` marker, is handled there rather
-    than closing the parent on either. *run_followthrough*'s own
-    ``already_upstream_parked`` argument is seeded here from
-    :func:`~coord.board_doctor_followthrough.upstream_parked_keys`'s read of
-    the durable decision log — the same "already filed → reuse, don't
-    rewrite" shape *already_refiled* uses for :func:`run_refile_sweep` below
-    — so a row this (or an earlier) sweep already parked is never
-    re-commented on.
+    than closing the parent on either.
 
     *rejected_signature_loader* (default
     :func:`_load_rejected_followthrough_signature`, #4215) seeds
@@ -3172,10 +3176,9 @@ def run_followthrough_sweep(
     raises reads as "nothing rejected to compare against" rather than
     aborting the whole sweep. A row this check short-circuits does not
     consume one of *max_rows*' slots either, for the same reason the
-    already-covered/upstream-parked rows above do not.
+    already-covered row above does not.
     """
     from coord.drive_queue import parse_key as _parse_row_key  # noqa: PLC0415
-    from coord.state import board_doctor_decisions  # noqa: PLC0415
 
     if board is None:
         from coord.state import build_board  # noqa: PLC0415
@@ -3190,9 +3193,6 @@ def run_followthrough_sweep(
         rejected_signature_loader or _load_rejected_followthrough_signature
     )
     row_writer = writer or board_doctor_followthrough.GitHubFollowThroughWriter()
-    already_parked: set[str] = board_doctor_followthrough.upstream_parked_keys(
-        board_doctor_decisions()
-    )
     cap = getattr(
         getattr(config, "board_doctor", None), "followthrough_cap",
         board_doctor_followthrough.DEFAULT_FOLLOWUP_CAP,
@@ -3300,7 +3300,6 @@ def run_followthrough_sweep(
                         )
                     )
                 ),
-                already_upstream_parked=row.key in already_parked,
                 already_rejected_unchanged=already_rejected_unchanged,
                 dry_run=dry_run,
                 auto_queue=auto_queue,
@@ -3321,16 +3320,17 @@ def run_followthrough_sweep(
             dispatched += 1
             continue
         dispositions.append(disposition)
-        # Neither `ACTION_ALREADY_COVERED` nor an upstream-parked or
-        # rejected-unchanged disposition dispatches a plan leg, and by
-        # design none of them ever resolves on its own (the parent stays
-        # open as the tracker) — counting any of them toward the cap would
-        # starve the rest of the sweep's real budget indefinitely (#4079c,
-        # see the cap's own comment above).
+        # Neither `ACTION_ALREADY_COVERED` nor a rejected-unchanged
+        # disposition dispatches a plan leg, so counting either toward the
+        # cap would starve the rest of the sweep's real budget indefinitely
+        # (#4079c, see the cap's own comment above). `ACTION_UPSTREAM_
+        # PARKED` (#4457) is the same shape, but ONLY as a `dry_run`
+        # preview — a real run falls through into the ordinary plan-leg
+        # flow once its gap is filed/linked and never returns this action,
+        # so it counts toward the cap like any other dispatched row.
         if disposition.action not in (
             board_doctor_followthrough.ACTION_ALREADY_COVERED,
             board_doctor_followthrough.ACTION_UPSTREAM_PARKED,
-            board_doctor_followthrough.ACTION_UPSTREAM_ALREADY_PARKED,
             board_doctor_followthrough.ACTION_REJECTED_UNCHANGED,
         ):
             dispatched += 1
@@ -9997,8 +9997,8 @@ def run_sweep(
             # per-row failure inside `run_followthrough_sweep` is already
             # contained there and never reaches here, but this is the
             # outer belt for anything upstream of that row loop (reading
-            # the decision log for `already_parked`, building the board
-            # when none was passed, …) — one bad round must still let
+            # the decision log for `already_rejected_unchanged`, building
+            # the board when none was passed, …) — one bad round must still let
             # every OTHER pass in this function run and the CLI exit 0.
             _log.warning(
                 "board-doctor: merged-partial follow-through sweep failed "
