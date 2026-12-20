@@ -3722,12 +3722,28 @@ def is_ci_rerun_candidate_reason(reason: str | None) -> bool:
     (``_open_pr_stall_ci_rerun_row``) to reuse rather than re-deriving the
     same two-prefix disjunction locally (#2096: one question, one
     answer). Both readings name a check that is either unrelated to the
-    diff (verdictless — never said anything about the code) or failed for
-    a reason the diff itself cannot fix (e.g. quadraui#1942's release-
-    ordering failure, resolved by nothing but a later CI attempt) — the
-    two shapes #4454 names as this sweep's CI-rerun candidates.
+    diff (verdictless — never said anything about the code) or a plain
+    terminal "checks failed" verdict — the two shapes #4454 names as this
+    sweep's CI-rerun candidates (one job's failure may be unrelated to the
+    diff, e.g. quadraui#1942's release-ordering failure that nothing but a
+    later CI attempt could resolve; the other may be a real regression the
+    diff caused — see that caller's own one-shot rerun bound).
+
+    Matches as a SUBSTRING, never anchored to position 0. That caller's
+    *reason* is never the bare :data:`CI_INFRA_PREFIX`/:data:`CI_FAILED_
+    PREFIX` text :func:`is_ci_infra_reason`/:func:`is_ci_failed_reason`
+    were built to classify — it is a drive-queue entry's
+    ``entry.last_reason``, which `coord.drive.Driver._drive_exit_summary`
+    has already wrapped as ``f"drive exited for {ident}
+    (exit_code=...): {message}"``, putting the CI prefix mid-string. Same
+    convention :func:`coord.drive_queue._is_merge_gate_block_reason`
+    already uses for its own `CI_ABSENT_PREFIX` check, for the identical
+    reason (see that function's docstring).
     """
-    return is_ci_infra_reason(reason) or is_ci_failed_reason(reason)
+    if not reason:
+        return False
+    lowered = reason.lower()
+    return CI_INFRA_PREFIX.lower() in lowered or CI_FAILED_PREFIX.lower() in lowered
 
 
 # #2252: the reason string prefix for a `checks_failed` entry whose failing

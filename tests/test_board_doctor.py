@@ -15402,6 +15402,28 @@ class TestOpenPrStallRows:
             machines=[],
         )
 
+    @staticmethod
+    def _wrapped_drive_exit_reason(
+        repo: str, issue: int, inner_reason: str, *, exit_code: int = 1,
+    ) -> str:
+        """Builds a REAL drive-queue ``last_reason`` by calling
+        `coord.drive.Driver._drive_exit_summary` itself (#4454 review round
+        1), rather than hand-typing the ``f"drive exited for {ident}
+        (exit_code=...): {message}"`` envelope — a hand-typed copy is
+        exactly what let an earlier round of this test seed a shape no
+        real drive-queue row ever has (the CI prefix at position 0,
+        instead of mid-string)."""
+        from coord.drive import Driver, DriveOptions  # noqa: PLC0415
+
+        driver = Driver(
+            repo=repo, issue=issue,
+            opts=DriveOptions(machine="precision", poll=1.0),
+            config=None,
+        )
+        driver._last_exit_message = inner_reason
+        summary, _details = driver._drive_exit_summary(exit_code, None)
+        return summary
+
     def test_a_terminal_failure_with_no_reason_is_classified_no_reason(self) -> None:
         rows = open_pr_stall_rows(
             self._config(),
@@ -15472,10 +15494,14 @@ class TestOpenPrStallRows:
         """#4454: a `CI infra:` reading (every failing check verdictless
         — says nothing about the code, i.e. unrelated to the diff) is a
         CI-rerun candidate, not a plain human-paged
-        ``CAUSE_OPEN_PR_STALL_WITH_REASON``."""
+        ``CAUSE_OPEN_PR_STALL_WITH_REASON`` — even wrapped in the REAL
+        ``drive exited for ... (exit_code=...): ...`` envelope a terminal
+        drive-queue row actually carries (review round 1: a hand-typed
+        bare-prefix reason never occurs in production)."""
         from coord.merge_queue import CI_INFRA_PREFIX
 
-        reason = f"{CI_INFRA_PREFIX} windows (cancelled) — no verdict about the code"
+        inner = f"{CI_INFRA_PREFIX} windows (cancelled) — no verdict about the code"
+        reason = self._wrapped_drive_exit_reason("acme/widgets", 901, inner)
         rows = open_pr_stall_rows(
             self._config(),
             list_open_prs=lambda repo: [
@@ -15498,10 +15524,12 @@ class TestOpenPrStallRows:
         """#4454: a plain terminal `CI failed:` reading — the quadraui#1942
         release-ordering shape, where the failing job ran but for a reason
         outside the diff entirely — is the SAME CI-rerun candidate as the
-        verdictless shape above."""
+        verdictless shape above, also wrapped in the real drive-exit
+        envelope."""
         from coord.merge_queue import CI_FAILED_PREFIX
 
-        reason = f"{CI_FAILED_PREFIX} cargo publish --dry-run (failure)"
+        inner = f"{CI_FAILED_PREFIX} cargo publish --dry-run (failure)"
+        reason = self._wrapped_drive_exit_reason("acme/widgets", 902, inner)
         rows = open_pr_stall_rows(
             self._config(),
             list_open_prs=lambda repo: [
@@ -15521,7 +15549,8 @@ class TestOpenPrStallRows:
     def test_a_ci_rerun_already_redispatched_is_classified_exhausted(self) -> None:
         from coord.merge_queue import CI_FAILED_PREFIX
 
-        reason = f"{CI_FAILED_PREFIX} checks failed: windows"
+        inner = f"{CI_FAILED_PREFIX} checks failed: windows"
+        reason = self._wrapped_drive_exit_reason("acme/widgets", 903, inner)
         rows = open_pr_stall_rows(
             self._config(),
             list_open_prs=lambda repo: [
@@ -15539,6 +15568,39 @@ class TestOpenPrStallRows:
         assert rows[0].cause == CAUSE_OPEN_PR_STALL_CI_RERUN_EXHAUSTED
         assert rows[0].evidence[0] == "pr=#32"
         assert "already auto-reran CI once" in rows[0].evidence[-1]
+
+    def test_a_quadraui_1942_shaped_reason_is_classified_ci_rerun(self) -> None:
+        """#4454 review round 1: the parent issue's OWN quoted stall shape
+        (quadraui#1942's release-ordering `cargo publish --dry-run`
+        failure, reaching the drive-queue row wrapped by
+        `Driver._drive_exit_summary`, never as a bare `CI failed:` prefix
+        at position 0) must classify as a CI-rerun candidate — the exact
+        production input the earlier (now-fixed) `startswith`-based
+        classifier could never match."""
+        from coord.merge_queue import CI_FAILED_PREFIX
+
+        inner = f"{CI_FAILED_PREFIX} cargo publish --dry-run (failure)"
+        reason = self._wrapped_drive_exit_reason(
+            "quadraui/quadraui", 1942, inner, exit_code=4,
+        )
+        assert reason.startswith("drive exited for quadraui/quadraui#1942")
+        assert not reason.startswith(CI_FAILED_PREFIX)
+        assert CI_FAILED_PREFIX in reason
+
+        rows = open_pr_stall_rows(
+            self._config(Repo(name="quadraui/quadraui", github="quadraui/quadraui")),
+            list_open_prs=lambda repo: [
+                {"number": 99, "title": "x", "headRefName": "issue-1942-fix"},
+            ],
+            get_drive_queue_entry=lambda repo, issue: {
+                "repo_name": repo, "issue_number": issue,
+                "state": STATE_FAILED, "last_reason": reason,
+            },
+            queue_items=[],
+        )
+
+        assert len(rows) == 1
+        assert rows[0].cause == CAUSE_OPEN_PR_STALL_CI_RERUN
 
     def test_a_row_already_live_in_the_merge_queue_is_skipped(self) -> None:
         rows = open_pr_stall_rows(
