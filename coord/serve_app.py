@@ -11718,11 +11718,13 @@ def build_app(
         # complements, and this walk costs one `gh` call per repo on every
         # firing). Unconditional, no `coordinator.yml` kill switch: unlike
         # auto-drain/auto-revalidate this never mutates anything beyond the
-        # bounded one-shot requeue `coord.board_doctor.
-        # _default_open_pr_stall_redispatch` itself already limits via
-        # `run_open_pr_stall_sweep`'s own convergence budget, so there is
-        # no separate opt-in to gate on. `COORD_OPEN_PR_STALL_INTERVAL=0`
-        # disables it, same convention as every other env-tunable loop here.
+        # bounded one-shot requeue — `coord.board_doctor.
+        # open_pr_stall_rows`'s own durable, audit-log-backed memory (see
+        # `coord.board_doctor.OPEN_PR_STALL_REDISPATCH_EVENT`) caps that at
+        # exactly one re-dispatch per stall regardless of this loop's own
+        # cadence, so there is no separate opt-in to gate on.
+        # `COORD_OPEN_PR_STALL_INTERVAL=0` disables it, same convention as
+        # every other env-tunable loop here.
         try:
             open_pr_stall_interval = float(
                 os.environ.get("COORD_OPEN_PR_STALL_INTERVAL", "900")

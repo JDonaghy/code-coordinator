@@ -36,6 +36,7 @@ from coord.board_doctor import (
     CAUSE_MERGED_PARTIAL,
     CAUSE_NEXT_ACTION_UNPERFORMED,
     CAUSE_OPEN_PR_STALL_NO_REASON,
+    CAUSE_OPEN_PR_STALL_REDISPATCH_EXHAUSTED,
     CAUSE_OPEN_PR_STALL_WITH_REASON,
     CAUSE_PR_CLOSED_WITHOUT_MERGING,
     CAUSE_SMOKE_NO_VERDICT,
@@ -15320,6 +15321,34 @@ class TestOpenPrStallRows:
         assert rows[0].cause == CAUSE_OPEN_PR_STALL_WITH_REASON
         assert rows[0].evidence == ("pr=#11", "out of disk space")
 
+    def test_a_reason_less_failure_already_redispatched_is_classified_exhausted(
+        self,
+    ) -> None:
+        """A reason-less terminal failure whose
+        *already_redispatched* check reports the row's one bounded
+        re-dispatch as already spent is classified
+        ``CAUSE_OPEN_PR_STALL_REDISPATCH_EXHAUSTED`` — paged, not
+        auto-dispatched again — regardless of what the generic
+        board-doctor convergence counter (which the hourly sweep's
+        ``clear_absent_rows`` can wipe) currently reads."""
+        rows = open_pr_stall_rows(
+            self._config(),
+            list_open_prs=lambda repo: [
+                {"number": 18, "title": "x", "headRefName": "issue-508-fix"},
+            ],
+            get_drive_queue_entry=lambda repo, issue: {
+                "repo_name": repo, "issue_number": issue,
+                "state": STATE_FAILED, "last_reason": "",
+            },
+            queue_items=[],
+            already_redispatched=lambda repo, issue: True,
+        )
+
+        assert len(rows) == 1
+        assert rows[0].cause == CAUSE_OPEN_PR_STALL_REDISPATCH_EXHAUSTED
+        assert rows[0].evidence[0] == "pr=#18"
+        assert "already auto-redispatched" in rows[0].evidence[1]
+
     def test_a_row_already_live_in_the_merge_queue_is_skipped(self) -> None:
         rows = open_pr_stall_rows(
             self._config(),
@@ -15544,3 +15573,151 @@ class TestRunOpenPrStallSweep:
         assert recorded[0]["repo"] == "acme/widgets"
         assert recorded[0]["issue"] == 606
         assert [d.action for d in report.decisions] == ["alert"]
+
+    def test_default_redispatch_records_a_durable_audit_marker_on_success(
+        self, monkeypatch,
+    ) -> None:
+        """The marker :func:`open_pr_stall_rows`'s default
+        *already_redispatched* check reads back — see the big durability
+        regression below for why this has to be an audit row rather than
+        the generic convergence counter."""
+        from coord import board_doctor_permissions
+
+        monkeypatch.setattr(
+            board_doctor_permissions, "sweep_drive_queue_requeue",
+            lambda *a, **k: {"requeued": True, "entry_id": 1, "removal": None, "detail": "ok"},
+        )
+        row = _row("acme/widgets#608", CAUSE_OPEN_PR_STALL_NO_REASON, fresh=True)
+
+        run_open_pr_stall_sweep([row])
+
+        from coord.audit import query_audit_log
+
+        result = query_audit_log(
+            event_type="open_pr_stall_redispatched", repo="acme/widgets", issue=608,
+        )
+        assert len(result["entries"]) == 1
+
+    def test_default_redispatch_records_nothing_on_a_noop(self, monkeypatch) -> None:
+        from coord import board_doctor_permissions
+
+        monkeypatch.setattr(
+            board_doctor_permissions, "sweep_drive_queue_requeue",
+            lambda *a, **k: {"requeued": False, "entry_id": None, "removal": None, "detail": "gone"},
+        )
+        row = _row("acme/widgets#609", CAUSE_OPEN_PR_STALL_NO_REASON, fresh=True)
+
+        run_open_pr_stall_sweep([row])
+
+        from coord.audit import query_audit_log
+
+        result = query_audit_log(
+            event_type="open_pr_stall_redispatched", repo="acme/widgets", issue=609,
+        )
+        assert result["entries"] == []
+
+
+class TestOpenPrStallRedispatchSurvivesHourlyClear:
+    """The ONE bounded re-dispatch must still be exactly one in
+    production, where the hourly ``coord drive-queue
+    sweep`` (:func:`run_sweep` -> :func:`sweep` with
+    ``clear_absent_rows=True``) runs between the re-dispatch and the
+    re-dispatched leg's next failure — and that full-sweep clear loop
+    wipes EVERY board-doctor counter (including namespaced ones written
+    by other callers) whose row is absent from ITS OWN current stuck set,
+    which this row always is while sitting ``running``/``waiting``
+    instead of ``failed``.
+
+    This reproduces that exact sequence end to end: redispatch via the
+    REAL default dispatcher (so the real audit-log write happens), run a
+    full ``sweep([], clear_absent_rows=True)`` against an otherwise-empty
+    stuck set in between (the hourly sweep seeing nothing else stuck,
+    exactly as it would while this leg is still running), then confirm
+    the row's SECOND reason-less terminal failure is classified
+    ``CAUSE_OPEN_PR_STALL_REDISPATCH_EXHAUSTED`` and paged — never
+    auto-dispatched a second time.
+    """
+
+    @staticmethod
+    def _config() -> Config:
+        return Config(
+            repos=[Repo(name="acme/widgets", github="acme/widgets")], machines=[],
+        )
+
+    def test_second_occurrence_after_an_intervening_full_sweep_is_still_paged(
+        self, monkeypatch,
+    ) -> None:
+        from coord import board_doctor, board_doctor_permissions
+
+        monkeypatch.setattr(
+            board_doctor_permissions, "sweep_drive_queue_requeue",
+            lambda *a, **k: {"requeued": True, "entry_id": 1, "removal": None, "detail": "ok"},
+        )
+
+        # First occurrence: reason-less terminal failure, classified and
+        # auto-dispatched (the REAL default dispatcher, so it records the
+        # durable audit marker for real).
+        first_rows = open_pr_stall_rows(
+            self._config(),
+            list_open_prs=lambda repo: [
+                {"number": 20, "title": "x", "headRefName": "issue-610-fix"},
+            ],
+            get_drive_queue_entry=lambda repo, issue: {
+                "repo_name": repo, "issue_number": issue,
+                "state": STATE_FAILED, "last_reason": "",
+            },
+            queue_items=[],
+        )
+        assert [r.cause for r in first_rows] == [CAUSE_OPEN_PR_STALL_NO_REASON]
+
+        redispatched: list[str] = []
+        first_report = run_open_pr_stall_sweep(
+            first_rows,
+            auto_dispatchers={
+                CAUSE_OPEN_PR_STALL_NO_REASON: (
+                    lambda r: redispatched.append(r.key)
+                    or board_doctor._default_open_pr_stall_redispatch(r)
+                ),
+            },
+        )
+        assert redispatched == ["acme/widgets#610"]
+        assert [d.action for d in first_report.decisions] == ["auto-dispatch"]
+
+        # Between occurrences: the row is now `running`/`waiting`, so it is
+        # absent from the hourly sweep's own stuck-row walk. A full
+        # `sweep(..., clear_absent_rows=True)` call over an otherwise-empty
+        # stuck set reproduces that exactly — this is the call the review
+        # identified as wiping the generic convergence counter.
+        sweep([], clear_absent_rows=True)
+
+        # Second occurrence: the SAME row, terminally failed again with no
+        # reason recorded. The durable audit marker (not the
+        # just-cleared convergence counter) is what must now classify it
+        # as exhausted.
+        second_rows = open_pr_stall_rows(
+            self._config(),
+            list_open_prs=lambda repo: [
+                {"number": 20, "title": "x", "headRefName": "issue-610-fix"},
+            ],
+            get_drive_queue_entry=lambda repo, issue: {
+                "repo_name": repo, "issue_number": issue,
+                "state": STATE_FAILED, "last_reason": "",
+            },
+            queue_items=[],
+        )
+        assert [r.cause for r in second_rows] == [
+            CAUSE_OPEN_PR_STALL_REDISPATCH_EXHAUSTED,
+        ]
+
+        paged: list[str] = []
+        second_report = run_open_pr_stall_sweep(
+            second_rows,
+            auto_dispatchers={
+                CAUSE_OPEN_PR_STALL_NO_REASON: lambda r: (_ for _ in ()).throw(
+                    AssertionError("must never auto-dispatch a second time")
+                ),
+            },
+            alert_dispatcher=lambda r: paged.append(r.key) or True,
+        )
+        assert paged == ["acme/widgets#610"]
+        assert [d.action for d in second_report.decisions] == ["alert"]
