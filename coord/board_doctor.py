@@ -10192,5 +10192,288 @@ def run_test_failure_edge_sweep(
     return report
 
 
+#: The cause minted for an open PR whose drive-queue row is terminally
+#: ``failed`` with no recorded reason — :func:`run_open_pr_stall_sweep`'s
+#: one auto-tier cause. Mapped to :data:`TIER_AUTO` by
+#: :func:`_open_pr_stall_tier_of`, so :func:`sweep` hands it to
+#: :func:`_default_open_pr_stall_redispatch` while under its
+#: convergence limit.
+CAUSE_OPEN_PR_STALL_NO_REASON = "open-pr-stall-terminal-no-reason"
+
+#: The cause minted for an open PR whose drive-queue row is terminally
+#: ``failed`` WITH a recorded reason — mapped to :data:`TIER_ALERT`, so a
+#: human sees the reason instead of an automatic retry.
+CAUSE_OPEN_PR_STALL_WITH_REASON = "open-pr-stall-terminal-with-reason"
+
+#: :func:`sweep`'s *counter_namespace* for :func:`run_open_pr_stall_sweep` —
+#: its own independent convergence budget, isolated from the hourly
+#: :func:`run_sweep` call and every other namespaced caller, so this
+#: sweep's cadence never borrows (or exhausts) a counter another pass
+#: relies on for the same drive-queue key.
+OPEN_PR_STALL_COUNTER_NAMESPACE = "open-pr-stall"
+
+
+def _open_pr_stall_branch_issue_number(branch: str) -> int | None:
+    """N from an ``issue-{N}-*`` branch name, or ``None`` for anything else.
+
+    Delegates to :func:`coord.reconcile._extract_issue_number` — the same
+    regex the stale-PR sweep already uses to answer "is this a coord-
+    managed branch" — so the two sweeps that both walk
+    ``github_ops.list_open_prs`` never disagree about which PRs are
+    theirs to look at.
+    """
+    from coord.reconcile import _extract_issue_number  # noqa: PLC0415
+
+    return _extract_issue_number(branch)
+
+
+def _open_pr_stall_merge_checks_pending(
+    repo_name: str, issue_number: int, *, queue_items: Sequence[Any],
+) -> bool:
+    """Whether *repo_name*/*issue_number* already has a LIVE merge-queue
+    entry — one in :data:`coord.merge_queue.LIVE_QUEUE_STATES` (``pending``,
+    ``merging``, or ``conflict``).
+
+    These are exactly the states the daemon's own ``_auto_drain_tick``
+    reads and mutates on every tick (``pending`` is the set it evaluates
+    for ``READY``; ``conflict`` is what its own reconcile step re-tests).
+    :func:`open_pr_stall_rows` skips any row this is true for, so the two
+    sweeps never act on the same row in the same window.
+    """
+    from coord.merge_queue import LIVE_QUEUE_STATES  # noqa: PLC0415
+
+    return any(
+        item.repo_name == repo_name
+        and item.issue_number == issue_number
+        and item.state in LIVE_QUEUE_STATES
+        for item in queue_items
+    )
+
+
+def open_pr_stall_rows(
+    config: Any,
+    *,
+    list_open_prs: Callable[[str], list[dict]] | None = None,
+    get_drive_queue_entry: Callable[[str, int], dict | None] | None = None,
+    queue_items: Sequence[Any] | None = None,
+) -> list[StuckRow]:
+    """The impure collector for :func:`run_open_pr_stall_sweep`: every open
+    PR on an ``issue-{N}-*`` branch, across every configured repo, whose
+    drive-queue row is both NOT already live in the merge queue (see
+    :func:`_open_pr_stall_merge_checks_pending`) and classifies as this
+    sweep's one known shape — a terminally ``failed`` row, with or without
+    a recorded reason.
+
+    A PR with no drive-queue row at all is left out entirely: it has no
+    `coord` assignment to classify or act on, which is a different sweep's
+    job. Likewise a drive-queue row in any state other than ``failed`` —
+    this sweep adds classifications incrementally, one shape at a time, and
+    only the terminal-failure shape is wired up here.
+
+    *list_open_prs* defaults to :func:`coord.github_ops.list_open_prs`;
+    *get_drive_queue_entry* to :func:`coord.state.get_drive_queue_entry`;
+    *queue_items* to a fresh :func:`coord.merge_queue.load_queue` read done
+    once up front, so every repo's rows are checked against the SAME
+    merge-queue snapshot rather than one that can change mid-walk. All
+    three are injectable so a test never needs a live `gh` call or a real
+    DB.
+
+    A repo whose PR listing raises (unreachable, renamed, rate-limited) is
+    skipped for this call — a transient `gh` failure for one repo must not
+    sink every other repo's walk.
+    """
+    from coord import github_ops  # noqa: PLC0415
+    from coord.drive_queue import STATE_FAILED, QueueEntry, entry_key  # noqa: PLC0415
+    from coord.merge_queue import load_queue  # noqa: PLC0415
+    from coord.state import get_drive_queue_entry as _state_get_entry  # noqa: PLC0415
+
+    _list_open_prs = list_open_prs or github_ops.list_open_prs
+    _get_entry = get_drive_queue_entry or _state_get_entry
+    _queue_items = load_queue() if queue_items is None else queue_items
+
+    rows: list[StuckRow] = []
+    for repo_cfg in getattr(config, "repos", None) or []:
+        repo_name = getattr(repo_cfg, "name", None)
+        github_repo = getattr(repo_cfg, "github", None)
+        if not repo_name or not github_repo:
+            continue
+        try:
+            prs = _list_open_prs(github_repo)
+        except Exception:  # noqa: BLE001 — an unreachable repo is skipped, not fatal
+            _log.debug(
+                "open-pr-stall: could not list open PRs for %s", repo_name,
+                exc_info=True,
+            )
+            continue
+        for pr in prs:
+            branch = pr.get("headRefName") or ""
+            pr_number = pr.get("number")
+            issue_number = _open_pr_stall_branch_issue_number(branch)
+            if issue_number is None:
+                continue
+            if _open_pr_stall_merge_checks_pending(
+                repo_name, issue_number, queue_items=_queue_items,
+            ):
+                continue
+            raw = _get_entry(repo_name, issue_number)
+            if raw is None:
+                continue
+            entry = QueueEntry.from_row(raw)
+            if entry.state != STATE_FAILED:
+                continue
+            key = entry_key(repo_name, issue_number)
+            evidence = (f"pr=#{pr_number}",) + (
+                (entry.last_reason,) if entry.last_reason else ()
+            )
+            rows.append(
+                StuckRow(
+                    queue="drive-queue",
+                    key=key,
+                    state=entry.state,
+                    cause=(
+                        CAUSE_OPEN_PR_STALL_WITH_REASON
+                        if entry.last_reason
+                        else CAUSE_OPEN_PR_STALL_NO_REASON
+                    ),
+                    confidence=queue_diagnose.CONFIDENCE_HIGH,
+                    evidence=evidence,
+                    fresh=True,
+                )
+            )
+    return rows
+
+
+def _open_pr_stall_tier_of(cause: str) -> str:
+    """The one tier decision :func:`run_open_pr_stall_sweep` needs: the
+    reason-less terminal failure is auto-actionable, the one WITH a
+    recorded reason is a human's to read.
+    """
+    return TIER_AUTO if cause == CAUSE_OPEN_PR_STALL_NO_REASON else TIER_ALERT
+
+
+def _default_open_pr_stall_redispatch(row: StuckRow) -> bool:
+    """Bounded re-dispatch for a terminally-failed, reason-less row: put it
+    back on the drive queue at its declared position so the ordinary tick
+    relaunches its work leg from scratch.
+
+    Delegates to :func:`coord.board_doctor_permissions.sweep_drive_queue_requeue`
+    — the same sweep-authorized remove-then-re-add primitive
+    :func:`coord.drive_queue.requeue_after_conflict_fix` already uses for
+    its own CI-green case — rather than writing the row's columns
+    directly. Returns ``False`` (never raises) for a row already gone from
+    the queue, a deploy-gate hold that cannot be reset, or any other
+    refusal :func:`coord.board_doctor_permissions.sweep_drive_queue_requeue`
+    raises for — :func:`sweep` does not wrap this call itself, so this
+    function owns catching its own failures and reporting them as a no-op
+    rather than a crashed sweep.
+    """
+    from coord.board_doctor_permissions import sweep_drive_queue_requeue  # noqa: PLC0415
+    from coord.drive_queue import parse_key  # noqa: PLC0415
+
+    parsed = parse_key(row.key)
+    if parsed is None:
+        return False
+    repo_name, issue_number = parsed
+    try:
+        result = sweep_drive_queue_requeue(repo_name, issue_number)
+    except Exception:  # noqa: BLE001 — unconfirmed write, not a sweep crash
+        _log.warning(
+            "open-pr-stall: requeue failed for %s#%s", repo_name, issue_number,
+            exc_info=True,
+        )
+        return False
+    return bool(result.get("requeued"))
+
+
+def _default_open_pr_stall_pager(row: StuckRow) -> bool:
+    """Default *alert_dispatcher* for :func:`run_open_pr_stall_sweep`:
+    one operational audit row per paged stall, naming the recorded reason
+    so an operator reading ``coord audit`` sees why the row was left alone
+    instead of auto-retried.
+
+    Returns ``True`` unconditionally — the audit write is local and
+    best-effort by `coord.audit.record_audit`'s own contract, so there is
+    nothing here that can report an unconfirmed delivery as confirmed.
+    """
+    from coord.audit import record_audit  # noqa: PLC0415
+    from coord.drive_queue import parse_key  # noqa: PLC0415
+
+    parsed = parse_key(row.key)
+    repo_name, issue_number = parsed if parsed is not None else (None, None)
+    reason = next(
+        (e for e in row.evidence if not e.startswith("pr=")), "no reason recorded",
+    )
+    record_audit(
+        tier="operational",
+        category="merge",
+        event_type="open_pr_stall_paged",
+        actor="board-doctor",
+        summary=(
+            f"open PR stall: {row.key} is terminally failed and not "
+            f"progressing — {reason}"
+        ),
+        repo=repo_name,
+        issue=issue_number,
+        details={"cause": row.cause, "evidence": list(row.evidence)},
+    )
+    return True
+
+
+def run_open_pr_stall_sweep(
+    rows: Sequence[StuckRow],
+    *,
+    auto_dispatchers: Mapping[str, Callable[[StuckRow], bool]] | None = None,
+    alert_dispatcher: Callable[[StuckRow], bool | str] | None = None,
+    dry_run: bool = False,
+    convergence_limit: int = 2,
+    sweep_id: str | None = None,
+) -> SweepReport:
+    """The dispatch half of the open-PR stall sweep: hand *rows* (built by
+    :func:`open_pr_stall_rows`) to the generic :func:`sweep` harness with
+    this sweep's own tier/dispatcher wiring.
+
+    *convergence_limit* defaults to ``2`` — not :data:`CONVERGENCE_LIMIT`
+    — so the ONE bounded re-dispatch :data:`CAUSE_OPEN_PR_STALL_NO_REASON`
+    gets is exactly one: :func:`sweep` takes the auto path while
+    ``count < convergence_limit``, and a row's very FIRST observation of a
+    cause already records ``count=1``, so ``2`` is what gives it exactly
+    one auto-dispatch (at ``count=1``) before a row still reaching this
+    same cause on the very next sweep (the re-dispatched leg failed again
+    with no reason, ``count=2``) falls straight to the alert path instead
+    of being re-dispatched a second time.
+
+    *auto_dispatchers*/*alert_dispatcher* default to
+    :func:`_default_open_pr_stall_redispatch` (keyed to
+    :data:`CAUSE_OPEN_PR_STALL_NO_REASON`) and
+    :func:`_default_open_pr_stall_pager`; both injectable for a test that
+    wants to assert on calls rather than real requeue/audit I/O.
+
+    ``clear_absent_rows=False`` and :data:`OPEN_PR_STALL_COUNTER_NAMESPACE`
+    are forced, the same reasons :func:`run_test_failure_edge_sweep` forces
+    its own: *rows* is a deliberately narrow walk (open PRs only, one
+    cause shape), so a row outside it must never read as "resolved," and
+    this sweep's own cadence must not share a convergence counter with the
+    hourly :func:`run_sweep` call.
+    """
+    return sweep(
+        rows,
+        tier_of=_open_pr_stall_tier_of,
+        auto_dispatchers=(
+            auto_dispatchers
+            if auto_dispatchers is not None
+            else {CAUSE_OPEN_PR_STALL_NO_REASON: _default_open_pr_stall_redispatch}
+        ),
+        alert_dispatcher=(
+            alert_dispatcher if alert_dispatcher is not None
+            else _default_open_pr_stall_pager
+        ),
+        dry_run=dry_run,
+        convergence_limit=convergence_limit,
+        sweep_id=sweep_id,
+        clear_absent_rows=False,
+        counter_namespace=OPEN_PR_STALL_COUNTER_NAMESPACE,
+    )
+
+
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)

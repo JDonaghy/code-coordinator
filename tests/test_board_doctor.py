@@ -35,6 +35,8 @@ from coord.board_doctor import (
     CAUSE_MERGE_PENDING_STUCK,
     CAUSE_MERGED_PARTIAL,
     CAUSE_NEXT_ACTION_UNPERFORMED,
+    CAUSE_OPEN_PR_STALL_NO_REASON,
+    CAUSE_OPEN_PR_STALL_WITH_REASON,
     CAUSE_PR_CLOSED_WITHOUT_MERGING,
     CAUSE_SMOKE_NO_VERDICT,
     CAUSE_STRANDED_PREREQ,
@@ -87,12 +89,14 @@ from coord.board_doctor import (
     merged_partial_rows,
     next_action_unperformed_rows,
     no_progress_rows,
+    open_pr_stall_rows,
     predicted_after_target_drop_reason,
     relatedness_candidate_issues_for_repo,
     run_already_done_verify_sweep,
     run_base_sync_fix_ceiling_sweep,
     run_conflict_fix_ceiling_pending_sweep,
     run_followthrough_sweep,
+    run_open_pr_stall_sweep,
     run_pending_refile_close_sweep,
     run_refile_sweep,
     run_relatedness_cluster_sweep,
@@ -121,6 +125,7 @@ from coord.drive_queue import (
     QueueEntry,
     STATE_BLOCKED,
     STATE_DONE,
+    STATE_FAILED,
     STATE_MERGED_PARTIAL,
     STATE_PARKED,
     STATE_RUNNING,
@@ -15330,3 +15335,279 @@ class TestRunSweepRelatednessClusterIntegration:
         )
 
         assert report.relatedness_clusters == []
+
+
+class TestOpenPrStallRows:
+    """coord.board_doctor.open_pr_stall_rows -- the impure collector for
+    the open-PR stall sweep: walks every configured repo's open PRs on an
+    issue-{N}-* branch and classifies the ones whose drive-queue row is a
+    terminal failure, skipping anything the merge queue already owns and
+    anything with no drive-queue assignment at all."""
+
+    @staticmethod
+    def _config(*repos: Repo) -> Config:
+        return Config(
+            repos=list(repos) or [Repo(name="acme/widgets", github="acme/widgets")],
+            machines=[],
+        )
+
+    def test_a_terminal_failure_with_no_reason_is_classified_no_reason(self) -> None:
+        rows = open_pr_stall_rows(
+            self._config(),
+            list_open_prs=lambda repo: [
+                {"number": 10, "title": "x", "headRefName": "issue-501-fix"},
+            ],
+            get_drive_queue_entry=lambda repo, issue: {
+                "repo_name": repo, "issue_number": issue,
+                "state": STATE_FAILED, "last_reason": "",
+            },
+            queue_items=[],
+        )
+
+        assert len(rows) == 1
+        assert rows[0].key == "acme/widgets#501"
+        assert rows[0].cause == CAUSE_OPEN_PR_STALL_NO_REASON
+        assert rows[0].fresh is True
+        assert rows[0].evidence == ("pr=#10",)
+
+    def test_a_terminal_failure_with_a_reason_is_classified_with_reason(self) -> None:
+        rows = open_pr_stall_rows(
+            self._config(),
+            list_open_prs=lambda repo: [
+                {"number": 11, "title": "x", "headRefName": "issue-502-fix"},
+            ],
+            get_drive_queue_entry=lambda repo, issue: {
+                "repo_name": repo, "issue_number": issue,
+                "state": STATE_FAILED, "last_reason": "out of disk space",
+            },
+            queue_items=[],
+        )
+
+        assert len(rows) == 1
+        assert rows[0].cause == CAUSE_OPEN_PR_STALL_WITH_REASON
+        assert rows[0].evidence == ("pr=#11", "out of disk space")
+
+    def test_a_row_already_live_in_the_merge_queue_is_skipped(self) -> None:
+        rows = open_pr_stall_rows(
+            self._config(),
+            list_open_prs=lambda repo: [
+                {"number": 12, "title": "x", "headRefName": "issue-503-fix"},
+            ],
+            get_drive_queue_entry=lambda repo, issue: {
+                "repo_name": repo, "issue_number": issue,
+                "state": STATE_FAILED, "last_reason": "",
+            },
+            queue_items=[
+                SimpleNamespace(repo_name="acme/widgets", issue_number=503, state="pending"),
+            ],
+        )
+
+        assert rows == []
+
+    def test_a_pr_with_no_drive_queue_row_is_skipped(self) -> None:
+        """No `coord` assignment at all is a different sweep's job (#4455),
+        not this one's to classify or act on."""
+        rows = open_pr_stall_rows(
+            self._config(),
+            list_open_prs=lambda repo: [
+                {"number": 13, "title": "x", "headRefName": "issue-504-fix"},
+            ],
+            get_drive_queue_entry=lambda repo, issue: None,
+            queue_items=[],
+        )
+
+        assert rows == []
+
+    def test_a_non_failed_row_is_not_yet_classified_by_this_sweep(self) -> None:
+        rows = open_pr_stall_rows(
+            self._config(),
+            list_open_prs=lambda repo: [
+                {"number": 14, "title": "x", "headRefName": "issue-505-fix"},
+            ],
+            get_drive_queue_entry=lambda repo, issue: {
+                "repo_name": repo, "issue_number": issue,
+                "state": STATE_BLOCKED, "last_reason": "",
+            },
+            queue_items=[],
+        )
+
+        assert rows == []
+
+    def test_a_branch_not_named_for_an_issue_is_ignored(self) -> None:
+        rows = open_pr_stall_rows(
+            self._config(),
+            list_open_prs=lambda repo: [
+                {"number": 15, "title": "x", "headRefName": "release-branch"},
+            ],
+            get_drive_queue_entry=lambda repo, issue: (_ for _ in ()).throw(
+                AssertionError("must never look up a non-issue branch")
+            ),
+            queue_items=[],
+        )
+
+        assert rows == []
+
+    def test_an_unreachable_repo_is_skipped_without_sinking_the_whole_walk(self) -> None:
+        config = self._config(
+            Repo(name="acme/broken", github="acme/broken"),
+            Repo(name="acme/widgets", github="acme/widgets"),
+        )
+
+        def _list(repo):
+            if repo == "acme/broken":
+                raise RuntimeError("gh: rate limited")
+            return [{"number": 16, "title": "x", "headRefName": "issue-506-fix"}]
+
+        rows = open_pr_stall_rows(
+            config,
+            list_open_prs=_list,
+            get_drive_queue_entry=lambda repo, issue: {
+                "repo_name": repo, "issue_number": issue,
+                "state": STATE_FAILED, "last_reason": "",
+            },
+            queue_items=[],
+        )
+
+        assert len(rows) == 1
+        assert rows[0].key == "acme/widgets#506"
+
+
+class TestRunOpenPrStallSweep:
+    """coord.board_doctor.run_open_pr_stall_sweep -- the dispatch half:
+    a reason-less terminal failure gets ONE bounded auto re-dispatch; a
+    repeat occurrence of the SAME cause, or one that carries a recorded
+    reason, is paged instead."""
+
+    def test_no_reason_cause_is_auto_dispatched_once(self) -> None:
+        row = _row("acme/widgets#601", CAUSE_OPEN_PR_STALL_NO_REASON, fresh=True)
+        redispatched: list[str] = []
+
+        report = run_open_pr_stall_sweep(
+            [row],
+            auto_dispatchers={
+                CAUSE_OPEN_PR_STALL_NO_REASON: (
+                    lambda r: redispatched.append(r.key) or True
+                ),
+            },
+            alert_dispatcher=lambda r: (_ for _ in ()).throw(
+                AssertionError("must not page on the first occurrence")
+            ),
+        )
+
+        assert redispatched == ["acme/widgets#601"]
+        assert [d.action for d in report.decisions] == ["auto-dispatch"]
+
+    def test_with_reason_cause_is_paged_not_redispatched(self) -> None:
+        row = _row("acme/widgets#602", CAUSE_OPEN_PR_STALL_WITH_REASON, fresh=True)
+        paged: list[str] = []
+
+        report = run_open_pr_stall_sweep(
+            [row],
+            auto_dispatchers={
+                CAUSE_OPEN_PR_STALL_NO_REASON: lambda r: (_ for _ in ()).throw(
+                    AssertionError("must never auto-dispatch a with-reason row")
+                ),
+            },
+            alert_dispatcher=lambda r: paged.append(r.key) or True,
+        )
+
+        assert paged == ["acme/widgets#602"]
+        assert [d.action for d in report.decisions] == ["alert"]
+
+    def test_a_second_consecutive_occurrence_is_paged_instead_of_redispatched_again(
+        self,
+    ) -> None:
+        row = _row("acme/widgets#603", CAUSE_OPEN_PR_STALL_NO_REASON, fresh=True)
+        redispatched: list[str] = []
+        paged: list[str] = []
+        kwargs = dict(
+            auto_dispatchers={
+                CAUSE_OPEN_PR_STALL_NO_REASON: (
+                    lambda r: redispatched.append(r.key) or True
+                ),
+            },
+            alert_dispatcher=lambda r: paged.append(r.key) or True,
+        )
+
+        first = run_open_pr_stall_sweep([row], **kwargs)
+        second = run_open_pr_stall_sweep([row], **kwargs)
+
+        assert redispatched == ["acme/widgets#603"]
+        assert paged == ["acme/widgets#603"]
+        assert [d.action for d in first.decisions] == ["auto-dispatch"]
+        assert [d.action for d in second.decisions] == ["alert"]
+
+    def test_dry_run_dispatches_nothing(self) -> None:
+        row = _row("acme/widgets#604", CAUSE_OPEN_PR_STALL_NO_REASON, fresh=True)
+        called: list[str] = []
+
+        report = run_open_pr_stall_sweep(
+            [row],
+            dry_run=True,
+            auto_dispatchers={
+                CAUSE_OPEN_PR_STALL_NO_REASON: lambda r: called.append(r.key) or True,
+            },
+        )
+
+        assert called == []
+        assert [d.action for d in report.decisions] == ["auto-dispatch"]
+        assert report.dry_run is True
+
+    def test_default_redispatcher_delegates_to_sweep_drive_queue_requeue(
+        self, monkeypatch,
+    ) -> None:
+        from coord import board_doctor_permissions
+
+        calls: list[tuple[str, int]] = []
+
+        def _fake_requeue(repo_name, issue_number, **kwargs):
+            calls.append((repo_name, issue_number))
+            return {"requeued": True, "entry_id": 1, "removal": None, "detail": "ok"}
+
+        monkeypatch.setattr(
+            board_doctor_permissions, "sweep_drive_queue_requeue", _fake_requeue,
+        )
+        row = _row("acme/widgets#605", CAUSE_OPEN_PR_STALL_NO_REASON, fresh=True)
+
+        report = run_open_pr_stall_sweep([row])
+
+        assert calls == [("acme/widgets", 605)]
+        assert [d.action for d in report.decisions] == ["auto-dispatch"]
+
+    def test_default_redispatcher_reports_a_noop_when_requeue_refuses(
+        self, monkeypatch,
+    ) -> None:
+        from coord import board_doctor_permissions
+
+        monkeypatch.setattr(
+            board_doctor_permissions, "sweep_drive_queue_requeue",
+            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("deploy gate fired")),
+        )
+        row = _row("acme/widgets#607", CAUSE_OPEN_PR_STALL_NO_REASON, fresh=True)
+
+        report = run_open_pr_stall_sweep([row])
+
+        assert [d.action for d in report.decisions] == ["auto-dispatch-noop"]
+
+    def test_default_pager_records_an_audit_row_naming_the_reason(
+        self, monkeypatch,
+    ) -> None:
+        from coord import audit as audit_mod
+
+        recorded: list[dict] = []
+        monkeypatch.setattr(
+            audit_mod, "record_audit", lambda **kwargs: recorded.append(kwargs),
+        )
+        row = StuckRow(
+            queue="drive-queue", key="acme/widgets#606", state=STATE_FAILED,
+            cause=CAUSE_OPEN_PR_STALL_WITH_REASON, confidence="high",
+            evidence=("pr=#17", "disk full"), fresh=True,
+        )
+
+        report = run_open_pr_stall_sweep([row])
+
+        assert len(recorded) == 1
+        assert "disk full" in recorded[0]["summary"]
+        assert recorded[0]["repo"] == "acme/widgets"
+        assert recorded[0]["issue"] == 606
+        assert [d.action for d in report.decisions] == ["alert"]
