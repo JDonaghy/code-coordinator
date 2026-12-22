@@ -1530,6 +1530,66 @@ def test_superseded_keeps_fingerprint_while_an_output_survives(tmp_path: Path) -
     assert fp.exists()
 
 
+def test_superseded_unit_is_pruned_atomically_across_kinds(tmp_path: Path) -> None:
+    """Regression for #4464: grouping by ``(name, kind)`` let one kind of a
+    hash's output (here the ``.rmeta``, trivially "newest" of its own
+    one-member kind-group) survive while another kind of the SAME hash (the
+    ``.rlib``, which lost to a different hash's newer ``.rlib``) was deleted
+    — leaving a fingerprint pointing at a missing ``.rlib`` (E0463). The unit
+    must be dropped whole (every kind) or not at all, and its fingerprint
+    must go with it only once ALL of its outputs are gone."""
+    repo = tmp_path / "cargo-target" / "r"
+    prof = _profile(repo)
+    deps = prof / "deps"
+    # Hash A: an old .rlib, plus a newer (but still outside grace) .rmeta of
+    # the same hash — the newer file must not let the OTHER kind of the same
+    # unit escape pruning.
+    a_rlib = _art(deps, "libfoo", 1, 20, ext=".rlib")
+    a_rmeta = _art(deps, "libfoo", 1, 15, ext=".rmeta")
+    # Hash B: the newest unit overall (its .rlib is more recent than A's
+    # representative age), with no .rmeta of its own.
+    b_rlib = _art(deps, "libfoo", 2, 0.1, ext=".rlib")
+    a_fp = _fp(prof, "libfoo", 1)
+    b_fp = _fp(prof, "libfoo", 2)
+
+    r = _sweep(tmp_path, cap=1, superseded_grace=1 * HOUR)
+
+    # Hash A is gone WHOLE — both kinds — never left half-present.
+    assert not a_rlib.exists()
+    assert not a_rmeta.exists()
+    assert not a_fp.exists()
+    # Hash B (the newest unit) survives untouched.
+    assert b_rlib.exists()
+    assert b_fp.exists()
+    assert [p["tier"] for p in r["cargo_pruned"]] == ["superseded"]
+
+
+def test_prune_superseded_need_bytes_never_splits_a_unit(tmp_path: Path) -> None:
+    """A byte budget that would cover only PART of the oldest superseded
+    unit's outputs must still take that whole unit, not stop mid-unit and
+    leave one of its kinds behind (#4464)."""
+    repo = tmp_path / "cargo-target" / "r"
+    prof = _profile(repo)
+    deps = prof / "deps"
+    old_rlib = _art(deps, "libfoo", 1, 20, ext=".rlib", nbytes=100)
+    old_rmeta = _art(deps, "libfoo", 1, 20, ext=".rmeta", nbytes=100)
+    newest = _art(deps, "libfoo", 2, 0.1, ext=".rlib", nbytes=100)
+    old_fp = _fp(prof, "libfoo", 1)
+
+    # need_bytes=1 is covered by the FIRST file of the old unit alone — a
+    # per-file cutoff would stop right there and leave the second file (and
+    # its fingerprint) behind.
+    freed, files = cargo_cache.prune_superseded(
+        prof, grace_secs=1 * HOUR, now=time.time(), need_bytes=1
+    )
+
+    assert freed == 200
+    assert files == 2
+    assert not old_rlib.exists() and not old_rmeta.exists()
+    assert not old_fp.exists()
+    assert newest.exists()
+
+
 def test_superseded_dry_run_reports_but_deletes_nothing(tmp_path: Path) -> None:
     repo = tmp_path / "cargo-target" / "r"
     prof = _profile(repo)
