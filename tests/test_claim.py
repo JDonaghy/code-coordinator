@@ -14,6 +14,7 @@ from coord.claim import (
     has_active_followup,
     has_active_work_followup,
     superseding_work_row,
+    tracked_work_like_assignment,
 )
 from coord.models import Assignment, Board
 
@@ -277,6 +278,65 @@ def test_adopt_remote_branch_claim_honours_explicit_assignment_type() -> None:
     )
     assert assignment.type == "epic-decompose"
     assert assignment.driven_by is None
+
+
+# ── tracked_work_like_assignment (#4463) ────────────────────────────────────
+
+
+def test_tracked_work_like_assignment_finds_matching_work_row() -> None:
+    work = Assignment(
+        machine_name="m", repo_name="api", issue_number=16, issue_title="t",
+        assignment_id="work-1", type="work", status="done",
+        branch="issue-16-fix", dispatched_at=1.0,
+    )
+    board = Board(active=[], completed=[work])
+
+    found = tracked_work_like_assignment(board, "api", 16, "issue-16-fix")
+
+    assert found is work
+
+
+def test_tracked_work_like_assignment_ignores_size_triage_row() -> None:
+    """A `size-triage` row is the issue's ONLY board row, but it is not
+    work-like — it must not count as "already tracked" (#4463)."""
+    triage = Assignment(
+        machine_name="m", repo_name="api", issue_number=16, issue_title="t",
+        assignment_id="triage-1", type="size-triage", status="done",
+        branch="issue-16-size-triage-thing", dispatched_at=1.0,
+    )
+    board = Board(active=[], completed=[triage])
+
+    found = tracked_work_like_assignment(board, "api", 16, "issue-16-fix")
+
+    assert found is None
+
+
+def test_tracked_work_like_assignment_ignores_a_different_branch() -> None:
+    """A work-like row exists for the issue, but on a DIFFERENT branch
+    than the one being asked about — it is real work, just not a claim on
+    this specific branch (#4463)."""
+    work = Assignment(
+        machine_name="m", repo_name="api", issue_number=16, issue_title="t",
+        assignment_id="work-1", type="work", status="done",
+        branch="issue-16-an-older-attempt", dispatched_at=1.0,
+    )
+    board = Board(active=[], completed=[work])
+
+    found = tracked_work_like_assignment(board, "api", 16, "issue-16-fix")
+
+    assert found is None
+
+
+def test_tracked_work_like_assignment_matches_test_author_and_mock_author() -> None:
+    for type_ in ("test-author", "mock-author", "epic-decompose"):
+        a = Assignment(
+            machine_name="m", repo_name="api", issue_number=16, issue_title="t",
+            assignment_id=f"{type_}-1", type=type_, status="done",
+            branch="issue-16-fix", dispatched_at=1.0,
+        )
+        board = Board(active=[], completed=[a])
+
+        assert tracked_work_like_assignment(board, "api", 16, "issue-16-fix") is a
 
 
 # ── has_active_followup ─────────────────────────────────────────────────────

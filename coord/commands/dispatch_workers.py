@@ -4894,8 +4894,12 @@ def _dispatch_headless(
     # checking before queuing sees the same skip a real dispatch would hit,
     # instead of a clean bill of health followed by a live failure the very
     # next time this exact command runs for real.
-    from coord.claim import adopt_remote_branch_claim, claim_message, find_work_claim
-    from coord.gates import assignments_for_issue  # noqa: PLC0415
+    from coord.claim import (  # noqa: PLC0415
+        adopt_remote_branch_claim,
+        claim_message,
+        find_work_claim,
+        tracked_work_like_assignment,
+    )
 
     board = read_board()
     claim = None if force else find_work_claim(issue, repo, repo_cfg.github, board)
@@ -4931,12 +4935,15 @@ def _dispatch_headless(
             # downstream dedupes review/smoke dispatch by anything but
             # `assignment_id` — risking a redundant Test/Review run against
             # a PR that's already been reviewed. So before adopting, check
-            # the full board (active + completed) via `assignments_for_issue`
-            # — the same union `coord gates`' own "no assignments found"
-            # check uses — and only adopt when truly no row exists.
-            existing = assignments_for_issue(board, repo, issue)
-            if existing:
-                current = existing[-1]
+            # for a work-like row already tracking this exact branch
+            # (`tracked_work_like_assignment`, #4463) — the same check
+            # `coord.board_doctor`'s open-PR-stall adoption uses — and only
+            # adopt when none exists. A non-work-like row (e.g. a
+            # `size-triage` leg) or a work-like row on a DIFFERENT branch
+            # must not count: either would make this branch permanently
+            # unadoptable even though nothing has actually claimed it.
+            current = tracked_work_like_assignment(board, repo, issue, claim.branch)
+            if current is not None:
                 if dry_run:
                     click.echo(
                         f"  (dry run — {claim.branch} already tracked by "
