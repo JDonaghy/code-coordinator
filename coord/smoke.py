@@ -3477,10 +3477,18 @@ def _test_verdict_is_stale(
     :func:`coord.gates.build_gate_report` does for the same reason.
 
     Only a genuinely :data:`~coord.merge_queue.SMOKE_STALE` result returns
-    ``True``. A :data:`~coord.merge_queue.SMOKE_MISSING` result (e.g. a
-    ``"failed"`` verdict — #1479's staleness anchors are stamped only for
-    ``"passed"``/``"skipped"``, ``coord.state._record_test_verdict_local``)
-    or a :data:`~coord.merge_queue.SMOKE_UNKNOWN` result (a live SHA lookup
+    ``True``. That now INCLUDES a ``"failed"`` verdict whose own anchor
+    disagrees with the live head — but #4467 scopes that to a #3182 fan-out
+    aggregate failure specifically (its ``test_reason`` carries a
+    ``[[smoke-fanout:...]]`` manifest, the only shape that ever legitimately
+    anchors ``test_head_sha`` on a failure): that row genuinely IS being
+    asked to re-run, by the branch having moved past what it was tested
+    against. A plain :data:`~coord.merge_queue.SMOKE_FAILED` result (a
+    non-fan-out ``"failed"`` verdict — #1479's staleness anchors are stamped
+    only for ``"passed"``/``"skipped"``, ``coord.state.
+    _record_test_verdict_local``, so there is no anchor to compare, or the
+    anchor is a leftover from an earlier unrelated pass on the same row) or
+    a :data:`~coord.merge_queue.SMOKE_UNKNOWN` result (a live SHA lookup
     that could not be confirmed — a transient GitHub read failure) both
     return ``False``: re-dispatching on either would either resurrect a
     "failed" row nothing asked to re-run, or fire on a probe that never
@@ -5721,6 +5729,13 @@ def _dispatch_smoke_fanout(
     if current_head_sha is not None and completed.assignment_id is not None:
         from coord.state import record_test_staleness_anchor  # noqa: PLC0415
 
+        # `test_base_sha`/`test_patch_id=None` is deliberate, not an
+        # accidental clobber: this row is about to go `running` (stamped
+        # just below), so neither column means anything until a LATER
+        # passed/skipped fold stamps them for real via
+        # `_stamp_test_staleness_anchor` — only `test_head_sha` is read
+        # back by anything before then (`_find_leg_for_partition`,
+        # `evaluate_smoke_verdict`'s FAILED→STALE check).
         record_test_staleness_anchor(
             assignment_id=completed.assignment_id,
             test_head_sha=current_head_sha,

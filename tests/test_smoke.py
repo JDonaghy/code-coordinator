@@ -5880,6 +5880,101 @@ def test_dispatch_pending_smoke_does_not_redispatch_a_failed_verdict(
     assert not mock_dispatch.called
 
 
+def test_verdict_is_stale_true_for_a_fanout_failed_verdict_whose_head_moved(
+    gtk_and_server_config: Config,
+) -> None:
+    """#4467: a #3182 fan-out aggregate ``failed`` verdict (``test_reason``
+    carries the ``[[smoke-fanout:...]]`` manifest — the only shape that
+    ever legitimately anchors ``test_head_sha`` on a failure) whose anchor
+    disagrees with the branch's live head IS genuinely stale —
+    ``_test_verdict_is_stale`` (and, through it, ``dispatch_pending_smoke``)
+    must re-dispatch it rather than leave it deadlocked at ``SMOKE_FAILED``
+    forever."""
+    from coord.smoke import _test_verdict_is_stale
+    from coord.smoke_tags import _encode_fanout_manifest
+
+    manifest = _encode_fanout_manifest([("leg1", ("gtk",), None)])
+    row = replace(
+        _completed(), test_state="failed",
+        test_reason=f"{manifest}\nTest stage failed (#3182): develop was broken.",
+        test_head_sha="oldsha",
+    )
+    board = Board(completed=[row])
+    gh = _FakeGh(branch_sha="newsha")
+    assert _test_verdict_is_stale(row, board, gtk_and_server_config, gh) is True
+
+
+def test_verdict_is_stale_false_for_a_non_fanout_failed_verdict_with_leftover_anchor(
+    gtk_and_server_config: Config,
+) -> None:
+    """#4467 review (blocking): a PLAIN ``failed`` verdict — no fan-out
+    manifest — whose ``test_head_sha`` is a LEFTOVER anchor from an earlier,
+    unrelated ``passed`` verdict on the same row (stamped only for
+    passed/skipped, `coord.state._record_test_verdict_local`, and never
+    cleared or re-stamped by a later failed write) must never read as
+    stale, no matter how far the live branch head has since moved. Reading
+    this as stale would erase a REAL failure at the current head and loop
+    `dispatch_pending_smoke` forever re-dispatching and re-failing it."""
+    from coord.smoke import _test_verdict_is_stale
+
+    row = replace(
+        _completed(), test_state="failed",
+        test_reason="real regression at the new head",
+        test_head_sha="oldsha-from-an-earlier-pass",
+    )
+    board = Board(completed=[row])
+    gh = _FakeGh(branch_sha="newsha")
+    assert _test_verdict_is_stale(row, board, gtk_and_server_config, gh) is False
+
+
+def test_dispatch_pending_smoke_does_not_loop_a_genuine_failure_with_stale_anchor(
+    gtk_and_server_config: Config, monkeypatch,
+) -> None:
+    """#4467 review (blocking) regression: drive ``dispatch_pending_smoke``
+    across TWO ticks for a row that passed at an old head (anchoring
+    ``test_head_sha``), then genuinely failed at a NEW head without that
+    anchor ever being cleared or re-stamped. Before the fix, tick 1 misread
+    this as stale, cleared the real failure and re-dispatched; tick 2 would
+    see the SAME stale-looking shape again (the anchor is still the old
+    one) and loop forever. With the fix neither tick ever re-dispatches."""
+    from unittest.mock import patch as _patch
+
+    from coord.state import (
+        _record_dispatched_assignment_local,
+        load_assignment_test_state,
+        record_test_staleness_anchor,
+        record_test_verdict,
+    )
+
+    monkeypatch.setattr("coord.state.get_issue_test_mode", lambda *a, **k: None)
+
+    parent = replace(_completed(), assignment_id="no-loop-1")
+    _record_dispatched_assignment_local(assignment=parent, repo_github="acme/api")
+    # Persist the real shape: an EARLIER pass anchored `test_head_sha` to
+    # the old head, then a LATER genuine failure at the new head landed
+    # without ever clearing or re-stamping that anchor — exactly what a
+    # single-leg Test re-dispatch does today (only passed/skipped writes
+    # stamp the anchor, `coord.state._record_test_verdict_local`).
+    record_test_staleness_anchor(
+        assignment_id=parent.assignment_id,
+        test_head_sha="oldsha-from-an-earlier-pass",
+        test_base_sha=None, test_patch_id=None,
+    )
+    record_test_verdict(
+        assignment_id=parent.assignment_id, test_state="failed",
+        test_reason="real regression at the new head",
+    )
+    gh = _FakeGh(branch_sha="newsha")
+
+    for _tick in range(2):
+        board = Board(completed=[replace(parent)])
+        with _patch("coord.smoke._dispatch_smoke_legs") as mock_dispatch:
+            result = dispatch_pending_smoke(board, gtk_and_server_config, gh_ops=gh)
+        assert result == []
+        assert not mock_dispatch.called
+        assert load_assignment_test_state(parent.assignment_id) == "failed"
+
+
 def test_dispatch_pending_smoke_keeps_skipping_skipped_verdict_with_gh_ops(
     gtk_and_server_config: Config, monkeypatch,
 ) -> None:
