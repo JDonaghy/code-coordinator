@@ -46,11 +46,18 @@ are now
 Between 1 and 2 sits the *superseded* tier: inside a live profile dir,
 ``deps/`` and ``examples/`` accumulate one copy of every test executable /
 rlib per rebuild (``name-<16hex>``), and a hot repo rewrites ``debug/`` every
-hour so tier 2 never fires.  :func:`superseded_artifacts` groups those files by
-name with the hash stripped and, per ``(name, kind)``, keeps the newest copy
-plus anything modified within ``COORD_CARGO_SUPERSEDED_GRACE_HOURS`` (default
-1, ``<= 0`` disables the tier); the rest go oldest first until the total fits,
-together with the ``.fingerprint/<name>-<hash>`` dir once no output carries that
+hour so tier 2 never fires.  :func:`_superseded_units` groups those files by
+name with the hash stripped, across EVERY kind that hash produced (``.rlib``,
+``.rmeta``, ``.d``, ...) — the unit, never one kind of it in isolation
+(#4464: grouping per kind let an ``.rlib`` of a hash be pruned while an
+``.rmeta`` of the SAME hash survived in its own kind-group, leaving a
+fingerprint that still pointed at the now-missing ``.rlib`` — ``error[E0463]:
+can't find crate`` on the next build that trusted the stale fingerprint
+instead of rebuilding). Per ``(name, directory)``, the newest unit — and any
+unit modified within ``COORD_CARGO_SUPERSEDED_GRACE_HOURS`` (default 1,
+``<= 0`` disables the tier) — is kept; the rest go oldest unit first until the
+total fits, and each dropped unit is removed whole (every kind, together),
+along with the ``.fingerprint/<name>-<hash>`` dir once no output carries that
 hash.  Cargo rebuilds a unit whose output is missing, so this is safe.  The same
 tier reclaims a whole ``fanout-leg/<leg>/`` dir that has been untouched for the
 stale window with no build against it.  Both are gated per target dir by
@@ -564,29 +571,65 @@ def _iter_artifacts(profile: Path):
             yield (path, m["stem"], m["hash"], m["kind"], st.st_mtime, st)
 
 
+def _superseded_units(
+    profile: Path, grace_secs: float, now: float
+) -> list[tuple[float, str, list[tuple[Path, str, float, int]]]]:
+    """Every superseded compilation *unit* in *profile* — one ``-<hash>`` —
+    oldest first: ``(representative_mtime, hash, files)``, where *files* is
+    ``(path, kind, mtime, bytes_freed)`` for every output that hash produced
+    (``.rlib``, ``.rmeta``, ``.d``, ...), under ``deps/`` and ``examples/``.
+
+    #4464: grouped by ``(directory, name-without-hash)`` ACROSS kind — never
+    per kind.  Grouping per kind let one kind of a unit's output (say an
+    ``.rmeta``) be the sole, trivially-newest member of its own one-file
+    group and survive, while another kind of the SAME hash (its ``.rlib``)
+    lost to a newer hash's ``.rlib`` in a different kind-group and was
+    deleted.  The unit ended up half-present on disk with its fingerprint
+    still describing it as there, and the next build trusted the
+    fingerprint instead of rebuilding — ``error[E0463]: can't find crate``.
+
+    A unit's representative age is the newest mtime among ANY of its own
+    files, so a unit stays "in grace" as long as something in it was just
+    built, and the single newest unit (by that same representative) is
+    always kept.  Every other unit's outputs are returned together, so a
+    caller enforcing a byte budget can stop between units but never partway
+    through one — the caller is responsible for honouring that boundary
+    (:func:`prune_superseded` does).  A file with other hard links frees
+    nothing when removed, so it reports 0 bytes.
+    """
+    groups: dict[tuple[Path, str], dict[str, list[tuple[Path, str, float, int]]]] = {}
+    for path, stem, h, kind, mtime, st in _iter_artifacts(profile):
+        freed = st.st_size if st.st_nlink <= 1 else 0
+        groups.setdefault((path.parent, stem), {}).setdefault(h, []).append(
+            (path, kind, mtime, freed)
+        )
+    units: list[tuple[float, str, list[tuple[Path, str, float, int]]]] = []
+    for by_hash in groups.values():
+        rep = {h: max(m for _p, _k, m, _f in files) for h, files in by_hash.items()}
+        newest_hash = max(rep, key=lambda h: (rep[h], h))
+        for h, files in by_hash.items():
+            if h == newest_hash or (now - rep[h]) < grace_secs:
+                continue
+            units.append((rep[h], h, files))
+    units.sort(key=lambda u: (u[0], u[1]))
+    return units
+
+
 def superseded_artifacts(
     profile: Path, grace_secs: float, now: float
 ) -> list[tuple[Path, str, float, int]]:
-    """Superseded output files in *profile*, oldest first: ``(path, hash,
-    mtime, bytes_freed)``.
+    """Superseded output files in *profile*, oldest unit first: ``(path,
+    hash, mtime, bytes_freed)``.
 
-    Files are grouped by ``(directory, name-without-hash, kind)``.  Each group
-    keeps its most recently modified copy, and any copy modified within
-    *grace_secs*; everything else is superseded.  A file with other hard links
-    frees nothing when removed, so it reports 0 bytes.
+    A flat view of :func:`_superseded_units` — every file of a dropped unit,
+    in unit order, with files of the same unit always adjacent.  See that
+    function's docstring for why the grouping is per-unit (across kind)
+    rather than per-kind.
     """
-    groups: dict[tuple[Path, str, str], list[tuple[Path, str, float, int]]] = {}
-    for path, stem, h, kind, mtime, st in _iter_artifacts(profile):
-        freed = st.st_size if st.st_nlink <= 1 else 0
-        groups.setdefault((path.parent, stem, kind), []).append((path, h, mtime, freed))
     out: list[tuple[Path, str, float, int]] = []
-    for copies in groups.values():
-        newest = max(copies, key=lambda c: (c[2], c[0].name))
-        for c in copies:
-            if c is newest or (now - c[2]) < grace_secs:
-                continue
-            out.append(c)
-    out.sort(key=lambda c: (c[2], str(c[0])))
+    for _rep_mtime, h, files in _superseded_units(profile, grace_secs, now):
+        for path, _kind, mtime, freed in files:
+            out.append((path, h, mtime, freed))
     return out
 
 
@@ -598,31 +641,36 @@ def prune_superseded(
     need_bytes: int,
     dry_run: bool = False,
 ) -> tuple[int, int]:
-    """Delete superseded outputs in *profile*, oldest first, until *need_bytes*
+    """Delete superseded units in *profile*, oldest first, until *need_bytes*
     have been freed.  Returns ``(bytes_freed, files_removed)``.
 
-    A ``.fingerprint/<name>-<hash>`` dir is removed once no output carrying
-    that hash remains under ``deps/`` or ``examples/``, so fingerprints never
-    describe artifacts that are gone.  The caller must have established that
-    nothing is building against *profile*.
+    *need_bytes* is checked only BETWEEN units, never partway through one
+    (#4464): a unit — every output one ``-<hash>`` produced — is always
+    deleted whole or not at all, so a byte budget can never leave an
+    ``.rlib`` gone while its sibling ``.rmeta`` of the same hash survives (or
+    vice versa). A ``.fingerprint/<name>-<hash>`` dir is removed once no
+    output carrying that hash remains under ``deps/`` or ``examples/``, so a
+    fingerprint never outlives every artifact it describes. The caller must
+    have established that nothing is building against *profile*.
     """
-    candidates = superseded_artifacts(profile, grace_secs, now)
-    if not candidates:
+    units = _superseded_units(profile, grace_secs, now)
+    if not units:
         return 0, 0
     freed = 0
     removed: list[tuple[Path, str]] = []
-    for path, h, _mtime, nbytes in candidates:
+    for _rep_mtime, h, files in units:
         if freed >= need_bytes:
             break
-        if not dry_run:
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                pass
-            except OSError:
-                continue
-        freed += nbytes
-        removed.append((path, h))
+        for path, _kind, _mtime, nbytes in files:
+            if not dry_run:
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    continue
+            freed += nbytes
+            removed.append((path, h))
     if not removed:
         return 0, 0
 
