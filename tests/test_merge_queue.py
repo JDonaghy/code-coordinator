@@ -6937,6 +6937,102 @@ class TestSmokeGate:
         assert status.kind == mq.SMOKE_FAILED
         assert status.assignment_id == "w1"
 
+    def test_evaluate_smoke_verdict_failed_goes_stale_when_branch_head_moved(
+        self,
+    ) -> None:
+        """#4467: a ``failed`` verdict is not automatically fresh forever
+        just because a failure, once recorded, already blocks the merge on
+        its own — a #3182 fan-out's aggregate anchors ``test_head_sha`` even
+        on a ``failed`` fold (``coord.smoke._dispatch_smoke_fanout``), so a
+        conflict-fix push that moves the branch head past what the failure
+        actually describes must re-open the gate as STALE, not leave it
+        reading ``SMOKE_FAILED`` forever with no supported remedy
+        (``--revalidate`` only ever re-tests ``SMOKE_STALE``)."""
+        work = self._work("w1", test_state="failed", test_reason="develop was broken")
+        work.test_head_sha = "oldsha"
+        board = self._board(completed=[work])
+
+        class _MovedBranchGh(FakeGh):
+            def get_branch_sha(self, repo: str, branch: str) -> str | None:
+                return "newsha"
+
+        status = mq.evaluate_smoke_verdict(_q("w1"), board, _MovedBranchGh())
+        assert status.ok is False
+        assert status.kind == mq.SMOKE_STALE
+        assert status.anchor == "branch"
+        assert status.recorded_sha == "oldsha"
+        assert status.current_sha == "newsha"
+
+    def test_evaluate_smoke_verdict_failed_stays_failed_when_head_unchanged(
+        self,
+    ) -> None:
+        """A genuine, still-current failure must not be relabelled stale
+        just because the live SHA lookup ran — only an actual disagreement
+        between the recorded and live head flips the verdict."""
+        work = self._work("w1", test_state="failed", test_reason="real regression")
+        work.test_head_sha = "samesha"
+        board = self._board(completed=[work])
+
+        class _UnchangedGh(FakeGh):
+            def get_branch_sha(self, repo: str, branch: str) -> str | None:
+                return "samesha"
+
+        status = mq.evaluate_smoke_verdict(_q("w1"), board, _UnchangedGh())
+        assert status.ok is False
+        assert status.kind == mq.SMOKE_FAILED
+
+    def test_evaluate_smoke_verdict_failed_without_anchor_never_goes_stale(
+        self,
+    ) -> None:
+        """Fails open exactly like every other #1479 staleness check: a row
+        whose failure predates #4467 (``test_head_sha`` never anchored) must
+        read back exactly as before — ``SMOKE_FAILED``, never ``SMOKE_
+        STALE`` from a comparison it has no evidence to make."""
+        work = self._work("w1", test_state="failed", test_reason="regression")
+        assert work.test_head_sha is None
+        board = self._board(completed=[work])
+
+        class _MovedBranchGh(FakeGh):
+            def get_branch_sha(self, repo: str, branch: str) -> str | None:
+                return "newsha"
+
+        status = mq.evaluate_smoke_verdict(_q("w1"), board, _MovedBranchGh())
+        assert status.ok is False
+        assert status.kind == mq.SMOKE_FAILED
+
+    def test_revalidation_candidates_picks_up_a_stale_failed_verdict(self) -> None:
+        """The end-to-end #4467 ask: ``--revalidate`` must now see this row
+        — before the fix, ``evaluate_smoke_verdict`` reported ``SMOKE_
+        FAILED`` for ANY failed verdict regardless of staleness, and
+        ``revalidation_candidates`` only ever re-tests ``SMOKE_STALE``, so
+        this exact shape (quadraui#3631/#3624) had no supported remedy."""
+        from dataclasses import dataclass as _dc, field as _f
+
+        @_dc
+        class _Pipeline:
+            default_gates: list = _f(default_factory=lambda: ["test", "merge"])
+
+        @_dc
+        class _Reviews:
+            enabled: bool = False
+
+        @_dc
+        class _Cfg:
+            reviews: _Reviews = _f(default_factory=_Reviews)
+            pipeline: _Pipeline = _f(default_factory=_Pipeline)
+
+        work = self._work("w1", test_state="failed", test_reason="develop was broken")
+        work.test_head_sha = "oldsha"
+        board = self._board(completed=[work])
+
+        class _MovedBranchGh(FakeGh):
+            def get_branch_sha(self, repo: str, branch: str) -> str | None:
+                return "newsha"
+
+        entry = _q("w1")
+        candidates = mq.revalidation_candidates([entry], board, _Cfg(), _MovedBranchGh())
+        assert [c.work_assignment_id for c in candidates] == ["w1"]
+
     def test_has_smoke_verdict_mock_author_none_returns_false(self) -> None:
         """#930 fix: a ``type="mock-author"`` (Gate A) entry with no test
         verdict must correctly fail the gate (``False``), not silently fail
