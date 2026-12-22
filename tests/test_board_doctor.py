@@ -16969,6 +16969,38 @@ class TestRunOpenPrStallSweep:
         assignments = assignments_for_issue(build_board(), "acme/widgets", 662)
         assert [a.assignment_id for a in assignments] == ["work-662"]
 
+    def test_default_adopt_dispatcher_reports_a_noop_when_assigned_with_no_branch_yet(
+        self, monkeypatch,
+    ) -> None:
+        """#4463 review: a real work row can finish `status=done` with
+        `branch=None` before the #611/#1083 backfill sweep fills it in
+        from the pushed branch. That window must still count as "already
+        assigned" for ANY branch on this issue — a strict branch-equality
+        check would miss it and write a second, phantom completed row
+        next to the real one."""
+        from coord.state import save_board
+
+        self._stub_mechanical_config_with_capable_machine(monkeypatch)
+        existing = Assignment(
+            machine_name="laptop", repo_name="acme/widgets", issue_number=665,
+            issue_title="t", assignment_id="work-665", type="work",
+            status="done", branch=None, dispatched_at=1.0,
+        )
+        save_board(Board(active=[], completed=[existing]))
+        row = self._no_assignment_row(
+            "acme/widgets#665", 109, "issue-665-fix", "x",
+        )
+
+        report = run_open_pr_stall_sweep([row])
+
+        assert [d.action for d in report.decisions] == ["auto-dispatch-noop"]
+
+        from coord.gates import assignments_for_issue
+        from coord.state import build_board
+
+        assignments = assignments_for_issue(build_board(), "acme/widgets", 665)
+        assert [a.assignment_id for a in assignments] == ["work-665"]
+
     def test_default_adopt_dispatcher_still_adopts_over_a_size_triage_row(
         self, monkeypatch,
     ) -> None:

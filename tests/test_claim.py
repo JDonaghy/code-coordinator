@@ -327,6 +327,23 @@ def test_tracked_work_like_assignment_ignores_a_different_branch() -> None:
     assert found is None
 
 
+def test_tracked_work_like_assignment_counts_done_row_with_no_branch_yet() -> None:
+    """A work row can finish `status=done` with `branch=None` before the
+    #611/#1083 backfill sweep fills it in. It must still count as a claim
+    on ANY branch for the issue, conservatively — otherwise the same work
+    gets adopted a second time in that window (#4463 review)."""
+    work = Assignment(
+        machine_name="m", repo_name="api", issue_number=16, issue_title="t",
+        assignment_id="work-1", type="work", status="done",
+        branch=None, dispatched_at=1.0,
+    )
+    board = Board(active=[], completed=[work])
+
+    found = tracked_work_like_assignment(board, "api", 16, "issue-16-fix")
+
+    assert found is work
+
+
 def test_tracked_work_like_assignment_matches_test_author_and_mock_author() -> None:
     for type_ in ("test-author", "mock-author", "epic-decompose"):
         a = Assignment(

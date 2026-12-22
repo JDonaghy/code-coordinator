@@ -269,12 +269,20 @@ def tracked_work_like_assignment(
     while an older, unrelated branch for the same issue is already
     tracked). Pass the exact branch being checked — never ``None`` unless
     the caller genuinely has no branch to compare against.
+
+    A work-like row can finish ``status=done`` with ``branch=None`` even
+    though it already pushed ``issue-{N}-*``: the #611/#1083 backfill
+    sweep is the only thing that later fills the field in
+    (`coord.reconcile`). A row in that window must still count as a claim
+    on ANY branch for this issue — treating ``branch=None`` as "doesn't
+    match" would let the same work get adopted a second time while the
+    backfill hasn't run yet.
     """
     from coord.gates import assignments_for_issue  # noqa: PLC0415
     from coord.models import WORK_LIKE_TYPES  # noqa: PLC0415
 
     for a in assignments_for_issue(board, repo_name, issue_number):
-        if a.type in WORK_LIKE_TYPES and a.branch == branch:
+        if a.type in WORK_LIKE_TYPES and (a.branch is None or a.branch == branch):
             return a
     return None
 
