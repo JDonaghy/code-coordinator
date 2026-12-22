@@ -485,6 +485,36 @@ class TestDispatchCapabilityLeg:
         assert error is not None
         assert "browser" in error
 
+    def test_4469_payload_carries_the_configured_smoke_timeout(
+        self, coord_db, quadraui_repo, dell64, macmini, monkeypatch,
+    ) -> None:
+        """The plain-runner payload must carry `smoke_tests.timeout_seconds`
+        (#4469) — without it the agent's plain-runner path falls back to a
+        hard-coded 600s, timing out legs that genuinely need the fleet's
+        configured ceiling (3600 here) to finish."""
+        from coord.commands.smoke import dispatch_capability_leg
+        from coord.config import Config, SmokeTestsConfig
+
+        config = Config(
+            repos=[quadraui_repo], machines=[dell64, macmini],
+            smoke_tests=SmokeTestsConfig(timeout_seconds=3600),
+        )
+        monkeypatch.setattr(
+            "coord.network.probe_reachable", lambda m, status_fetcher=None, timeout=None: (True, ""),
+        )
+        fake_client = _FakeHttpClient(response_id="leg-macos-2")
+        leg, error = dispatch_capability_leg(
+            config, repo_name="quadraui", branch="issue-2876",
+            capability="macos", http_client=fake_client,
+        )
+
+        assert error is None
+        assert leg is not None
+        assert len(fake_client.posts) == 1
+        _, payload = fake_client.posts[0]
+        assert payload["plain_runner"] is True
+        assert payload["smoke_timeout_s"] == 3600
+
 
 class TestWaitForLegVerdict:
     def test_returns_terminal_state_once_recorded_by_the_real_notify_path(

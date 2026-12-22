@@ -307,8 +307,12 @@ def smoke_nightly_sweep_cmd(config_path: Path, dry_run: bool, as_json: bool) -> 
     help="Poll until the leg reaches a terminal verdict before returning.",
 )
 @click.option(
-    "--timeout", "timeout_s", default=1800, type=int,
-    help="Seconds to wait when --wait is set (default 1800).",
+    "--timeout", "timeout_s", default=None, type=int,
+    help=(
+        "Seconds to wait when --wait is set. Defaults to the configured "
+        "smoke_tests.timeout_seconds (floored at 1800) so the client-side "
+        "wait never gives up before the leg itself does."
+    ),
 )
 @click.option(
     "--poll-interval", "poll_interval_s", default=15, type=int,
@@ -316,9 +320,11 @@ def smoke_nightly_sweep_cmd(config_path: Path, dry_run: bool, as_json: bool) -> 
 )
 def smoke_run_leg_cmd(
     config_path: Path, repo: str, branch: str, capability: str,
-    wait: bool, timeout_s: int, poll_interval_s: int,
+    wait: bool, timeout_s: int | None, poll_interval_s: int,
 ) -> None:
     config = _load_config(config_path)
+    if timeout_s is None:
+        timeout_s = max(1800, config.smoke_tests.timeout_seconds)
     leg, error = dispatch_capability_leg(config, repo_name=repo, branch=branch, capability=capability)
     if leg is None:
         click.echo(f"error: {error}", err=True)
@@ -436,6 +442,7 @@ def dispatch_capability_leg(
         "plain_runner": True,
         "smoke_command": command,
         "smoke_needs_judgement": False,
+        "smoke_timeout_s": config.smoke_tests.timeout_seconds,
     }
     client = http_client or _httpx
     url = f"http://{machine.host}:{AGENT_PORT}/assign"
