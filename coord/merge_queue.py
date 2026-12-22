@@ -2514,7 +2514,11 @@ def scoped_review_block_reason(
 # gets its own kind rather than collapsing into SMOKE_MISSING. Checked ONLY
 # against the latest (most-recently-dispatched) row in the chain — an older
 # row's own stale/unknown/failed reading never pre-empts it, since that is
-# the one a merge attempt is actually asking about.
+# the one a merge attempt is actually asking about. #4467: a FAILED row
+# whose own `test_head_sha` disagrees with the branch's live head reports
+# SMOKE_STALE instead — a recorded failure is not exempt from the same
+# #1479 staleness math every OTHER terminal verdict gets, once there is an
+# anchor to check it against.
 SMOKE_OK = "ok"
 SMOKE_MISSING = "missing"
 SMOKE_STALE = "stale"
@@ -4960,19 +4964,59 @@ def evaluate_smoke_verdict(
     # authoritative — so an older row's own passed/failed verdict never
     # pre-empts what the branch is actually asking to merge right now.
     latest_work = branch_work[0]
+    current_base_sha = getattr(entry, "target_branch_head_sha", None)
+    current_branch_sha = getattr(entry, "branch_head_sha", None)
+    current_patch_id = getattr(entry, "branch_patch_id", None)
+    repo_github = getattr(entry, "repo_github", None)
+    entry_branch = getattr(entry, "branch", None)
     if getattr(latest_work, "test_state", None) == "failed":
+        # #4467: a recorded FAILURE is not automatically fresh just because
+        # a failure, once recorded, already blocks the merge on its own —
+        # `coord.smoke._dispatch_smoke_fanout` anchors `test_head_sha` on a
+        # #3182 fan-out's aggregate parent at dispatch time (not only on a
+        # passed/skipped fold), so a verdict recorded `failed` against a
+        # head the branch has since moved past (a #241 conflict-fix push)
+        # is distinguishable from one that genuinely describes the branch's
+        # CURRENT head. Without this, such a row reads `SMOKE_FAILED`
+        # forever — `--revalidate` (`revalidation_candidates`) only ever
+        # re-tests `SMOKE_STALE`, so a stale-but-labelled-failed verdict had
+        # no supported remedy at all (operator note: "no entry is blocked
+        # solely on a stale test verdict").
+        #
+        # Fails open exactly like every other #1479 staleness check: a row
+        # whose `test_head_sha` was never anchored for its failure (every
+        # row predating #4467, or a single-leg Test dispatch that never
+        # anchors a `failed` verdict) falls straight through to the
+        # unconditional `SMOKE_FAILED` below, unchanged from before this.
+        failed_head_sha = getattr(latest_work, "test_head_sha", None)
+        if failed_head_sha is not None and gh_ops is not None and repo_github and entry_branch:
+            live_branch_sha, failed_probe_failed, failed_probe_error = _gh_get_branch_sha(
+                gh_ops, repo_github, entry_branch,
+            )
+            if failed_probe_failed:
+                return SmokeVerdictStatus(
+                    ok=False,
+                    kind=SMOKE_UNKNOWN,
+                    assignment_id=getattr(latest_work, "assignment_id", None),
+                    anchor="branch",
+                    recorded_sha=failed_head_sha,
+                    probe_error=failed_probe_error,
+                )
+            if live_branch_sha is not None and live_branch_sha != failed_head_sha:
+                return SmokeVerdictStatus(
+                    ok=False,
+                    kind=SMOKE_STALE,
+                    assignment_id=getattr(latest_work, "assignment_id", None),
+                    anchor="branch",
+                    recorded_sha=failed_head_sha,
+                    current_sha=live_branch_sha,
+                )
         return SmokeVerdictStatus(
             ok=False,
             kind=SMOKE_FAILED,
             assignment_id=getattr(latest_work, "assignment_id", None),
             test_reason=getattr(latest_work, "test_reason", None),
         )
-
-    current_base_sha = getattr(entry, "target_branch_head_sha", None)
-    current_branch_sha = getattr(entry, "branch_head_sha", None)
-    current_patch_id = getattr(entry, "branch_patch_id", None)
-    repo_github = getattr(entry, "repo_github", None)
-    entry_branch = getattr(entry, "branch", None)
     target_branch = getattr(entry, "target_branch", None)
     base_sha_attempted = current_base_sha is not None
     branch_sha_attempted = current_branch_sha is not None

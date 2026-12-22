@@ -1056,6 +1056,7 @@ def _build_fanout_running_reason(
 def _find_leg_for_partition(
     board: Board, *, repo_name: str, branch: str | None, capabilities: tuple[str, ...],
     review_of_assignment_id: str | None,
+    current_head_sha: str | None = None,
 ) -> Assignment | None:
     """The most-recently-dispatched smoke leg belonging to the work row
     *review_of_assignment_id*, on ``(repo_name, branch)``, whose capability
@@ -1087,6 +1088,21 @@ def _find_leg_for_partition(
     unlike a single-leg row, a fan-out leg's own row never gets a fresh
     dispatch of its own once it's in ``board.completed``, so skipping it here
     would strand that partition forever instead of retrying it.
+
+    #4467: *current_head_sha* — the branch's live head SHA this tick, or
+    ``None`` when it couldn't be resolved — scopes a match to the SAME
+    commit the candidate leg actually ran against. A leg whose own
+    ``test_head_sha`` (stamped at dispatch time, `_dispatch_smoke_fanout`)
+    disagrees with *current_head_sha* ran against an OLDER head — the branch
+    moved since (a #241 conflict-fix push) — and is never "already handled":
+    skipping it here is what lets the caller dispatch a FRESH leg for this
+    partition instead of folding a stale leg's stale verdict onto the new
+    head (`finalize_smoke_fanout` only ever sees what THIS function hands
+    back). Fails open, the same #821/#1475 convention every other #1479
+    staleness check in this codebase follows: a candidate leg predating this
+    anchor (``test_head_sha is None``) or an unresolvable live SHA
+    (*current_head_sha* ``is None``) is still treated as "already handled",
+    identical to this function's behaviour before #4467.
     """
     if not branch:
         return None
@@ -1101,6 +1117,13 @@ def _find_leg_for_partition(
             continue
         if a.status not in ("running", "pending") and a.test_state in (None, "running"):
             continue  # terminal row, no real verdict — retryable, not "handled"
+        leg_head_sha = getattr(a, "test_head_sha", None)
+        if (
+            current_head_sha is not None
+            and leg_head_sha is not None
+            and leg_head_sha != current_head_sha
+        ):
+            continue  # #4467: ran against a since-superseded head
         if best is None or (a.dispatched_at or 0.0) >= (best.dispatched_at or 0.0):
             best = a
     return best
@@ -5679,6 +5702,33 @@ def _dispatch_smoke_fanout(
     if repo is None:
         return []
 
+    # #4467: the branch's live head SHA for THIS tick, resolved once up
+    # front rather than once per partition — `_find_leg_for_partition`
+    # needs it to tell a candidate leg that ran against the current head
+    # apart from one that ran against a since-superseded one (a #241
+    # conflict-fix push), and every freshly-dispatched leg below is anchored
+    # to the SAME value so a LATER tick can make the same distinction.
+    # Best-effort and `None` on anything inconclusive (no `repo.github`, no
+    # branch, a `gh` hiccup) — `_find_leg_for_partition` already fails open
+    # on `None`, the same #821/#1475 convention every other #1479 staleness
+    # check follows, so this is a no-op (pre-#4467 behaviour) whenever the
+    # live SHA can't be confirmed.
+    current_head_sha = (
+        github_ops.get_branch_sha(repo.github, completed.branch)
+        if repo.github and completed.branch
+        else None
+    )
+    if current_head_sha is not None and completed.assignment_id is not None:
+        from coord.state import record_test_staleness_anchor  # noqa: PLC0415
+
+        record_test_staleness_anchor(
+            assignment_id=completed.assignment_id,
+            test_head_sha=current_head_sha,
+            test_base_sha=None,
+            test_patch_id=None,
+        )
+        completed.test_head_sha = current_head_sha
+
     smoke_model_alias = config.models.default
     smoke_model_wire = config.models.resolve(smoke_model_alias)
 
@@ -5751,6 +5801,7 @@ def _dispatch_smoke_fanout(
             board, repo_name=completed.repo_name, branch=completed.branch,
             capabilities=partition.capabilities,
             review_of_assignment_id=completed.assignment_id,
+            current_head_sha=current_head_sha,
         )
         if existing is not None:
             # Already dispatched (still running, or already terminal) by an
@@ -5905,6 +5956,20 @@ def _dispatch_smoke_fanout(
             from coord.state import record_dispatched_assignment  # noqa: PLC0415
 
             record_dispatched_assignment(assignment=leg_assignment, repo_github=repo.github)
+            # #4467: anchor THIS leg to the head it is actually running
+            # against — independent of whether it eventually passes or
+            # fails — so a LATER tick's `_find_leg_for_partition` can tell
+            # it apart from a leg dispatched before a since-landed push.
+            if current_head_sha is not None:
+                from coord.state import record_test_staleness_anchor  # noqa: PLC0415
+
+                record_test_staleness_anchor(
+                    assignment_id=leg_id,
+                    test_head_sha=current_head_sha,
+                    test_base_sha=None,
+                    test_patch_id=None,
+                )
+                leg_assignment.test_head_sha = current_head_sha
         except Exception:
             release_smoke_dispatch_claim(completed.assignment_id or "", partition_tag)
             raise
