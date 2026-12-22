@@ -6937,18 +6937,37 @@ class TestSmokeGate:
         assert status.kind == mq.SMOKE_FAILED
         assert status.assignment_id == "w1"
 
+    @staticmethod
+    def _fanout_failed_reason(text: str) -> str:
+        """A ``failed`` ``test_reason`` shaped exactly like
+        :func:`coord.smoke.finalize_smoke_fanout`'s own aggregate write —
+        the ``[[smoke-fanout:...]]`` manifest (:func:`coord.smoke_tags.
+        _encode_fanout_manifest`) at the front, same as every real #3182
+        fan-out failure. ``evaluate_smoke_verdict`` gates its FAILED→STALE
+        reclassification on this shape being parseable, so a test that wants
+        to exercise that path (rather than the "never a fan-out, fails
+        open" default) must use it."""
+        from coord.smoke_tags import _encode_fanout_manifest
+
+        manifest = _encode_fanout_manifest([("leg1", ("gtk",), None)])
+        return f"{manifest}\n{text}"
+
     def test_evaluate_smoke_verdict_failed_goes_stale_when_branch_head_moved(
         self,
     ) -> None:
-        """#4467: a ``failed`` verdict is not automatically fresh forever
-        just because a failure, once recorded, already blocks the merge on
-        its own — a #3182 fan-out's aggregate anchors ``test_head_sha`` even
-        on a ``failed`` fold (``coord.smoke._dispatch_smoke_fanout``), so a
-        conflict-fix push that moves the branch head past what the failure
-        actually describes must re-open the gate as STALE, not leave it
-        reading ``SMOKE_FAILED`` forever with no supported remedy
-        (``--revalidate`` only ever re-tests ``SMOKE_STALE``)."""
-        work = self._work("w1", test_state="failed", test_reason="develop was broken")
+        """#4467: a fan-out aggregate ``failed`` verdict is not automatically
+        fresh forever just because a failure, once recorded, already blocks
+        the merge on its own — a #3182 fan-out's aggregate anchors
+        ``test_head_sha`` even on a ``failed`` fold
+        (``coord.smoke._dispatch_smoke_fanout``), so a conflict-fix push
+        that moves the branch head past what the failure actually describes
+        must re-open the gate as STALE, not leave it reading ``SMOKE_FAILED``
+        forever with no supported remedy (``--revalidate`` only ever
+        re-tests ``SMOKE_STALE``)."""
+        work = self._work(
+            "w1", test_state="failed",
+            test_reason=self._fanout_failed_reason("develop was broken"),
+        )
         work.test_head_sha = "oldsha"
         board = self._board(completed=[work])
 
@@ -6966,10 +6985,14 @@ class TestSmokeGate:
     def test_evaluate_smoke_verdict_failed_stays_failed_when_head_unchanged(
         self,
     ) -> None:
-        """A genuine, still-current failure must not be relabelled stale
-        just because the live SHA lookup ran — only an actual disagreement
-        between the recorded and live head flips the verdict."""
-        work = self._work("w1", test_state="failed", test_reason="real regression")
+        """A genuine, still-current fan-out failure must not be relabelled
+        stale just because the live SHA lookup ran — only an actual
+        disagreement between the recorded and live head flips the
+        verdict."""
+        work = self._work(
+            "w1", test_state="failed",
+            test_reason=self._fanout_failed_reason("real regression"),
+        )
         work.test_head_sha = "samesha"
         board = self._board(completed=[work])
 
@@ -6988,7 +7011,10 @@ class TestSmokeGate:
         whose failure predates #4467 (``test_head_sha`` never anchored) must
         read back exactly as before — ``SMOKE_FAILED``, never ``SMOKE_
         STALE`` from a comparison it has no evidence to make."""
-        work = self._work("w1", test_state="failed", test_reason="regression")
+        work = self._work(
+            "w1", test_state="failed",
+            test_reason=self._fanout_failed_reason("regression"),
+        )
         assert work.test_head_sha is None
         board = self._board(completed=[work])
 
@@ -6999,6 +7025,37 @@ class TestSmokeGate:
         status = mq.evaluate_smoke_verdict(_q("w1"), board, _MovedBranchGh())
         assert status.ok is False
         assert status.kind == mq.SMOKE_FAILED
+
+    def test_evaluate_smoke_verdict_non_fanout_failure_never_goes_stale(
+        self,
+    ) -> None:
+        """#4467 review (blocking): a non-fan-out ``failed`` row — a
+        single-leg Test dispatch, or an explicit operator ``coord test
+        --fail`` — never carries the ``[[smoke-fanout:...]]`` manifest, so
+        it must report ``SMOKE_FAILED`` even when ``test_head_sha`` still
+        holds a LEFTOVER anchor from an earlier, unrelated ``passed``
+        verdict on the SAME row (stamped by ``coord.state.
+        _stamp_test_staleness_anchor``, which only ever writes on
+        passed/skipped — nothing clears it on a later failed re-dispatch).
+        Without this gate, a row that passed at an old head and then
+        genuinely failed at a newer one would misread as stale and
+        `dispatch_pending_smoke` would clear and re-dispatch it forever."""
+        work = self._work(
+            "w1", test_state="failed", test_reason="real regression at the new head",
+        )
+        # Leftover anchor from the EARLIER passed verdict at the old head —
+        # never cleared or re-stamped by the later failed write.
+        work.test_head_sha = "oldsha-from-earlier-pass"
+        board = self._board(completed=[work])
+
+        class _MovedBranchGh(FakeGh):
+            def get_branch_sha(self, repo: str, branch: str) -> str | None:
+                return "newsha"
+
+        status = mq.evaluate_smoke_verdict(_q("w1"), board, _MovedBranchGh())
+        assert status.ok is False
+        assert status.kind == mq.SMOKE_FAILED
+        assert status.test_reason == "real regression at the new head"
 
     def test_revalidation_candidates_picks_up_a_stale_failed_verdict(self) -> None:
         """The end-to-end #4467 ask: ``--revalidate`` must now see this row
@@ -7021,7 +7078,10 @@ class TestSmokeGate:
             reviews: _Reviews = _f(default_factory=_Reviews)
             pipeline: _Pipeline = _f(default_factory=_Pipeline)
 
-        work = self._work("w1", test_state="failed", test_reason="develop was broken")
+        work = self._work(
+            "w1", test_state="failed",
+            test_reason=self._fanout_failed_reason("develop was broken"),
+        )
         work.test_head_sha = "oldsha"
         board = self._board(completed=[work])
 

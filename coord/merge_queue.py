@@ -71,6 +71,7 @@ from coord.models import (
     trust_issue_closed_for,
 )
 from coord.pr_body_lint import downgrade_closing_keywords, find_closing_references
+from coord.smoke_tags import _parse_fanout_manifest
 from coord.state import (
     COORD_DIR,
     baseline_red_merge_blocked,
@@ -2515,10 +2516,16 @@ def scoped_review_block_reason(
 # against the latest (most-recently-dispatched) row in the chain — an older
 # row's own stale/unknown/failed reading never pre-empts it, since that is
 # the one a merge attempt is actually asking about. #4467: a FAILED row
-# whose own `test_head_sha` disagrees with the branch's live head reports
-# SMOKE_STALE instead — a recorded failure is not exempt from the same
-# #1479 staleness math every OTHER terminal verdict gets, once there is an
-# anchor to check it against.
+# whose own `test_reason` carries a `[[smoke-fanout:...]]` manifest (i.e.
+# the verdict is a #3182 fan-out aggregate, the only shape that ever
+# legitimately anchors `test_head_sha` on a failure) AND whose `test_head_
+# sha` disagrees with the branch's live head reports SMOKE_STALE instead —
+# a recorded fan-out failure is not exempt from the same #1479 staleness
+# math every OTHER terminal verdict gets, once there is a provably-fresh
+# anchor to check it against. A non-fan-out failed row (a single-leg
+# dispatch, or an explicit operator `coord test --fail`) never carries that
+# manifest, so it always reports SMOKE_FAILED regardless of what `test_head_
+# sha` happens to hold from an earlier, unrelated pass.
 SMOKE_OK = "ok"
 SMOKE_MISSING = "missing"
 SMOKE_STALE = "stale"
@@ -4983,13 +4990,42 @@ def evaluate_smoke_verdict(
         # no supported remedy at all (operator note: "no entry is blocked
         # solely on a stale test verdict").
         #
+        # Gated on the row's own `test_reason` carrying a parseable
+        # `[[smoke-fanout:...]]` manifest (`coord.smoke_tags.
+        # _parse_fanout_manifest`) — the ONLY shape that ever legitimately
+        # anchors `test_head_sha` on a FAILED verdict
+        # (`finalize_smoke_fanout` folds the aggregate without touching the
+        # anchor `_dispatch_smoke_fanout` stamped at dispatch time, so it
+        # stays attached to the head the failure actually describes). A
+        # single-leg row's `test_head_sha` is stamped ONLY for a
+        # passed/skipped verdict (`coord.state._record_test_verdict_local`)
+        # and is never cleared or re-stamped on a later re-dispatch, so a
+        # row that passed at an old head, then genuinely failed at a NEWER
+        # one, still carries the OLD anchor — without this gate that failure
+        # would misread as stale and `dispatch_pending_smoke` would clear
+        # and re-dispatch it forever (the exact loop this gate exists to
+        # rule out). Same reasoning for an explicit operator `coord test
+        # --fail`: its own `test_reason` never carries the manifest prefix,
+        # so it is never reclassified out from under the operator by a
+        # leftover anchor from an earlier pass.
+        #
         # Fails open exactly like every other #1479 staleness check: a row
         # whose `test_head_sha` was never anchored for its failure (every
-        # row predating #4467, or a single-leg Test dispatch that never
-        # anchors a `failed` verdict) falls straight through to the
-        # unconditional `SMOKE_FAILED` below, unchanged from before this.
+        # row predating #4467, every non-fan-out row, or a single-leg Test
+        # dispatch whose anchor predates this specific failure) falls
+        # straight through to the unconditional `SMOKE_FAILED` below,
+        # unchanged from before this.
         failed_head_sha = getattr(latest_work, "test_head_sha", None)
-        if failed_head_sha is not None and gh_ops is not None and repo_github and entry_branch:
+        is_fanout_failure = (
+            _parse_fanout_manifest(getattr(latest_work, "test_reason", None)) is not None
+        )
+        if (
+            is_fanout_failure
+            and failed_head_sha is not None
+            and gh_ops is not None
+            and repo_github
+            and entry_branch
+        ):
             live_branch_sha, failed_probe_failed, failed_probe_error = _gh_get_branch_sha(
                 gh_ops, repo_github, entry_branch,
             )
