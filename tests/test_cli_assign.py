@@ -656,6 +656,65 @@ class TestAssignDispatch:
         }
         assert matching == {"triage-abc123", "adopted-api-967"}
 
+    def test_remote_branch_claim_refuses_a_done_work_row_with_no_branch_yet(
+        self, config_file: Path, coord_dir: Path
+    ) -> None:
+        """#4463 review: a real `type="work"` row can finish `status=done`
+        with `branch=None` — the #611/#1083 backfill sweep is the only
+        thing that later fills the field in from the pushed
+        `issue-{N}-*` branch. In that window a strict branch-equality
+        check (`a.branch == branch`) would see `None != "issue-967-fix"`
+        and adopt a second, phantom work row for the same issue. The
+        check must treat a work-like row with no recorded branch as a
+        claim on ANY branch for the issue, conservatively."""
+        from coord.models import Assignment, Board, Repo
+        from coord.state import save_board
+
+        real_work = Assignment(
+            machine_name="laptop",
+            repo_name="api",
+            issue_number=967,
+            issue_title="Fix drift",
+            assignment_id="real-abc123",
+            status="done",
+            branch=None,
+            type="work",
+            dispatched_at=0.0,
+            finished_at=1.0,
+            review_state="pending",
+        )
+        board = Board(
+            repos=[Repo(name="api", github="acme/api")],
+            machines=[],
+            active=[],
+            completed=[real_work],
+        )
+        save_board(board)
+
+        with patch("coord.github_ops.get_issue", return_value={"title": "Fix drift"}), \
+             patch(
+                 "coord.claim._default_branch_lookup",
+                 return_value=["issue-967-fix"],
+             ), \
+             patch("coord.dispatch.dispatch") as disp:
+            result = CliRunner().invoke(
+                main,
+                ["assign", "laptop", "api", "967", "--config", str(config_file)],
+            )
+        assert result.exit_code == 0, result.output
+        assert "skipping" in result.output
+        assert "already tracked by assignment real-abc123" in result.output
+        assert "adopted" not in result.output
+        disp.assert_not_called()
+
+        after = state_mod.build_board()
+        matching = [
+            a for a in (list(after.active) + list(after.completed))
+            if a.repo_name == "api" and a.issue_number == 967
+        ]
+        assert len(matching) == 1
+        assert matching[0].assignment_id == "real-abc123"
+
     def test_force_bypasses_claim_check_and_sets_fresh_branch(self, config_file: Path, coord_dir: Path) -> None:
         """--force should skip claim detection and pass fresh_branch=True to dispatch."""
         with patch("coord.github_ops.get_issue", return_value={"title": "Fix bug"}), \
