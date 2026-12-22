@@ -10291,10 +10291,10 @@ CAUSE_OPEN_PR_STALL_CI_RERUN_EXHAUSTED = "open-pr-stall-ci-rerun-exhausted"
 OPEN_PR_STALL_CI_RERUN_EVENT = "open_pr_stall_ci_reran"
 
 #: The cause minted for an open PR on an ``issue-{N}-*`` branch with NO
-#: `coord` board assignment at all — neither ``board.active`` nor
-#: ``board.completed`` (:func:`coord.gates.assignments_for_issue`'s union,
-#: the SAME check ``coord assign``'s own #3347 remote-branch-claim path
-#: already uses) names this (repo, issue) (#4455). This is the
+#: REAL `coord` board assignment tracking it — neither ``board.active`` nor
+#: ``board.completed`` has a work-like row (:func:`coord.claim.
+#: tracked_work_like_assignment`, #4463) for this exact (repo, issue,
+#: branch) (#4455). This is the
 #: claude-coordinator #4446/#4448 shape the parent issue names: a PR opened
 #: outside `coord` entirely, so nothing ever enqueued it and the merge
 #: queue never sees it. Mapped to :data:`TIER_AUTO` by
@@ -10341,8 +10341,9 @@ CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT_CROSS_REPO = "open-pr-stall-no-assignment-cros
 #: the action, never the mere absence of an exception) — purely for
 #: operator visibility in ``coord audit``. Never read back by any
 #: ``already_*`` check: unlike the redispatch/CI-rerun causes, a confirmed
-#: adopt gives the issue a real board assignment, so the very next sweep's
-#: own :func:`coord.gates.assignments_for_issue` lookup stops minting
+#: adopt gives the issue a real, work-like board assignment on this exact
+#: branch, so the very next sweep's own :func:`coord.claim.
+#: tracked_work_like_assignment` lookup stops minting
 #: :data:`CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT` for it at all — there is
 #: nothing here for the hourly sweep's ``clear_absent_rows`` walk to wipe
 #: that this sweep's own correctness depends on.
@@ -10764,14 +10765,22 @@ def _open_pr_stall_no_assignment_row(
     Only ever asked about a PR :func:`open_pr_stall_rows` already knows has
     NO drive-queue row (``get_drive_queue_entry`` returned ``None`` for
     it) — this function's own job is deciding whether that also means no
-    `coord` board assignment exists anywhere (:func:`coord.gates.
-    assignments_for_issue`'s active+completed union), which is a DIFFERENT
-    (and much rarer) fact: a drive-queue row can go missing while a real
-    assignment still exists (the row was pruned, or an operator removed it
-    by hand) without this being the #4455 "opened outside `coord`
-    entirely" shape at all. Returns ``None`` for that case, exactly like
-    the pre-#4455 behaviour — a different sweep's job (or none at all; the
-    existing pipeline may already be handling it from the assignment side).
+    REAL `coord` board assignment exists for this exact branch
+    (:func:`coord.claim.tracked_work_like_assignment` — a work-like row,
+    per :data:`coord.models.WORK_LIKE_TYPES`, tracking *this* branch), which
+    is a DIFFERENT (and much rarer) fact: a drive-queue row can go missing
+    while a real assignment still exists (the row was pruned, or an
+    operator removed it by hand) without this being the #4455 "opened
+    outside `coord` entirely" shape at all. Returns ``None`` for that case,
+    exactly like the pre-#4455 behaviour — a different sweep's job (or none
+    at all; the existing pipeline may already be handling it from the
+    assignment side).
+
+    #4463: a non-work-like row (e.g. a `size-triage` leg) for this issue,
+    or a work-like row tracking a DIFFERENT branch, does NOT count as a
+    real assignment here — either would make the issue permanently
+    unadoptable even though nothing has actually claimed *this* PR's
+    branch.
 
     *is_cross_repo* is the PR's own ``isCrossRepository`` flag (from
     :func:`coord.github_ops.list_open_prs`) — a fork PR whose head branch
@@ -10793,9 +10802,9 @@ def _open_pr_stall_no_assignment_row(
     actually adopt, parsed back out via :func:`_open_pr_stall_row_branch`/
     :func:`_open_pr_stall_row_title`.
     """
-    from coord.gates import assignments_for_issue  # noqa: PLC0415
+    from coord.claim import tracked_work_like_assignment  # noqa: PLC0415
 
-    if assignments_for_issue(board, repo_name, issue_number):
+    if tracked_work_like_assignment(board, repo_name, issue_number, branch) is not None:
         return None
 
     if is_cross_repo:
@@ -11416,17 +11425,19 @@ def _default_open_pr_stall_adopt(row: StuckRow) -> bool:
     identical reason: :func:`run_open_pr_stall_sweep`'s dispatcher
     signature (``Callable[[StuckRow], bool]``) carries neither.
 
-    Re-checks, against that FRESH board, that no assignment has appeared
-    for this (repo, issue) since :func:`_open_pr_stall_no_assignment_row`
-    classified it (the same "completed row already exists" race
-    :func:`coord.commands.dispatch_workers`'s own adopt call site guards
-    against via :func:`coord.gates.assignments_for_issue`) — adopting on
-    top of one would write a second, phantom row — and re-resolves a
-    capable machine (:func:`_open_pr_stall_capable_machine`) against the
-    fresh config rather than trusting the classify-time snapshot still
-    holds. Either race losing, a row with no parseable branch/repo/issue,
-    or an unresolvable config/board is a no-op (``False``), never a raised
-    exception propagated into the sweep harness.
+    Re-checks, against that FRESH board, that no work-like assignment has
+    appeared for this exact (repo, issue, branch) since
+    :func:`_open_pr_stall_no_assignment_row` classified it (the same
+    "completed row already exists" race :func:`coord.commands.
+    dispatch_workers`'s own adopt call site guards against, via the same
+    :func:`coord.claim.tracked_work_like_assignment` check #4463 gave both
+    call sites) — adopting on top of one would write a second, phantom row
+    — and re-resolves a capable machine (:func:`_open_pr_stall_capable_
+    machine`) against the fresh config rather than trusting the
+    classify-time snapshot still holds. Either race losing, a row with no
+    parseable branch/repo/issue, or an unresolvable config/board is a
+    no-op (``False``), never a raised exception propagated into the sweep
+    harness.
 
     On a write, the board is re-read and the adopted assignment is
     confirmed present by id before this returns ``True`` — #2096: a
@@ -11444,7 +11455,11 @@ def _default_open_pr_stall_adopt(row: StuckRow) -> bool:
         _resolve_board_and_config_for_mechanical_action,
     )
     from coord.board_service import read_board, write_board  # noqa: PLC0415
-    from coord.claim import Claim, adopt_remote_branch_claim  # noqa: PLC0415
+    from coord.claim import (  # noqa: PLC0415
+        Claim,
+        adopt_remote_branch_claim,
+        tracked_work_like_assignment,
+    )
     from coord.drive_queue import parse_key  # noqa: PLC0415
     from coord.gates import assignments_for_issue  # noqa: PLC0415
 
@@ -11464,7 +11479,7 @@ def _default_open_pr_stall_adopt(row: StuckRow) -> bool:
         return False
     board, config = resolved
 
-    if assignments_for_issue(board, repo_name, issue_number):
+    if tracked_work_like_assignment(board, repo_name, issue_number, branch) is not None:
         return False
     machine = _open_pr_stall_capable_machine(repo_name, config)
     if machine is None:

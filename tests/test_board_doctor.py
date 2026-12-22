@@ -15649,6 +15649,76 @@ class TestOpenPrStallRows:
 
         assert rows == []
 
+    def test_a_pr_with_only_a_size_triage_assignment_is_still_adoptable(
+        self,
+    ) -> None:
+        """#4463 live case (quadraui#3636): the issue's ONLY board row is a
+        `size-triage` leg — read-only, never pushes code, and done on a
+        DIFFERENT branch (`issue-{N}-size-triage-...`) than the PR this
+        sweep is looking at. That must not count as "already tracked" —
+        otherwise the issue is permanently unadoptable even though nothing
+        real has claimed the PR's actual branch."""
+        config = self._config(
+            Repo(name="acme/widgets", github="acme/widgets"),
+        )
+        config.machines.append(
+            Machine(name="laptop", host="laptop.tail", repos=["acme/widgets"]),
+        )
+        size_triage = Assignment(
+            machine_name="m1", repo_name="acme/widgets", issue_number=504,
+            issue_title="t", assignment_id="triage-504", type="size-triage",
+            status="done", branch="issue-504-size-triage-widget",
+            dispatched_at=1.0,
+        )
+        board = Board(active=[], completed=[size_triage])
+
+        rows = open_pr_stall_rows(
+            config,
+            list_open_prs=lambda repo: [
+                {"number": 13, "title": "fix the thing", "headRefName": "issue-504-fix"},
+            ],
+            get_drive_queue_entry=lambda repo, issue: None,
+            queue_items=[],
+            board=board,
+        )
+
+        assert len(rows) == 1
+        assert rows[0].cause == CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT
+        assert rows[0].key == "acme/widgets#504"
+
+    def test_a_pr_with_a_work_like_assignment_on_a_different_branch_is_still_adoptable(
+        self,
+    ) -> None:
+        """A work-like row DOES exist for this issue, but it tracks a
+        different branch than the open PR — it is real work, just not a
+        claim on *this* branch, so the PR is still adoptable (#4463)."""
+        config = self._config(
+            Repo(name="acme/widgets", github="acme/widgets"),
+        )
+        config.machines.append(
+            Machine(name="laptop", host="laptop.tail", repos=["acme/widgets"]),
+        )
+        other_branch_work = Assignment(
+            machine_name="m1", repo_name="acme/widgets", issue_number=504,
+            issue_title="t", assignment_id="work-old-504", type="work",
+            status="done", branch="issue-504-an-older-attempt", dispatched_at=1.0,
+        )
+        board = Board(active=[], completed=[other_branch_work])
+
+        rows = open_pr_stall_rows(
+            config,
+            list_open_prs=lambda repo: [
+                {"number": 13, "title": "fix the thing", "headRefName": "issue-504-fix"},
+            ],
+            get_drive_queue_entry=lambda repo, issue: None,
+            queue_items=[],
+            board=board,
+        )
+
+        assert len(rows) == 1
+        assert rows[0].cause == CAUSE_OPEN_PR_STALL_NO_ASSIGNMENT
+        assert rows[0].key == "acme/widgets#504"
+
     def test_a_pr_with_no_drive_queue_row_and_no_assignment_is_adoptable(
         self,
     ) -> None:
@@ -16898,6 +16968,40 @@ class TestRunOpenPrStallSweep:
 
         assignments = assignments_for_issue(build_board(), "acme/widgets", 662)
         assert [a.assignment_id for a in assignments] == ["work-662"]
+
+    def test_default_adopt_dispatcher_still_adopts_over_a_size_triage_row(
+        self, monkeypatch,
+    ) -> None:
+        """#4463: a `size-triage` row for this issue appears between
+        collect and dispatch — e.g. a milestone's pre-start size-triage
+        pass finished independently of this sweep. Unlike a real work-like
+        row, that must NOT block the re-check: the adopt still goes
+        through, landing a SECOND completed row (the size-triage leg
+        stays as-is; nothing dedupes across types) rather than reporting a
+        false noop that would leave the PR permanently unadoptable."""
+        from coord.state import build_board, save_board
+
+        self._stub_mechanical_config_with_capable_machine(monkeypatch)
+        size_triage = Assignment(
+            machine_name="laptop", repo_name="acme/widgets", issue_number=664,
+            issue_title="t", assignment_id="triage-664", type="size-triage",
+            status="done", branch="issue-664-size-triage-widget", dispatched_at=1.0,
+        )
+        save_board(Board(active=[], completed=[size_triage]))
+        row = self._no_assignment_row(
+            "acme/widgets#664", 108, "issue-664-fix", "x",
+        )
+
+        report = run_open_pr_stall_sweep([row])
+
+        assert [d.action for d in report.decisions] == ["auto-dispatch"]
+
+        from coord.gates import assignments_for_issue
+
+        assignments = assignments_for_issue(build_board(), "acme/widgets", 664)
+        assert {a.assignment_id for a in assignments} == {
+            "triage-664", "adopted-acme/widgets-664",
+        }
 
     def test_default_adopt_dispatcher_reports_a_noop_when_write_does_not_confirm(
         self, monkeypatch,
