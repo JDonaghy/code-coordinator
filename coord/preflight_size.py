@@ -82,6 +82,7 @@ __all__ = [
     "SplitVerification",
     "SealedAmendment",
     "sealed_amendment_numbers",
+    "PlaceholderFilesDropped",
     "verify_split_proposal",
     "AUDIT_CATEGORY",
     "EVENT_SPLIT_REJECTED",
@@ -650,6 +651,27 @@ def sealed_amendment_numbers(
 
 
 @dataclass(frozen=True)
+class PlaceholderFilesDropped:
+    """One child whose ``## Files`` declaration named one or more unfilled
+    template placeholders (#4474) — a path containing a literal ``<``/``>``,
+    e.g. ``examples/tui_<name>.rs``. :func:`verify_split_proposal` drops
+    these entries from the chunk's own ``files_likely`` rather than
+    rejecting the whole proposal on their account (a placeholder is
+    unusable for overlap prediction, but it is not evidence the SPLIT
+    itself is unsafe) — this record is what lets the filer note the drop on
+    the child's own issue body instead of silently losing the information
+    the triage agent captured.
+
+    ``chunk_position`` mirrors :attr:`SealedAmendment.chunk_position` — the
+    proposal's own 1-based child position, not a real GitHub issue number.
+    """
+
+    chunk_position: int
+    chunk_title: str
+    placeholders: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class SplitVerification:
     """The gate's verdict on one :class:`~coord.models.SplitProposal`.
 
@@ -666,6 +688,16 @@ class SplitVerification:
     than merging the affected child partial over the sealed literal. Empty
     by default — the common case, and every call site that doesn't pass
     ``sealed_paths=``/``sealed_repo_root=`` at all.
+
+    ``placeholder_files`` (#4474) is likewise never itself a rejection
+    reason — see :class:`PlaceholderFilesDropped`. Every entry here also
+    means the matching chunk's own ``files_likely`` (on the *proposal* this
+    verdict was computed for — the two share the same `SplitChunk`
+    instances) has ALREADY had those placeholder entries dropped by the
+    time this function returns, ``ok=True`` or not: a caller reading
+    ``proposal.chunks[...].files_likely`` after calling
+    :func:`verify_split_proposal` sees the recovered list, never the raw
+    placeholder. Empty by default — the common case, no placeholder named.
     """
 
     ok: bool
@@ -673,6 +705,9 @@ class SplitVerification:
     epic_body: str | None = None
     work_order: WorkOrder | None = None
     sealed_amendments: tuple[SealedAmendment, ...] = field(default_factory=tuple)
+    placeholder_files: tuple[PlaceholderFilesDropped, ...] = field(
+        default_factory=tuple
+    )
 
 
 def _reject(proposal: SplitProposal, reason: str) -> SplitVerification:
@@ -807,7 +842,16 @@ def verify_split_proposal(
        literal ``<``/``>``, e.g. ``quadraui/examples/tui_<name>.rs``) —
        meaningless to :func:`coord.overlap_predict.predict_overlap` and not
        safe to file onto a real issue's ``## Files`` section (#4031, the
-       quadraui#2664 incident).
+       quadraui#2664 incident). A placeholder does NOT, by itself, reject
+       the whole chunk (#4474, the quadraui#3721 incident: two placeholder
+       entries among seven real files threw away an otherwise well-formed
+       three-child split): it is dropped from ``chunk.files_likely`` in
+       place, recorded on :attr:`SplitVerification.placeholder_files`, and
+       the remaining CONCRETE files are used for overlap prediction same as
+       any other chunk. Only when dropping placeholders would leave a chunk
+       with NO files at all does this check actually reject — the same
+       "a child's `## Files` must never end up empty" bar check 1 already
+       enforces, just reached after the drop instead of before it.
     3. No chunk's own scope prose names a dependency on an earlier chunk —
        "Depends on Child N", "once Child(ren) N... merge(s)", "after Child
        N" (:func:`_prose_dependency_positions`) — that isn't ALSO present
@@ -907,6 +951,11 @@ def verify_split_proposal(
     # rather than collapsed into one.
     candidate_patterns: dict[str, re.Pattern[str]] = {}
     candidate_meta: dict[str, tuple[int, str, str, str]] = {}
+    # #4474: every chunk whose `## Files` carried a placeholder that had to
+    # be dropped — surfaced on `SplitVerification.placeholder_files` so the
+    # filer can note the drop on the child's own body rather than losing
+    # the information the triage agent captured.
+    placeholder_drops: list[PlaceholderFilesDropped] = []
     for i, chunk in enumerate(proposal.chunks, start=1):
         files = [f for f in (chunk.files_likely or []) if str(f).strip()]
         if not files:
@@ -916,10 +965,27 @@ def verify_split_proposal(
             )
         placeholders = [f for f in files if "<" in f or ">" in f]
         if placeholders:
-            return _reject(
-                proposal,
-                f"child {i} ({chunk.title!r}) declares unfilled template "
-                f"placeholder(s) in '## Files': {placeholders!r}",
+            concrete = [f for f in files if f not in placeholders]
+            if not concrete:
+                return _reject(
+                    proposal,
+                    f"child {i} ({chunk.title!r}) declares only unfilled "
+                    f"template placeholder(s) in '## Files', with no "
+                    f"concrete file name left to use: {placeholders!r}",
+                )
+            # Drop the placeholder(s) in place — `chunk` is the SAME
+            # `SplitChunk` instance `proposal.chunks[i - 1]` IS, so this is
+            # visible to every caller holding `proposal` once this function
+            # returns (see `SplitVerification.placeholder_files`'s own
+            # docstring for why that is the intended contract here).
+            chunk.files_likely = concrete
+            files = concrete
+            placeholder_drops.append(
+                PlaceholderFilesDropped(
+                    chunk_position=i,
+                    chunk_title=chunk.title,
+                    placeholders=tuple(placeholders),
+                )
             )
         declared_after = {int(p) for p in (chunk.after or ())}
         prose_only = sorted(
@@ -1101,6 +1167,7 @@ def verify_split_proposal(
         epic_body=epic_body,
         work_order=parsed,
         sealed_amendments=tuple(sealed_amendments),
+        placeholder_files=tuple(placeholder_drops),
     )
 
 
@@ -1508,15 +1575,16 @@ def build_slice_child_body(
     parent_body: str | None,
     position: int,
     chunks: Sequence[SplitChunk],
+    placeholder_note: "PlaceholderFilesDropped | None" = None,
 ) -> str:
     """The full body to file for the child at *position* (1-based) of
     *chunks* (#4081).
 
-    Three parts, always in this order:
+    Four parts, always in this order:
 
     1. :data:`NO_BACKEND_SPLIT_MARKER` — a filed child is already pinned
        to exactly one backend (or the seam); the parent's own body quoted
-       in part 3 below very likely names every backend (that's WHY it was
+       in part 4 below very likely names every backend (that's WHY it was
        split), so without this marker a later preflight pass over the
        CHILD's own body would see those same backend names and try to
        split it again.
@@ -1524,14 +1592,22 @@ def build_slice_child_body(
        sibling's, so a worker/reviewer can tell at a glance which part of
        the parent's scope below is theirs.
     3. This chunk's own pinned ``## Files`` declaration
-       (``chunks[position - 1].files_likely``) — the one declaration
-       :func:`coord.overlap_predict.parse_declared_files` treats as
-       authoritative for THIS child — followed by the parent's COMPLETE
-       original body, verbatim (except any `## Files` / `Files:` line of
-       its OWN, defused by :func:`_defuse_quoted_files_declarations` so it
-       cannot reopen a second, parent-wide files block on top of this
-       chunk's own), under its own clearly-labeled heading. Never a
-       one-line summary — that's the whole point of #4081.
+       (``chunks[position - 1].files_likely`` — already recovered from any
+       dropped placeholder by :func:`verify_split_proposal`, since it
+       mutates the same `SplitChunk` instances this reads) — the one
+       declaration :func:`coord.overlap_predict.parse_declared_files`
+       treats as authoritative for THIS child. When *placeholder_note*
+       (#4474) is given, a short note follows the files block naming the
+       placeholder(s) the proposal originally used in their place, so a
+       worker/reviewer sees why the list looks shorter than what the
+       triage agent proposed, and picks a concrete name for the gap rather
+       than assuming nothing more is needed.
+    4. The parent's COMPLETE original body, verbatim (except any `## Files`
+       / `Files:` line of its OWN, defused by
+       :func:`_defuse_quoted_files_declarations` so it cannot reopen a
+       second, parent-wide files block on top of this chunk's own), under
+       its own clearly-labeled heading. Never a one-line summary — that's
+       the whole point of #4081.
     """
     chunk = chunks[position - 1]
     header = build_slice_header(
@@ -1543,11 +1619,22 @@ def build_slice_child_body(
     parent_text = _defuse_quoted_files_declarations(
         str(parent_body or "").rstrip("\n")
     )
+    note_block = ""
+    if placeholder_note is not None:
+        placeholders = ", ".join(f"`{p}`" for p in placeholder_note.placeholders)
+        note_block = (
+            "_The size-triage proposal named this child's files by "
+            f"unfilled template placeholder(s), dropped before filing "
+            f"since no concrete file name was given: {placeholders}. "
+            "Pick concrete file name(s) for this scope before starting._"
+            "\n\n"
+        )
     return (
         f"{NO_BACKEND_SPLIT_MARKER}\n"
         f"{header}\n\n"
         "## Files\n"
         f"{files_block}\n\n"
+        f"{note_block}"
         "---\n\n"
         f"## Full original scope of #{parent_issue_number}\n\n"
         f"{parent_text}\n"

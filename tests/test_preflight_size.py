@@ -31,6 +31,7 @@ from coord.preflight_size import (
     MIN_TRANCHE_MEMBERS,
     NO_BACKEND_SPLIT_MARKER,
     CandidateIssue,
+    PlaceholderFilesDropped,
     RelatednessCluster,
     SealedAmendment,
     SiblingIssue,
@@ -416,8 +417,11 @@ class TestVerifySplitProposalRejectsBadDeclaredAfter:
 
 class TestVerifySplitProposalRejectsPlaceholderFiles:
     """#4031: a child whose '## Files' carries an unfilled template
-    placeholder (e.g. `<new-file>`) is rejected — meaningless to the
-    overlap predictor and not safe to file verbatim onto a real issue."""
+    placeholder (e.g. `<new-file>`) and NOTHING ELSE is rejected — dropping
+    the placeholder would leave the chunk with no files at all, which check
+    1's own "no '## Files' scope" bar already forbids (#4474: a placeholder
+    alongside other concrete files is recoverable instead — see
+    `TestVerifySplitProposalDropsPlaceholderFiles` below)."""
 
     def test_angle_bracket_placeholder_is_rejected(self) -> None:
         proposal = _proposal(
@@ -452,6 +456,72 @@ class TestVerifySplitProposalRejectsPlaceholderFiles:
         assert verification.ok is False
         assert verification.reason is not None
         assert "child 2" in verification.reason
+
+
+class TestVerifySplitProposalDropsPlaceholderFiles:
+    """#4474, the quadraui#3721 incident: a well-formed split whose only
+    defect is one or more unfilled template placeholders mixed in among
+    otherwise-concrete `## Files` entries is recovered, not thrown away —
+    the placeholder(s) are dropped and recorded on
+    `SplitVerification.placeholder_files` rather than rejecting the whole
+    proposal."""
+
+    def test_mixed_concrete_and_placeholder_files_drops_the_placeholder(
+        self,
+    ) -> None:
+        proposal = _proposal(
+            [
+                SplitChunk(title="a", scope="scope a", files_likely=["coord/a.py"]),
+                SplitChunk(
+                    title="b",
+                    scope="scope b",
+                    files_likely=[
+                        "examples/common/<shape>.rs",
+                        "examples/tui_<name>.rs",
+                        "coord/b.py",
+                    ],
+                ),
+            ]
+        )
+        verification = verify_split_proposal(proposal)
+        assert verification.ok is True
+        assert verification.reason is None
+        # The chunk's own `files_likely` is mutated in place — a caller
+        # holding `proposal` after this call sees the recovered list.
+        assert proposal.chunks[1].files_likely == ["coord/b.py"]
+        assert verification.placeholder_files == (
+            PlaceholderFilesDropped(
+                chunk_position=2,
+                chunk_title="b",
+                placeholders=(
+                    "examples/common/<shape>.rs",
+                    "examples/tui_<name>.rs",
+                ),
+            ),
+        )
+
+    def test_all_placeholder_files_still_rejects(self) -> None:
+        """Dropping every placeholder would leave the chunk with NO files
+        at all — still a rejection, same bar check 1 already enforces for
+        a chunk that never declared any files in the first place."""
+        proposal = _proposal(
+            [
+                SplitChunk(title="a", scope="scope a", files_likely=["coord/a.py"]),
+                SplitChunk(
+                    title="b",
+                    scope="scope b",
+                    files_likely=[
+                        "examples/common/<shape>.rs",
+                        "examples/tui_<name>.rs",
+                    ],
+                ),
+            ]
+        )
+        verification = verify_split_proposal(proposal)
+        assert verification.ok is False
+        assert verification.reason is not None
+        assert "child 2" in verification.reason
+        assert "no concrete file" in verification.reason
 
 
 class TestVerifySplitProposalRejectsProseOnlyDependency:
@@ -2162,6 +2232,43 @@ class TestBuildSliceChildBody:
             chunks=chunks,
         )
         assert "tui scope" in tui_body
+
+    def test_placeholder_note_is_appended_after_the_files_block(self) -> None:
+        """#4474: when `verify_split_proposal` had to drop a placeholder
+        from this chunk's `## Files`, the filer passes the dropped-entry
+        record through so the child's own body names what was dropped —
+        a worker/reviewer sees why the list is shorter than the triage
+        agent proposed, and picks a concrete name instead of assuming
+        nothing more is needed."""
+        chunks = self._chunks()
+        drop = PlaceholderFilesDropped(
+            chunk_position=2,
+            chunk_title=chunks[1].title,
+            placeholders=("src/tui/<widget>.rs",),
+        )
+        body = build_slice_child_body(
+            parent_issue_number=2823,
+            parent_body=_PARENT_FIXTURE_BODY,
+            position=2,
+            chunks=chunks,
+            placeholder_note=drop,
+        )
+        assert "src/tui/<widget>.rs" in body
+        assert "## Files" in body
+        files_index = body.index("## Files")
+        placeholder_index = body.index("src/tui/<widget>.rs")
+        full_scope_index = body.index("## Full original scope")
+        assert files_index < placeholder_index < full_scope_index
+
+    def test_no_placeholder_note_by_default(self) -> None:
+        chunks = self._chunks()
+        body = build_slice_child_body(
+            parent_issue_number=2823,
+            parent_body=_PARENT_FIXTURE_BODY,
+            position=2,
+            chunks=chunks,
+        )
+        assert "template placeholder" not in body
 
 
 _PARENT_FIXTURE_BODY_WITH_FILES = """\
