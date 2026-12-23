@@ -2498,6 +2498,83 @@ class TestFileAndQueueSplitProposal:
         assert "#502" in new_body
 
 
+class TestFileAndQueueSplitProposalRecoversPlaceholderFiles:
+    """#4474, the quadraui#3721 incident: a proposal whose only defect was
+    two placeholder `## Files` entries among seven real ones got thrown
+    away whole by `verify_split_proposal` — this is the end-to-end "files
+    anyway" path: `verify_split_proposal` drops the placeholder(s) and
+    records them, and the filer notes the drop on the affected child's own
+    body rather than silently losing what the triage agent proposed."""
+
+    @patch("coord.github_ops.get_issue_comments", return_value=[])
+    @patch("coord.github_ops.get_open_issues", return_value=[])
+    @patch("coord.github_ops.get_issue", return_value={"milestone": None})
+    @patch("coord.state.get_drive_queue_entry", return_value={"after_json": []})
+    @patch("coord.state.enqueue_drive_queue")
+    @patch("coord.github_ops.get_issue_state", return_value="closed")
+    @patch("coord.github_ops.close_issue")
+    @patch("coord.github_ops.update_issue_body")
+    @patch("coord.github_ops.create_issue")
+    def test_placeholder_is_dropped_and_noted_on_the_affected_child(
+        self, mock_create_issue, mock_update_body, mock_close_issue,
+        mock_get_issue_state, mock_enqueue, mock_get_entry,
+        mock_get_issue, mock_get_open_issues, mock_get_issue_comments,
+    ) -> None:
+        from coord.models import Repo, SplitChunk, SplitProposal
+        from coord.preflight_size import verify_split_proposal
+
+        proposal = SplitProposal(
+            id=0, repo_name="api", issue_number=99, issue_title="A giant issue",
+            rationale="too big for one worker", chunks=[
+                SplitChunk(title="Part 1", scope="do part 1", files_likely=["a.py"]),
+                SplitChunk(
+                    title="Part 2", scope="do part 2",
+                    files_likely=["b.py", "examples/tui_<name>.rs"],
+                    after=(1,),
+                ),
+            ],
+        )
+        verification = verify_split_proposal(proposal)
+        assert verification.ok is True
+        assert len(verification.placeholder_files) == 1
+
+        mock_create_issue.side_effect = [
+            {"number": 500, "url": "https://x/500"},  # epic
+            {"number": 501, "url": "https://x/501"},  # Part 1
+            {"number": 502, "url": "https://x/502"},  # Part 2
+        ]
+        repo = Repo(name="api", github="acme/api")
+
+        epic_number = decomposition_chat.file_and_queue_split_proposal(
+            proposal=proposal, verification=verification, repo=repo,
+        )
+
+        assert epic_number == 500
+        part1_kwargs = mock_create_issue.call_args_list[1].kwargs
+        assert "examples/tui_<name>.rs" not in part1_kwargs["body"]
+        part2_kwargs = mock_create_issue.call_args_list[2].kwargs
+        assert "b.py" in part2_kwargs["body"]
+        # The dropped placeholder is named in the child's own body, not
+        # silently lost.
+        assert "examples/tui_<name>.rs" in part2_kwargs["body"]
+        assert "placeholder" in part2_kwargs["body"]
+        # And the real `## Files` block only ever carried the concrete
+        # file as a bullet — the placeholder appears only inside the note's
+        # backticked prose, never as a `- <path>` entry
+        # `coord.overlap_predict.parse_declared_files` would read.
+        assert "- b.py" in part2_kwargs["body"]
+        assert "- examples/tui_<name>.rs" not in part2_kwargs["body"]
+
+        # Children still queued and chained — the recovery changes what
+        # gets filed, not whether the queue edges land.
+        enqueue_calls = {
+            call.args[:2]: call.kwargs.get("after")
+            for call in mock_enqueue.call_args_list
+        }
+        assert enqueue_calls[("api", 501)] is None
+        assert enqueue_calls[("api", 502)] == ["api#501"]
+
+
 class TestFileAndQueueSplitProposalCrossBackendOrderingAndBody:
     """#4081 acceptance: a seam+per-backend split's children are chained
     after the seam on BOTH the drive-queue rows and the epic's `##
@@ -3301,6 +3378,50 @@ class TestAutoSplitNeedsDecomposition:
         assert kwargs["origin"] == decomposition_chat.NEEDS_DECOMPOSITION_SPLIT_ORIGIN
         mock_dequeue.assert_called_once_with("api", 99, operator=False)
 
+    _SPLIT_WITH_PLACEHOLDER = (
+        "WORK_OUTCOME: needs-decomposition — two independent halves\n\n"
+        "SIZE_TRIAGE_VERDICT: split\n"
+        "## Child 1: Parser half\n"
+        "Add the parser.\n\n"
+        "## Files\n"
+        "- coord/parser_part.py\n\n"
+        "## Child 2: Wiring half\n"
+        "Wire it in.\n\n"
+        "## Files\n"
+        "- coord/wiring_part.py\n"
+        "- examples/tui_<name>.rs\n\n"
+        "END_SIZE_TRIAGE\n"
+    )
+
+    @patch("coord.github_ops.get_open_issues", return_value=[])
+    @patch("coord.state.dequeue_drive_queue")
+    @patch("coord.decomposition_chat.file_and_queue_split_proposal", return_value=900)
+    @patch("coord.github_ops.get_issue")
+    def test_placeholder_only_defect_still_gets_filed(
+        self, mock_get_issue, mock_file, mock_dequeue, mock_get_open_issues,
+    ) -> None:
+        """#4474: a split whose ONLY defect is a placeholder `## Files`
+        entry mixed in among concrete ones still gets filed — the
+        placeholder is dropped and recorded, not treated as a reason to
+        throw the whole three-... well, here two-child split away."""
+        mock_get_issue.return_value = {"state": "OPEN", "title": "Big issue"}
+
+        epic = decomposition_chat.auto_split_needs_decomposition(
+            self._SPLIT_WITH_PLACEHOLDER, config=self._Config(),
+            repo_name="api", issue_number=99,
+        )
+
+        assert epic == 900
+        kwargs = mock_file.call_args.kwargs
+        proposal = kwargs["proposal"]
+        assert kwargs["verification"].ok is True
+        # The chunk's own `files_likely` had the placeholder dropped.
+        assert proposal.chunks[1].files_likely == ["coord/wiring_part.py"]
+        assert kwargs["verification"].placeholder_files[0].placeholders == (
+            "examples/tui_<name>.rs",
+        )
+        mock_dequeue.assert_called_once_with("api", 99, operator=False)
+
     @patch("coord.github_ops.get_open_issues", return_value=[])
     @patch("coord.state.dequeue_drive_queue")
     @patch("coord.decomposition_chat.file_and_queue_split_proposal", return_value=901)
@@ -3378,17 +3499,27 @@ class TestAutoSplitNeedsDecomposition:
     @patch("coord.decomposition_chat.file_and_queue_split_proposal")
     @patch("coord.preflight_size.verify_split_proposal")
     @patch("coord.github_ops.get_issue")
-    def test_gate_rejected_split_files_nothing(
+    def test_gate_rejected_split_raises_with_reason(
         self, mock_get_issue, mock_verify, mock_file, mock_get_open_issues,
     ) -> None:
+        """#4474: a structurally broken proposal still never gets filed, but
+        the rejection now propagates as `SplitVerificationRejected` (with
+        the mechanical gate's own reason attached) instead of silently
+        returning `None` the way an unparseable message does — a caller
+        needs the reason to surface it (park reason, GitHub comment, a
+        WARNING log), not just "nothing happened"."""
         from coord.preflight_size import SplitVerification
 
         mock_get_issue.return_value = {"state": "OPEN", "title": "Big issue"}
         mock_verify.return_value = SplitVerification(ok=False, reason="overlap")
-        epic = decomposition_chat.auto_split_needs_decomposition(
-            self._SPLIT, config=self._Config(), repo_name="api", issue_number=99,
-        )
-        assert epic is None
+        with pytest.raises(
+            decomposition_chat.SplitVerificationRejected, match="overlap"
+        ) as exc_info:
+            decomposition_chat.auto_split_needs_decomposition(
+                self._SPLIT, config=self._Config(), repo_name="api",
+                issue_number=99,
+            )
+        assert exc_info.value.reason == "overlap"
         mock_file.assert_not_called()
 
     @patch("coord.github_ops.get_issue_comments", return_value=[])

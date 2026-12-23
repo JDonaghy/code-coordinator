@@ -1022,6 +1022,27 @@ class SizeTriageError(Exception):
     """
 
 
+class SplitVerificationRejected(SizeTriageError):
+    """Raised by :func:`consume_split_verdict` specifically when a SPLIT
+    verdict parsed cleanly but :func:`coord.preflight_size.
+    verify_split_proposal` rejected it (#4474) — the one
+    :class:`SizeTriageError` shape that carries a STRUCTURED rejection
+    ``reason`` (``verification.reason``, never ``None`` for this subclass)
+    rather than only the free-form message string every other
+    `SizeTriageError` carries. A catch-all ``except SizeTriageError`` still
+    catches this unchanged (it IS one), so every existing caller keeps
+    today's behaviour; a caller that needs to surface the rejection reason
+    specifically — rather than treating "parsed but rejected" the same as
+    "could not even parse a verdict" — catches this subclass first, the
+    same specific-before-general ordering every other `except` chain in
+    this module already uses.
+    """
+
+    def __init__(self, message: str, *, reason: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
 def size_triage_review_target_for(issue_number: int) -> str:
     """Non-numeric `review_target` sentinel for a size-triage dispatch.
 
@@ -2083,6 +2104,12 @@ def file_and_queue_split_proposal(
     # #4081: the parent's own body — every child below carries this
     # verbatim, never a one-line summary.
     parent_body = original.get("body")
+    # #4474: every placeholder `verify_split_proposal` had to drop, keyed
+    # by chunk position, so each affected child's body can note the drop —
+    # see `coord.preflight_size.build_slice_child_body`'s own docstring.
+    placeholder_by_position = {
+        p.chunk_position: p for p in verification.placeholder_files
+    }
 
     position_to_real: dict[int, int] = {}
     for position, chunk in enumerate(proposal.chunks, start=1):
@@ -2091,6 +2118,7 @@ def file_and_queue_split_proposal(
             parent_body=parent_body,
             position=position,
             chunks=proposal.chunks,
+            placeholder_note=placeholder_by_position.get(position),
         )
         child = github_ops.create_issue(
             repo.github, title=chunk.title, body=child_body,
@@ -2110,6 +2138,7 @@ def file_and_queue_split_proposal(
                 parent_body=parent_body,
                 position=position,
                 chunks=proposal.chunks,
+                placeholder_note=placeholder_by_position.get(position),
             ),
             position_to_real,
         )
@@ -2368,7 +2397,12 @@ def consume_split_verdict(
     split is warranted after all. Raises `SizeTriageError` for anything
     that is NOT a clean PROCEED or a verified SPLIT: an unparseable
     response (`parse_size_triage_response` itself raising) or a SPLIT
-    verdict `verify_split_proposal` rejects. The three outcomes —
+    verdict `verify_split_proposal` rejects — the latter specifically as
+    `SplitVerificationRejected` (#4474), a `SizeTriageError` subclass that
+    additionally carries the structured rejection reason
+    (`.reason`), so a caller that wants to surface WHY a parsed proposal
+    was rejected (as opposed to "couldn't even parse a verdict") can catch
+    it before the general `SizeTriageError`. The three outcomes —
     "no split needed", "couldn't even parse an answer", "proposed a split
     but it failed the mechanical gate" — read identically to a caller only
     interested in "did a split get filed", but a caller that needs to
@@ -2398,9 +2432,10 @@ def consume_split_verdict(
 
     verification = verify_split_proposal(proposal)
     if not verification.ok:
-        raise SizeTriageError(
+        raise SplitVerificationRejected(
             f"split proposal for {repo.name}#{issue_number} rejected by "
-            f"verify_split_proposal: {verification.reason}"
+            f"verify_split_proposal: {verification.reason}",
+            reason=verification.reason or "",
         )
 
     return file_and_queue_split_proposal(
@@ -2432,18 +2467,26 @@ def auto_split_needs_decomposition(
     original is closed as superseded. The original's own (parked) drive-
     queue row is then removed, since the issue it tracks is closed.
 
-    Returns the new epic's issue number, or ``None`` when nothing was filed:
-    the repo has not opted into auto-split
-    (:meth:`coord.config.Config.auto_split_enabled` — its own switch,
-    independent of the preflight decomposition guard: that guard decides
-    whether an issue is worth a size-triage leg *before* Work runs, while
-    this only acts on a split a Work leg already proposed and the
-    mechanical verification gate below already passed), the message
+    Returns the new epic's issue number, or ``None`` when nothing was filed
+    because there was genuinely nothing TO file: the repo has not opted
+    into auto-split (:meth:`coord.config.Config.auto_split_enabled` — its
+    own switch, independent of the preflight decomposition guard: that
+    guard decides whether an issue is worth a size-triage leg *before* Work
+    runs, while this only acts on a split a Work leg already proposed and
+    the mechanical verification gate below already passed), the message
     carries no complete split block (prose-only proposals stay with the
-    coordinator, exactly as before), the original issue is already closed
-    (a replayed transition, or someone already decomposed it), or the
-    proposal fails the verification gate — a broken epic is never filed.
-    A failure *inside* the filer propagates: by then real issues exist on
+    coordinator, exactly as before), the message's block was unparseable
+    (missing terminator, ...), or the original issue is already closed (a
+    replayed transition, or someone already decomposed it).
+
+    Raises :class:`SplitVerificationRejected` (#4474) — never silently
+    returns ``None`` for this shape — when the message DID parse into a
+    complete, structured proposal and
+    :func:`coord.preflight_size.verify_split_proposal` rejected it: a
+    broken epic is still never filed, but the caller gets the rejection
+    reason to act on (surface it on the parked row, on the issue, ...)
+    rather than the attempt vanishing without a trace. A failure *inside*
+    the filer propagates too (unchanged): by then real issues exist on
     GitHub.
 
     **Idempotent across repeated calls for the same work leg (#4077):**
@@ -2499,10 +2542,18 @@ def auto_split_needs_decomposition(
             issue_title=issue_title,
             origin=NEEDS_DECOMPOSITION_SPLIT_ORIGIN,
         )
+    except SplitVerificationRejected:
+        # #4474: a parsed, structured proposal that `verify_split_proposal`
+        # rejected — propagate so the caller can surface WHY (park reason,
+        # GitHub comment, a WARNING-level log — see
+        # `coord.notify._capture_needs_decomposition_split`), instead of
+        # this silently disappearing into the INFO-level "unparseable or
+        # rejected" catch-all below the way it used to.
+        raise
     except SizeTriageError as exc:
         _log.info(
-            "auto_split_needs_decomposition: %s#%s split unparseable or "
-            "rejected: %s",
+            "auto_split_needs_decomposition: %s#%s split block unparseable: "
+            "%s",
             repo_name, issue_number, exc,
         )
         return None

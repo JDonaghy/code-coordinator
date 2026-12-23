@@ -1085,6 +1085,56 @@ class TestNeedsDecompositionNotify:
         assert mock_create.call_count == 3
         mock_dequeue.assert_called_once_with("api", 42, operator=False)
 
+    def test_rejected_split_is_warned_parked_and_commented(
+        self, coord_dir: Path, config: Config, caplog,
+    ) -> None:
+        """#4474: a structurally rejected (not merely unparseable) split
+        proposal must surface everywhere an operator looks — WARNING-level
+        log, appended to the drive-queue row's park reason, and posted as
+        a GitHub comment — instead of vanishing at INFO with no trace an
+        attempt was ever made."""
+        from coord.preflight_size import SplitVerification
+
+        state_mod.enqueue_drive_queue("api", 99, machine="laptop")
+        transition = notify_mod.Transition(
+            assignment_id="ndc-rej1", machine_name="laptop", repo_name="api",
+            issue_number=99, event="needs_decomposition", exit_code=0,
+        )
+        reason = (
+            "SIZE_TRIAGE_VERDICT: split\n## Child 1: A\nx\n\n## Files\n- a.py\n"
+            "END_SIZE_TRIAGE\n"
+        )
+        entry = {"needs_decomposition_reason": reason}
+        record = {"type": "work", "repo_github": "acme/api"}
+
+        with patch("coord.config.load", return_value=config), \
+             patch("coord.github_ops.get_issue",
+                   return_value={"state": "OPEN", "title": "Big issue"}), \
+             patch("coord.github_ops.get_open_issues", return_value=[]), \
+             patch(
+                 "coord.preflight_size.verify_split_proposal",
+                 return_value=SplitVerification(ok=False, reason="overlap"),
+             ), \
+             patch("coord.github_ops.post_issue_comment") as mock_post, \
+             caplog.at_level("WARNING", logger="coord.notify"):
+            notify_mod._capture_needs_decomposition_split(transition, entry, record)
+
+        assert any(
+            "auto-split attempted and rejected" in rec.message
+            and "overlap" in rec.message
+            for rec in caplog.records
+        ), caplog.records
+
+        row = state_mod.get_drive_queue_entry("api", 99)
+        assert row is not None
+        assert "auto-split attempted and rejected: overlap" in (
+            row.get("last_reason") or ""
+        )
+
+        mock_post.assert_called_once()
+        assert "rejected" in mock_post.call_args.args[2]
+        assert "overlap" in mock_post.call_args.args[2]
+
 
 class TestBranchCapture:
     def test_branch_stored_in_notified_ledger(self, coord_dir: Path, config: Config) -> None:

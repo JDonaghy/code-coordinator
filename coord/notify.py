@@ -2776,9 +2776,22 @@ def _capture_needs_decomposition_split(
     (:func:`coord.state.release_needs_decomposition_split_claim`) when it
     filed nothing, so a legitimate retry (a transient failure, or a
     message with no split block) is never permanently stranded.
+
+    **A rejected (not merely unparseable) auto-split attempt is surfaced,
+    never silent (#4474):** when ``auto_split_needs_decomposition`` raises
+    :class:`~coord.decomposition_chat.SplitVerificationRejected` — a
+    complete, structured split proposal that
+    :func:`coord.preflight_size.verify_split_proposal` mechanically
+    rejected — this logs the reason at WARNING (not the module's usual
+    INFO) and calls :func:`_note_auto_split_rejection` to append it to the
+    row's park reason and post it to the issue, so an operator reading
+    either place sees that an automatic split was tried and why it failed,
+    instead of the generic needs-decomposition park message with no trace
+    an attempt ever happened.
     """
     from coord.decomposition_chat import (  # noqa: PLC0415
         SIZE_TRIAGE_END_MARKER,
+        SplitVerificationRejected,
         auto_split_needs_decomposition,
     )
     from coord.state import (  # noqa: PLC0415
@@ -2814,13 +2827,23 @@ def _capture_needs_decomposition_split(
 
         from coord.config import load as _load_config  # noqa: PLC0415
 
+        cfg = _load_config()
         try:
             epic_number = auto_split_needs_decomposition(
                 text,
-                config=_load_config(),
+                config=cfg,
                 repo_name=transition.repo_name,
                 issue_number=transition.issue_number,
             )
+        except SplitVerificationRejected as exc:
+            release_needs_decomposition_split_claim(transition.assignment_id)
+            log.warning(
+                "_capture_needs_decomposition_split: %s#%s auto-split "
+                "attempted and rejected: %s",
+                transition.repo_name, transition.issue_number, exc.reason,
+            )
+            _note_auto_split_rejection(transition, cfg, exc.reason)
+            return
         except Exception:
             release_needs_decomposition_split_claim(transition.assignment_id)
             raise
@@ -2838,6 +2861,71 @@ def _capture_needs_decomposition_split(
         log.warning(
             "_capture_needs_decomposition_split: failed for %s: %s",
             transition.assignment_id, exc,
+        )
+
+
+def _note_auto_split_rejection(
+    transition: Transition, config: Config, reason: str
+) -> None:
+    """Best-effort surfacing of a rejected (not merely unparseable)
+    auto-split attempt (#4474, the quadraui#3721 incident: a worker's
+    well-formed three-child split died unlogged-to-the-operator because two
+    of its `## Files` entries were template placeholders) — two separate,
+    independent best-effort writes, each wrapped so a failure in one never
+    blocks the other:
+
+    1. Append ``"auto-split attempted and rejected: <reason>"`` to the
+       drive-queue row's ``last_reason`` (:func:`coord.state.
+       update_drive_queue_entry`), so ``coord drive-queue status`` shows
+       the attempt and why it failed instead of only the generic
+       needs-decomposition park message. A no-op when the row has already
+       been dequeued or never existed (e.g. a replayed transition after the
+       original closed) — there is nothing to annotate.
+    2. Post the same reason as a GitHub comment on the original issue, so
+       the thread an operator reads carries the attempt too, not just
+       whatever `coord drive-queue status` happens to show at the moment
+       they look.
+
+    Never raises — a failure here must not turn a handled rejection (the
+    claim is already released, the row stays parked for the coordinator)
+    into an unhandled one.
+    """
+    from coord.state import (  # noqa: PLC0415
+        get_drive_queue_entry,
+        update_drive_queue_entry,
+    )
+
+    note = f"auto-split attempted and rejected: {reason}"
+    try:
+        current = get_drive_queue_entry(transition.repo_name, transition.issue_number)
+        if current is not None:
+            existing = str(current.get("last_reason") or "")
+            combined = f"{existing} — {note}" if existing else note
+            update_drive_queue_entry(
+                transition.repo_name, transition.issue_number,
+                last_reason=combined,
+            )
+    except Exception as exc:  # noqa: BLE001 — best-effort, see docstring
+        log.warning(
+            "_note_auto_split_rejection: could not append park reason for "
+            "%s#%s: %s", transition.repo_name, transition.issue_number, exc,
+        )
+
+    try:
+        repo = config.repo(transition.repo_name)
+        if repo is not None:
+            from coord import github_ops  # noqa: PLC0415
+
+            github_ops.post_issue_comment(
+                repo.github,
+                transition.issue_number,
+                "A worker's auto-split proposal for this needs-decomposition "
+                f"outcome was attempted and rejected: {reason}",
+            )
+    except Exception as exc:  # noqa: BLE001 — best-effort, see docstring
+        log.warning(
+            "_note_auto_split_rejection: could not post rejection comment "
+            "for %s#%s: %s", transition.repo_name, transition.issue_number, exc,
         )
 
 
