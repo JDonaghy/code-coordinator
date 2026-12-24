@@ -9143,7 +9143,7 @@ class TestReconcileHumanRequiredConflictLatch:
         question) as a legacy conflict-retry-cap latch — text alone can't
         tell them apart — so it is only treated as eligible with positive
         evidence a conflict-fix actually ran for this entry
-        (:func:`coord.conflict_fix.has_prior_conflict_fix`). With no board
+        (:func:`mq.conflict_fix_ever_ran`). With no board
         saved at all (the default here), there is no such evidence, so the
         row stays parked rather than risking the CI-fix flapping/wasted-
         worker outcome a blanket unpark would otherwise reproduce."""
@@ -9191,6 +9191,94 @@ class TestReconcileHumanRequiredConflictLatch:
         reloaded = load_queue()[0]
         assert reloaded.state == PENDING
         assert reloaded.error is None
+
+    def test_unparks_legacy_latch_whose_conflict_fix_finished_done(
+        self, coord_db,
+    ) -> None:
+        """quadraui#3799's actual shape: the conflict-fix finished ``done``
+        with a dispatch-time error that differs from the stale
+        ``CI running: ...`` text now on the row. ``has_prior_conflict_fix``
+        reads that as "cap not consumed", but a conflict-fix still ran for
+        the entry, which is the evidence the legacy fallback needs."""
+        from coord.models import Assignment, Board
+        from coord.state import save_board
+
+        entry = _q("a", state=mq.HUMAN_REQUIRED, pr=100)
+        entry.error = "CI running: build, test (ubuntu-latest)"
+        save_queue([entry])
+
+        board = Board()
+        board.completed.append(Assignment(
+            machine_name="m", repo_name="api", issue_number=1, issue_title="x",
+            type="conflict-fix", review_of_assignment_id="a", status="done",
+            briefing="Reason: Pull request #100 is not mergeable\n",
+        ))
+        save_board(board)
+
+        gh = FakeGh(mergeable_results={100: True})
+        events = mq.reconcile_conflict_entries(gh)
+
+        assert len(events) == 1
+        assert events[0].kind == "reopened"
+        reloaded = load_queue()[0]
+        assert reloaded.state == PENDING
+        assert reloaded.error is None
+
+    def test_legacy_ci_failed_latch_with_ci_fix_dispatches_stays_parked(
+        self, coord_db,
+    ) -> None:
+        """A ``CI failed: ...`` leftover on an entry that has had ci-fix
+        dispatches is as likely a legacy ci-fix cap latch as a conflict
+        one, so a done conflict-fix earlier in the entry's life is not
+        enough to unpark it."""
+        from coord.models import Assignment, Board
+        from coord.state import save_board
+
+        entry = _q("a", state=mq.HUMAN_REQUIRED, pr=100)
+        entry.error = "CI failed: test (ubuntu-latest)"
+        entry.ci_fix_dispatches = 2
+        save_queue([entry])
+
+        board = Board()
+        board.completed.append(Assignment(
+            machine_name="m", repo_name="api", issue_number=1, issue_title="x",
+            type="conflict-fix", review_of_assignment_id="a", status="done",
+        ))
+        save_board(board)
+
+        gh = FakeGh(mergeable_results={100: True})
+        events = mq.reconcile_conflict_entries(gh)
+
+        assert events == []
+        assert gh.mergeable_calls == []
+        reloaded = load_queue()[0]
+        assert reloaded.state == mq.HUMAN_REQUIRED
+        assert reloaded.error == "CI failed: test (ubuntu-latest)"
+
+    def test_legacy_latch_ignores_conflict_fix_for_another_entry(
+        self, coord_db,
+    ) -> None:
+        """Evidence must belong to this entry: a conflict-fix for a
+        different merge entry does not unpark it."""
+        from coord.models import Assignment, Board
+        from coord.state import save_board
+
+        entry = _q("a", state=mq.HUMAN_REQUIRED, pr=100)
+        entry.error = "CI running: build, test (ubuntu-latest)"
+        save_queue([entry])
+
+        board = Board()
+        board.completed.append(Assignment(
+            machine_name="m", repo_name="api", issue_number=1, issue_title="x",
+            type="conflict-fix", review_of_assignment_id="other", status="done",
+        ))
+        save_board(board)
+
+        gh = FakeGh(mergeable_results={100: True})
+        events = mq.reconcile_conflict_entries(gh)
+
+        assert events == []
+        assert load_queue()[0].state == mq.HUMAN_REQUIRED
 
     def test_leaves_ci_fix_retry_cap_latch_parked_even_when_mergeable(
         self, coord_db,

@@ -642,7 +642,17 @@ def _merge_queue_state_decision(
     reason: str | None = None
     if state == "HUMAN_REQUIRED":
         aid = entry.assignment_id or fallback_assignment_id or "<assignment-id>"
-        detail_lines = [entry.error or "no reason recorded"]
+        if not entry.error:
+            detail_lines = ["no reason recorded"]
+        elif mq._human_required_reason_known(entry.error):
+            detail_lines = [entry.error]
+        else:
+            # The text on the row matches no HUMAN_REQUIRED reason this
+            # codebase writes, so it is a leftover from an earlier, unrelated
+            # event, not the reason the entry latched.
+            detail_lines = [
+                f"latch reason unrecorded (last error: {entry.error})"
+            ]
         latched = _iso(entry.last_attempt)
         if latched:
             detail_lines.append(

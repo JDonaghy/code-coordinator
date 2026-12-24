@@ -1319,6 +1319,55 @@ class TestMergeQueueHumanRequired:
         assert "latched time unknown" in by_gate["merge_queue"].reason
         assert by_gate["merge"].reason.startswith(HUMAN_REQUIRED_BLOCKED)
 
+    def test_human_required_with_unrecognized_error_says_reason_unrecorded(
+        self, config: Config, coord_db,
+    ) -> None:
+        """A HUMAN_REQUIRED entry whose `error` is leftover text matching no
+        latch reason (a stale `CI running: ...` message) must not be quoted
+        as if it were the reason the entry latched."""
+        work = _work(test_state="passed")
+        review = _review("w1", verdict="approve")
+        board = Board(active=[], completed=[work, review])
+        mq.save_queue([
+            mq.QueuedMerge(
+                assignment_id="w1", repo_name="api", repo_github="acme/api",
+                branch="issue-42-foo", target_branch="main", issue_number=42,
+                issue_title="t", state=mq.HUMAN_REQUIRED,
+                error="CI running: build, test (ubuntu-latest)",
+                last_attempt=1_700_000_000.0,
+            )
+        ])
+        report = build_gate_report(board, config, "api", 42, gh_ops=FakeGh())
+
+        reason = {d.gate: d for d in report.decisions}["merge_queue"].reason
+        assert reason.splitlines()[0] == (
+            "latch reason unrecorded (last error: "
+            "CI running: build, test (ubuntu-latest))"
+        )
+        assert "latch reason unrecorded" in format_gate_report(report)
+
+    def test_human_required_with_retry_cap_marker_quotes_the_reason(
+        self, config: Config, coord_db,
+    ) -> None:
+        """A retry-cap latch carries its own recorded reason, which is shown
+        verbatim rather than flagged as unrecorded."""
+        work = _work(test_state="passed")
+        review = _review("w1", verdict="approve")
+        board = Board(active=[], completed=[work, review])
+        entry = mq.QueuedMerge(
+            assignment_id="w1", repo_name="api", repo_github="acme/api",
+            branch="issue-42-foo", target_branch="main", issue_number=42,
+            issue_title="t", state=mq.CONFLICT,
+            error="Pull request #7 is not mergeable",
+        )
+        mq.mark_conflict_retry_cap_latch(entry)
+        mq.save_queue([entry])
+        report = build_gate_report(board, config, "api", 42, gh_ops=FakeGh())
+
+        reason = {d.gate: d for d in report.decisions}["merge_queue"].reason
+        assert reason.splitlines()[0].startswith(mq.CONFLICT_RETRY_CAP_PREFIX)
+        assert "latch reason unrecorded" not in reason
+
     def test_skipped_entry_also_outranks_smoke_required(
         self, config: Config, coord_db,
     ) -> None:
