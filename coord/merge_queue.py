@@ -197,6 +197,58 @@ def is_rebase_refusal(error: str | None) -> bool:
     return any(sig in text for sig in _REBASE_REFUSAL_SIGNALS)
 
 
+# #4476: prefix written onto `entry.error` whenever `has_prior_conflict_fix`
+# finds a prior conflict-fix attempt already spent for this entry and the
+# caller latches it HUMAN_REQUIRED. Recorded so `reconcile_conflict_entries`
+# can recognize this EXACT latch reason by its own marker rather than
+# re-classifying whatever text happens to currently sit in `error` — between
+# the retry-cap hit and whenever something next reads the row, an unrelated
+# event (an ordinary `checks_pending` tick, for one) can overwrite `error`
+# with text that carries no conflict wording at all, at which point
+# `classify_conflict` returns "unknown" and the row is skipped forever
+# (quadraui#3799's 8-hour park).
+CONFLICT_RETRY_CAP_PREFIX = "conflict-fix retry cap hit"
+
+
+def is_conflict_retry_cap_latch(error: str | None) -> bool:
+    """True when *error* carries the #4476 conflict-fix retry-cap marker
+    :data:`CONFLICT_RETRY_CAP_PREFIX` written by
+    :func:`mark_conflict_retry_cap_latch`.
+
+    The one recognizable reason :func:`reconcile_conflict_entries` needs to
+    treat a retry-cap latch as eligible for a live-mergeability re-test,
+    independent of whatever `classify_conflict` makes of the rest of the
+    string.
+    """
+    if not error:
+        return False
+    return error.lower().startswith(CONFLICT_RETRY_CAP_PREFIX.lower())
+
+
+def mark_conflict_retry_cap_latch(entry: "QueuedMerge") -> None:
+    """Latch *entry* ``HUMAN_REQUIRED`` for a spent conflict-fix retry cap
+    (#4476) — the ONE function both call sites that make this exact
+    transition (``coord.commands.merge._dispatch_conflict_fixes``,
+    ``coord.board_doctor_permissions.sweep_dispatch_conflict_fix``) use,
+    so neither grows its own independently-worded latch (#2096's "one
+    question, one answer").
+
+    Prefixes :data:`CONFLICT_RETRY_CAP_PREFIX` onto whatever conflict text
+    ``entry.error`` already holds (the "rebaseable" message that triggered
+    the retry-cap check in the first place) rather than discarding it, so a
+    human reading ``coord gates`` still sees the original conflict wording
+    — and stamps ``last_attempt`` so "latched time unknown" never shows for
+    this latch.
+    """
+    original = entry.error
+    entry.state = HUMAN_REQUIRED
+    entry.error = (
+        f"{CONFLICT_RETRY_CAP_PREFIX} — {original}"
+        if original else CONFLICT_RETRY_CAP_PREFIX
+    )
+    entry.last_attempt = time.time()
+
+
 def _try_mechanical_surface_resolution(
     entry: "QueuedMerge", config, error_msg: str | None, gh_ops: "GhOps | None" = None,
 ) -> "MergeEvent | None":
@@ -7436,6 +7488,32 @@ def conflict_fix_actually_gave_up(error: str | None) -> bool:
     return any(sig in text for sig in CONFLICT_FIX_GAVE_UP_SIGNALS)
 
 
+def _human_required_reason_known(error: str | None) -> bool:
+    """True when *error* matches ANY recognized ``HUMAN_REQUIRED`` latch
+    reason — the #4476 retry-cap marker, a conflict-fix give-up, a
+    non-mergeability escalation, a permission/branch-protection error, a
+    plain rebaseable conflict, or a head-unmoved park.
+
+    ``False`` means the latch reason was never recorded at all (#4476): a
+    ``HUMAN_REQUIRED`` setter that transitioned the entry without rewriting
+    ``error`` left whatever an EARLIER, unrelated event had written there —
+    observed in the wild as a stale ``checks_pending`` ``"CI running: ..."``
+    message quoted on a retry-cap latch hours after it stopped being true
+    (quadraui#3799). :func:`reconcile_conflict_entries` treats this case as
+    eligible for a live-mergeability re-test rather than leaving it parked
+    forever on text that was never the actual reason.
+    """
+    if not error:
+        return False
+    return (
+        is_conflict_retry_cap_latch(error)
+        or conflict_fix_actually_gave_up(error)
+        or _is_non_mergeability_human_latch(error)
+        or classify_conflict(error) in ("human", "rebaseable")
+        or CONFLICT_FIX_HEAD_UNMOVED_SIGNAL in error.lower()
+    )
+
+
 def reconcile_conflict_entries(
     gh_ops: "GhOps", *, only: tuple[str, int] | None = None,
 ) -> list["MergeEvent"]:
@@ -7455,14 +7533,28 @@ def reconcile_conflict_entries(
     resolved by hand afterwards (e.g. a develop merge that happened to land
     after the latch), the cached error is now pure archaeology and nothing
     else re-checks it — a clean, approved branch stays blocked until a
-    manual ``--override-human-required``. Eligibility here requires BOTH
-    that :func:`classify_conflict` reads the message as ``"rebaseable"``
-    AND that it does not carry one of the ``_NON_MERGEABILITY_HUMAN_
-    REQUIRED_SIGNALS`` phrases — a permission/protection latch
-    (``classify_conflict(...) == "human"``), and any latch whose actual
-    cause was never a mergeability question in the first place (content
-    already upstream, a usage-limit kill, a declined reword, a declined
-    escalation), are left untouched.
+    manual ``--override-human-required``. A retry-cap latch is recognized
+    by its own #4476 marker (:func:`is_conflict_retry_cap_latch`) — never by
+    re-classifying whatever text happens to currently sit in ``error``,
+    which can have been overwritten by an unrelated later event (quadraui
+    #3799: a stale ``"CI running: ..."`` message left the row stuck for 8+
+    hours because nothing about it read as a conflict any more). Absent that
+    marker, eligibility falls back to requiring BOTH that
+    :func:`classify_conflict` reads the message as ``"rebaseable"`` AND that
+    it does not carry one of the ``_NON_MERGEABILITY_HUMAN_REQUIRED_
+    SIGNALS`` phrases (covers every latch :func:`coord.reconcile.
+    on_conflict_fix_done` writes, predating the #4476 marker) — a
+    permission/protection latch (``classify_conflict(...) == "human"``),
+    and any latch whose actual cause was never a mergeability question in
+    the first place (content already upstream, a usage-limit kill, a
+    declined reword, a declined escalation), are left untouched. A latch
+    whose ``error`` matches NO recognized reason at all
+    (:func:`_human_required_reason_known` is ``False`` — a row latched
+    before #4476 with no marker and no other recognizable wording) is also
+    treated as eligible: leaving it parked forever on text that was never
+    the actual latch reason is strictly worse than one harmless extra
+    mergeability probe, which self-corrects (re-parks with an accurate,
+    now-marked reason) the moment the real cause resurfaces.
 
     This re-tests GitHub's own mergeability computation for every eligible
     entry that has an open PR and, when it now reports clean, returns the
@@ -7519,13 +7611,28 @@ def reconcile_conflict_entries(
             continue
         was_human_required = entry.state == HUMAN_REQUIRED
         if was_human_required:
-            # Only a conflict-fix retry-cap latch is a mergeability
-            # question — a permission/protection latch, or a latch whose
-            # message merely contains leftover conflict wording from a
-            # prefixed original error but was actually caused by something
-            # re-checking `check_pr_mergeable` could never resolve, is left
-            # alone.
-            if (
+            # #4476: a marker-tagged retry-cap latch is always eligible —
+            # recognized by the marker itself, never by re-classifying
+            # whatever text is currently in `error`. A latch whose `error`
+            # is non-empty but matches NO recognized reason at all (a
+            # pre-#4476 row, marker never written, left holding whatever
+            # unrelated event text was there when it latched) is ALSO
+            # eligible — see `_human_required_reason_known` — so it
+            # self-corrects instead of staying parked forever on stale text
+            # that was never the real cause. A latch with NO error at all
+            # (``None``/empty) is left alone exactly as before — there is
+            # nothing here even hinting at a mergeability question, as
+            # opposed to one that was simply overwritten. Otherwise, only a
+            # plain rebaseable conflict is a mergeability question — a
+            # permission/protection latch, or a latch whose message merely
+            # contains leftover conflict wording from a prefixed original
+            # error but was actually caused by something re-checking
+            # `check_pr_mergeable` could never resolve, is left alone.
+            if is_conflict_retry_cap_latch(entry.error):
+                pass
+            elif entry.error and not _human_required_reason_known(entry.error):
+                pass
+            elif (
                 classify_conflict(entry.error) != "rebaseable"
                 or _is_non_mergeability_human_latch(entry.error)
             ):
@@ -11150,6 +11257,10 @@ def process(
                             "will never recover on retry — reconcile or "
                             "drop this queue entry"
                         )
+                        # #4476: every HUMAN_REQUIRED transition stamps its
+                        # own attempt time, so `coord gates` never has to
+                        # report "latched time unknown" for this latch.
+                        entry.last_attempt = time.time()
                         events.append(MergeEvent(entry, "branch_gone", entry.error))
                         continue
                     events.append(MergeEvent(entry, "error", f"create_pr failed: {e}"))

@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import json
 import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -9092,6 +9093,136 @@ class TestReconcileHumanRequiredConflictLatch:
         reloaded = load_queue()[0]
         assert reloaded.state == PENDING
         assert reloaded.error is None
+
+    def test_unparks_marker_tagged_retry_cap_latch_despite_stale_ci_text(
+        self, coord_db,
+    ) -> None:
+        """#4476: a retry-cap latch is recognized by its own
+        ``CONFLICT_RETRY_CAP_PREFIX`` marker — written by
+        :func:`mq.mark_conflict_retry_cap_latch` — regardless of whether the
+        embedded original text classifies as "rebaseable" on its own. Here
+        the entry's `error` was overwritten with an unrelated stale
+        ``checks_pending`` message (quadraui#3799's exact shape) BEFORE the
+        retry cap hit, so `classify_conflict` alone would read "unknown"
+        and skip it forever; the marker makes it eligible anyway."""
+        entry = _q("a", state=CONFLICT, pr=100)
+        entry.error = "CI running: build, test (ubuntu-latest)"
+        mq.mark_conflict_retry_cap_latch(entry)
+        assert mq.is_conflict_retry_cap_latch(entry.error)
+        save_queue([entry])
+
+        gh = FakeGh(mergeable_results={100: True})
+        events = mq.reconcile_conflict_entries(gh)
+
+        assert len(events) == 1
+        assert events[0].kind == "reopened"
+        reloaded = load_queue()[0]
+        assert reloaded.state == PENDING
+        assert reloaded.error is None
+
+    def test_unparks_legacy_latch_with_no_recorded_reason_at_all(
+        self, coord_db,
+    ) -> None:
+        """#4476: a row latched HUMAN_REQUIRED before the retry-cap marker
+        existed has `error` left holding whatever unrelated text was there
+        when some earlier HUMAN_REQUIRED setter transitioned it without
+        rewriting it (quadraui#3799's actual observed state: `error='CI
+        running: ...'`). `classify_conflict` reads this as "unknown", and
+        it carries none of the other recognized non-mergeability/give-up/
+        permission markers either — ``_human_required_reason_known`` is
+        ``False``. Leaving this parked forever on text that was never the
+        real reason is strictly worse than one harmless mergeability
+        re-test, so it is eligible too."""
+        entry = _q("a", state=mq.HUMAN_REQUIRED, pr=100)
+        entry.error = "CI running: build, test (ubuntu-latest)"
+        save_queue([entry])
+
+        gh = FakeGh(mergeable_results={100: True})
+        events = mq.reconcile_conflict_entries(gh)
+
+        assert len(events) == 1
+        assert events[0].kind == "reopened"
+        reloaded = load_queue()[0]
+        assert reloaded.state == PENDING
+        assert reloaded.error is None
+
+    def test_leaves_permission_latch_untouched_even_though_unmarked(
+        self, coord_db,
+    ) -> None:
+        """#4476: a permission/protection latch must stay parked — it is
+        never eligible just because it predates the retry-cap marker. This
+        is the negative case the two tests above must NOT also catch:
+        `classify_conflict` reads this text as "human", so
+        ``_human_required_reason_known`` is ``True`` and the ordinary
+        exclusion below still applies."""
+        entry = _q("a", state=mq.HUMAN_REQUIRED, pr=100)
+        entry.error = "GraphQL: protected branch rules violation"
+        save_queue([entry])
+
+        gh = FakeGh(mergeable_results={100: True})
+        events = mq.reconcile_conflict_entries(gh)
+
+        assert events == []
+        assert gh.mergeable_calls == []
+        reloaded = load_queue()[0]
+        assert reloaded.state == mq.HUMAN_REQUIRED
+        assert reloaded.error == "GraphQL: protected branch rules violation"
+
+    def test_leaves_truly_blank_latch_untouched(self, coord_db) -> None:
+        """A HUMAN_REQUIRED entry with NO `error` at all (``None``) is left
+        alone — there is nothing even hinting at a mergeability question,
+        as opposed to one whose text was simply overwritten by something
+        unrelated. Pre-#4476 behaviour, preserved."""
+        entry = _q("a", state=mq.HUMAN_REQUIRED, pr=100)
+        entry.error = None
+        save_queue([entry])
+
+        gh = FakeGh(mergeable_results={100: True})
+        events = mq.reconcile_conflict_entries(gh)
+
+        assert events == []
+        assert gh.mergeable_calls == []
+        reloaded = load_queue()[0]
+        assert reloaded.state == mq.HUMAN_REQUIRED
+
+
+class TestConflictRetryCapLatchMarker:
+    """#4476: the conflict-fix retry-cap transition must write a
+    recognizable reason onto ``entry.error`` and stamp ``last_attempt`` —
+    the ONE helper (:func:`mq.mark_conflict_retry_cap_latch`) both
+    ``coord.commands.merge._dispatch_conflict_fixes`` and
+    ``coord.board_doctor_permissions.sweep_dispatch_conflict_fix`` use for
+    this exact transition."""
+
+    def test_records_marker_and_timestamp(self) -> None:
+        entry = _q("a", state=CONFLICT, pr=100)
+        entry.error = "Pull request #100 is not mergeable"
+        before = time.time()
+
+        mq.mark_conflict_retry_cap_latch(entry)
+
+        assert entry.state == mq.HUMAN_REQUIRED
+        assert entry.error.startswith(mq.CONFLICT_RETRY_CAP_PREFIX)
+        assert "Pull request #100 is not mergeable" in entry.error
+        assert mq.is_conflict_retry_cap_latch(entry.error)
+        assert entry.last_attempt is not None
+        assert entry.last_attempt >= before
+
+    def test_records_marker_when_no_prior_error(self) -> None:
+        entry = _q("a", state=CONFLICT, pr=100)
+        entry.error = None
+
+        mq.mark_conflict_retry_cap_latch(entry)
+
+        assert entry.state == mq.HUMAN_REQUIRED
+        assert entry.error == mq.CONFLICT_RETRY_CAP_PREFIX
+        assert mq.is_conflict_retry_cap_latch(entry.error)
+        assert entry.last_attempt is not None
+
+    def test_is_conflict_retry_cap_latch_false_for_unrelated_text(self) -> None:
+        assert mq.is_conflict_retry_cap_latch("CI running: build, test") is False
+        assert mq.is_conflict_retry_cap_latch("GraphQL: protected branch") is False
+        assert mq.is_conflict_retry_cap_latch(None) is False
 
 
 class TestConflictFixActuallyGaveUp:

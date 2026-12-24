@@ -3861,7 +3861,12 @@ def sweep_dispatch_conflict_fix(
     authorize_sweep_action("conflict_fix_dispatch")
 
     from coord.conflict_fix import dispatch_conflict_fix, has_prior_conflict_fix  # noqa: PLC0415
-    from coord.merge_queue import CONFLICT, HUMAN_REQUIRED, load_queue, save_queue  # noqa: PLC0415
+    from coord.merge_queue import (  # noqa: PLC0415
+        CONFLICT,
+        load_queue,
+        mark_conflict_retry_cap_latch,
+        save_queue,
+    )
     from coord.network import fetch_status  # noqa: PLC0415
 
     queue = load_queue()
@@ -3884,7 +3889,11 @@ def sweep_dispatch_conflict_fix(
         )
 
     if has_prior_conflict_fix(board, entry.assignment_id, current_error=entry.error):
-        entry.state = HUMAN_REQUIRED
+        # #4476: write the retry-cap reason onto `entry.error` itself and
+        # stamp `last_attempt` — the same shared helper
+        # `coord.commands.merge._dispatch_conflict_fixes` uses for the same
+        # transition, so the two call sites can't drift (#2096).
+        mark_conflict_retry_cap_latch(entry)
         fresh_queue = load_queue()
         by_id = {entry.assignment_id: entry}
         save_queue([by_id.get(x.assignment_id, x) for x in fresh_queue])

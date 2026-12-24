@@ -257,6 +257,16 @@ class TestMergeCommand:
         states = {x.assignment_id: x.state for x in mq.load_queue()}
         assert states["r1"] == mq.HUMAN_REQUIRED
 
+        # #4476: the retry-cap transition itself must record a recognizable
+        # reason on the queue row (not just the CLI's own echo/audit row
+        # above) and stamp `last_attempt`, so a later, unrelated event can
+        # never leave the row quoting stale text with no way to tell this
+        # was a retry-cap latch (quadraui#3799).
+        entry = next(x for x in mq.load_queue() if x.assignment_id == "r1")
+        assert mq.is_conflict_retry_cap_latch(entry.error)
+        assert "can't be rebased" in entry.error
+        assert entry.last_attempt is not None
+
     def test_human_classified_conflict_persists_as_human_required(
         self, config_file: Path, coord_dir: Path
     ) -> None:
