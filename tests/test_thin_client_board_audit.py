@@ -496,6 +496,12 @@ EXTENDED_ALLOWLIST: dict[str, set[tuple[str, str]]] = {
         # build_board in enqueue_approved_work: called from daemon tick or from
         # `coord merge` (COORD_MERGE_ON_DAEMON rerouted).
         ("enqueue_approved_work", "build_board"),
+        # Read-only load_board in reconcile_conflict_entries: called from the
+        # daemon reconcile loop or from `coord merge` (COORD_MERGE_ON_DAEMON
+        # rerouted). It only reads conflict-fix history as evidence for an
+        # unrecognized legacy HUMAN_REQUIRED latch, never saves, and an
+        # unreadable/empty board fails closed (the row stays parked).
+        ("reconcile_conflict_entries", "load_board"),
         # Raw get_connection calls for the merge-queue table (_mq_* rows), not
         # the board/assignments tables — separate storage concern.  All callers
         # (plan/save_queue/load_queue/delete_entries) run on the daemon side.
