@@ -7548,7 +7548,7 @@ def _human_required_reason_known(error: str | None) -> bool:
     failed: ..."`` shape is exactly as plausibly a pre-#4476 CI-fix latch as
     a pre-#4476 conflict-retry-cap latch, and only the latter is actually a
     mergeability question — it instead requires positive evidence
-    (:func:`coord.conflict_fix.has_prior_conflict_fix`) that a conflict-fix
+    (:func:`conflict_fix_ever_ran`) that a conflict-fix
     genuinely ran for the entry before treating the text as eligible.
     """
     if not error:
@@ -7560,6 +7560,27 @@ def _human_required_reason_known(error: str | None) -> bool:
         or _is_non_mergeability_human_latch(error)
         or classify_conflict(error) in ("human", "rebaseable")
         or CONFLICT_FIX_HEAD_UNMOVED_SIGNAL in error.lower()
+    )
+
+
+def conflict_fix_ever_ran(board: "Board", merge_entry_id: str | None) -> bool:
+    """True when *board* holds ANY ``conflict-fix`` assignment, active or
+    completed and in any status, dispatched for the merge entry
+    *merge_entry_id*.
+
+    The question here is "did a conflict-fix ever run for this entry?", not
+    the cap-consumption question :func:`coord.conflict_fix.
+    has_prior_conflict_fix` answers. That one ignores a ``done`` fix whose
+    dispatch-time error differs from the current one, and that is exactly
+    the shape a legacy retry-cap latch is left in: latched while its fix was
+    still running, then the fix finished ``done`` and the row's ``error``
+    was overwritten by unrelated text.
+    """
+    if merge_entry_id is None:
+        return False
+    return any(
+        a.type == "conflict-fix" and a.review_of_assignment_id == merge_entry_id
+        for a in list(board.active) + list(board.completed)
     )
 
 
@@ -7616,10 +7637,11 @@ def reconcile_conflict_entries(
     conflict-retry-cap latch and a pre-#4476 CI-fix latch could equally have
     left behind) is treated as eligible ONLY when there is positive evidence
     a conflict-fix actually ran for this entry
-    (:func:`coord.conflict_fix.has_prior_conflict_fix`, loaded once per
-    call) — never on the strength of the stale text alone, which cannot
-    distinguish the two. Absent that evidence (no board, or no conflict-fix
-    history), it stays parked: leaving an ambiguous legacy row parked is
+    (:func:`conflict_fix_ever_ran`, against a board loaded once per call)
+    — never on the strength of the stale text alone, which cannot
+    distinguish the two. A ``"CI failed: ..."`` leftover on an entry with
+    ci-fix dispatches stays parked even with that evidence. Absent that
+    evidence (no board, or no conflict-fix history), it stays parked: leaving an ambiguous legacy row parked is
     strictly safer than risking exactly the CI-fix flapping/wasted-worker
     outcome this check exists to prevent.
 
@@ -7700,7 +7722,16 @@ def reconcile_conflict_entries(
                 # latch and a legacy CI-fix latch could equally have left
                 # behind. Text alone can't tell them apart, so only treat
                 # this as eligible with positive evidence a conflict-fix
-                # actually ran for this entry; otherwise stay parked.
+                # actually ran for this entry; otherwise stay parked. A
+                # "CI failed: ..." leftover on an entry that has also had
+                # ci-fix dispatches stays parked even then: a ci-fix latch
+                # fires on checks_failed, so that shape is as likely to be a
+                # ci-fix latch as a conflict one.
+                if (
+                    entry.error.startswith("CI failed")
+                    and entry.ci_fix_dispatches > 0
+                ):
+                    continue
                 if not evidence_board_loaded:
                     evidence_board_loaded = True
                     try:
@@ -7713,12 +7744,7 @@ def reconcile_conflict_entries(
                         evidence_board = None
                 if evidence_board is None:
                     continue
-                from coord.conflict_fix import has_prior_conflict_fix  # noqa: PLC0415
-
-                if not has_prior_conflict_fix(
-                    evidence_board, entry.assignment_id,
-                    current_error=entry.error,
-                ):
+                if not conflict_fix_ever_ran(evidence_board, entry.assignment_id):
                     continue
             elif (
                 classify_conflict(entry.error) != "rebaseable"
