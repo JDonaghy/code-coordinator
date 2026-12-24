@@ -890,7 +890,12 @@ def _dispatch_ci_fixes(events, config, ci_store=None, *, dry_run: bool) -> None:
         refund_noop_ci_fix,
         sealed_stuck_from_last_fix,
     )
-    from coord.merge_queue import HUMAN_REQUIRED  # noqa: PLC0415
+    from coord.merge_queue import (  # noqa: PLC0415
+        CI_FIX_NOOP_STREAK_SIGNAL,
+        CI_FIX_RETRY_CAP_PREFIX,
+        CI_FIX_SEALED_CONFINED_SIGNAL,
+        HUMAN_REQUIRED,
+    )
     from coord.state import load_board, save_board  # noqa: PLC0415
 
     fix_board = load_board()
@@ -938,8 +943,8 @@ def _dispatch_ci_fixes(events, config, ci_store=None, *, dry_run: bool) -> None:
                     "the sealed check(s)"
                 )
                 reason = (
-                    "needs a design decision: CI failure confined to "
-                    f"sealed path(s) ({lines_text}) — a ci-fix worker "
+                    f"needs a design decision: {CI_FIX_SEALED_CONFINED_SIGNAL}"
+                    f"(s) ({lines_text}) — a ci-fix worker "
                     "reported this itself and stopped rather than attempt "
                     "a fix it isn't authorized to make; never fixable by "
                     "retrying"
@@ -997,8 +1002,8 @@ def _dispatch_ci_fixes(events, config, ci_store=None, *, dry_run: bool) -> None:
             if entry.ci_fix_noop_streak >= MAX_CI_FIX_NOOP_STREAK:
                 entry.state = HUMAN_REQUIRED
                 entry.error = (
-                    f"{entry.ci_fix_noop_streak} consecutive ci-fix workers "
-                    "pushed no commit — not attributable to this branch, "
+                    f"{entry.ci_fix_noop_streak} {CI_FIX_NOOP_STREAK_SIGNAL} "
+                    "— not attributable to this branch, "
                     f"manual resolution required ({entry.error or 'no prior CI error recorded'})"
                 )
                 # #4476: stamp every HUMAN_REQUIRED transition's attempt
@@ -1128,7 +1133,7 @@ def _dispatch_ci_fixes(events, config, ci_store=None, *, dry_run: bool) -> None:
         if entry.ci_fix_dispatches >= MAX_CI_FIX_DISPATCHES:
             entry.state = HUMAN_REQUIRED
             entry.error = (
-                f"ci-fix retry cap hit ({entry.ci_fix_dispatches}/"
+                f"{CI_FIX_RETRY_CAP_PREFIX} ({entry.ci_fix_dispatches}/"
                 f"{MAX_CI_FIX_DISPATCHES}) — manual resolution required"
                 f" ({entry.error or 'no prior CI error recorded'})"
             )
@@ -1137,7 +1142,7 @@ def _dispatch_ci_fixes(events, config, ci_store=None, *, dry_run: bool) -> None:
             entry.last_attempt = time.time()
             click.echo(
                 f"  {entry.repo_name} #{entry.issue_number}: "
-                f"ci-fix retry cap hit ({entry.ci_fix_dispatches}/"
+                f"{CI_FIX_RETRY_CAP_PREFIX} ({entry.ci_fix_dispatches}/"
                 f"{MAX_CI_FIX_DISPATCHES}) — manual resolution required"
             )
             record_audit(

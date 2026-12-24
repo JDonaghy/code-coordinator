@@ -1414,6 +1414,14 @@ class TestDispatchCiFixesWrapper:
             merge_cmd._dispatch_ci_fixes(events, two_machine_config, dry_run=False)
 
         assert entry.state == HUMAN_REQUIRED
+        # #4476 review: the written reason must be recognizable by
+        # `coord.merge_queue.is_ci_fix_human_latch` — the one check that
+        # keeps `reconcile_conflict_entries` from ever unparking this latch
+        # on the strength of a `check_pr_mergeable` probe that says nothing
+        # about CI.
+        from coord import merge_queue as mq
+        assert mq.is_ci_fix_human_latch(entry.error)
+        assert entry.last_attempt is not None
 
     def test_declined_dispatch_under_budget_leaves_entry_pending(
         self, two_machine_config: Config, coord_db,
@@ -1543,6 +1551,12 @@ class TestNoopCiFixRefund:
         # #3011: never spent a real MAX_CI_FIX_DISPATCHES attempt getting
         # here — both legs were correct declines, refunded each time.
         assert entry.ci_fix_dispatches == 0
+        # #4476 review: recognizable by `is_ci_fix_human_latch`, same as the
+        # retry-cap shape — `reconcile_conflict_entries` must never unpark
+        # either on the strength of a mergeability probe alone.
+        from coord import merge_queue as mq
+        assert mq.is_ci_fix_human_latch(entry.error)
+        assert entry.last_attempt is not None
 
     def test_noop_streak_cap_hit_is_echoed_distinctly_from_retry_cap(
         self, two_machine_config: Config, coord_db, capsys,
@@ -1707,6 +1721,13 @@ class TestSealedConfinedCiFixEscalation:
         # Never refunded/counted toward the noop streak — a sealed verdict
         # is a terminal classification, not a bounded retry signal.
         assert entry.ci_fix_noop_streak == 0
+        # #4476 review: recognizable by `is_ci_fix_human_latch` — a sealed
+        # latch's own text says retrying can never resolve it, so
+        # `reconcile_conflict_entries` must never unpark it on the strength
+        # of a mergeability probe that has nothing to do with CI.
+        from coord import merge_queue as mq
+        assert mq.is_ci_fix_human_latch(entry.error)
+        assert entry.last_attempt is not None
 
     def test_sealed_confined_noop_is_echoed_with_the_file(
         self, two_machine_config: Config, coord_db, capsys,
