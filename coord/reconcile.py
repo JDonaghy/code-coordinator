@@ -4685,6 +4685,10 @@ def on_conflict_fix_done(
                     # latch against live mergeability instead of treating
                     # it as permanently non-mergeable.
                     entry.state = mq.HUMAN_REQUIRED
+                    # #4476: stamp every HUMAN_REQUIRED transition's attempt
+                    # time so `coord gates` never reports "latched time
+                    # unknown" for it.
+                    entry.last_attempt = time.time()
                     entry.error = (
                         f"{existing_error}; {detail}, and a fresh "
                         "automated conflict-fix could not be dispatched "
@@ -4721,6 +4725,10 @@ def on_conflict_fix_done(
                     )
             elif usage_limit_reason:
                 entry.state = mq.HUMAN_REQUIRED
+                # #4476: stamp every HUMAN_REQUIRED transition's attempt
+                # time so `coord gates` never reports "latched time
+                # unknown" for it.
+                entry.last_attempt = time.time()
                 entry.error = (
                     f"{existing_error}; conflict-fix worker was killed by "
                     f"the account's {usage_limit_reason} — not a real "
@@ -4742,6 +4750,10 @@ def on_conflict_fix_done(
                     "target branch"
                 )
                 entry.state = mq.HUMAN_REQUIRED
+                # #4476: stamp every HUMAN_REQUIRED transition's attempt
+                # time so `coord gates` never reports "latched time
+                # unknown" for it.
+                entry.last_attempt = time.time()
                 entry.error = (
                     f"{existing_error}; stale-rebase worker found: {detail}. "
                     f"Branch content is already present on "
@@ -4776,6 +4788,10 @@ def on_conflict_fix_done(
                     "or tree differed from before the reword)"
                 )
                 entry.state = mq.HUMAN_REQUIRED
+                # #4476: stamp every HUMAN_REQUIRED transition's attempt
+                # time so `coord gates` never reports "latched time
+                # unknown" for it.
+                entry.last_attempt = time.time()
                 entry.error = (
                     f"{existing_error}; reword-commit worker refused to "
                     f"push: {detail}. Manual reword required."
@@ -4835,6 +4851,10 @@ def on_conflict_fix_done(
                     # by a prior ordinary attempt, …) — fall through to
                     # HUMAN_REQUIRED exactly like the pre-#3444 behaviour.
                     entry.state = mq.HUMAN_REQUIRED
+                    # #4476: stamp every HUMAN_REQUIRED transition's attempt
+                    # time so `coord gates` never reports "latched time
+                    # unknown" for it.
+                    entry.last_attempt = time.time()
                     entry.error = (
                         f"{existing_error}; stale-rebase worker refused to "
                         f"push: {detail}. The rebase was not "
@@ -4883,6 +4903,10 @@ def on_conflict_fix_done(
                     )
 
                     entry.state = mq.HUMAN_REQUIRED
+                    # #4476: stamp every HUMAN_REQUIRED transition's attempt
+                    # time so `coord gates` never reports "latched time
+                    # unknown" for it.
+                    entry.last_attempt = time.time()
                     if semantic and semantic_escalation_disabled(config):
                         # #2566: the worker judged this SEMANTIC and there
                         # is a whole second tier built for exactly this
