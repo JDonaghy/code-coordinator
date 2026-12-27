@@ -969,7 +969,9 @@ class TestGitHubCi:
         )
         with patch(
             "coord.ci_github.subprocess.run", return_value=checks_result,
-        ), patch("coord.github_ops.get_repo_workflow_count", return_value=3):
+        ), patch(
+            "coord.github_ops.get_repo_workflow_count", return_value=3
+        ), patch("coord.github_ops.repo_actions_enabled", return_value=True):
             checks = store.list_checks_for_pr("acme/api", 42)
         assert len(checks) == 1
         assert checks[0].conclusion == "unknown"
@@ -1134,13 +1136,56 @@ class TestGitHubCiExpectsChecks:
 
     def test_true_when_repo_declares_workflows(self) -> None:
         store = GitHubCi()
-        with patch("coord.github_ops.get_repo_workflow_count", return_value=3):
+        with patch(
+            "coord.github_ops.get_repo_workflow_count", return_value=3
+        ), patch("coord.github_ops.repo_actions_enabled", return_value=True):
             assert store.expects_checks("acme/api", 42) is True
 
     def test_false_when_repo_has_no_workflows(self) -> None:
         store = GitHubCi()
         with patch("coord.github_ops.get_repo_workflow_count", return_value=0):
             assert store.expects_checks("acme/api", 42) is False
+
+    def test_false_when_actions_disabled_repo_wide(self) -> None:
+        """#4479: a fork can list workflow files in a non-disabled `state`
+        while GitHub Actions is turned off for the repo as a whole — the
+        workflow count alone isn't enough; the repo-level permission must
+        also say CI can actually run."""
+        store = GitHubCi()
+        with patch(
+            "coord.github_ops.get_repo_workflow_count", return_value=3
+        ), patch("coord.github_ops.repo_actions_enabled", return_value=False):
+            assert store.expects_checks("acme/api", 42) is False
+
+    def test_false_for_a_fork_shaped_workflow_list(self) -> None:
+        """End-to-end against a fork-shaped `gh api .../actions/workflows`
+        response (#4479): `total_count` non-zero, but every workflow
+        reports `disabled_fork` — the real shape a fork with Actions
+        turned off reports, even after the fork owner adds its own
+        workflow file. Must read as "no CI gate", not "checks expected"."""
+        store = GitHubCi()
+        payload = json.dumps({
+            "total_count": 16,
+            "workflows": [{"state": "disabled_fork"}] * 16,
+        })
+
+        class _FakeResult:
+            returncode = 0
+            stdout = payload
+            stderr = ""
+
+        with patch("coord.github_ops.subprocess.run", return_value=_FakeResult()):
+            assert store.expects_checks("JDonaghy/beekeeper-studio", 30) is False
+
+    def test_fails_closed_when_actions_enabled_check_errors(self) -> None:
+        store = GitHubCi()
+        with patch(
+            "coord.github_ops.get_repo_workflow_count", return_value=3
+        ), patch(
+            "coord.github_ops.repo_actions_enabled",
+            side_effect=RuntimeError("gh: authentication required"),
+        ):
+            assert store.expects_checks("acme/api", 42) is True
 
     def test_fails_closed_on_read_error(self) -> None:
         """An unreadable `gh api .../actions/workflows` call must default to
@@ -1160,7 +1205,7 @@ class TestGitHubCiExpectsChecks:
         store = GitHubCi(cache_ttl=60.0)
         with patch(
             "coord.github_ops.get_repo_workflow_count", return_value=1
-        ) as fn:
+        ) as fn, patch("coord.github_ops.repo_actions_enabled", return_value=True):
             store.expects_checks("acme/api", 42)
             store.expects_checks("acme/api", 43)
         assert fn.call_count == 1
@@ -1169,7 +1214,7 @@ class TestGitHubCiExpectsChecks:
         store = GitHubCi(cache_ttl=60.0)
         with patch(
             "coord.github_ops.get_repo_workflow_count", return_value=1
-        ) as fn:
+        ) as fn, patch("coord.github_ops.repo_actions_enabled", return_value=True):
             store.expects_checks("acme/api", 42)
             store.expects_checks("acme/ui", 42)  # different repo
         assert fn.call_count == 2
