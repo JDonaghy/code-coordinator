@@ -3695,6 +3695,47 @@ class TestGetPrChecks:
                 github_ops.get_pr_checks("acme/api", 42)
         assert not isinstance(exc_info.value, github_ops.GhTooOldForJsonChecks)
 
+    def test_no_checks_reported_raises_the_distinct_error(self) -> None:
+        """#4479: `gh pr checks` exits non-zero with empty stdout and this
+        exact wording when a PR genuinely has zero check runs (e.g. a repo
+        with no GitHub Actions workflows at all) — must raise the dedicated
+        :class:`NoChecksReportedError`, not the generic `RuntimeError` used
+        for auth/network/rate-limit failures, so a caller can tell "GitHub
+        said there is nothing to report" apart from "GitHub could not be
+        asked"."""
+
+        class _ChecksResult:
+            returncode = 1
+            stdout = ""
+            stderr = "no checks reported on the 'issue-21-foo' branch"
+
+        with patch("coord.github_ops.subprocess.run", return_value=_ChecksResult()):
+            with pytest.raises(github_ops.NoChecksReportedError):
+                github_ops.get_pr_checks("acme/api", 42)
+
+    def test_no_checks_reported_error_is_a_runtime_error(self) -> None:
+        """Subclasses RuntimeError so any existing `except RuntimeError`
+        call site keeps failing closed even if it doesn't know about this
+        specific subclass yet."""
+        assert issubclass(github_ops.NoChecksReportedError, RuntimeError)
+
+    def test_rate_limit_message_never_misread_as_no_checks_reported(self) -> None:
+        """A rate-limit failure must stay a plain `RuntimeError`, never the
+        "no checks reported" reading, even in the (currently nonexistent)
+        case its text happened to overlap — the rate-limit branch is
+        checked first and is mutually exclusive with the no-checks-reported
+        branch."""
+
+        class _ChecksResult:
+            returncode = 1
+            stdout = ""
+            stderr = "API rate limit exceeded for installation ID 123."
+
+        with patch("coord.github_ops.subprocess.run", return_value=_ChecksResult()):
+            with pytest.raises(RuntimeError) as exc_info:
+                github_ops.get_pr_checks("acme/api", 42)
+        assert not isinstance(exc_info.value, github_ops.NoChecksReportedError)
+
 
 class TestGetPrChecksThrottling:
     """#3536 review follow-up: `get_pr_checks` is the single `gh` sink for

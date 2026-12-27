@@ -1028,6 +1028,36 @@ class GitHubCi:
             record_ci_check_fetch(repo, number, outcome="unreachable",
                                    duration_s=time.monotonic() - _t0, detail="gh too old")
             return [_gh_too_old_check(repo, number, str(e))]
+        except github_ops.NoChecksReportedError as e:
+            # #4479: `gh` gave its own deterministic "zero checks exist"
+            # answer, not a transport failure — caught *ahead of* the
+            # generic RuntimeError branch below for the same reason
+            # `GhTooOldForJsonChecks` is, so it never gets folded into that
+            # branch's generic `_unreadable_check` reading. Consult
+            # `expects_checks` (#1904's own answer to "should this repo
+            # have checks at all", the same one `coord.merge_queue.
+            # _ci_expects_checks` treats as canonical) to decide: a repo
+            # with zero GitHub Actions workflows (the beekeeper-quadraui
+            # fork) can NEVER produce a non-empty `gh pr checks` response,
+            # so treating this as "unreadable" parked every row there
+            # behind a `CI unreadable:` reading that could never clear —
+            # see the issue. Return `[]` instead, same as an honest
+            # empty-stdout read, so `list_checks_for_pr`'s caller falls
+            # through to the ordinary #1904 "none" (no CI gate) decision.
+            #
+            # A repo that DOES declare CI keeps the #1525 fail-closed
+            # `_unreadable_check` reading unchanged: this exact stderr can
+            # also appear in the few-second window right after a fresh
+            # `gh run rerun` before GitHub has registered the new run
+            # (#1925) — that must still block, not silently read as "no CI
+            # gate" just because the read happened to race.
+            if not self.expects_checks(repo, number):
+                record_ci_check_fetch(repo, number, outcome="ok",
+                                       duration_s=time.monotonic() - _t0, conclusions={})
+                return []
+            record_ci_check_fetch(repo, number, outcome="unreachable",
+                                   duration_s=time.monotonic() - _t0, detail=str(e))
+            return [_unreadable_check(repo, number, str(e))]
         except (FileNotFoundError, subprocess.TimeoutExpired, RuntimeError, ValueError) as e:
             # #1525: a `gh pr checks` read that outright failed (gh missing,
             # timeout, non-zero exit with no stdout, unparseable JSON) used

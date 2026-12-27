@@ -1331,16 +1331,37 @@ def _existing_pr_match(
     number = pr.get("number")
     if not isinstance(number, int):
         return None
+    ci = None
     try:
         from coord.ci_github import GitHubCi  # noqa: PLC0415
         from coord.ci_store import failed_checks, in_flight_checks  # noqa: PLC0415
 
-        checks = GitHubCi().list_checks_for_pr(repo_github, number)
+        ci = GitHubCi()
+        checks = ci.list_checks_for_pr(repo_github, number)
     except Exception:  # noqa: BLE001 — fail-open: an unreadable check list
         # is not evidence of green OR red — treat it the same as "no checks
-        # reported", which `all_green` below already reads as not-green.
+        # reported", which `all_green` below already reads as not-green
+        # unless `expects_checks` can confirm this repo has no CI at all.
         checks = []
-    all_green = bool(checks) and not failed_checks(checks) and not in_flight_checks(checks)
+    if checks:
+        all_green = not failed_checks(checks) and not in_flight_checks(checks)
+    else:
+        # #4479: an empty check list is ambiguous between "this repo has no
+        # CI wired at all" (safe — nothing to block a relaunch on) and "CI
+        # is expected here but never reported" (the #1904 `checks_absent`
+        # reading — NOT green). Before this, every empty read landed in the
+        # `False` branch unconditionally, which refused a relaunch forever
+        # on a repo with zero GitHub Actions workflows (the
+        # beekeeper-quadraui fork: no checks can ever exist there, so this
+        # could never clear). `expects_checks` is the same #1904 answer
+        # `coord.merge_queue._ci_expects_checks` already treats as
+        # canonical (#2096: one question, one answer) — fails closed to
+        # "not green" on any read failure or a `ci` stand-in that predates
+        # the capability, exactly like that canonical caller does.
+        try:
+            all_green = ci is not None and not ci.expects_checks(repo_github, number)
+        except Exception:  # noqa: BLE001 — fail closed: assume CI expected
+            all_green = False
     missing_gates = _missing_required_gates(config_path, repo, issue) if all_green else ()
     return ExistingPrMatch(
         number=number,
