@@ -3536,6 +3536,105 @@ class TestGetRepoWorkflowCount:
             with pytest.raises(RuntimeError):
                 github_ops.get_repo_workflow_count("acme/api")
 
+    def test_disabled_fork_workflows_excluded(self) -> None:
+        """#4479: a fork with Actions turned off still lists every workflow
+        file it and its upstream define — GitHub flags each one
+        `disabled_fork` rather than omitting it. Counting `total_count`
+        as-is (pre-#4479 behaviour) reads that fork as CI-expected even
+        though none of those workflows can ever run."""
+        payload = json.dumps({
+            "total_count": 16,
+            "workflows": [{"state": "disabled_fork"}] * 16,
+        })
+
+        class _FakeResult:
+            returncode = 0
+            stdout = payload
+            stderr = ""
+
+        with patch("coord.github_ops.subprocess.run", return_value=_FakeResult()):
+            assert github_ops.get_repo_workflow_count("acme/api") == 0
+
+    def test_mixed_active_and_disabled_workflows(self) -> None:
+        payload = json.dumps({
+            "total_count": 3,
+            "workflows": [
+                {"state": "disabled_fork"},
+                {"state": "active"},
+                {"state": "disabled_manually"},
+            ],
+        })
+
+        class _FakeResult:
+            returncode = 0
+            stdout = payload
+            stderr = ""
+
+        with patch("coord.github_ops.subprocess.run", return_value=_FakeResult()):
+            assert github_ops.get_repo_workflow_count("acme/api") == 1
+
+    def test_workflows_without_state_key_still_counted(self) -> None:
+        """An older/unfamiliar response shape with no `state` field at all
+        must not be misread as "disabled" — only explicit disabled states
+        are excluded."""
+        payload = json.dumps({"total_count": 2, "workflows": [{}, {}]})
+
+        class _FakeResult:
+            returncode = 0
+            stdout = payload
+            stderr = ""
+
+        with patch("coord.github_ops.subprocess.run", return_value=_FakeResult()):
+            assert github_ops.get_repo_workflow_count("acme/api") == 2
+
+
+class TestRepoActionsEnabled:
+    """#4479: second half of the fork signal — a repo can disable Actions
+    repo-wide (`repos/{repo}/actions/permissions`) independent of what
+    state each individual workflow reports."""
+
+    def test_enabled_true(self) -> None:
+        payload = json.dumps({"enabled": True})
+
+        class _FakeResult:
+            returncode = 0
+            stdout = payload
+            stderr = ""
+
+        with patch("coord.github_ops.subprocess.run", return_value=_FakeResult()):
+            assert github_ops.repo_actions_enabled("acme/api") is True
+
+    def test_enabled_false(self) -> None:
+        payload = json.dumps({"enabled": False})
+
+        class _FakeResult:
+            returncode = 0
+            stdout = payload
+            stderr = ""
+
+        with patch("coord.github_ops.subprocess.run", return_value=_FakeResult()):
+            assert github_ops.repo_actions_enabled("acme/api") is False
+
+    def test_malformed_response_raises(self) -> None:
+        class _FakeResult:
+            returncode = 0
+            stdout = json.dumps({"unexpected": "shape"})
+            stderr = ""
+
+        with patch("coord.github_ops.subprocess.run", return_value=_FakeResult()):
+            with pytest.raises(RuntimeError):
+                github_ops.repo_actions_enabled("acme/api")
+
+    def test_nonzero_exit_raises(self) -> None:
+        class _FakeResult:
+            returncode = 1
+            stdout = ""
+            stderr = "authentication required"
+
+        with patch("coord.github_ops.subprocess.run", return_value=_FakeResult()):
+            with pytest.raises(RuntimeError):
+                github_ops.repo_actions_enabled("acme/api")
+
 
 class TestGetPrChecks:
     """#1483: the single gh sink for coord.ci_github.GitHubCi, the CI backend

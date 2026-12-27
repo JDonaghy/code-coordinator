@@ -1348,20 +1348,13 @@ def _existing_pr_match(
     else:
         # #4479: an empty check list is ambiguous between "this repo has no
         # CI wired at all" (safe — nothing to block a relaunch on) and "CI
-        # is expected here but never reported" (the #1904 `checks_absent`
-        # reading — NOT green). Before this, every empty read landed in the
-        # `False` branch unconditionally, which refused a relaunch forever
-        # on a repo with zero GitHub Actions workflows (the
-        # beekeeper-quadraui fork: no checks can ever exist there, so this
-        # could never clear). `expects_checks` is the same #1904 answer
-        # `coord.merge_queue._ci_expects_checks` already treats as
-        # canonical (#2096: one question, one answer) — fails closed to
-        # "not green" on any read failure or a `ci` stand-in that predates
-        # the capability, exactly like that canonical caller does.
-        try:
-            all_green = ci is not None and not ci.expects_checks(repo_github, number)
-        except Exception:  # noqa: BLE001 — fail closed: assume CI expected
-            all_green = False
+        # is expected here but never reported" (NOT green). Delegate to the
+        # same `_ci_expects_checks` `coord.merge_queue` uses (#2096: one
+        # question, one answer) rather than re-deriving its fail-closed
+        # wrapper here.
+        from coord.merge_queue import _ci_expects_checks  # noqa: PLC0415
+
+        all_green = ci is not None and not _ci_expects_checks(ci, repo_github, number)
     missing_gates = _missing_required_gates(config_path, repo, issue) if all_green else ()
     return ExistingPrMatch(
         number=number,

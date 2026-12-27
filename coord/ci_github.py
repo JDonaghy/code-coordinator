@@ -659,17 +659,23 @@ class GitHubCi:
         return checks
 
     def expects_checks(self, repo: str, number: int) -> bool:
-        """True when *repo* declares at least one GitHub Actions workflow (#1904).
+        """True when *repo* has at least one runnable GitHub Actions workflow (#1904, #4479).
 
         *number* is accepted only to satisfy :class:`coord.ci_store.CiStore`'s
         shape — workflow *definitions* are repo-wide, not per-PR, so the
         cache (see ``_workflow_cache`` above) is keyed on *repo* alone.
 
+        False requires both that GitHub's workflow count excludes disabled
+        entries (see :func:`coord.github_ops.get_repo_workflow_count`) and
+        that Actions is enabled repo-wide — otherwise a fork with Actions
+        off still reads as CI-expected just because it lists its upstream's
+        workflow files.
+
         Fails closed (returns ``True``) on any read failure — an
-        unreadable/erroring ``gh api .../actions/workflows`` call means "we
-        don't know if this repo has CI", and #1525's rule is that unknown
-        must read as "checks were expected", not as the free pass that let
-        an empty ``checks`` list merge untested code in the first place.
+        unreadable ``gh api`` call means "we don't know if this repo has
+        CI", and #1525's rule is that unknown must read as "checks were
+        expected", not as the free pass that let an empty ``checks`` list
+        merge untested code in the first place.
         """
         now = time.time()
         cached = self._workflow_cache.get(repo)
@@ -682,9 +688,11 @@ class GitHubCi:
     def _fetch_expects_checks(self, repo: str) -> bool:
         try:
             count = github_ops.get_repo_workflow_count(repo)
+            if count == 0:
+                return False
+            return github_ops.repo_actions_enabled(repo)
         except (FileNotFoundError, subprocess.TimeoutExpired, RuntimeError, ValueError):
             return True  # fail closed — see expects_checks' docstring
-        return count > 0
 
     def invalidate(self, repo: str | None = None, number: int | None = None) -> None:
         """Drop cached entries — pass nothing to clear everything."""

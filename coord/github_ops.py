@@ -3172,18 +3172,33 @@ def _gh_too_old_message(stderr: str) -> str:
     )
 
 
+# #4479: states `gh api repos/{repo}/actions/workflows` reports for a
+# workflow file GitHub will never actually run — a fork with Actions
+# disabled still *lists* every workflow its upstream and its own files
+# define, just in one of these states, so counting `total_count` as-is
+# (#1904's original behaviour) reads a no-CI fork as CI-expected.
+_DISABLED_WORKFLOW_STATES = frozenset({
+    "disabled_fork", "disabled_manually", "disabled_inactivity",
+})
+
+
 def get_repo_workflow_count(repo: str) -> int:
-    """Number of GitHub Actions workflows GitHub recognises for *repo* (#1904).
+    """Number of GitHub Actions workflows *repo* can actually run (#1904, #4479).
 
     Backs :meth:`coord.ci_github.GitHubCi.expects_checks` — the signal that
     distinguishes "this repo has no CI configured" (an empty ``gh pr checks``
     result is correct) from "CI exists but never triggered for this PR" (an
     empty result is a red flag: a throttled webhook, a wedged run, a
-    ``paths:``-filtered-out workflow). Queries the workflow *definitions*
-    GitHub knows about for the repo as a whole — not any particular branch
-    or PR's check runs — so the answer doesn't depend on whether this PR's
-    push ever actually triggered a run, which is exactly the case this
-    exists to catch.
+    ``paths:``-filtered-out workflow).
+
+    Excludes workflows GitHub reports in a disabled state
+    (:data:`_DISABLED_WORKFLOW_STATES`) — a fork with Actions turned off
+    still lists every workflow file it and its upstream define, just
+    flagged ``disabled_fork``/``disabled_manually``, so the raw
+    ``total_count`` overcounts "will ever report a check" for exactly the
+    no-CI-fork case this exists to catch. A workflow with no ``state`` key
+    at all (an older `gh`/API shape) still counts, so this only narrows the
+    count, never defaults to "no CI" on an unfamiliar response shape.
 
     Raises (``RuntimeError``/:class:`GhError`) on any read failure — auth,
     rate-limit, malformed response — rather than defaulting to 0. A caller
@@ -3197,7 +3212,38 @@ def get_repo_workflow_count(repo: str) -> int:
         raise RuntimeError(
             f"gh api repos/{repo}/actions/workflows: malformed response"
         )
-    return data["total_count"]
+    workflows = data.get("workflows")
+    if not isinstance(workflows, list):
+        # No per-workflow detail to filter on (an older/truncated response
+        # shape) — fall back to the raw count rather than raising, since
+        # `total_count` alone is still a valid (if less precise) answer.
+        return data["total_count"]
+    return sum(
+        1 for w in workflows
+        if not (isinstance(w, dict) and w.get("state") in _DISABLED_WORKFLOW_STATES)
+    )
+
+
+def repo_actions_enabled(repo: str) -> bool:
+    """True unless GitHub Actions is explicitly disabled repo-wide for *repo* (#4479).
+
+    Second half of the fork signal :func:`get_repo_workflow_count` can't see
+    alone: a repo can have Actions disabled at the repo level
+    (``repos/{repo}/actions/permissions``) while its workflow files still
+    list in an ``active``-looking state. Backs
+    :meth:`coord.ci_github.GitHubCi.expects_checks` the same way.
+
+    Raises (``RuntimeError``) on any read failure, same fail-closed
+    reasoning as :func:`get_repo_workflow_count` — "couldn't check" must
+    never collapse into "disabled".
+    """
+    data = _gh_json("api", f"repos/{repo}/actions/permissions", default=None,
+        caller="github_ops.repo_actions_enabled")
+    if not isinstance(data, dict) or not isinstance(data.get("enabled"), bool):
+        raise RuntimeError(
+            f"gh api repos/{repo}/actions/permissions: malformed response"
+        )
+    return data["enabled"]
 
 
 def get_required_status_check_contexts(repo: str) -> list[str] | None:
