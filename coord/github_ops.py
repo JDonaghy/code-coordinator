@@ -249,6 +249,25 @@ class GhTooOldForJsonChecks(GhError):
     """
 
 
+class NoChecksReportedError(GhError):
+    """Raised when ``gh pr checks`` gives its own deterministic "zero checks
+    exist for this PR" answer (#4479), as opposed to a transport failure
+    (auth/network/rate-limit) or a malformed response.
+
+    Distinct from the generic ``RuntimeError`` :func:`get_pr_checks` raises
+    for everything else non-zero-exit-with-empty-stdout, so
+    :func:`coord.ci_github.GitHubCi._fetch` can tell "GitHub said there is
+    nothing to report" apart from "GitHub could not be asked" — the two
+    were indistinguishable before this existed, which is what made a repo
+    with no CI workflows at all (the beekeeper-quadraui fork) read as a
+    GitHub outage (``CI unreadable:``) that never clears, on every PR,
+    forever. ``_fetch`` still falls back to the generic ``_unreadable_check``
+    reading for a repo that DOES declare CI (see that method) — this is
+    additive, not a weakening of #1525's fail-closed default for a repo
+    whose checks genuinely raced the read.
+    """
+
+
 # Keywords indicating a transient/infra failure that should never trigger
 # label auto-creation.  Checked against the full lowercase error string.
 _TRANSIENT_ERROR_KEYWORDS: tuple[str, ...] = (
@@ -3085,6 +3104,35 @@ GH_PR_CHECKS_JSON_MIN_VERSION = "2.86.0"
 # `conclusion` bug), which instead exits 1 with a "Unknown JSON field" body.
 _GH_UNKNOWN_JSON_FLAG_MARKER = "unknown flag: --json"
 
+# #4479: `gh pr checks` exits non-zero with this exact wording — and empty
+# stdout, same shape as every other failure below — when a PR genuinely has
+# zero check runs: no workflow ever triggered for it, most commonly because
+# the repo declares none at all (the beekeeper-quadraui fork: no CI
+# workflows, so no PR there can ever report a check). That is a definite
+# answer ("zero checks exist"), never a transport failure — unlike an auth/
+# network/rate-limit message, `gh` is not saying "I don't know", it is
+# saying "there is nothing to report". Treating it the same as a generic
+# `RuntimeError` (as before #4479) fed `coord.ci_github.GitHubCi._fetch`'s
+# `_unreadable_check` stand-in, which reads as a GitHub-outage park
+# (`CI_UNREADABLE_PREFIX`) that can never clear on a repo with no CI at
+# all — see :func:`_is_no_checks_reported`'s call site in
+# :func:`get_pr_checks`.
+_NO_CHECKS_REPORTED_MARKER = "no checks reported"
+
+
+def _is_no_checks_reported(stderr: str) -> bool:
+    """True when *stderr* is `gh pr checks`'s own "zero checks exist for
+    this PR" answer (#4479) rather than a transport failure.
+
+    Checked only once the caller has already ruled out a rate limit (see
+    :func:`get_pr_checks`) — an auth/network message happening to also
+    contain this phrase is not a scenario `gh` actually produces, but the
+    ordering mirrors :func:`is_confirmed_branch_gone_error`'s own
+    transient-first discipline for the same reason: a defensive guard
+    against ever reading a transport failure as a definite answer.
+    """
+    return _NO_CHECKS_REPORTED_MARKER in stderr.lower()
+
 
 def _gh_version() -> str | None:
     """Best-effort parse of ``gh --version``'s version string (e.g. "2.45.0").
@@ -3206,6 +3254,15 @@ def get_pr_checks(repo: str, number: int) -> list[dict]:
     route through ``_gh()`` (see the non-zero-exit-with-usable-stdout note
     above).
 
+    Raises :class:`NoChecksReportedError` — instead of the generic
+    ``RuntimeError`` below — when the non-zero exit's stderr is `gh`'s own
+    "no checks reported" wording (#4479, :func:`_is_no_checks_reported`): a
+    PR with genuinely zero check runs exits non-zero with empty stdout
+    exactly like a real lookup failure does, but the message is a definite
+    "nothing to report", not "could not read CI status". Lets
+    :func:`coord.ci_github.GitHubCi._fetch` tell the two apart rather than
+    synthesizing the same ``_unreadable_check`` stand-in for both.
+
     Raises :class:`GhTooOldForJsonChecks` — instead of the generic
     ``RuntimeError`` below — when the installed ``gh`` doesn't recognise
     ``--json`` on ``pr checks`` at all (#1564 Addendum 2), so callers can
@@ -3252,6 +3309,19 @@ def get_pr_checks(repo: str, number: int) -> list[dict]:
                 status=text_meta.status, request_id=text_meta.request_id,
                 retry_after_s=text_meta.retry_after_s,
             )
+        elif _is_no_checks_reported(stderr):
+            # #4479: a definite "zero checks exist" answer, not a read
+            # failure — record it as a normal, successful `gh` call (it is
+            # one) and raise the dedicated exception instead of the generic
+            # `RuntimeError` below, so `GitHubCi._fetch` can decide between
+            # "none" (no CI configured for this repo — clear to merge) and
+            # "checks_absent"/unreadable (CI exists but never reported —
+            # still blocks) the same way it already would for an honest
+            # empty-stdout response, rather than always synthesizing an
+            # `_unreadable_check` that parks the row as a GitHub outage it
+            # can never recover from.
+            record_gh_call(args, outcome="ok", duration_s=duration, caller=caller)
+            raise NoChecksReportedError(f"gh pr checks failed: {stderr}")
         record_gh_call(args, outcome=_classify_gh_exit(stderr), duration_s=duration,
                         detail=stderr, caller=caller)
         raise RuntimeError(f"gh pr checks failed: {stderr}")

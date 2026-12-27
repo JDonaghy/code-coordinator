@@ -36,6 +36,7 @@ from coord import state
 from coord.cli import main
 from coord.models import NEEDS_DECOMPOSITION_MARKER, Assignment
 from coord.drive import tmux_session_alive as _REAL_TMUX_SESSION_ALIVE
+from coord.commands.drive_queue import _existing_pr_match as _REAL_EXISTING_PR_MATCH
 from coord.drive_queue import (
     DEFAULT_MAX_ATTEMPTS,
     DISPATCH_FAILURE_MIN_BACKOFF_SECONDS,
@@ -961,6 +962,83 @@ def test_add_proceeds_normally_when_no_existing_pr_matches(cli, seed, monkeypatc
     assert result.exit_code == 0, result.output
     assert "queued claude-coordinator#3" in result.output
     assert queued(3) is not None
+
+
+def test_add_on_a_repo_with_no_ci_at_all_does_not_refuse_the_existing_pr(
+    cli, seed, monkeypatch
+):
+    """#4479: a repo with zero GitHub Actions workflows (the
+    beekeeper-quadraui fork) can never produce a non-empty `gh pr checks`
+    response for ANY PR — `_existing_pr_match`'s own `all_green` used to read
+    every such empty check list as unconditionally not-green, which refused
+    `add` forever with no way to clear it (the reported incident: #18, #20,
+    #21, #22, #23 each needed a manual remove+add).
+
+    `_no_existing_pr_match` (conftest, autouse) defaults `_existing_pr_match`
+    to "no PR found" for every other test in this file — restored here to
+    the genuine implementation (`_REAL_EXISTING_PR_MATCH`, imported at
+    module load time, before any monkeypatching) so the fix at the
+    `github_ops`/`GitHubCi` boundary this test actually targets is exercised
+    for real, not bypassed."""
+    seed(issues={2283: "open"})
+    monkeypatch.setattr(
+        "coord.commands.drive_queue._existing_pr_match", _REAL_EXISTING_PR_MATCH
+    )
+    monkeypatch.setattr(
+        "coord.github_ops.find_open_pr_for_branch_patterns",
+        lambda repo_github, patterns: {
+            "number": 2353,
+            "headRefName": "issue-2283-foo",
+            "url": "https://github.com/john/claude-coordinator/pull/2353",
+        },
+    )
+    monkeypatch.setattr(
+        "coord.ci_github.GitHubCi.list_checks_for_pr",
+        lambda self, repo, number: [],
+    )
+    monkeypatch.setattr(
+        "coord.ci_github.GitHubCi.expects_checks",
+        lambda self, repo, number: False,
+    )
+
+    result = cli("add", REPO, "2283")
+
+    assert result.exit_code == 0, result.output
+    assert "queued claude-coordinator#2283" in result.output
+
+
+def test_add_on_a_repo_that_declares_ci_still_refuses_on_empty_checks(
+    cli, seed, monkeypatch
+):
+    """The sibling case: a repo that DOES declare CI but reports zero checks
+    for the existing PR keeps the pre-#4479 refusal (#1904's `checks_absent`
+    reading — CI was expected and never showed up, not "no CI gate")."""
+    seed(issues={2283: "open"})
+    monkeypatch.setattr(
+        "coord.commands.drive_queue._existing_pr_match", _REAL_EXISTING_PR_MATCH
+    )
+    monkeypatch.setattr(
+        "coord.github_ops.find_open_pr_for_branch_patterns",
+        lambda repo_github, patterns: {
+            "number": 2353,
+            "headRefName": "issue-2283-foo",
+            "url": "https://github.com/john/claude-coordinator/pull/2353",
+        },
+    )
+    monkeypatch.setattr(
+        "coord.ci_github.GitHubCi.list_checks_for_pr",
+        lambda self, repo, number: [],
+    )
+    monkeypatch.setattr(
+        "coord.ci_github.GitHubCi.expects_checks",
+        lambda self, repo, number: True,
+    )
+
+    result = cli("add", REPO, "2283")
+
+    assert result.exit_code != 0
+    assert "2353" in result.output
+    assert queued(2283) is None
 
 
 def test_add_metadata_update_on_a_waiting_entry_with_a_matching_pr_is_not_refused(

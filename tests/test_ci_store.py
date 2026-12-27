@@ -934,6 +934,47 @@ class TestGitHubCi:
         assert len(checks) == 1
         assert checks[0].conclusion == "unknown"
 
+    def test_no_checks_reported_on_a_repo_with_no_workflows_reads_as_empty(
+        self,
+    ) -> None:
+        """#4479: a repo with zero GitHub Actions workflows at all (the
+        beekeeper-quadraui fork) can never produce a non-empty `gh pr
+        checks` response — it always errors "no checks reported ...".
+        That must read as a plain empty list (the #1904 `expects_checks`
+        machinery then correctly calls it "no CI gate"), not the #1525
+        `_unreadable_check` stand-in that previously parked every row there
+        as an unrecoverable GitHub outage."""
+        store = GitHubCi()
+        checks_result = _gh_result(
+            "", returncode=1, stderr="no checks reported on the 'issue-21-foo' branch"
+        )
+        with patch(
+            "coord.ci_github.subprocess.run", return_value=checks_result,
+        ), patch("coord.github_ops.get_repo_workflow_count", return_value=0):
+            checks = store.list_checks_for_pr("acme/api", 42)
+        assert checks == []
+
+    def test_no_checks_reported_on_a_repo_that_declares_ci_still_fails_closed(
+        self,
+    ) -> None:
+        """The identical gh stderr can also appear on a repo that DOES
+        declare CI — e.g. the #1925 window right after a fresh `gh run
+        rerun` before GitHub has registered the new run. That must keep
+        #1525's fail-closed `_unreadable_check` reading (still blocks the
+        merge gate), not silently read as "no CI gate" just because the
+        wording happens to match."""
+        store = GitHubCi()
+        checks_result = _gh_result(
+            "", returncode=1, stderr="no checks reported on the 'issue-21-foo' branch"
+        )
+        with patch(
+            "coord.ci_github.subprocess.run", return_value=checks_result,
+        ), patch("coord.github_ops.get_repo_workflow_count", return_value=3):
+            checks = store.list_checks_for_pr("acme/api", 42)
+        assert len(checks) == 1
+        assert checks[0].conclusion == "unknown"
+        assert failed_checks(checks) == checks
+
     def test_cache_avoids_second_call(self) -> None:
         store = GitHubCi(cache_ttl=60.0)
         with patch(
