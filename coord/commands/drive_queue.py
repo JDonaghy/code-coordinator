@@ -4453,6 +4453,9 @@ def drive_queue_sweep(
                     "config_drift_fix": list(report.config_drift_fix),
                     "already_done_verify": list(report.already_done_verify),
                     "duplicate_verify": list(report.duplicate_verify),
+                    "pending_upstream_gap_verify": list(
+                        report.pending_upstream_gap_verify
+                    ),
                 }
             )
         )
@@ -4468,6 +4471,7 @@ def drive_queue_sweep(
         and not report.config_drift_fix
         and not report.already_done_verify
         and not report.duplicate_verify
+        and not report.pending_upstream_gap_verify
     ):
         if mechanical_only:
             # #4027 review: this invocation deliberately dropped every
@@ -4598,6 +4602,19 @@ def drive_queue_sweep(
                 f"  {outcome.get('repo')}#{outcome.get('issue')} "
                 f"action={outcome.get('action')}: {outcome.get('detail')}"
             )
+    # #4481: a previously-filed, unverified `BLOCKED_ON_UPSTREAM` gap
+    # board-doctor re-checked this round — confirmed (queued) or refuted
+    # (closed, dependent's `after=` edge released) rather than left
+    # stranding its dependent forever, same "own section" shape as
+    # *already_done_verify*/*duplicate_verify* above.
+    if report.pending_upstream_gap_verify:
+        click.echo("\npending upstream-gap verification(s):")
+        for outcome in report.pending_upstream_gap_verify:
+            click.echo(
+                f"  {outcome.get('repo')}#{outcome.get('issue')} "
+                f"(blocking {outcome.get('downstream_repo')}#{outcome.get('downstream_issue')}) "
+                f"action={outcome.get('action')}: {outcome.get('detail')}"
+            )
     if dry_run:
         if report.followthrough or report.refile:
             click.echo(
@@ -4617,6 +4634,7 @@ def drive_queue_sweep(
         or report.config_drift_fix
         or report.already_done_verify
         or report.duplicate_verify
+        or report.pending_upstream_gap_verify
     ):
         click.echo(
             f"{report.rows_observed} row(s) observed and decided — read the log later with "

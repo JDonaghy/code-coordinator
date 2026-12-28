@@ -10405,6 +10405,85 @@ def test_sweep_json_includes_duplicate_verify(cli, monkeypatch):
     }]
 
 
+# ── pending upstream-gap verify (#4481): sibling CLI surface to the
+# already-done/duplicate blocks above, for `SweepReport.
+# pending_upstream_gap_verify`.
+
+
+def _stub_pending_gap_report(outcomes, *, dry_run=False):
+    from coord.board_doctor import SweepReport
+
+    def _fake_run_sweep(**kwargs):
+        return SweepReport(
+            sweep_id="s-pending-gap", dry_run=dry_run,
+            rows_observed=1, pending_upstream_gap_verify=list(outcomes),
+        )
+
+    return _fake_run_sweep
+
+
+def test_sweep_dry_run_reports_would_queue_for_a_pending_gap(cli, monkeypatch):
+    monkeypatch.setattr(
+        "coord.board_doctor.run_sweep",
+        _stub_pending_gap_report(
+            [{
+                "repo": "quadraui", "issue": 501, "downstream_repo": REPO,
+                "downstream_issue": 65, "action": "would-queue",
+                "detail": "confirmed real",
+            }],
+            dry_run=True,
+        ),
+    )
+
+    result = cli("sweep", "--dry-run")
+
+    assert result.exit_code == 0, result.output
+    assert "nothing stuck" not in result.output
+    assert "pending upstream-gap verification(s):" in result.output
+    assert f"quadraui#501 (blocking {REPO}#65) action=would-queue" in result.output
+
+
+def test_sweep_reports_closed_for_a_refuted_pending_gap(cli, monkeypatch):
+    """A real (non-dry-run) run that closed a refuted upstream gap and
+    touched nothing else must not fall through to "nothing stuck"."""
+    monkeypatch.setattr(
+        "coord.board_doctor.run_sweep",
+        _stub_pending_gap_report([{
+            "repo": "quadraui", "issue": 501, "downstream_repo": REPO,
+            "downstream_issue": 65, "action": "closed",
+            "detail": "refuted (already present); closed quadraui#501",
+        }]),
+    )
+
+    result = cli("sweep")
+
+    assert result.exit_code == 0, result.output
+    assert "nothing stuck" not in result.output
+    assert "pending upstream-gap verification(s):" in result.output
+    assert f"quadraui#501 (blocking {REPO}#65) action=closed" in result.output
+    assert "row(s) observed and decided" in result.output
+
+
+def test_sweep_json_includes_pending_upstream_gap_verify(cli, monkeypatch):
+    monkeypatch.setattr(
+        "coord.board_doctor.run_sweep",
+        _stub_pending_gap_report([{
+            "repo": "quadraui", "issue": 501, "downstream_repo": REPO,
+            "downstream_issue": 65, "action": "queued",
+            "detail": "confirmed real",
+        }]),
+    )
+
+    result = cli("sweep", "--json")
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["pending_upstream_gap_verify"] == [{
+        "repo": "quadraui", "issue": 501, "downstream_repo": REPO,
+        "downstream_issue": 65, "action": "queued", "detail": "confirmed real",
+    }]
+
+
 def test_doctor_log_reads_back_recorded_decisions(cli):
     """The durable decision log, read through the CLI the same shape
     `sweep` writes it in — filterable, and summarizable."""

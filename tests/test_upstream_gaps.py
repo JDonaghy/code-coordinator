@@ -17,17 +17,23 @@ from coord.dispatch import UPSTREAM_GAP_BRIEFING_NOTE
 from coord.models import Machine, Repo, UPSTREAM_GAP_PARK_MARKER, is_upstream_gap_park_reason
 from coord.upstream_gaps import (
     UPSTREAM_GAP_SOURCE,
+    PendingGapVerification,
     UpstreamGap,
     _DEDUP_RECENT_CLOSE_DAYS,
     _named_symbols,
     _park_queue_row,
     _queue_upstream,
     _verify_symbols,
+    confirm_pending_gap,
     final_message_from_log_text,
     gap_key,
     is_upstream_gap_prereq,
     parse_upstream_markers,
+    pending_gap_verification_candidates,
     process_upstream_gaps,
+    refute_pending_gap,
+    run_pending_gap_verify_sweep,
+    verify_pending_gap,
 )
 
 
@@ -1440,3 +1446,256 @@ def test_worker_system_prompt_agrees_with_the_briefing_marker_contract() -> None
     assert partial in " ".join(UPSTREAM_GAP_BRIEFING_NOTE.split())
     # The prompt's own example of the marker never parses as a real gap.
     assert parse_upstream_markers(WORKER_SYSTEM_PROMPT) == []
+
+
+# ── pending-verification doctor tier (#4481) ────────────────────────────────
+
+
+def _mark_open_unqueued(repo: str, issue: int, dep: str) -> None:
+    """Simulate a tick's own `_resolve_prereqs` verdict without running the
+    whole drive-queue tick machinery — the exact text
+    `coord.drive_queue.is_open_unqueued_prereq_reason` recognises."""
+    state.update_drive_queue_entry(repo, issue, last_reason=f"waiting on {dep} (open, not queued)")
+
+
+class TestPendingGapVerificationCandidates:
+    def test_finds_an_unverified_filing_stranding_a_queued_dependent(
+        self, tracker, config,
+    ) -> None:
+        state.enqueue_drive_queue("vimcode", 42)
+        outcome = process_upstream_gaps(
+            "BLOCKED_ON_UPSTREAM: quadraui: Some gap\nprose, no symbols at all.\n",
+            config=config, repo_name="vimcode", issue_number=42,
+        )[0]
+        assert outcome.status == "filed"
+        _mark_open_unqueued("vimcode", 42, "quadraui#501")
+
+        candidates = pending_gap_verification_candidates(config=config)
+
+        assert candidates == [
+            PendingGapVerification(
+                upstream_repo="quadraui", upstream_number=501,
+                downstream_repo="vimcode", downstream_issue=42,
+                dep_key="quadraui#501",
+            )
+        ]
+
+    def test_ignores_a_plain_operator_after_edge_in_the_same_shape(
+        self, config,
+    ) -> None:
+        """A hand-added `--after` edge to an open, unqueued issue has the
+        IDENTICAL `last_reason` text — but it was never auto-filed from a
+        `BLOCKED_ON_UPSTREAM` marker, so `is_upstream_gap_prereq` reads
+        False and this sweep must leave it alone (that's
+        `coord.board_doctor.stranded_prereq_guard`'s territory, not this
+        module's)."""
+        state.enqueue_drive_queue("vimcode", 42, after=["quadraui#900"])
+        _mark_open_unqueued("vimcode", 42, "quadraui#900")
+
+        assert pending_gap_verification_candidates(config=config) == []
+
+    def test_ignores_a_verified_filing(self, tracker, verify_config) -> None:
+        """A VERIFIED filing (the symbol was confirmed missing at filing
+        time) is auto-queued immediately — never left `(open, not
+        queued)` — so it never reaches this sweep in the first place; this
+        locks that in even if some later bug re-parks a verified filing's
+        queue row."""
+        state.enqueue_drive_queue("vimcode", 42)
+        outcome = process_upstream_gaps(
+            "BLOCKED_ON_UPSTREAM: quadraui: Add FormSpacing::padding\n"
+            "needs `FormSpacing::padding` (missing).\n",
+            config=verify_config, repo_name="vimcode", issue_number=42,
+        )[0]
+        assert outcome.status == "filed" and outcome.upstream_queued is True
+
+        assert pending_gap_verification_candidates(config=verify_config) == []
+
+
+class TestVerifyPendingGap:
+    def _pending(self, upstream_number: int = 501) -> PendingGapVerification:
+        return PendingGapVerification(
+            upstream_repo="quadraui", upstream_number=upstream_number,
+            downstream_repo="vimcode", downstream_issue=42, dep_key="quadraui#501",
+        )
+
+    def test_named_symbol_still_missing_stays_real(self, verify_config) -> None:
+        issue = {"title": "Add FormSpacing::padding",
+                  "body": "needs `FormSpacing::padding`."}
+        with patch("coord.github_ops.get_issue", return_value=issue):
+            result = verify_pending_gap(self._pending(), config=verify_config)
+        assert result.real is True
+        assert result.note == ""
+        assert "confirmed missing" in result.detail
+
+    def test_named_symbol_now_present_is_refuted(self, verify_config) -> None:
+        issue = {"title": "Add RowAlign", "body": "needs `RowAlign`."}
+        with patch("coord.github_ops.get_issue", return_value=issue):
+            result = verify_pending_gap(self._pending(), config=verify_config)
+        assert result.real is False
+        assert "already on quadraui@" in result.detail
+        assert "not real" in result.detail
+
+    def test_no_symbols_no_local_checkout_is_inconclusive(self, config) -> None:
+        issue = {"title": "Needs something", "body": "prose, no inline code at all."}
+        with patch("coord.github_ops.get_issue", return_value=issue):
+            result = verify_pending_gap(self._pending(), config=config)
+        assert result.real is True
+        assert "no local checkout" in result.note
+
+    def test_no_symbols_leg_confirms_still_missing(self, verify_config) -> None:
+        issue = {"title": "Needs something", "body": "prose, no inline code at all."}
+        leg = lambda gap, **kw: json.dumps({"missing": True, "citation": "", "reasoning": "not found"})
+        with patch("coord.github_ops.get_issue", return_value=issue):
+            result = verify_pending_gap(self._pending(), config=verify_config, leg_runner=leg)
+        assert result.real is True
+        assert result.note == ""
+        assert "confirmed still missing" in result.detail
+
+    def test_no_symbols_leg_finds_it_already_present(self, verify_config) -> None:
+        issue = {"title": "Needs something", "body": "prose, no inline code at all."}
+        leg = lambda gap, **kw: json.dumps(
+            {"missing": False, "citation": "layout.rs:1", "reasoning": "it's right there"}
+        )
+        with patch("coord.github_ops.get_issue", return_value=issue):
+            result = verify_pending_gap(self._pending(), config=verify_config, leg_runner=leg)
+        assert result.real is False
+        assert "layout.rs:1" in result.detail
+        assert "already present" in result.detail
+
+    def test_no_symbols_leg_wraps_a_claude_output_json_envelope(self, verify_config) -> None:
+        """`--output-format json`'s own `{"result": "..."}` envelope, the
+        same unwrap `_invoke_investigator_model` does for the #4126 model
+        call."""
+        issue = {"title": "Needs something", "body": "prose, no inline code at all."}
+        leg = lambda gap, **kw: json.dumps(
+            {"result": json.dumps({"missing": True, "citation": "", "reasoning": "nope"})}
+        )
+        with patch("coord.github_ops.get_issue", return_value=issue):
+            result = verify_pending_gap(self._pending(), config=verify_config, leg_runner=leg)
+        assert result.real is True
+
+    def test_leg_unparseable_reply_is_inconclusive(self, verify_config) -> None:
+        issue = {"title": "Needs something", "body": "prose, no inline code at all."}
+        leg = lambda gap, **kw: "not json at all"
+        with patch("coord.github_ops.get_issue", return_value=issue):
+            result = verify_pending_gap(self._pending(), config=verify_config, leg_runner=leg)
+        assert result.real is True
+        assert "unparseable" in result.note
+
+    def test_leg_raising_is_inconclusive(self, verify_config) -> None:
+        issue = {"title": "Needs something", "body": "prose, no inline code at all."}
+
+        def leg(gap, **kw):
+            raise RuntimeError("boom")
+
+        with patch("coord.github_ops.get_issue", return_value=issue):
+            result = verify_pending_gap(self._pending(), config=verify_config, leg_runner=leg)
+        assert result.real is True
+        assert "verification leg failed" in result.note
+
+    def test_unresolvable_upstream_repo_is_inconclusive(self, config) -> None:
+        pending = PendingGapVerification(
+            upstream_repo="ghost-repo", upstream_number=1,
+            downstream_repo="vimcode", downstream_issue=42, dep_key="ghost-repo#1",
+        )
+        result = verify_pending_gap(pending, config=config)
+        assert result.real is True
+        assert "is no longer a repo in coordinator.yml" in result.note
+
+    def test_unreadable_issue_is_inconclusive(self, config) -> None:
+        with patch("coord.github_ops.get_issue", side_effect=RuntimeError("gh down")):
+            result = verify_pending_gap(self._pending(), config=config)
+        assert result.real is True
+        assert "gh down" in result.note
+
+
+class TestConfirmAndRefutePendingGap:
+    def test_confirm_drops_label_comments_and_queues(self, tracker, config) -> None:
+        pending = PendingGapVerification(
+            upstream_repo="quadraui", upstream_number=501,
+            downstream_repo="vimcode", downstream_issue=42, dep_key="quadraui#501",
+        )
+        with patch("coord.github_ops.remove_issue_label") as remove_label, \
+                patch("coord.github_ops.issue_is_closed", return_value=False):
+            note = confirm_pending_gap(pending, config=config, detail="still missing")
+
+        remove_label.assert_called_once_with(
+            "acme/quadraui", 501, STRANDED_PREREQ_OPT_OUT_LABEL,
+        )
+        assert "confirmed real" in note
+        assert any(c[:2] == ("acme/quadraui", 501) for c in tracker.comments)
+        rows = [r for r in state.list_drive_queue("quadraui") if r["issue_number"] == 501]
+        assert len(rows) == 1  # queued as a fresh root
+
+    def test_refute_closes_and_releases_the_edge(self, tracker, config) -> None:
+        state.enqueue_drive_queue("vimcode", 42, after=["quadraui#501"])
+        pending = PendingGapVerification(
+            upstream_repo="quadraui", upstream_number=501,
+            downstream_repo="vimcode", downstream_issue=42, dep_key="quadraui#501",
+        )
+        with patch("coord.github_ops.close_issue") as close_issue:
+            note = refute_pending_gap(pending, config=config, detail="already present")
+
+        close_issue.assert_called_once()
+        args, kwargs = close_issue.call_args
+        assert args[0] == "acme/quadraui" and args[1] == 501
+        assert kwargs["reason"] == "not_planned"
+        assert "released" in note
+        row = _row(42)
+        assert _after(row) == []
+        assert any(c[:2] == ("acme/vimcode", 42) for c in tracker.comments)
+
+    def test_refute_tolerates_an_already_released_edge(self, tracker, config) -> None:
+        state.enqueue_drive_queue("vimcode", 42)  # no after= at all
+        pending = PendingGapVerification(
+            upstream_repo="quadraui", upstream_number=501,
+            downstream_repo="vimcode", downstream_issue=42, dep_key="quadraui#501",
+        )
+        with patch("coord.github_ops.close_issue"):
+            note = refute_pending_gap(pending, config=config, detail="already present")
+        assert "released" not in note
+        assert "closed acme/quadraui#501" not in note  # uses the coord name, not the slug
+        assert "closed quadraui#501" in note
+
+
+class TestRunPendingGapVerifySweep:
+    def test_dry_run_reports_without_mutating(self, tracker, config) -> None:
+        state.enqueue_drive_queue("vimcode", 42)
+        process_upstream_gaps(
+            "BLOCKED_ON_UPSTREAM: quadraui: Some gap\nprose, no symbols at all.\n",
+            config=config, repo_name="vimcode", issue_number=42,
+        )
+        _mark_open_unqueued("vimcode", 42, "quadraui#501")
+
+        issue = {"title": "Some gap", "body": "prose, no symbols at all."}
+        with patch("coord.github_ops.get_issue", return_value=issue):
+            results = run_pending_gap_verify_sweep(config=config, dry_run=True)
+
+        assert len(results) == 1
+        assert results[0]["action"] == "inconclusive"
+        assert "no local checkout" in results[0]["detail"]
+        # Nothing mutated: no label removed, no issue closed, still unqueued.
+        assert state.list_drive_queue("quadraui") == []
+
+    def test_confirmed_real_queues_in_a_real_run(self, tracker, verify_config) -> None:
+        state.enqueue_drive_queue("vimcode", 42)
+        process_upstream_gaps(
+            "BLOCKED_ON_UPSTREAM: quadraui: Some gap\nprose, no symbols at all.\n",
+            config=verify_config, repo_name="vimcode", issue_number=42,
+        )
+        _mark_open_unqueued("vimcode", 42, "quadraui#501")
+
+        issue = {"title": "Some gap", "body": "prose, no symbols at all."}
+        leg = lambda gap, **kw: json.dumps(
+            {"missing": True, "citation": "", "reasoning": "still absent"}
+        )
+        with patch("coord.github_ops.get_issue", return_value=issue), \
+                patch("coord.upstream_gaps._run_gap_verification_leg", side_effect=leg), \
+                patch("coord.github_ops.issue_is_closed", return_value=False), \
+                patch("coord.github_ops.remove_issue_label"):
+            results = run_pending_gap_verify_sweep(config=verify_config, dry_run=False)
+
+        assert len(results) == 1
+        assert results[0]["action"] == "queued"
+        rows = [r for r in state.list_drive_queue("quadraui") if r["issue_number"] == 501]
+        assert len(rows) == 1
