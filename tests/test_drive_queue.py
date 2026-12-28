@@ -9640,6 +9640,72 @@ def test_checks_stale_race_giveup_for_issue_reads_live_row_through_the_predicate
         assert checks_stale_race_giveup_for_issue(REPO, 1961) is False
 
 
+def test_is_merge_attempts_exhausted_giveup_reason_excludes_the_two_narrower_siblings():
+    """#4483: the plain quadraui#3885 shape — exhausted ``--max-merge-
+    attempts`` against a diagnostic that names neither a sibling-merge race
+    nor the SEPARATE #2972 lifetime fix-round ceiling."""
+    from coord.drive_queue import is_merge_attempts_exhausted_giveup_reason
+
+    assert is_merge_attempts_exhausted_giveup_reason(
+        "drive exited for acme/widgets#3885 (exit_code=1): merge attempted "
+        "3 times without landing.\n"
+        "   Last board state: status='PENDING' reason='none'\n"
+        "   Last `coord merge --only` diagnostic:\n"
+        "     checks_pending — CI running: build, test, gtk\n"
+        " (3/3 attempts) — giving up"
+    )
+    # The narrower checks-stale-race shape stays `is_checks_stale_race_
+    # giveup_reason`'s alone.
+    assert not is_merge_attempts_exhausted_giveup_reason(
+        "merge attempted 3 times without landing.\n"
+        "   Last `coord merge --only` diagnostic:\n"
+        "     CI stale: checks predate the current base — rebase onto main"
+    )
+    # The SEPARATE #2972 lifetime fix-round ceiling stays
+    # `is_fix_round_ceiling_reason`'s alone, even when its own prose
+    # happens to also quote a merge-attempted death.
+    assert not is_merge_attempts_exhausted_giveup_reason(
+        "fix-round ceiling reached across relaunches (#2972): 2 work "
+        "leg(s) already run — giving up (merge gate: merge attempted 3 "
+        "times without landing)"
+    )
+    assert not is_merge_attempts_exhausted_giveup_reason("")
+    assert not is_merge_attempts_exhausted_giveup_reason(None)
+
+
+def test_merge_attempts_exhausted_blocked_for_issue_reads_live_row_through_the_predicate():
+    """Mirrors `test_checks_stale_race_giveup_for_issue_reads_live_row_
+    through_the_predicate` exactly — the live `blocked` state is required,
+    not just a reason string that happens to match the marker."""
+    from unittest.mock import patch
+
+    from coord.drive_queue import (
+        STATE_BLOCKED,
+        STATE_WAITING,
+        merge_attempts_exhausted_blocked_for_issue,
+    )
+
+    reason = (
+        "merge attempted 3 times without landing.\n"
+        "   Last `coord merge --only` diagnostic:\n"
+        "     checks_pending — CI running: build, test, gtk\n"
+        " (3/3 attempts) — giving up"
+    )
+    blocked_row = {
+        "repo_name": REPO, "issue_number": 3885,
+        "state": STATE_BLOCKED, "last_reason": reason,
+    }
+    with patch("coord.state.get_drive_queue_entry", return_value=blocked_row):
+        assert merge_attempts_exhausted_blocked_for_issue(REPO, 3885) is True
+
+    waiting_row = dict(blocked_row, state=STATE_WAITING)
+    with patch("coord.state.get_drive_queue_entry", return_value=waiting_row):
+        assert merge_attempts_exhausted_blocked_for_issue(REPO, 3885) is False
+
+    with patch("coord.state.get_drive_queue_entry", return_value=None):
+        assert merge_attempts_exhausted_blocked_for_issue(REPO, 3885) is False
+
+
 def test_a_genuinely_dead_drive_without_ci_pending_still_retries_normally():
     """No regression: without `merge_ci_pending`, a dead drive takes the
     EXACT pre-#1891 path — this is byte-for-byte

@@ -230,6 +230,7 @@ from coord.board_doctor import (
     CAUSE_CEILING_BLOCKED_MERGEABLE,
     CAUSE_CONFLICT_FIX_HEAD_UNMOVED,
     CAUSE_LATCH_STALE_MERGEABLE,
+    CAUSE_MERGE_ATTEMPTS_EXHAUSTED,
     CAUSE_MERGE_GATE_DISAGREEMENT,
     CAUSE_MERGE_NEVER_ATTEMPTED,
     CAUSE_MERGE_PENDING_STUCK,
@@ -792,11 +793,11 @@ def _merge_pending_stuck_row(row: StuckRow) -> bool:
     return _run_mechanical_action("merge", row, _body)
 
 
-def _merge_gate_disagreement_retry(row: StuckRow) -> bool:
-    """#4269: re-run ``coord merge --only`` once for a `blocked` drive-queue
-    row this sweep traced to the #1526 review/merge-gate divergence, then
-    remove the row once the merge actually lands so a dependent with
-    ``--after`` on it resumes immediately.
+def _retry_merge_for_blocked_drive_queue_row(row: StuckRow, *, action_label: str) -> bool:
+    """Shared body for a `blocked` DRIVE-QUEUE row this sweep has already,
+    independently, confirmed reads completely clear live: re-run ``coord
+    merge --only`` once, then remove the row once the merge actually lands
+    so a dependent with ``--after`` on it resumes immediately.
 
     Calls the SAME ``merge`` wrapper :data:`CAUSE_MERGE_PENDING_STUCK`/
     :data:`CAUSE_MERGE_NEVER_ATTEMPTED` already use
@@ -804,9 +805,7 @@ def _merge_gate_disagreement_retry(row: StuckRow) -> bool:
     `coord.board_doctor_permissions.dispatch_investigator_action`) — every
     live gate (review approval bound to current content, CI green,
     mergeable) is re-confirmed LIVE by `coord.merge_queue.process()` itself
-    the moment it runs, including #4269's own fix
-    (:func:`coord.merge_queue._review_covers_chain` honoring
-    ``review_scoped_work_id``) — a fresh conflict or CI failure is reported
+    the moment it runs — a fresh conflict or CI failure is reported
     ``acted=False``, never treated as this call's own failure.
     ``allow_fix_dispatch=False`` for the same #3902 reason
     :func:`_merge_pending_stuck_row` already documents: this mechanical-tier
@@ -815,9 +814,7 @@ def _merge_gate_disagreement_retry(row: StuckRow) -> bool:
 
     Unlike those two sibling causes — both MERGE-QUEUE rows that simply stop
     matching :func:`coord.board_doctor.merge_queue_rows` once their entry
-    flips to ``MERGED`` — *row* here is a DRIVE-QUEUE row
-    (:data:`CAUSE_MERGE_GATE_DISAGREEMENT` only ever fires on one; see
-    `coord.board_doctor._reclassify_merge_gate_disagreement`): nothing
+    flips to ``MERGED`` — *row* here is a DRIVE-QUEUE row: nothing
     reconciles its own ``blocked`` state just because the PR it names
     merges. `coord.board_doctor_permissions.sweep_drive_queue_remove` —
     the same authorized removal :func:`_requeue_ceiling_blocked_mergeable`/
@@ -829,8 +826,13 @@ def _merge_gate_disagreement_retry(row: StuckRow) -> bool:
     release) can never mask the merge's own already-confirmed success: a
     row the removal leaves behind re-diagnoses fresh next sweep, almost
     certainly to `queue_diagnose.CAUSE_PR_MERGED` (already #3760-handled)
-    rather than this cause again, since the divergence this cause exists
-    for is resolved the moment the merge lands.
+    rather than whichever cause dispatched this call again, since that
+    cause is resolved the moment the merge lands.
+
+    *action_label* is purely the per-call audit label :func:`
+    _run_mechanical_action` logs under — never consulted for behaviour, so
+    every caller sharing this body still produces its own distinguishable
+    audit trail (#2096: one implementation, still one label per cause).
     """
     def _body() -> bool:
         parsed = _parse_row_key(row.key)
@@ -874,7 +876,37 @@ def _merge_gate_disagreement_retry(row: StuckRow) -> bool:
                 )
         return True
 
-    return _run_mechanical_action("merge_gate_disagreement_retry", row, _body)
+    return _run_mechanical_action(action_label, row, _body)
+
+
+def _merge_gate_disagreement_retry(row: StuckRow) -> bool:
+    """#4269: :func:`_retry_merge_for_blocked_drive_queue_row` bound to the
+    `coord drive-queue sweep` audit label for a `blocked` row this sweep
+    traced to the #1526 review/merge-gate divergence
+    (:data:`CAUSE_MERGE_GATE_DISAGREEMENT`,
+    `coord.board_doctor._reclassify_merge_gate_disagreement`) — see that
+    shared helper's own docstring for the mechanics.
+    """
+    return _retry_merge_for_blocked_drive_queue_row(
+        row, action_label="merge_gate_disagreement_retry",
+    )
+
+
+def _merge_attempts_exhausted_retry(row: StuckRow) -> bool:
+    """#4483: :func:`_retry_merge_for_blocked_drive_queue_row` bound to the
+    `coord drive-queue sweep` audit label for a `blocked` row this sweep
+    traced to a plain exhausted-``--max-merge-attempts`` give-up against CI
+    that was still genuinely running (:data:`CAUSE_MERGE_ATTEMPTS_EXHAUSTED`,
+    `coord.board_doctor._reclassify_merge_attempts_exhausted`) — see that
+    shared helper's own docstring for the mechanics. quadraui#3885: the
+    live gates this sweep already confirmed clear are exactly the ones the
+    owning drive session spent its whole merge-attempt budget waiting on;
+    this is the zero-relaunch-cost #2350 fast path that lands it instead of
+    requiring an operator's own manual `coord merge`.
+    """
+    return _retry_merge_for_blocked_drive_queue_row(
+        row, action_label="merge_attempts_exhausted_retry",
+    )
 
 
 def _restage_stale_gate_row(row: StuckRow, *, stage: str) -> bool:
@@ -2065,6 +2097,17 @@ _register_auto_action(
     CAUSE_MERGE_GATE_DISAGREEMENT,
     "merge",
     _merge_gate_disagreement_retry,
+)
+# #4483: a `blocked` DRIVE-queue row the sweep traced to a plain exhausted-
+# merge-attempts give-up against CI that was still genuinely running —
+# `_merge_attempts_exhausted_retry` reuses the SAME `merge` action name/
+# dispatcher chain `_merge_gate_disagreement_retry` does (both share
+# `_retry_merge_for_blocked_drive_queue_row`), plus the same explicit
+# `drive_queue_remove` once the merge lands.
+_register_auto_action(
+    CAUSE_MERGE_ATTEMPTS_EXHAUSTED,
+    "merge",
+    _merge_attempts_exhausted_retry,
 )
 # #4045: a row whose live gates already name a dispatchable `next_action`
 # that nothing has performed — `_perform_next_action_unperformed` re-derives

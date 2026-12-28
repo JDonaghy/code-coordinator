@@ -183,6 +183,8 @@ from coord.worker_events import is_usage_limit_reason
 # implementation, in the module that emits both of the wordings it matches.
 # See `_STALE_SMOKE_MARKERS` / `_is_stale_smoke_reason` below.
 from coord.merge_queue import (
+    CI_PENDING_PREFIX,
+    CI_STUCK_PREFIX,
     STALE_SMOKE_MARKERS as _mq_stale_smoke_markers,
     UNKNOWN_BRANCH_HEAD_REASON as _mq_unknown_branch_head_reason,
     conflict_fix_actually_gave_up,
@@ -5336,6 +5338,49 @@ def _extract_already_merged(diagnostic: str) -> str | None:
     return f"PR #{pr}" if pr else ""
 
 
+# #4483: same source `_extract_gate_block_reason`/`_extract_already_merged`
+# mine — this drive's OWN captured `coord merge --only` output
+# (`counters.last_merge_diagnostic`) — for the one shape neither of those two
+# recognises: `coord.commands.merge`'s `--only` path echoes one line per
+# `coord.merge_queue.process()` event (`click.echo(f"{prefix}: {ev.kind} — "
+# f"{ev.message}")`), and a `checks_pending`/`ci_stuck_rerun` event's
+# `ev.message` always starts with `CI_PENDING_PREFIX`/`CI_STUCK_PREFIX` — the
+# exact text `is_ci_pending_reason` matches. Multiline, first match wins:
+# `process()` emits at most one such event per entry per attempt.
+_DIAGNOSTIC_CI_PENDING_RE = re.compile(
+    r"(?:" + re.escape(CI_PENDING_PREFIX) + r"|" + re.escape(CI_STUCK_PREFIX) + r")"
+    r"[^\n]*"
+)
+
+
+def _extract_diagnostic_ci_pending_reason(diagnostic: str) -> str | None:
+    """Pull a CI-still-running note out of a captured `coord merge --only`
+    diagnostic (#4483), for `_decide_merge` to recognise even when
+    `state.merge_reason` — the BOARD's own, separately-refreshed projection
+    (`drive_state._merge_entry`) — has not (yet, or on the one path that
+    lags it permanently) caught up to the identical fact this drive's own
+    last attempt already observed firsthand.
+
+    quadraui#3885: a drive right after a conflict-fix rebase restarted CI
+    spent all three of its `--max-merge-attempts` against `status='PENDING'
+    reason='none'`, while every one of those three attempts' own
+    `coord merge --only` output plainly read `checks_pending — CI running:
+    ...` — `is_ci_pending_reason(state.merge_reason)` above never fired
+    because `state.merge_reason` itself stayed empty across all three polls,
+    even though each attempt's own first-hand evidence already answered the
+    question. Mirrors `_extract_gate_block_reason`'s exact shape (text mined
+    from this drive's own last real attempt, not the board), and
+    `_extract_already_merged`'s "no match -> None" contract.
+
+    Returns ``None`` for an empty *diagnostic* (no attempt has run yet this
+    drive) or one with no matching line.
+    """
+    if not diagnostic:
+        return None
+    match = _DIAGNOSTIC_CI_PENDING_RE.search(diagnostic)
+    return match.group(0).strip() if match else None
+
+
 def _extract_pr_number(pr_url: str) -> int | None:
     """Best-effort PR number out of a GitHub PR URL, or ``None``."""
     if not pr_url:
@@ -7256,6 +7301,40 @@ def _decide_merge(
     # — see `_RETRYABLE_MERGE_STATUSES` and `_escalate_merge`.
     if status.upper() not in _RETRYABLE_MERGE_STATUSES:
         return _escalate_merge(state, status)
+
+    # #4483: a retryable *status* (typically PENDING, not the empty-status
+    # "never enqueued" case above) whose own LAST `coord merge --only`
+    # attempt already observed CI still running — see
+    # `_extract_diagnostic_ci_pending_reason`'s docstring for why
+    # `state.merge_reason` alone (the board's own, separately-refreshed
+    # projection) cannot always be trusted to carry that fact forward to
+    # this poll. Treated exactly like the `is_ci_pending_reason(state.
+    # merge_reason)` branch above: a real re-check every poll, at zero cost
+    # against `--max-merge-attempts` — more real time, never a retry, is
+    # what resolves CI still running, so counting this against the same
+    # budget that pays for a genuinely stuck gate is what turned quadraui#3885
+    # into `merge attempted 3 times without landing` while GitHub still
+    # showed every check IN_PROGRESS.
+    diagnostic_ci_pending = _extract_diagnostic_ci_pending_reason(
+        counters.last_merge_diagnostic
+    )
+    if diagnostic_ci_pending and is_ci_pending_reason(diagnostic_ci_pending):
+        aid = state.merge_aid or state.work_aid
+        return Action(
+            kind=RUN,
+            label=(
+                "MERGE: this drive's own last attempt saw CI still running — "
+                f"re-checking, not spending an attempt (#4483): "
+                f"{diagnostic_ci_pending}"
+            ),
+            command=("merge", "--only", aid, "--method", opts.merge_method),
+            on_error="warn",
+            error_message=(
+                "coord merge returned non-zero (or the merge lock timed out) "
+                "while re-checking pending CI — re-checking next poll"
+            ),
+            serialize_merge=True,
+        )
 
     # Cap the attempts: without this, a merge that fails for a reason the board
     # never reflects (so merge_status stays empty) would re-run `coord merge`

@@ -1272,6 +1272,67 @@ def checks_stale_race_giveup_for_issue(repo_name: str, issue_number: int) -> boo
     )
 
 
+def is_merge_attempts_exhausted_giveup_reason(reason: str | None) -> bool:
+    """#4483: does *reason* name the PLAIN exhausted-merge-attempts give-up
+    — ``_reconcile_running``'s ordinary ``retry``/``exhausted`` ceiling
+    (``attempts >= effective_max_attempts``, below) landing on a death whose
+    own last diagnostic was :data:`_die`'s ``"merge attempted N times
+    without landing"`` wording — as opposed to either of this exact wording's
+    two ALREADY-handled narrower siblings:
+
+    * :func:`is_fix_round_ceiling_reason` — the SEPARATE ``(#2972)`` lifetime
+      fix-round budget, which can give up on a merge-stage death WITHOUT
+      ever reaching the plain retry/exhausted ceiling this predicate matches
+      (see ``_reconcile_running``'s own ordering: the ``(#2972)`` check runs
+      first).
+    * :func:`is_checks_stale_race_giveup_reason` — the narrower quadraui#1961
+      shape, where the quoted diagnostic ALSO names
+      :data:`coord.merge_queue.CI_STALE_PREFIX`.
+
+    This is the quadraui#3885 shape: a drive right after a conflict-fix
+    rebase restarted CI spent its whole ``--max-merge-attempts`` budget
+    against checks that were still genuinely running (never a problem with
+    the branch, never a sibling-merge race, never a lifetime fix-round
+    ceiling) — and nothing before this predicate recognised that row as
+    worth a fresh look once CI actually finished. Marker-based, same
+    convention as its two siblings: ``_die``'s exact wording is stamped
+    verbatim by the one branch that produces it, so a substring check is
+    exact, not a heuristic guess. Deliberately excludes a reason ALSO
+    matching either sibling predicate, so a row stays classified by the
+    MORE SPECIFIC shape wherever one applies (:func:`coord.board_doctor.
+    _reclassify_ceiling_blocked`/:func:`coord.board_doctor.
+    _reclassify_checks_stale_race` already get first look at those).
+    """
+    if not reason:
+        return False
+    if "(#2972)" in reason:
+        return False
+    if is_checks_stale_race_giveup_reason(reason):
+        return False
+    return "merge attempted" in reason
+
+
+def merge_attempts_exhausted_blocked_for_issue(repo_name: str, issue_number: int) -> bool:
+    """#4483: has THIS ``(repo, issue)``'s drive-queue row already given up
+    with the plain exhausted-merge-attempts shape (:func:`
+    is_merge_attempts_exhausted_giveup_reason`)?
+
+    Mirrors :func:`checks_stale_race_giveup_for_issue`/
+    :func:`fix_round_ceiling_blocked_for_issue` exactly — same live-state
+    read, same "no row at all reads as nothing to act on" rule — so a
+    caller asking this question never re-derives the row lookup.
+    """
+    from coord.state import get_drive_queue_entry  # noqa: PLC0415
+
+    row = get_drive_queue_entry(repo_name, issue_number)
+    if row is None:
+        return False
+    entry = QueueEntry.from_row(row)
+    return entry.state == STATE_BLOCKED and is_merge_attempts_exhausted_giveup_reason(
+        entry.last_reason
+    )
+
+
 def is_permanent_block_reason(text: str | None) -> bool:
     """Whether *text* names a cause of `blocked` that #2230's sweep must
     never re-check — **relaunching the drive session cannot change the

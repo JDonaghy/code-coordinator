@@ -30,6 +30,7 @@ from coord.board_doctor import (
     CAUSE_BLOCKED_GATES_CLEAR,
     CAUSE_CEILING_BLOCKED_MERGEABLE,
     CAUSE_CHECKS_STALE_RACE,
+    CAUSE_MERGE_ATTEMPTS_EXHAUSTED,
     CAUSE_MERGE_GATE_DISAGREEMENT,
     CAUSE_MERGE_NEVER_ATTEMPTED,
     CAUSE_MERGE_PENDING_STUCK,
@@ -75,6 +76,7 @@ from coord.board_doctor import (
     _reclassify_branch_merged_guard,
     _reclassify_ceiling_blocked,
     _reclassify_checks_stale_race,
+    _reclassify_merge_attempts_exhausted,
     _reclassify_merge_gate_disagreement,
     _reclassify_merge_never_attempted,
     _reclassify_pr_closed_rows,
@@ -651,6 +653,125 @@ class TestReclassifyChecksStaleRace:
         row = _row("no-hash-separator", queue_diagnose.CAUSE_NOTHING_BLOCKING, fresh=True)
 
         [out] = _reclassify_checks_stale_race(
+            [row], config=_stale_race_config("acme/widgets")
+        )
+
+        assert out == row
+
+
+_MERGE_ATTEMPTS_EXHAUSTED_REASON = (
+    "drive exited for acme/widgets#401 (exit_code=1): merge attempted 3 "
+    "times without landing.\n"
+    "   Last board state: status='PENDING' reason='none'\n"
+    "   Last `coord merge --only` diagnostic:\n"
+    "     checks_pending — CI running: build, test, gtk\n"
+    " (3/3 attempts) — giving up"
+)
+
+
+def _seed_merge_attempts_exhausted_blocked_entry(repo: str, issue: int) -> None:
+    """A drive-queue row whose owning drive died burning its whole
+    merge-attempt budget against CI that was still genuinely running right
+    after a conflict-fix rebase restarted it (#4483, quadraui#3885's shape)."""
+    state.enqueue_drive_queue(repo, issue, after=[])
+    state.update_drive_queue_entry(
+        repo, issue, state="blocked",
+        last_reason=_MERGE_ATTEMPTS_EXHAUSTED_REASON,
+    )
+
+
+class TestReclassifyMergeAttemptsExhausted:
+    """#4483: relabel a plain exhausted-merge-attempts-but-live-clear row."""
+
+    def test_nothing_blocking_row_is_reclassified(self) -> None:
+        _seed_merge_attempts_exhausted_blocked_entry("acme/widgets", 401)
+        row = _row("acme/widgets#401", queue_diagnose.CAUSE_NOTHING_BLOCKING, fresh=True)
+
+        [out] = _reclassify_merge_attempts_exhausted(
+            [row], config=_stale_race_config("acme/widgets")
+        )
+
+        assert out.cause == CAUSE_MERGE_ATTEMPTS_EXHAUSTED
+        assert out.evidence[:-1] == row.evidence
+        assert "#4483" in out.evidence[-1]
+
+    def test_repo_that_has_not_opted_in_is_left_alone(self) -> None:
+        _seed_merge_attempts_exhausted_blocked_entry("acme/widgets", 402)
+        row = _row("acme/widgets#402", queue_diagnose.CAUSE_NOTHING_BLOCKING, fresh=True)
+
+        [out] = _reclassify_merge_attempts_exhausted(
+            [row], config=_stale_race_config("acme/widgets", opted_in=False)
+        )
+
+        assert out == row
+
+    def test_stale_row_is_left_alone(self) -> None:
+        _seed_merge_attempts_exhausted_blocked_entry("acme/widgets", 403)
+        row = _row("acme/widgets#403", queue_diagnose.CAUSE_NOTHING_BLOCKING, fresh=False)
+
+        [out] = _reclassify_merge_attempts_exhausted(
+            [row], config=_stale_race_config("acme/widgets")
+        )
+
+        assert out == row
+
+    def test_low_confidence_row_is_left_alone(self) -> None:
+        _seed_merge_attempts_exhausted_blocked_entry("acme/widgets", 404)
+        row = StuckRow(
+            queue="drive-queue", key="acme/widgets#404", state="stuck",
+            cause=queue_diagnose.CAUSE_NOTHING_BLOCKING,
+            confidence=queue_diagnose.CONFIDENCE_LOW,
+            evidence=(f"cause={queue_diagnose.CAUSE_NOTHING_BLOCKING}",),
+            fresh=True,
+        )
+
+        [out] = _reclassify_merge_attempts_exhausted(
+            [row], config=_stale_race_config("acme/widgets")
+        )
+
+        assert out == row
+
+    def test_ceiling_blocked_row_is_left_to_the_ceiling_reclassifier(self) -> None:
+        # Disjoint marker text — a row that IS #2972-ceiling-blocked must
+        # not also match this narrower predicate.
+        _seed_ceiling_blocked_entry("acme/widgets", 405)
+        row = _row("acme/widgets#405", queue_diagnose.CAUSE_NOTHING_BLOCKING, fresh=True)
+
+        [out] = _reclassify_merge_attempts_exhausted(
+            [row], config=_stale_race_config("acme/widgets")
+        )
+
+        assert out == row
+
+    def test_checks_stale_race_row_is_left_to_that_reclassifier(self) -> None:
+        # Disjoint marker text — a row that IS the narrower quadraui#1961
+        # checks-stale-race shape must not also match this predicate.
+        _seed_stale_race_blocked_entry("acme/widgets", 406)
+        row = _row("acme/widgets#406", queue_diagnose.CAUSE_NOTHING_BLOCKING, fresh=True)
+
+        [out] = _reclassify_merge_attempts_exhausted(
+            [row], config=_stale_race_config("acme/widgets")
+        )
+
+        assert out == row
+
+    def test_merge_queue_rows_are_never_reclassified(self) -> None:
+        _seed_merge_attempts_exhausted_blocked_entry("acme/widgets", 407)
+        row = _row(
+            "acme/widgets#407", queue_diagnose.CAUSE_NOTHING_BLOCKING,
+            queue="merge-queue", fresh=True,
+        )
+
+        [out] = _reclassify_merge_attempts_exhausted(
+            [row], config=_stale_race_config("acme/widgets")
+        )
+
+        assert out == row
+
+    def test_unparseable_key_is_left_alone(self) -> None:
+        row = _row("no-hash-separator", queue_diagnose.CAUSE_NOTHING_BLOCKING, fresh=True)
+
+        [out] = _reclassify_merge_attempts_exhausted(
             [row], config=_stale_race_config("acme/widgets")
         )
 

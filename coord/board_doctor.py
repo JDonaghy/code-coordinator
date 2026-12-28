@@ -231,11 +231,34 @@ CAUSE_CHECKS_STALE_RACE = "checks-stale-race"
 #: second implementation of "is this approved" (#2096).
 CAUSE_MERGE_GATE_DISAGREEMENT = "merge-gate-disagreement"
 
+#: #4483: a narrow cause minted by :func:`_reclassify_merge_attempts_exhausted`,
+#: never by `queue_diagnose` itself — the same "promote only an
+#: independently-confirmed subset of :data:`_LIVE_CLEAR_CAUSES`" shape as
+#: :data:`CAUSE_CEILING_BLOCKED_MERGEABLE`/:data:`CAUSE_CHECKS_STALE_RACE`. A
+#: drive-queue row whose live evidence reads completely clear (review
+#: approved, Test passed, PR mergeable) but whose owning `coord drive`
+#: session already gave up because it spent its whole ``--max-merge-
+#: attempts`` budget against checks that were still genuinely running right
+#: after a conflict-fix rebase restarted CI (quadraui#3885) — never a
+#: problem with the branch, a sibling-merge race (that is
+#: :data:`CAUSE_CHECKS_STALE_RACE`'s own narrower shape), or the SEPARATE
+#: ``(#2972)`` lifetime fix-round ceiling (:data:`CAUSE_CEILING_BLOCKED_
+#: MERGEABLE`'s). See `coord.drive_queue.is_merge_attempts_exhausted_
+#: giveup_reason` for the exact marker this reclassifier keys on, and why
+#: it deliberately excludes both of those two siblings' own shapes.
+#: Registered in `coord.board_doctor_policy.ALLOWLIST` against the SAME
+#: ``merge`` action/handler `CAUSE_MERGE_GATE_DISAGREEMENT` already uses: a
+#: plain `coord merge --only` retry followed by removing the row once it
+#: confirms landed, never a bespoke second implementation of "is this
+#: mergeable" (#2096).
+CAUSE_MERGE_ATTEMPTS_EXHAUSTED = "merge-attempts-exhausted"
+
 #: #4269: the catch-all :func:`_reclassify_blocked_never_nothing_blocking`
 #: promotes a `blocked` row to when every narrower, independently-confirmed
 #: reclassifier above (`CAUSE_CEILING_BLOCKED_MERGEABLE`,
-#: `CAUSE_CHECKS_STALE_RACE`, `CAUSE_MERGE_GATE_DISAGREEMENT`) has already
-#: had its turn and none applied. `queue_diagnose._rule_nothing_blocking`
+#: `CAUSE_CHECKS_STALE_RACE`, `CAUSE_MERGE_GATE_DISAGREEMENT`,
+#: `CAUSE_MERGE_ATTEMPTS_EXHAUSTED`) has already had its turn and none
+#: applied. `queue_diagnose._rule_nothing_blocking`
 #: reads live evidence alone (gate_ready, checks, mergeable) with no read of
 #: the row's own `state` — correct for its own narrow question, but naming
 #: the outcome "nothing blocking" is actively misleading paired with a row
@@ -5875,6 +5898,80 @@ def _reclassify_checks_stale_race(rows: list[StuckRow], *, config) -> list[Stuck
     return reclassified
 
 
+def _reclassify_merge_attempts_exhausted(rows: list[StuckRow], *, config) -> list[StuckRow]:
+    """Relabel a plain exhausted-merge-attempts-but-live-clear row (#4483).
+
+    Runs strictly AFTER :func:`queue_diagnose.diagnose` has already picked a
+    cause from live evidence alone, the same "classify first, reclassify a
+    narrow confirmed subset second" shape every reclassifier in this module
+    uses — this never feeds the entry's own stated reason into that
+    classifier (#2235's invariant); it only reads the drive-queue row's OWN
+    stored ``last_reason`` afterward, through :func:`coord.drive_queue.
+    merge_attempts_exhausted_blocked_for_issue`, to ask whether a row this
+    sweep would otherwise leave classified `CAUSE_NOTHING_BLOCKING`
+    (:data:`_LIVE_CLEAR_CAUSES` — the same set :func:`_reclassify_ceiling_
+    blocked`/:func:`_reclassify_checks_stale_race` read) actually died on
+    its OWN ``--max-merge-attempts`` budget against CI that was still
+    genuinely running (quadraui#3885), rather than a real problem.
+
+    Same freshness/confidence bar as :func:`_reclassify_ceiling_blocked`/
+    :func:`_reclassify_checks_stale_race` (:attr:`StuckRow.fresh`,
+    confidence above :data:`coord.queue_diagnose.CONFIDENCE_LOW`): a row
+    :func:`_episode_stuck_row` rebuilt from a stale stored verdict, or a
+    probe `queue_diagnose` itself flagged as incomplete, is not fresh
+    enough evidence to reclassify — the review-approved/Test-passed/
+    mergeable reading this reclassifier promotes on must be confirmed THIS
+    sweep, not inherited from whenever the episode last concluded.
+
+    Checked AFTER :func:`_reclassify_checks_stale_race` in the sweep's own
+    call order (#2096: one question, one answer) — :func:`coord.
+    drive_queue.is_merge_attempts_exhausted_giveup_reason` already excludes
+    that narrower shape's own marker, but ordering the two reclassifiers to
+    match keeps the exclusion visible rather than load-bearing on its own.
+
+    Gated per-repo by :func:`coord.board_doctor_policy._stale_race_tier_
+    enabled` — the SAME fleet switch + per-repo switch (default `True`)
+    :func:`_reclassify_checks_stale_race` already gates its own sibling
+    auto-dispatch on. A repo that has explicitly opted out of the
+    stale-race auto-tier keeps its pre-#4483 label unchanged; this cause's
+    remedy is the identical mechanism (a plain `coord merge --only` retry
+    against an already-confirmed-clear gate), so it shares that repo-level
+    off switch rather than inventing a second one nothing has reviewed.
+    """
+    from coord.board_doctor_policy import _stale_race_tier_enabled  # noqa: PLC0415
+    from coord.drive_queue import (  # noqa: PLC0415
+        merge_attempts_exhausted_blocked_for_issue,
+        parse_key as _parse_row_key,
+    )
+
+    reclassified: list[StuckRow] = []
+    for row in rows:
+        if (
+            row.queue == "drive-queue"
+            and row.fresh
+            and row.cause in _LIVE_CLEAR_CAUSES
+            and row.confidence != queue_diagnose.CONFIDENCE_LOW
+        ):
+            parsed = _parse_row_key(row.key)
+            if (
+                parsed is not None
+                and _stale_race_tier_enabled(parsed[0], config)
+                and merge_attempts_exhausted_blocked_for_issue(*parsed)
+            ):
+                row = replace(
+                    row,
+                    cause=CAUSE_MERGE_ATTEMPTS_EXHAUSTED,
+                    evidence=row.evidence
+                    + (
+                        "drive_queue: the owning drive session exhausted its "
+                        "merge-attempt budget against CI that was still "
+                        "genuinely running while live reads clear (#4483)",
+                    ),
+                )
+        reclassified.append(row)
+    return reclassified
+
+
 def _reclassify_merge_gate_disagreement(
     rows: list[StuckRow], entries_by_key: Mapping[str, Any],
 ) -> list[StuckRow]:
@@ -5960,16 +6057,17 @@ def _reclassify_blocked_never_nothing_blocking(rows: list[StuckRow]) -> list[Stu
     sweeps with nothing paging anyone.
 
     Runs LAST among this module's reclassifiers — after
-    :func:`_reclassify_ceiling_blocked`, :func:`_reclassify_checks_stale_race`
-    and :func:`_reclassify_merge_gate_disagreement` have already promoted
-    every independently-confirmed narrower subset of this same incoming
-    cause to a sharper, actionable one — so this only ever catches whatever
-    is left: a `blocked` row reading completely clear live for a reason none
-    of those three explains. Deliberately NOT gated on :attr:`StuckRow.fresh`
-    or confidence the way its three siblings are: this never treats the live
-    reading as proof of anything beyond "not one of the three known-safe
-    shapes above", so a stale reconstruction gets the identical treatment as
-    a fresh one — there is no mechanical action this promotion unlocks (see
+    :func:`_reclassify_ceiling_blocked`, :func:`_reclassify_checks_stale_race`,
+    :func:`_reclassify_merge_attempts_exhausted` and :func:`_reclassify_
+    merge_gate_disagreement` have already promoted every independently-
+    confirmed narrower subset of this same incoming cause to a sharper,
+    actionable one — so this only ever catches whatever is left: a `blocked`
+    row reading completely clear live for a reason none of those four
+    explains. Deliberately NOT gated on :attr:`StuckRow.fresh` or confidence
+    the way its four siblings are: this never treats the live reading as
+    proof of anything beyond "not one of the four known-safe shapes above",
+    so a stale reconstruction gets the identical treatment as a fresh one —
+    there is no mechanical action this promotion unlocks (see
     :data:`CAUSE_BLOCKED_GATES_CLEAR`'s own docstring), only a renamed alert.
     """
     from coord.drive_queue import STATE_BLOCKED  # noqa: PLC0415
@@ -7959,6 +8057,7 @@ def _collect_rows_with_board(
 
     rows = _reclassify_ceiling_blocked(rows)
     rows = _reclassify_checks_stale_race(rows, config=config)
+    rows = _reclassify_merge_attempts_exhausted(rows, config=config)
     rows = _reclassify_merge_gate_disagreement(rows, entries_by_key)
     rows = _reclassify_stale_latch(rows, merge_entries, board=board, config=config)
     rows = _reclassify_after_prereqs_landed(

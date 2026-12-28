@@ -171,7 +171,11 @@ class TestPolicyTierOf:
         # smoke timeout on a PR-CI-green branch is requeued at position 0.
         # #4310 adds a seventeenth: a `blocked` row stuck behind its own
         # stale resume-ceiling note while its `after=` graph now reads
-        # entirely healthy gets the SAME requeue.
+        # entirely healthy gets the SAME requeue. #4483 adds an eighteenth:
+        # a `blocked` row the drive itself already gave up on after
+        # exhausting its whole `--max-merge-attempts` budget against CI
+        # that was still genuinely running reuses the SAME "merge" action
+        # `CAUSE_MERGE_GATE_DISAGREEMENT` already does.
         assert ALLOWLIST == {
             CAUSE_CEILING_BLOCKED_MERGEABLE: "drive_queue_requeue",
             queue_diagnose.CAUSE_PR_MERGED: "mark_done",
@@ -189,6 +193,7 @@ class TestPolicyTierOf:
             CAUSE_STRANDED_PREREQ: "drive_queue_add",
             board_doctor_policy.CAUSE_NEXT_ACTION_UNPERFORMED: "restage",
             board_doctor_policy.CAUSE_MERGE_GATE_DISAGREEMENT: "merge",
+            board_doctor_policy.CAUSE_MERGE_ATTEMPTS_EXHAUSTED: "merge",
             CAUSE_RESUME_CAP_STALE: "drive_queue_requeue",
         }
 
