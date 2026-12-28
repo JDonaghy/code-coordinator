@@ -5991,6 +5991,23 @@ class TestScopedReviewBlockReason:
 
         assert mq.scoped_review_block_reason_for_entry(entry, cfg, board) is None
 
+    def test_still_eligible_while_also_stacked_on_an_in_flight_parent(self) -> None:
+        """#4498 review: a row can be BOTH stacked on an in-flight parent
+        AND voided-by-bounded-fix on review — the stacked hold must not
+        widen `merge_gate_failures` past "review alone" and silently skip
+        the scoped re-review until the unrelated parent happens to land."""
+        cfg = self._config()
+        work = self._work("w1")
+        review = self._review("w1")
+        fix = self._conflict_fix("w1")
+        board = self._board(completed=[work, review, fix])
+        entry = self._voided_entry()
+        entry.stacked_on = "api#9@parentsha"
+
+        reason = mq.scoped_review_block_reason_for_entry(entry, cfg, board)
+
+        assert reason == "review required but not approved"
+
     def test_returns_none_when_smoke_also_fails(self) -> None:
         """More than one failing gate is a hard skip, even when the review
         half would otherwise be scoped-eligible — a smoke failure needs its
@@ -6328,9 +6345,12 @@ class TestStackedParentGate:
         return cfg
 
     @staticmethod
-    def _board(active=None, completed=None):
+    def _board(active=None, completed=None, repos=None):
         from coord.models import Board
-        return Board(active=list(active or []), completed=list(completed or []))
+        return Board(
+            active=list(active or []), completed=list(completed or []),
+            repos=list(repos or []),
+        )
 
     @staticmethod
     def _work(aid: str = "w1", *, stacked_on: str | None = None) -> Assignment:
@@ -6338,6 +6358,18 @@ class TestStackedParentGate:
             machine_name="m1", repo_name="api", issue_number=1, issue_title="t",
             assignment_id=aid, type="work", status="done",
             branch=f"issue-1-{aid}", test_state="passed", stacked_on=stacked_on,
+        )
+
+    @staticmethod
+    def _parent(
+        aid: str = "parent", *, branch: str = "issue-9-parent", status: str = "done",
+    ) -> Assignment:
+        """A ``type="work"`` assignment for the parent issue itself
+        (``api#9``) — distinct from :meth:`_work`, which is always the
+        CHILD's own issue (``api#1``)."""
+        return Assignment(
+            machine_name="m1", repo_name="api", issue_number=9, issue_title="parent",
+            assignment_id=aid, type="work", status=status, branch=branch,
         )
 
     # ── stacked_parent_block_reason() — the shared predicate ────────────
@@ -6376,6 +6408,83 @@ class TestStackedParentGate:
         IS stacked, so this never fabricates a block out of nothing."""
         entry = _q("w1", repo="api")
         assert mq.stacked_parent_block_reason(entry, None) is None
+
+    # ── #4498 review: a parent merged OUTSIDE the queue (no MERGED row) ──
+
+    def test_clears_when_parent_pr_merged_out_of_band_on_github(self) -> None:
+        """A human merge (or another driver) never creates a `MERGED`
+        `merge_queue` row for the parent — `merged_issue_keys()` alone
+        would block this row forever. The live `gh_ops.pr_is_merged`
+        fallback must see it instead."""
+        from coord.models import Repo
+
+        work = self._work("w1", stacked_on="api#9@parentsha")
+        parent = self._parent(branch="issue-9-parent", status="done")
+        board = self._board(
+            completed=[work, parent], repos=[Repo(name="api", github="org/api")],
+        )
+        gh_ops = FakeGh(merged_branches={"issue-9-parent"})
+
+        reason = mq.stacked_parent_block_reason(work, board, gh_ops)
+
+        assert reason is None
+        assert ("org/api", "issue-9-parent") in gh_ops.pr_is_merged_calls
+
+    def test_still_blocks_when_parent_pr_not_yet_merged_on_github(self) -> None:
+        """The live fallback must not clear the gate for a parent that
+        genuinely hasn't landed anywhere — in the queue OR on GitHub."""
+        from coord.models import Repo
+
+        work = self._work("w1", stacked_on="api#9@parentsha")
+        parent = self._parent(branch="issue-9-parent", status="done")
+        board = self._board(
+            completed=[work, parent], repos=[Repo(name="api", github="org/api")],
+        )
+        gh_ops = FakeGh()  # merged_branches empty — nothing merged yet
+
+        reason = mq.stacked_parent_block_reason(work, board, gh_ops)
+
+        assert reason == "waiting on stacked parent api#9"
+
+    def test_clears_via_board_merge_witness_without_a_live_gh_call(self) -> None:
+        """A parent the board already knows is `status="merged"`
+        (`coord.reconcile.reconcile_board_merges`'s out-of-band sweep)
+        clears the gate off that witness alone — no live `gh` round trip
+        needed."""
+        from coord.models import Repo
+
+        work = self._work("w1", stacked_on="api#9@parentsha")
+        parent = self._parent(branch="issue-9-parent", status="merged")
+        board = self._board(
+            completed=[work, parent], repos=[Repo(name="api", github="org/api")],
+        )
+        gh_ops = FakeGh()
+
+        reason = mq.stacked_parent_block_reason(work, board, gh_ops)
+
+        assert reason is None
+        assert gh_ops.pr_is_merged_calls == []
+
+    def test_merge_gate_failures_clears_via_out_of_band_github_merge(
+        self, coord_db
+    ) -> None:
+        """End-to-end through `merge_gate_failures`/`passes_merge_gates`:
+        the parent's PR merged on GitHub, but nothing ever enqueued a
+        `MERGED` row for it (#4498 review)."""
+        from coord.models import Repo
+
+        cfg = self._config()
+        work = self._work("w1", stacked_on="api#9@parentsha")
+        parent = self._parent(branch="issue-9-parent", status="done")
+        board = self._board(
+            completed=[work, parent], repos=[Repo(name="api", github="org/api")],
+        )
+        gh_ops = FakeGh(merged_branches={"issue-9-parent"})
+
+        failures = mq.merge_gate_failures(work, cfg, board, gh_ops)
+
+        assert all(f.gate != "stacked_parent" for f in failures)
+        assert mq.passes_merge_gates(work, cfg, board, gh_ops) is True
 
     # ── merge_gate_failures() / passes_merge_gates() ─────────────────────
 
@@ -6449,6 +6558,30 @@ class TestStackedParentGate:
         board = self._board(completed=[self._work("w1")])
         cfg = self._config()
         gh_ops = FakeGh()
+
+        events = process([entry], gh_ops, config=cfg, board=board)
+
+        assert not any(e.kind == "stacked_parent_required" for e in events)
+        assert entry.state == MERGED
+
+    def test_process_merges_once_the_parent_landed_out_of_band_on_github(
+        self, coord_db
+    ) -> None:
+        """#4498 review: the parent's PR merged on GitHub — a human merge,
+        or another driver — but nothing ever enqueued a `MERGED` row for
+        it. The gate must still clear via the live `gh_ops.pr_is_merged`
+        fallback, not wedge the child forever."""
+        from coord.models import Repo
+
+        entry = _q("w1", repo="api", issue_number=1, pr=5)
+        entry.stacked_on = "api#9@parentsha"
+        parent = self._parent(branch="issue-9-parent", status="done")
+        board = self._board(
+            completed=[self._work("w1"), parent],
+            repos=[Repo(name="api", github="acme/api")],
+        )
+        cfg = self._config()
+        gh_ops = FakeGh(merged_branches={"issue-9-parent"})
 
         events = process([entry], gh_ops, config=cfg, board=board)
 
