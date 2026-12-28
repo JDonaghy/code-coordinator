@@ -2004,3 +2004,40 @@ class TestExtractDuplicateCitation:
     def test_empty_text_is_not_a_citation(self) -> None:
         assert extract_duplicate_citation("") is None
         assert extract_duplicate_citation(None) is None
+
+    def test_an_unmet_prerequisite_that_happens_to_mention_a_merged_issue_is_not_a_citation(
+        self,
+    ) -> None:
+        """#4482 review: the issue's STATED DEPENDENCY being merged is not
+        the same claim as THIS issue being a duplicate of it — the SHA/issue
+        must sit directly in one of the duplicate-citing phrasings, not
+        merely appear anywhere else in the same note."""
+        citation = extract_duplicate_citation(
+            "The issue's stated dependency #3600 is already merged, but the "
+            "`fooBar` API it promised does not exist — premise is false."
+        )
+        assert citation is None
+
+    def test_a_negated_duplicate_claim_is_not_a_citation(self) -> None:
+        assert extract_duplicate_citation(
+            "This is **not** a duplicate of #3647 — the behaviours differ."
+        ) is None
+
+    def test_negation_further_back_in_the_note_does_not_veto_a_real_citation(self) -> None:
+        """Only a negation immediately preceding the cited phrase matters —
+        an unrelated negation elsewhere in the note must not veto a
+        genuine, directly-bound citation."""
+        citation = extract_duplicate_citation(
+            "This isn't a blocker on its own. This is a duplicate of #3647, "
+            "already merged as `8413a672c`."
+        )
+        assert citation == DuplicateCitation(sha="8413a672c", issue_number=3647)
+
+    def test_own_issue_number_citation_is_excluded(self) -> None:
+        """Citing the issue's OWN number proves nothing about a duplicate
+        elsewhere — #4482 review."""
+        citation = extract_duplicate_citation(
+            "This is a duplicate of #42, already merged as `8413a672c`.",
+            own_issue_number=42,
+        )
+        assert citation == DuplicateCitation(sha="8413a672c", issue_number=None)

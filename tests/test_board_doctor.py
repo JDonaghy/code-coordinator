@@ -14956,6 +14956,24 @@ class TestDuplicateCitationEvidence:
         assert citation is None
         assert note == ""
 
+    def test_citing_the_note_s_own_issue_number_excludes_the_issue_citation(self) -> None:
+        """#4482 review: a note's `#N` happening to equal the issue IT is
+        on proves nothing about a duplicate elsewhere."""
+        from coord.comments import format_refused_premise
+        from coord.worker_events import DuplicateCitation
+
+        body = format_refused_premise(
+            assignment_id="a3", machine_name="laptop", repo_name="acme/widgets",
+            issue_number=65,
+            reason="This is a duplicate of #65, already merged as `8413a672c`.",
+        )
+        with patch("coord.github_ops.get_issue_comments", return_value=[{"body": body}]):
+            citation, _note = duplicate_citation_evidence(
+                "acme/widgets", 65, config=self._config(),
+            )
+
+        assert citation == DuplicateCitation(sha="8413a672c", issue_number=None)
+
 
 class TestVerifyDuplicateCitation:
     """#4482: coord.board_doctor.verify_duplicate_citation -- always
@@ -15049,6 +15067,47 @@ class TestVerifyDuplicateCitation:
 
         assert result.confirmed is True
         assert result.commit_sha == "deadbeef1234"
+
+    def test_a_cited_sha_that_is_just_the_branch_tip_proves_nothing(self) -> None:
+        """#4482 review: a note that merely quotes the base-tip SHA the
+        worker happened to run on (always trivially "reachable from
+        itself") must not confirm — it falls through to the issue check,
+        and fails closed when that is absent too."""
+        from coord.worker_events import DuplicateCitation
+
+        with patch(
+            "coord.github_ops.get_branch_sha", return_value="b58b11dc73a1" + "0" * 28,
+        ), patch(
+            "coord.github_ops.is_commit_reachable_from_branch",
+        ) as mock_reachable:
+            result = verify_duplicate_citation(
+                "acme/widgets", 65,
+                DuplicateCitation(sha="b58b11dc73a1", issue_number=None),
+                config=self._config(),
+            )
+
+        mock_reachable.assert_not_called()
+        assert result.confirmed is False
+        assert "own current tip" in result.detail
+
+    def test_a_cited_sha_that_differs_from_the_branch_tip_still_checks_reachability(
+        self,
+    ) -> None:
+        from coord.worker_events import DuplicateCitation
+
+        with patch(
+            "coord.github_ops.get_branch_sha", return_value="deadbeef" + "0" * 32,
+        ), patch(
+            "coord.github_ops.is_commit_reachable_from_branch", return_value=True,
+        ) as mock_reachable:
+            result = verify_duplicate_citation(
+                "acme/widgets", 65,
+                DuplicateCitation(sha="8413a672c", issue_number=None),
+                config=self._config(),
+            )
+
+        mock_reachable.assert_called_once_with("acme/widgets", "main", "8413a672c")
+        assert result.confirmed is True
 
 
 class TestRunDuplicateVerifySweep:
@@ -15213,7 +15272,6 @@ class TestRunDuplicateVerifySweep:
             close_calls.append({"repo": repo, "issue": issue_number, "reason": reason})
 
         with patch("coord.github_ops.close_issue", side_effect=_fake_close_issue), \
-             patch("coord.github_ops.get_issue", return_value={}), \
              patch("coord.state.dequeue_drive_queue", return_value={"removed": True}):
             results = run_duplicate_verify_sweep(
                 [self._row()], config=self._config(), dry_run=False,

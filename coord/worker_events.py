@@ -832,29 +832,65 @@ def classify_zero_commit_outcome(
 # merged PR — rather than trusting the worker's prose the way the #3931
 # already-done markers above do.
 #
-# Detected independently of `_PREMISE_REFUSAL_MARKERS`/`WORK_OUTCOME:`: a
-# citation is recognised whether or not the worker's wording also happens to
-# match one of those, since the citation is the strictly stronger,
-# checkable signal — this module stays the prose-reading half of #4482's
-# fix, and never itself calls `git`/`gh`; `coord.board_doctor` owns the
-# actual mechanical verification against the SHA/issue handed back here.
-_DUPLICATE_WORDING_RE = re.compile(
-    r"duplicate of|already merged|already landed|already shipped|"
-    r"already fixed|already on\b",
+# A review finding on this very fix (#4482) found the first cut too loose:
+# matching "duplicate of"/"already merged"/... ANYWHERE in the note and then
+# grabbing the FIRST SHA/`#N` ANYWHERE else let an ordinary missing-
+# prerequisite refusal slip through whenever it happened to also mention a
+# merged dependency ("the issue's stated dependency #3600 is already
+# merged, but the `fooBar` API it promised does not exist") — #3600 really
+# is merged, so the unrelated citation verified and the wrong issue closed.
+# Every pattern below instead BINDS the SHA/issue directly to one of the
+# specific phrasings #4482's own field reports used — "duplicate of #N",
+# "duplicate of `sha`", "already merged/landed/shipped/fixed/on ... `sha`"
+# within a short same-clause gap, and the GitHub closing-keyword forms
+# ("fixes"/"closes"/"resolves"/"fixed by"/"closed by #N") — so a citation
+# that merely sits somewhere else in the same note never counts. Each match
+# is also rejected if negated ("this is **not** a duplicate of #3647") within
+# a short preceding window. Detected independently of
+# `_PREMISE_REFUSAL_MARKERS`/`WORK_OUTCOME:`: a citation is recognised
+# whether or not the worker's wording also happens to match one of those,
+# since the citation is the strictly stronger, checkable signal — this
+# module stays the prose-reading half of #4482's fix, and never itself calls
+# `git`/`gh`; `coord.board_doctor` owns the actual mechanical verification
+# against the SHA/issue handed back here.
+#: Backtick-quoted SHA fragment shared by every pattern below. Requires
+#: backticks rather than a bare hex run: an undelimited 7+ character
+#: lowercase-hex word turns up in ordinary English prose far too often
+#: (e.g. "a decade ago, deadline") to trust without one.
+_SHA_GROUP = r"`([0-9a-f]{7,40})`"
+
+#: "duplicate of #3647" / "duplicate of `8413a672c`" — the issue/SHA sits
+#: immediately after the phrase, not merely somewhere in the same note.
+_DUPLICATE_OF_ISSUE_RE = re.compile(r"duplicate\s+of\s+#(\d+)", re.IGNORECASE)
+_DUPLICATE_OF_SHA_RE = re.compile(rf"duplicate\s+of\s+{_SHA_GROUP}", re.IGNORECASE)
+
+#: "already merged/landed/shipped/fixed/on ... `sha`" — a bounded, same-
+#: clause gap (no period/backtick/newline crossed) between the keyword and
+#: the quoted SHA, covering both #4482 field-report shapes: "already merged
+#: as `8413a672c`" and "already on develop in `fbb54cee8`".
+_ALREADY_SHA_RE = re.compile(
+    rf"already\s+(?:merged|landed|shipped|fixed|on)\b[^`\n.]{{0,40}}{_SHA_GROUP}",
     re.IGNORECASE,
 )
-#: A commit SHA the worker's own note quotes as inline code — the one
-#: formatting convention both #4482 field reports (quadraui#3735/#3898)
-#: used. Requires backticks rather than a bare hex run: an undelimited
-#: 7+ character lowercase-hex word turns up in ordinary English prose far
-#: too often (e.g. "a decade ago, deadline") to trust without one.
-_CITED_SHA_RE = re.compile(r"`([0-9a-f]{7,40})`")
-#: A `#N` issue reference anywhere in the note. Deliberately unanchored to
-#: a specific preceding keyword (unlike `_CITED_SHA_RE`'s backtick
-#: requirement) — "duplicate of #3647", "(Fixes #3887)", and "closed by
-#: #3887" all cite the same way GitHub's own closing-keyword convention
-#: does, and #4482's own evidence shows both shapes in the wild.
-_CITED_ISSUE_RE = re.compile(r"#(\d+)")
+
+#: GitHub's own closing-keyword convention ("Fixes #3887", "closed by
+#: #3887") — a strong, specific issue citation in its own right, unlike a
+#: bare `#N` floating anywhere in the note.
+_CLOSING_KEYWORD_ISSUE_RE = re.compile(
+    r"\b(?:fixes|closes|resolves|fixed\s+by|closed\s+by)\s+#(\d+)",
+    re.IGNORECASE,
+)
+
+#: How far back from a candidate match to look for negation wording
+#: ("not", "isn't", "no longer", ...) before trusting it — a window, not the
+#: whole note, so an unrelated negation elsewhere never vetoes a genuine
+#: citation.
+_NEGATION_WINDOW_CHARS = 24
+_NEGATION_RE = re.compile(
+    r"\b(?:not|isn['’]?t|aren['’]?t|wasn['’]?t|weren['’]?t|"
+    r"no\s+longer|never)\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -868,18 +904,51 @@ class DuplicateCitation:
     issue_number: int | None = None
 
 
-def extract_duplicate_citation(text: str | None) -> DuplicateCitation | None:
+def _negated_at(text: str, match: re.Match) -> bool:
+    """True iff a negation word appears in the
+    :data:`_NEGATION_WINDOW_CHARS` immediately before *match* in *text* —
+    e.g. "this is **not** a duplicate of #3647" (#4482)."""
+    window_start = max(0, match.start() - _NEGATION_WINDOW_CHARS)
+    return _NEGATION_RE.search(text[window_start:match.start()]) is not None
+
+
+def extract_duplicate_citation(
+    text: str | None, *, own_issue_number: int | None = None,
+) -> DuplicateCitation | None:
     """A verifiable commit-SHA and/or issue-number citation inside a
-    worker's premise-refusal note (#4482), or ``None`` when *text* does not
-    read as this shape at all (no "duplicate of"/"already merged" wording)
-    or reads as it but names nothing a sweep could actually go check.
+    worker's premise-refusal note (#4482), bound directly to one of the
+    specific duplicate-citing phrasings above, or ``None`` when *text*
+    names nothing a sweep could actually go check this way.
+
+    *own_issue_number*, when given, excludes a cited issue number equal to
+    the issue the note is ABOUT — citing yourself proves nothing about a
+    duplicate elsewhere.
     """
-    if not text or not _DUPLICATE_WORDING_RE.search(text):
+    if not text:
         return None
-    sha_match = _CITED_SHA_RE.search(text)
-    issue_match = _CITED_ISSUE_RE.search(text)
-    sha = sha_match.group(1) if sha_match else ""
-    issue_number = int(issue_match.group(1)) if issue_match else None
+
+    sha = ""
+    for pattern in (_DUPLICATE_OF_SHA_RE, _ALREADY_SHA_RE):
+        for match in pattern.finditer(text):
+            if not _negated_at(text, match):
+                sha = match.group(1)
+                break
+        if sha:
+            break
+
+    issue_number: int | None = None
+    for pattern in (_DUPLICATE_OF_ISSUE_RE, _CLOSING_KEYWORD_ISSUE_RE):
+        for match in pattern.finditer(text):
+            if _negated_at(text, match):
+                continue
+            candidate = int(match.group(1))
+            if own_issue_number is not None and candidate == own_issue_number:
+                continue
+            issue_number = candidate
+            break
+        if issue_number is not None:
+            break
+
     if not sha and issue_number is None:
         return None
     return DuplicateCitation(sha=sha, issue_number=issue_number)
