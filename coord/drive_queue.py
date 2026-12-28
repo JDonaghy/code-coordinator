@@ -5329,23 +5329,43 @@ def dep_landed_for_stacking(
     closed/merged witness) is true AND the edge is not release-gated
     (:func:`is_release_gated_upstream_gap`, #4346).
 
-    *closed_or_merged* is the ONLY part either caller sources differently:
-    :func:`unmet_hard_after_for_stacking` (tick time) reads it off a
-    cached :class:`BoardView`'s ``facts.landed``/``already_done`` and the
-    tick's own ``states`` mapping; ``coord.branch_model.
-    resolve_stacking_for_dispatch`` (dispatch time) reads it LIVE, off a
-    fresh ``gh issue view`` plus the dep's own persisted drive-queue row
-    state. Centralising the gating step that comes AFTER that witness
-    means the two call sites can disagree only about data freshness,
-    never about what "landed" itself means — the previous shape (dispatch
-    time skipping the release-gate check entirely, and treating any
-    closed issue as landed regardless of merge/release status) let a
-    release-gated dep read as landed at dispatch while the identical edge
-    still read as unmet at the tick moments earlier.
+    Both callers compute *closed_or_merged* with the same
+    :func:`stacking_closed_or_merged_witness`: :func:`unmet_hard_after_
+    for_stacking` (tick time) over a cached :class:`BoardView` and the
+    tick's ``states`` mapping, ``coord.branch_model.resolve_stacking_for_
+    dispatch`` (dispatch time) over an :class:`IssueFacts` built from a
+    live ``gh issue view``, the dispatch board's assignments and the dep's
+    persisted drive-queue row. The two can disagree only about data
+    freshness, never about what "landed" means.
     """
     if not closed_or_merged:
         return False
     return _release_gate_verdict_for(entry_repo, entry_issue, dep) is None
+
+
+def stacking_closed_or_merged_witness(facts: "IssueFacts", dep_state: str | None) -> bool:
+    """The closed/merged witness both stacking call sites feed into
+    :func:`dep_landed_for_stacking` — tick time
+    (:func:`unmet_hard_after_for_stacking`, from a cached
+    :class:`BoardView`) and dispatch time (``coord.branch_model.
+    resolve_stacking_for_dispatch``, from an :class:`IssueFacts` it builds
+    off live reads). Only the data source differs between them; the
+    predicate is this one.
+
+    It is exactly the first two positive checks :func:`_resolve_prereqs`'s
+    own walk applies — ``facts.landed`` (closed, or merged and not
+    reopened), ``already_done`` (not reopened), and the dep's queue row in
+    :data:`STATE_DONE_LIKE`. A dep closed without a merge therefore reads
+    as landed here, because the walk releases it too; a stricter witness
+    on either side would disagree with the walk about the same edge, and a
+    stricter dispatch side would refuse a launch the walk keeps
+    re-granting on every tick.
+    """
+    return bool(
+        facts.landed
+        or (facts.already_done and not facts.reopened)
+        or dep_state in STATE_DONE_LIKE
+    )
 
 
 def unmet_hard_after_for_stacking(
@@ -5379,11 +5399,8 @@ def unmet_hard_after_for_stacking(
     """
     unmet: list[str] = []
     for dep in entry.after:
-        facts = board.facts(dep)
-        closed_or_merged = (
-            facts.landed
-            or (facts.already_done and not facts.reopened)
-            or states.get(dep) in STATE_DONE_LIKE
+        closed_or_merged = stacking_closed_or_merged_witness(
+            board.facts(dep), states.get(dep),
         )
         if dep_landed_for_stacking(
             entry.repo, entry.issue, dep, closed_or_merged=closed_or_merged,

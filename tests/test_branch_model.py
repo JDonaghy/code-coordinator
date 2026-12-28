@@ -278,6 +278,8 @@ class _Assignment:
         self.assignment_id = kw.get("assignment_id")
         self.dispatched_at = kw.get("dispatched_at", 0.0)
         self.for_issue_number = kw.get("for_issue_number")
+        self.status = kw.get("status", "done")
+        self.completion_summary = kw.get("completion_summary")
 
 
 class _Board:
@@ -525,3 +527,125 @@ class TestResolveStackingForDispatch:
             )
         assert result.stack is None
         assert result.blocked is True
+
+
+class TestStackingLandedWitnessAgreement:
+    """Tick time (`unmet_hard_after_for_stacking`, cached `BoardView`) and
+    dispatch time (`resolve_stacking_for_dispatch`, live reads) must give
+    the same "is this edge landed" answer for the same underlying facts."""
+
+    # (gh state, stateReason, dep has a merged work assignment, queue row state)
+    SCENARIOS = [
+        ("CLOSED", "NOT_PLANNED", False, None),  # closed without any merge
+        ("CLOSED", "COMPLETED", True, None),
+        ("OPEN", "", True, None),  # merged, issue left open (quadraui-style)
+        ("OPEN", "REOPENED", True, None),  # merged, then explicitly reopened
+        ("OPEN", "", False, "done"),
+        ("OPEN", "", False, "running"),
+        ("OPEN", "", False, None),
+    ]
+
+    @staticmethod
+    def _tick_landed(gh_state, reason, merged, row_state) -> bool:
+        from coord.drive_queue import (
+            BoardView,
+            IssueFacts,
+            QueueEntry,
+            unmet_hard_after_for_stacking,
+        )
+
+        facts = IssueFacts(
+            known=True,
+            issue_state=gh_state.lower(),
+            merged=merged,
+            reopened=reason.lower() == "reopened",
+        )
+        view = BoardView(issues={"acme#1": facts})
+        entry = QueueEntry(repo="acme", issue=99, position=1, after=("acme#1",))
+        states = {"acme#1": row_state} if row_state else {}
+        return unmet_hard_after_for_stacking(entry, view, states) == []
+
+    @staticmethod
+    def _dispatch_result(gh_state, reason, merged, row_state):
+        import coord.branch_model as bm
+
+        board = _Board(completed=[
+            _Assignment(
+                repo_name="acme", issue_number=1, status="merged" if merged else "done",
+            )
+        ])
+        with (
+            patch.object(
+                bm.github_ops, "get_issue",
+                lambda repo, issue: {"state": gh_state, "stateReason": reason},
+            ),
+            patch(
+                "coord.state.get_drive_queue_entry",
+                lambda repo, issue: {"state": row_state} if row_state else None,
+            ),
+        ):
+            return resolve_stacking_for_dispatch(
+                ["acme#1"],
+                repo_github_for=lambda r: "acme/api",
+                board=board,
+                entry_repo="acme",
+                entry_issue=99,
+            )
+
+    def test_tick_and_dispatch_agree_on_every_scenario(self) -> None:
+        for scenario in self.SCENARIOS:
+            tick_landed = self._tick_landed(*scenario)
+            result = self._dispatch_result(*scenario)
+            # A single edge landed at dispatch is a plain, non-blocked
+            # resolution; unmet (with no stackable parent) is blocked.
+            dispatch_landed = result.stack is None and not result.blocked
+            assert dispatch_landed == tick_landed, scenario
+
+    def test_closed_without_merge_is_released_by_the_tick_walk_too(self) -> None:
+        """The tick's own pre-req walk releases a dependent whose dep closed
+        without a merge (`IssueFacts.landed` counts a closed issue). The
+        dispatch side must therefore also read it as landed: refusing it
+        would refuse a launch the walk re-grants on every tick."""
+        from coord.drive_queue import BoardView, IssueFacts, QueueEntry, _resolve_prereqs
+
+        view = BoardView(issues={
+            "acme#1": IssueFacts(known=True, issue_state="closed", merged=False),
+        })
+        entry = QueueEntry(repo="acme", issue=99, position=1, after=("acme#1",))
+        assert _resolve_prereqs(entry, view, {}, {}).satisfied is True
+        result = self._dispatch_result("CLOSED", "NOT_PLANNED", False, None)
+        assert result.stack is None
+        assert result.blocked is False
+
+    def test_reopened_after_merge_reads_unmet_at_dispatch(self) -> None:
+        result = self._dispatch_result("OPEN", "REOPENED", True, None)
+        assert result.stack is None
+        assert result.blocked is True
+
+    def test_merged_assignment_with_open_issue_reads_landed_at_dispatch(self) -> None:
+        result = self._dispatch_result("OPEN", "", True, None)
+        assert result.stack is None
+        assert result.blocked is False
+
+    def test_already_done_refusal_reads_landed_at_dispatch(self) -> None:
+        import coord.branch_model as bm
+
+        board = _Board(completed=[
+            _Assignment(
+                repo_name="acme", issue_number=1, status="refused_premise",
+                completion_summary="x",
+            )
+        ])
+        with (
+            patch.object(bm.github_ops, "get_issue", lambda repo, issue: {"state": "OPEN"}),
+            patch("coord.state.get_drive_queue_entry", lambda repo, issue: None),
+            patch(
+                "coord.worker_events.classify_zero_commit_outcome",
+                lambda summary: "already_done",
+            ),
+        ):
+            result = resolve_stacking_for_dispatch(
+                ["acme#1"], repo_github_for=lambda r: "acme/api", board=board,
+            )
+        assert result.stack is None
+        assert result.blocked is False

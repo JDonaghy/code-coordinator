@@ -297,6 +297,43 @@ def resolve_stacking_base(
     return facts
 
 
+def _board_work_witness(
+    board: "Board | None", repo_name: str, issue_number: int,
+) -> tuple[bool, bool]:
+    """``(merged, already_done)`` for ``repo_name#issue_number`` off a
+    ``coord.models.Board``-shaped *board* (``.active``/``.completed``),
+    read the way :func:`coord.drive_queue.build_board_view` reads the same
+    two facts off a ``/board`` payload: *merged* is any work-like
+    assignment with ``status == "merged"``; *already_done* is a
+    ``CLOSES_ISSUE_TYPES`` assignment parked ``refused_premise`` whose
+    summary classifies as ``already_done``. ``(False, False)`` with no
+    board."""
+    from coord.models import CLOSES_ISSUE_TYPES, WORK_LIKE_TYPES  # noqa: PLC0415
+    from coord.worker_events import classify_zero_commit_outcome  # noqa: PLC0415
+
+    if board is None:
+        return False, False
+    pool = list(getattr(board, "completed", []) or []) + list(getattr(board, "active", []) or [])
+    merged = False
+    already_done = False
+    for a in pool:
+        a_type = getattr(a, "type", None)
+        if (
+            getattr(a, "repo_name", None) != repo_name
+            or a_type not in WORK_LIKE_TYPES
+            or getattr(a, "issue_number", None) != issue_number
+        ):
+            continue
+        status = getattr(a, "status", None)
+        if status == "merged":
+            merged = True
+        if status == "refused_premise" and a_type in CLOSES_ISSUE_TYPES:
+            summary = getattr(a, "completion_summary", None)
+            if summary and classify_zero_commit_outcome(summary) == "already_done":
+                already_done = True
+    return merged, already_done
+
+
 def _parse_dep_key(key: str) -> tuple[str, int] | None:
     """Inverse of ``coord.drive_queue.entry_key``'s ``"repo#N"`` format.
 
@@ -468,8 +505,7 @@ def resolve_stacking_for_dispatch(
     ``repo#N`` — ``proposal.repo_name``/``proposal.issue_number`` at the
     one real call site — threaded into :func:`coord.drive_queue.
     dep_landed_for_stacking` so a release-gated edge (#4346) reads as
-    unmet here exactly like it does at tick time, instead of the raw
-    "issue closed" witness this used to stop at. Defaults (``""``/``0``)
+    unmet here exactly like it does at tick time. Defaults (``""``/``0``)
     are safe for a caller/test with no real dependent row: they can never
     match a configured ``release_dependencies`` entry or an auto-filed
     upstream-gap marker, so they degrade to "not release-gated" — the
@@ -480,38 +516,56 @@ def resolve_stacking_for_dispatch(
     landed"; the release-gate half is always applied on top of it via
     :func:`~coord.drive_queue.dep_landed_for_stacking`, so a caller can no
     longer accidentally bypass that gate by injecting its own check.
-    Defaults to a live ``gh issue view`` closed check OR'd with the dep's
-    own persisted drive-queue row state (:data:`~coord.drive_queue.
-    STATE_DONE_LIKE`) — the live-data equivalent of the tick's own
-    ``facts.landed``/``already_done``/``states`` reads (#2096: the ONLY
-    part the two call sites source differently is this witness; both feed
-    it through the identical gating formula). Fails OPEN to "not landed"
-    on any error, including no ``github`` slug on file for that dep's
-    repo — a transient failure can only push this row back to today's
-    ordinary wait-for-merge behavior, never a false stack.
+    Defaults to :func:`~coord.drive_queue.stacking_closed_or_merged_witness`
+    — the SAME witness the tick uses — over an
+    :class:`~coord.drive_queue.IssueFacts` built from live reads: the
+    dep's ``gh issue view`` state and ``stateReason``, its merged /
+    already-done work assignments on *board*
+    (:func:`_board_work_witness`), and its persisted drive-queue row
+    state. A dep closed without a merge therefore reads as landed here
+    exactly as it does in the tick's own pre-req walk, so this never
+    refuses a launch the walk would keep re-granting. A failed read
+    leaves only the witnesses that did succeed, so a transient error can
+    only make an edge read as unmet — which blocks the dispatch (the row
+    goes back to waiting), never a false stack.
     """
-    from coord.drive_queue import STATE_DONE_LIKE, dep_landed_for_stacking  # noqa: PLC0415
+    from coord.drive_queue import (  # noqa: PLC0415
+        IssueFacts,
+        dep_landed_for_stacking,
+        stacking_closed_or_merged_witness,
+    )
     from coord.state import get_drive_queue_entry  # noqa: PLC0415
 
     if not after:
         return StackDispatchResolution()
 
     def _default_closed_or_merged(repo_name: str, issue_number: int) -> bool:
+        issue_state = ""
+        reopened = False
         repo_github = repo_github_for(repo_name)
         if repo_github:
             try:
-                issue_data = github_ops.get_issue(repo_github, issue_number)
-                if str((issue_data or {}).get("state") or "").upper() == "CLOSED":
-                    return True
-            except Exception:  # noqa: BLE001 — fail open: fall through to the
-                # drive-queue-row witness below rather than treating a
-                # transient gh error as a confirmed "not closed".
+                issue_data = github_ops.get_issue(repo_github, issue_number) or {}
+                issue_state = str(issue_data.get("state") or "").lower()
+                reopened = str(issue_data.get("stateReason") or "").lower() == "reopened"
+            except Exception:  # noqa: BLE001 — fail open: an unread issue state
+                # leaves only the board and queue-row witnesses below.
                 pass
+        merged, already_done = _board_work_witness(board, repo_name, issue_number)
         try:
             dep_row = get_drive_queue_entry(repo_name, issue_number)
         except Exception:  # noqa: BLE001 — fail open: unknown reads as "still unmet"
-            return False
-        return bool(dep_row and dep_row.get("state") in STATE_DONE_LIKE)
+            dep_row = None
+        facts = IssueFacts(
+            known=True,
+            issue_state=issue_state,
+            merged=merged,
+            reopened=reopened,
+            already_done=already_done,
+        )
+        return stacking_closed_or_merged_witness(
+            facts, (dep_row or {}).get("state"),
+        )
 
     closed_or_merged_for = issue_is_landed or _default_closed_or_merged
 
