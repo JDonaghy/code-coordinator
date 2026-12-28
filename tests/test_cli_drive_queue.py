@@ -11096,3 +11096,91 @@ def test_a_reversed_edge_is_never_applied_against_an_in_flight_branch(
 
     assert result.exit_code == 0, result.output
     assert queued(2234)["after_json"] == [f"{REPO}#2230"]
+
+
+# ── #4489/#4497: _fetch_stack_candidates ────────────────────────────────────
+
+
+def test_fetch_stack_candidates_empty_when_no_repo_opted_in(tmp_path):
+    """Costs nothing — no board/gh read at all — when no repo has set
+    `pipeline.stacking`, which is every repo's default."""
+    import coord.commands.drive_queue as dq
+    from coord.drive_queue import STATE_WAITING, BoardView, QueueEntry, entry_key
+
+    config_path = tmp_path / "coordinator.yml"
+    config_path.write_text(
+        "repos:\n"
+        f"  - name: {REPO}\n    github: acme/api\n"
+        "machines:\n"
+        f"  - name: m\n    host: h\n    repos: [{REPO}]\n"
+    )
+    e = QueueEntry(
+        repo=REPO, issue=1654, position=0,
+        after=(entry_key(REPO, 1650),), state=STATE_WAITING,
+    )
+    assert dq._fetch_stack_candidates([e], BoardView(issues={}), config_path) == {}
+
+
+def test_fetch_stack_candidates_returns_live_facts_for_the_single_unmet_edge(
+    tmp_path, monkeypatch,
+):
+    import coord.commands.drive_queue as dq
+    from coord.branch_model import StackPrereqFacts
+    from coord.drive_queue import STATE_WAITING, BoardView, QueueEntry, entry_key
+
+    config_path = tmp_path / "coordinator.yml"
+    config_path.write_text(
+        "repos:\n"
+        f"  - name: {REPO}\n    github: acme/api\n"
+        "machines:\n"
+        f"  - name: m\n    host: h\n    repos: [{REPO}]\n"
+        "pipeline:\n"
+        "  stacking:\n"
+        f"    {REPO}: true\n"
+    )
+    dep_key = entry_key(REPO, 1650)
+    e = QueueEntry(repo=REPO, issue=1654, position=0, after=(dep_key,), state=STATE_WAITING)
+    facts = StackPrereqFacts(
+        repo=REPO, issue=1650, branch="issue-1650-x", head_sha="deadbeef",
+        pr_open=True, approved=True,
+    )
+    monkeypatch.setattr("coord.board_service.read_board", lambda: object())
+    monkeypatch.setattr(
+        "coord.branch_model.gather_stack_prereq_facts",
+        lambda dep, *, repo_github_for, board: facts if dep == dep_key else None,
+    )
+    result = dq._fetch_stack_candidates([e], BoardView(issues={}), config_path)
+    assert result == {dep_key: facts}
+
+
+def test_fetch_stack_candidates_skips_entries_with_two_unmet_edges(
+    tmp_path, monkeypatch,
+):
+    """Bounded like every other `_fetch_live_*` helper: a `waiting` entry
+    with more than one still-unmet edge never reaches the live `gh`/board
+    read at all — `coord.branch_model.resolve_stacking_base` would decline
+    it anyway, so there is nothing worth fetching facts for."""
+    import coord.commands.drive_queue as dq
+    from coord.drive_queue import STATE_WAITING, BoardView, QueueEntry, entry_key
+
+    config_path = tmp_path / "coordinator.yml"
+    config_path.write_text(
+        "repos:\n"
+        f"  - name: {REPO}\n    github: acme/api\n"
+        "machines:\n"
+        f"  - name: m\n    host: h\n    repos: [{REPO}]\n"
+        "pipeline:\n"
+        "  stacking:\n"
+        f"    {REPO}: true\n"
+    )
+    e = QueueEntry(
+        repo=REPO, issue=1654, position=0,
+        after=(entry_key(REPO, 1650), entry_key(REPO, 1651)), state=STATE_WAITING,
+    )
+
+    def exploding_read_board():
+        raise AssertionError("read_board must not be called — nothing qualifies")
+
+    monkeypatch.setattr("coord.board_service.read_board", exploding_read_board)
+    result = dq._fetch_stack_candidates([e], BoardView(issues={}), config_path)
+    assert result == {}

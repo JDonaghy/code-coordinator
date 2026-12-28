@@ -85,10 +85,12 @@ from coord.drive_queue import (
     sink_children,
     summarize_drive_queue,
     total_fix_round_budget,
+    unmet_hard_after_for_stacking,
     unreachable_wait_alert,
     unreachable_wait_remedy_command,
     validate_enqueue,
 )
+from coord.branch_model import StackPrereqFacts
 from coord.entry_truth import (
     NEXT_ACTION_ESCALATE,
     NEXT_ACTION_MARK_DONE,
@@ -12902,3 +12904,126 @@ def test_perform_next_action_unperformed_refuses_to_bounce_onto_a_live_drive_ses
 
     assert performed is False
     assert bounce_calls == []
+
+
+# ── #4489/#4497: one-level-only branch stacking ─────────────────────────────
+
+
+def _stack_facts(issue: int, **kw) -> StackPrereqFacts:
+    base = dict(
+        repo=REPO, issue=issue, branch=f"issue-{issue}-x", head_sha="deadbeef",
+        pr_open=True, approved=True, already_stacked=False,
+    )
+    base.update(kw)
+    return StackPrereqFacts(**base)
+
+
+class TestUnmetHardAfterForStacking:
+    def test_landed_dep_is_not_unmet(self) -> None:
+        dep_key = entry_key(REPO, 1650)
+        e = entry(1654, after=(dep_key,))
+        states = {dep_key: STATE_DONE}
+        b = board(merged=(1650,))
+        assert unmet_hard_after_for_stacking(e, b, states) == []
+
+    def test_still_running_dep_is_unmet(self) -> None:
+        dep_key = entry_key(REPO, 1650)
+        e = entry(1654, after=(dep_key,))
+        states = {dep_key: STATE_RUNNING}
+        assert unmet_hard_after_for_stacking(e, board(), states) == [dep_key]
+
+    def test_release_gated_dep_counts_as_unmet_even_when_closed(self) -> None:
+        """#4346: a release-gated dep (auto-filed BLOCKED_ON_UPSTREAM gap)
+        that merely closed/merged is NOT actually satisfied — this helper
+        must agree with `_resolve_prereqs`'s own `_release_gate_verdict`
+        gate rather than treating the close alone as landed."""
+        from unittest.mock import patch
+
+        dep_key = entry_key(REPO, 1650)
+        e = entry(1654, after=(dep_key,))
+        states = {dep_key: STATE_DONE}
+        b = board(merged=(1650,))
+        with patch("coord.drive_queue.is_release_gated_upstream_gap", return_value=True):
+            assert unmet_hard_after_for_stacking(e, b, states) == [dep_key]
+
+    def test_multiple_edges_mixed(self) -> None:
+        dep1 = entry_key(REPO, 1650)
+        dep2 = entry_key(REPO, 1651)
+        e = entry(1654, after=(dep1, dep2))
+        states = {dep1: STATE_DONE, dep2: STATE_RUNNING}
+        b = board(merged=(1650,))
+        assert unmet_hard_after_for_stacking(e, b, states) == [dep2]
+
+
+class TestResolvePrereqsStacking:
+    def test_waiting_entry_with_one_stackable_prereq_launches(self) -> None:
+        """#4497 end to end through `plan_tick`: a row whose ONLY unmet
+        hard pre-req is itself in flight and approved launches THIS tick
+        — unlike the pre-#4497 default of waiting for it to land — when
+        the shell supplies a qualifying `StackPrereqFacts` for it."""
+        dep_key = entry_key(REPO, 1650)
+        entries = [
+            entry(1654, position=0, after=(dep_key,)),
+            entry(1650, position=1, state=STATE_BLOCKED),
+        ]
+        plan = plan_tick(
+            entries, board(), capacity=2,
+            stack_candidates={dep_key: _stack_facts(1650)},
+        )
+        assert plan.launch is not None
+        assert plan.launch.issue == 1654
+
+    def test_no_stack_candidates_keeps_pre_4497_behavior(self) -> None:
+        """Regression test: with no `stack_candidates` at all (every repo
+        that hasn't opted into `pipeline.stacking`), the SAME row stays
+        `waiting` on its unmet pre-req exactly as before #4497."""
+        dep_key = entry_key(REPO, 1650)
+        entries = [
+            entry(1654, position=0, after=(dep_key,)),
+            entry(1650, position=1, state=STATE_BLOCKED),
+        ]
+        plan = plan_tick(entries, board(), capacity=2)
+        assert plan.launch is None
+
+    def test_two_unmet_prereqs_does_not_stack(self) -> None:
+        """#4489's own scope: stacking only ever fires for exactly ONE
+        outstanding edge — a row with two unmet pre-reqs keeps waiting for
+        both, however qualified one of them is."""
+        dep1 = entry_key(REPO, 1650)
+        dep2 = entry_key(REPO, 1651)
+        entries = [
+            entry(1654, position=0, after=(dep1, dep2)),
+            entry(1650, position=1, state=STATE_BLOCKED),
+            entry(1651, position=2, state=STATE_BLOCKED),
+        ]
+        plan = plan_tick(
+            entries, board(), capacity=3,
+            stack_candidates={dep1: _stack_facts(1650)},
+        )
+        assert plan.launch is None
+
+    def test_candidate_missing_approval_does_not_stack(self) -> None:
+        dep_key = entry_key(REPO, 1650)
+        entries = [
+            entry(1654, position=0, after=(dep_key,)),
+            entry(1650, position=1, state=STATE_BLOCKED),
+        ]
+        plan = plan_tick(
+            entries, board(), capacity=2,
+            stack_candidates={dep_key: _stack_facts(1650, approved=False)},
+        )
+        assert plan.launch is None
+
+    def test_candidate_already_stacked_does_not_stack(self) -> None:
+        """#4489's one-level-only guard: never chain onto a parent that is
+        itself stacked on another parent."""
+        dep_key = entry_key(REPO, 1650)
+        entries = [
+            entry(1654, position=0, after=(dep_key,)),
+            entry(1650, position=1, state=STATE_BLOCKED),
+        ]
+        plan = plan_tick(
+            entries, board(), capacity=2,
+            stack_candidates={dep_key: _stack_facts(1650, already_stacked=True)},
+        )
+        assert plan.launch is None

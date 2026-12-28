@@ -147,6 +147,11 @@ if TYPE_CHECKING:
     # deferring it keeps `coord.usage_limits` (which pulls in
     # `coord.test_orchestrator`) out of this hot module's real import graph.
     from coord.usage_limits import PaceDecision
+    # #4497: annotation-only (`_resolve_prereqs`'s `stack_candidates`
+    # parameter) — deferred for the same "keep this hot module's own
+    # import graph unaffected by a type-only reference" reason as the
+    # import just above.
+    from coord.branch_model import StackPrereqFacts
 
 # ── dispatch type selection (#3132) ─────────────────────────────────────────
 #
@@ -5304,6 +5309,51 @@ def _release_gate_verdict(entry: "QueueEntry", dep: str) -> "_Verdict | None":
     )
 
 
+def unmet_hard_after_for_stacking(
+    entry: "QueueEntry", board: "BoardView", states: Mapping[str, str],
+) -> list[str]:
+    """Every edge in ``entry.after`` not yet landed, by a CONSERVATIVE
+    subset of :func:`_resolve_prereqs`'s own positive "dep already
+    satisfies this edge" checks (#4497) — ``facts.landed``/
+    ``already_done`` and ``dep_state in STATE_DONE_LIKE``, each still
+    gated by :func:`_release_gate_verdict` exactly like that walk gates
+    them.
+
+    Deliberately does NOT attempt the walk's other, more nuanced release
+    paths (merged-partial order-only, tranche/ride-along membership,
+    live-truth overrides, the #2602/#2850 live-terminal re-checks) — a
+    dep genuinely satisfied only through one of those reads as "unmet"
+    here, which only means #4497's stacking search skips it (falls back
+    to today's wait-for-merge behavior). It can never disagree with the
+    walk in the OTHER direction: every dep this treats as landed, the
+    walk's own identical first two checks already treat as landed too
+    (#2096 — a deliberately narrower question, not a second, independently
+    maintained answer to the SAME one).
+
+    Used for exactly one purpose: deciding how many of ``entry.after`` are
+    candidates for #4497's one-level-only stacking search. Both the
+    live-fact gatherer (``coord.commands.drive_queue._fetch_stack_
+    candidates``) and :func:`_resolve_prereqs`'s own stacking pre-check
+    call this, so the two can never disagree about which dep is "the one
+    holdout" to investigate.
+    """
+    unmet: list[str] = []
+    for dep in entry.after:
+        facts = board.facts(dep)
+        if facts.landed or (facts.already_done and not facts.reopened):
+            if _release_gate_verdict(entry, dep) is None:
+                continue
+            unmet.append(dep)
+            continue
+        if states.get(dep) in STATE_DONE_LIKE:
+            if _release_gate_verdict(entry, dep) is None:
+                continue
+            unmet.append(dep)
+            continue
+        unmet.append(dep)
+    return unmet
+
+
 def _resolve_prereqs(
     entry: QueueEntry,
     board: BoardView,
@@ -5318,6 +5368,7 @@ def _resolve_prereqs(
     ride_along_members: Mapping[str, str] | None = None,
     is_ordering_only_after: Callable[[str, int, str], bool] | None = None,
     is_remainder_upstream_parked: Callable[[str, int], bool] | None = None,
+    stack_candidates: Mapping[str, "StackPrereqFacts"] | None = None,
 ) -> _Verdict:
     """Decide whether *entry* may launch now.
 
@@ -5501,9 +5552,51 @@ def _resolve_prereqs(
     operator/epic `after=` edge — is unaffected: :func:`is_release_gated_
     upstream_gap` returns `False` for it and every one of these checks is a
     no-op.
+
+    *stack_candidates* (#4497) maps a dep key to a LIVE
+    `coord.branch_model.StackPrereqFacts` for the one-level-only stacking
+    pre-check — see the comment right above the top of this function's
+    body for the full reasoning and :func:`unmet_hard_after_for_stacking`
+    for the conservative "is every OTHER edge already landed" read it
+    relies on. `None`/empty (every caller that predates #4497, and every
+    repo that hasn't opted into `pipeline.stacking`) is the pre-#4497
+    behavior exactly.
     """
     if entry.key in cycle_keys:
         return _Verdict(False, True, cycle_keys[entry.key])
+
+    # #4497: the one-level-only stacking pre-check. *stack_candidates* maps
+    # a dep key to a LIVE `coord.branch_model.StackPrereqFacts` the shell
+    # gathered THIS tick for exactly the deps worth checking (bounded, like
+    # every other `_fetch_live_*` mapping this function consults) — absent
+    # or empty for every repo that hasn't opted into `pipeline.stacking`
+    # (`coord.config.StackingConfig`), which reproduces the pre-#4497
+    # behavior for them unconditionally. Checked BEFORE the main per-dep
+    # walk below: `unmet_hard_after_for_stacking` only ever finds a single
+    # candidate when every OTHER edge already satisfies that walk's own
+    # first two positive checks (facts.landed/already_done,
+    # `dep_state in STATE_DONE_LIKE`, both still gated by
+    # `_release_gate_verdict`) — so this can never let the entry launch
+    # past an edge the walk below would otherwise still defer on, it only
+    # ever shortcuts to the SAME "satisfied" outcome the walk would reach
+    # once that one remaining edge lands too, just one tick (or more) early
+    # for the narrow in-flight-and-approved shape #4489 describes. The
+    # actual branch to dispatch from is re-derived independently, fresh, at
+    # `coord.dispatch.dispatch()` time — this function only decides whether
+    # the row may launch at all, never which branch it launches onto.
+    if stack_candidates and entry.after:
+        unmet_for_stacking = unmet_hard_after_for_stacking(entry, board, states)
+        if len(unmet_for_stacking) == 1:
+            from coord.branch_model import resolve_stacking_base  # noqa: PLC0415
+
+            if (
+                resolve_stacking_base(
+                    unmet_after=unmet_for_stacking,
+                    facts_for=stack_candidates.get,
+                )
+                is not None
+            ):
+                return _Verdict(True, False, "")
 
     def _ordering_only_facts(dep: str) -> tuple[bool, bool]:
         """``(order_only, parked)`` for this entry's edge to *dep*: whether
@@ -11244,6 +11337,7 @@ def plan_tick(
     prereq_truth: Mapping[str, "EntryTruth"] | None = None,
     tranche_members: Mapping[str, str] | None = None,
     ride_along_members: Mapping[str, str] | None = None,
+    stack_candidates: Mapping[str, "StackPrereqFacts"] | None = None,
 ) -> TickPlan:
     """Decide one tick.  Pure; the caller executes the returned plan.
 
@@ -11608,6 +11702,16 @@ def plan_tick(
     by the shell from this tick's riding `ride_along_members` rows) —
     threaded to the same `after=` checks, for the same reason.
     ``None``/empty is what a tick with no riding members passes.
+
+    *stack_candidates* (#4497) maps a dep key to a LIVE
+    `coord.branch_model.StackPrereqFacts` the shell gathered THIS tick
+    (`coord.commands.drive_queue._fetch_stack_candidates`), threaded
+    straight through to :func:`_resolve_prereqs`'s own one-level-only
+    stacking pre-check — see that function's docstring. ``None``/empty
+    (every caller that predates #4497, and every repo that hasn't opted
+    into ``pipeline.stacking``) is the pre-#4497 behaviour exactly: a row
+    with an unmet `after=` edge still waits for it to land, whatever its
+    own in-flight/approval state.
 
     *fix_round_config_default* (#2972) is ``pipeline.max_fix_rounds`` — the
     SAME value the shell also hands ``_launch_argv`` to compute the actual
@@ -13304,6 +13408,14 @@ def plan_tick(
             effective_interventions,
             tranche_members,
             ride_along_members,
+            # #4497: the ONLY one of this function's `_resolve_prereqs`
+            # calls that feeds a real launch decision below (the other two
+            # — the at-capacity early return and the report-only tail —
+            # never grant a slot off `verdict.satisfied` alone) — see
+            # `stack_candidates`'s own docstring just above this function's
+            # signature for why that's the right (and only necessary)
+            # place to wire the one-level-only stacking pre-check in.
+            stack_candidates=stack_candidates,
         )
         if verdict.unsatisfiable:
             blocked.append(

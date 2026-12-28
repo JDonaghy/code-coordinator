@@ -1172,6 +1172,35 @@ class AutoSplitConfig:
 
 
 @dataclass
+class StackingConfig:
+    """``pipeline.stacking:`` (#4489/#4497) — per-repo opt-in to dispatching
+    a drive-queue row's Work leg from an in-flight, approved hard pre-req's
+    own branch instead of the repo's base/milestone branch, when that
+    pre-req is the row's only outstanding edge.
+
+    Unlike :class:`AutoSplitConfig` above there is no fleet-wide ``enabled``
+    kill switch: the default for every repo is already ``False`` (no
+    stacking at all — the pre-#4497 behaviour), so the ONLY way a repo
+    gets this is an explicit entry in ``repo_overrides``. Mirrors
+    ``repos: { <name>: true }`` in ``coordinator.yml``'s ``pipeline.
+    stacking:`` block.
+
+    See ``coord.branch_model.resolve_stacking_base`` for the actual
+    one-level-only resolution this opt-in gates, and ``coord.dispatch.
+    dispatch``/``coord.drive_queue._resolve_prereqs`` for the two call
+    sites that consult :meth:`for_repo`.
+    """
+
+    repo_overrides: dict[str, bool] = field(default_factory=dict)
+
+    def for_repo(self, repo_name: str) -> bool:
+        """Whether *repo_name* opted into stacking — ``False`` (today's
+        behaviour, unconditionally) for any repo absent from
+        ``repo_overrides``."""
+        return bool(self.repo_overrides.get(repo_name, False))
+
+
+@dataclass
 class DecompositionConfig:
     """``decomposition:`` — currently just :attr:`auto_split`, its own
     top-level key so future decomposition-related switches (preflight
@@ -2227,6 +2256,14 @@ class PipelineConfig:
     fixed default alone. Set ``false`` to pin every type to its fixed
     default regardless of history — e.g. while validating a fleet
     migration, or if a repo's history is too noisy to trust.
+
+    ``stacking`` (#4489/#4497) is :class:`StackingConfig`: per-repo opt-in,
+    defaulting every repo to ``False`` (today's behaviour — a row's Work
+    leg always branches from the repo's base/milestone branch). A repo
+    that opts in lets a row whose ONLY unmet hard pre-req is in flight and
+    approved dispatch its Work leg from that pre-req's own branch instead
+    of waiting for it to land — see ``coord.branch_model.
+    resolve_stacking_base``.
     """
 
     default_gates: list[str] = field(default_factory=lambda: ["test", "review", "merge"])
@@ -2267,6 +2304,8 @@ class PipelineConfig:
     max_parallel: int | None = None
     # #4142 — DEFAULT ON. See the class docstring / attention_threshold_for.
     learn_attention_thresholds: bool = True
+    # #4497 — DEFAULT: no repo opted in. See StackingConfig's own docstring.
+    stacking: StackingConfig = field(default_factory=StackingConfig)
 
     def attention_threshold_for(
         self,
@@ -6349,7 +6388,27 @@ def _parse_pipeline(raw: Any) -> PipelineConfig:
             )
         cfg.stall_thresholds = parsed_stall
 
+    if "stacking" in raw:
+        cfg.stacking = _parse_stacking(raw["stacking"])
+
     return cfg
+
+
+def _parse_stacking(raw: Any) -> StackingConfig:
+    if raw is None:
+        return StackingConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError(
+            "'pipeline.stacking' must be a mapping of repo name -> boolean"
+        )
+    parsed: dict[str, bool] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str):
+            raise ConfigError("pipeline.stacking keys must be repo name strings")
+        if not isinstance(v, bool):
+            raise ConfigError(f"pipeline.stacking[{k!r}] must be a boolean")
+        parsed[k] = v
+    return StackingConfig(repo_overrides=parsed)
 
 
 def _parse_liveness_auditor(raw: Any) -> LivenessAuditorConfig:
