@@ -2732,6 +2732,44 @@ def test_a_dependent_is_released_when_its_prereq_is_wrongly_stuck_running(
     assert prereq["state"] == "done"
 
 
+def test_a_dependent_launches_when_its_open_unqueued_prereqs_branch_already_merged(
+    cli, seed, launches, monkeypatch,
+):
+    """#4480: the beekeeper-quadraui#20-23 shape — the pre-req's PR was
+    hand-merged into a fork's non-default branch, so its issue stays open
+    forever (`Closes #N` never fires) and it was never itself queued (no
+    board row to find at all, unlike #2850's bogus-`running`-row shape
+    above). `facts.landed`/`facts.open` alone can never see this; only a
+    live, BRANCH-SCOPED `pr_is_merged` probe can — `work_is_terminal`'s own
+    issue-closed check is a guaranteed no-op against an issue the cache
+    already shows open."""
+    seed(issues={1650: "open", 1654: "open"})
+    cli("add", REPO, "1654", "--after", "1650")
+
+    import coord.github_ops as github_ops
+
+    monkeypatch.setattr(
+        github_ops,
+        "list_remote_branch_names",
+        lambda repo_github: (
+            {"issue-1650-fix"} if repo_github == "john/claude-coordinator" else set()
+        ),
+    )
+    monkeypatch.setattr(
+        github_ops,
+        "pr_is_merged",
+        lambda repo_github, branch: (
+            repo_github == "john/claude-coordinator" and branch == "issue-1650-fix"
+        ),
+    )
+
+    result = cli("tick")
+    assert result.exit_code == 0, result.output
+    dependent = queued(1654)
+    assert dependent["state"] == "running"  # launched, not deferred forever
+    assert len(launches) == 1, launches
+
+
 def test_a_leaf_blocked_entry_with_no_dependents_reconciles_to_done_via_a_live_recheck(
     cli, seed, launches, monkeypatch,
 ):

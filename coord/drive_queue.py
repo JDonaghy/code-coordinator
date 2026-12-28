@@ -5740,6 +5740,40 @@ def _resolve_prereqs(
                 False, False, f"waiting on {dep} (queued, {dep_state})"
             )
         if facts.open:
+            # #4480: a predicted/declared ``--order-only`` edge to *dep*
+            # has nothing left to order behind once *dep* is open but not
+            # queued — the ordering constraint is vacuous (the queue row
+            # it was meant to sequence behind does not exist, and may
+            # never), so this releases outright instead of deferring
+            # forever. `coord.board_doctor.sweep_predicted_after_edges`
+            # already drops exactly this edge (and records why on the
+            # row) on its own periodic cadence — this is the SAME release,
+            # taken inline so the dependent launches on THIS tick rather
+            # than needing an operator `remove`+`add` or waiting on that
+            # sweep to next run. A plain operator/epic `--after` edge is
+            # unaffected: `_ordering_only_facts` reads `False` for it and
+            # this is a no-op.
+            order_only, _parked = _ordering_only_facts(dep)
+            if order_only:
+                continue
+            # #4480: *dep*'s own issue can stay open forever on a
+            # fork/non-default-branch merge — `Closes #N` never fires
+            # against a PR that targets a non-default branch. `facts.
+            # landed` already reads a hand-merged PR as done when the
+            # `issues` cache's own `merged` witness catches it; this is
+            # the SAME fact for the window that cache hasn't caught up
+            # (or never will, for an assignment-less hand merge):
+            # `live_prereq_terminal` is widened (`_fetch_live_prereq_
+            # terminal`) to probe *dep*'s own branch for a merged PR even
+            # while its issue reads open, not just the issue-closed check
+            # the #2602 recovery half below already does for an unknown
+            # dep. Same #4346 release gate as every other "treat *dep* as
+            # landed" branch in this function.
+            if (live_prereq_terminal or {}).get(dep):
+                gate = _release_gate_verdict(entry, dep)
+                if gate is not None:
+                    return gate
+                continue
             return _Verdict(
                 False, False, f"waiting on {dep} (open, not queued)"
             )
@@ -5990,6 +6024,27 @@ def is_unsatisfiable_prereq_reason(text: str | None) -> bool:
     return _is_unsatisfiable_prereq_reason(text)
 
 
+# #4480: the substring unique to `_resolve_prereqs`'s plain "open, not
+# queued" deferral — a HARD `--after` edge (an order-only one releases
+# before this text is ever written, see the `facts.open` branch above) to a
+# dep that is open on GitHub but has no queue row. Unlike
+# `_UNSATISFIABLE_PREREQ_MARKER`/`_UNKNOWN_PREREQ_MARKER` this is NOT an
+# unsatisfiable verdict — the entry stays `waiting`, not `blocked`, so it
+# never reaches `is_unreachable_wait_shape`'s existing blocked/parked-only
+# check. Defined once here so `is_unreachable_wait_shape`'s own widening for
+# this shape and the text `_resolve_prereqs` writes can never drift apart.
+_OPEN_UNQUEUED_PREREQ_MARKER = "(open, not queued)"
+
+
+def is_open_unqueued_prereq_reason(text: str | None) -> bool:
+    """Whether *text* is `_resolve_prereqs`'s plain "open, not queued"
+    deferral — see :data:`_OPEN_UNQUEUED_PREREQ_MARKER`.
+    """
+    if not text:
+        return False
+    return _OPEN_UNQUEUED_PREREQ_MARKER in text
+
+
 # #3368: the substring unique to `_reconcile_blocked_unreadable`'s #2806
 # verdict — "I probed this entry's merge gate this tick and the probe itself
 # failed" as opposed to "I probed it and it is still shut". A `blocked` dep
@@ -6212,7 +6267,23 @@ def is_unreachable_wait_shape(entry: QueueEntry) -> bool:
     Pure and cheap (a predicate over one already-loaded row, no clock, no
     I/O) so callers in both tick-time reconcile and read-only status/doctor
     paths can share it without either paying for or needing live evidence.
+
+    #4480 adds a THIRD, independent shape, for `STATE_WAITING` rather than
+    `blocked`/`parked`: an entry whose `last_reason` is `_resolve_prereqs`'s
+    plain "open, not queued" deferral (:func:`is_open_unqueued_prereq_reason`)
+    — a HARD `--after` edge to a dep that is open on GitHub but has no queue
+    row, and may never get one (the dep's PR was hand-merged into a
+    non-default branch, so `Closes #N` never closed it; or it was simply
+    never queued at all). This is deliberately NOT the same as the
+    unsatisfiable shapes excluded above: the entry stays `waiting` and
+    re-derives a fresh verdict every tick, so nothing here ever blocks it —
+    it only makes a row sitting this way past the grace window visible to
+    an operator instead of `alert: (none)` forever (the actual incident
+    evidence, beekeeper-quadraui#20/21/22/23/19 in 2026-12-26/27, each
+    needing a manual `remove`+`add` to notice).
     """
+    if entry.state == STATE_WAITING:
+        return is_open_unqueued_prereq_reason(entry.last_reason)
     if entry.state not in (STATE_BLOCKED, STATE_PARKED):
         return False
     if _is_unsatisfiable_prereq_reason(entry.last_reason):
@@ -6245,6 +6316,10 @@ UNREACHABLE_WAIT_CAUSE_DISPATCH_FAILURE = "dispatch-failure"
 #: `attempts == 0`, no terminal-park marker — the original #2944 shape:
 #: nothing has ever tried to dispatch this row at all.
 UNREACHABLE_WAIT_CAUSE_NEVER_DISPATCHED = "never-dispatched"
+#: `state == waiting`, last_reason is `_resolve_prereqs`'s plain "open, not
+#: queued" deferral — #4480's third, independent `is_unreachable_wait_shape`
+#: branch: a HARD `--after` edge to a dep that is open but has no queue row.
+UNREACHABLE_WAIT_CAUSE_OPEN_UNQUEUED_PREREQ = "open-unqueued-prereq"
 
 #: The three causes a worker/park-writer already asserted are terminal —
 #: "no fix-it leg or relaunch can resolve this" is the row's OWN last_reason
@@ -6265,6 +6340,7 @@ _UNREACHABLE_WAIT_CAUSE_LABEL: dict[str, str] = {
     UNREACHABLE_WAIT_CAUSE_UPSTREAM_GAP_PARK: "upstream-gap park (#3977)",
     UNREACHABLE_WAIT_CAUSE_DISPATCH_FAILURE: "exhausted dispatch-layer death (#2273)",
     UNREACHABLE_WAIT_CAUSE_NEVER_DISPATCHED: "never dispatched",
+    UNREACHABLE_WAIT_CAUSE_OPEN_UNQUEUED_PREREQ: "hard after= edge to an open, unqueued pre-req (#4480)",
 }
 
 #: The manual next-step for a cause no blind command can fix — embedded
@@ -6285,6 +6361,12 @@ _UNREACHABLE_WAIT_CAUSE_MANUAL_NOTE: dict[str, str] = {
         "not fixable by any fix-it leg or relaunch — clear the row by hand "
         "once the release lands or the gap is confirmed"
     ),
+    UNREACHABLE_WAIT_CAUSE_OPEN_UNQUEUED_PREREQ: (
+        "not fixable by a requeue of this row alone — queue the named "
+        "pre-req (`coord drive-queue add`), confirm it actually landed "
+        "(a hand-merged PR into a non-default branch never closes its "
+        "issue), or drop/relax the edge if it is vacuous"
+    ),
 }
 
 
@@ -6303,6 +6385,8 @@ def classify_unreachable_wait_cause(entry: QueueEntry) -> str:
     treats an unrecognised cause the same as "never dispatched").
     """
     reason = entry.last_reason
+    if entry.state == STATE_WAITING and is_open_unqueued_prereq_reason(reason):
+        return UNREACHABLE_WAIT_CAUSE_OPEN_UNQUEUED_PREREQ
     if is_premise_refusal_reason(reason):
         return UNREACHABLE_WAIT_CAUSE_PREMISE_REFUSAL
     if is_needs_decomposition_reason(reason):
@@ -6330,6 +6414,14 @@ def unreachable_wait_remedy_command(w: UnreachableWait) -> str:
     """
     parsed = parse_key(w.key)
     repo, issue = parsed if parsed is not None else ("", 0)
+    # #4480: `remove`+`add` on THIS row re-declares the identical edge to
+    # the identical not-yet-queued dep — it would only reset `deferrals` to
+    # 0 and hide the alert, never actually fix anything. The real remedy
+    # names the DEP, already quoted in `w.last_reason` by
+    # `describe_unreachable_wait`, so this falls back to the same read-only
+    # inspect command the terminal-park causes use.
+    if w.cause == UNREACHABLE_WAIT_CAUSE_OPEN_UNQUEUED_PREREQ:
+        return f"coord drive-queue list --repo {repo}"
     if w.cause in _UNREACHABLE_WAIT_TERMINAL_PARK_CAUSES:
         return f"coord drive-queue list --repo {repo}"
     return (
@@ -6534,12 +6626,19 @@ def is_unreachable_wait(
     described on :data:`UNREACHABLE_WAIT_MIN_DEFERRALS` — what the read-only
     diagnostics flag, where the ledger is the only evidence available.
 
-    The window applies to the never-dispatched shape only. For the
+    The window applies to the never-dispatched shape, and (#4480) to the
+    `waiting`-state open-unqueued-prereq shape, regardless of `attempts` for
+    the latter: a dependent can easily have prior work legs on its OWN
+    issue (from before it ever chained `--after` this dep) and still have
+    just started deferring on this particular edge, so `attempts > 0` is no
+    signal at all for how long THIS wait has been going on. For the
     dispatch-failure shape, exhausting the retry budget IS the grace period
     — there is no next attempt left to wait out.
     """
     if not is_unreachable_wait_shape(entry):
         return False
+    if entry.state == STATE_WAITING:
+        return entry.deferrals > min_deferrals
     if entry.attempts == 0:
         return entry.deferrals > min_deferrals
     return True
@@ -6611,6 +6710,13 @@ def describe_unreachable_wait(w: UnreachableWait, *, now: float | None = None) -
     cause_label = _UNREACHABLE_WAIT_CAUSE_LABEL.get(w.cause, w.cause or "unknown cause")
     base = f"{w.key} ({w.state}, {cause_label}, {w.deferrals} deferrals{age})"
     notes: list[str] = []
+    # #4480: name BOTH issues — `w.key` above is the dependent, and
+    # `w.last_reason` is `_resolve_prereqs`'s own text ("waiting on {dep}
+    # (open, not queued)"), which already names the pre-req. Quoted
+    # verbatim rather than re-parsed out of it, so this can never disagree
+    # with the row's own recorded reason.
+    if w.cause == UNREACHABLE_WAIT_CAUSE_OPEN_UNQUEUED_PREREQ and w.last_reason:
+        notes.append(w.last_reason)
     manual_note = _UNREACHABLE_WAIT_CAUSE_MANUAL_NOTE.get(w.cause)
     if manual_note:
         notes.append(manual_note)
