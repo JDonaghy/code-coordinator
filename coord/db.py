@@ -1214,7 +1214,9 @@ def retry_on_locked(
 # #4245: bumped 34 -> 35 for the new `ride_along_members` TABLE below (not a
 # column -- same table-only shape as #3113/#3333/#2468/#3889/#3992/#4077/
 # #4199 above).
-_DB_SCHEMA_VERSION = 36
+# #4496: bumped 36 -> 37 for the new `drive_queue.stacked_on` /
+# `assignments.stacked_on` columns (see both CREATE TABLE comments above).
+_DB_SCHEMA_VERSION = 37
 
 
 def _read_schema_version(conn: sqlite3.Connection) -> int:
@@ -1444,7 +1446,16 @@ _SCHEMA_SQL = """
             -- dispatch-time log line. JSON list, '[]' for every row
             -- predating this column and for the common case (every
             -- machine, or the chosen one, already covers the diff).
-            unsatisfied_capabilities TEXT DEFAULT '[]'
+            unsatisfied_capabilities TEXT DEFAULT '[]',
+            -- #4496: ``<repo>#<issue>@<sha>`` naming the in-flight hard
+            -- pre-req (or inferred overlap edge) this Work leg actually
+            -- branched from, instead of the repo's base branch -- see
+            -- coord.models.Assignment.stacked_on and the matching
+            -- drive_queue.stacked_on column below. NULL for every row
+            -- predating this column and for every leg that branched from
+            -- the base branch as usual (today's behaviour for every repo,
+            -- since nothing sets this column yet).
+            stacked_on TEXT
         );
 
         CREATE TABLE IF NOT EXISTS notifications (
@@ -1935,6 +1946,14 @@ _SCHEMA_SQL = """
             -- overrides the row's displayed reason while active. '' for
             -- every row predating this column.
             intervention_json TEXT NOT NULL DEFAULT '',
+            -- #4496: `<repo>#<issue>@<sha>` naming the in-flight hard
+            -- pre-req (or inferred overlap edge, #2247) this row's Work leg
+            -- actually dispatched from, instead of the repo's base branch --
+            -- see coord.drive_queue.QueueEntry.stacked_on. '' (unset) for
+            -- every row predating this column and for every row that still
+            -- dispatches from the base branch as usual (today's behaviour
+            -- for every row, since nothing sets this column yet).
+            stacked_on TEXT NOT NULL DEFAULT '',
             UNIQUE(repo_name, issue_number)
         );
 
@@ -3008,6 +3027,14 @@ _MIGRATE_ADD_COLUMNS: list[str] = [
     # a few seconds behind its own Jobs API. '' for every row predating this
     # migration, which reads identically to "nothing observed yet".
     "ALTER TABLE merge_queue ADD COLUMN ci_stuck_pending_token TEXT NOT NULL DEFAULT ''",
+    # #4496: see both CREATE TABLE comments above. '' for every row
+    # predating this migration -- reads identically to "dispatched from the
+    # base branch as usual" (today's behaviour for every row, since nothing
+    # sets this column yet).
+    "ALTER TABLE drive_queue ADD COLUMN stacked_on TEXT NOT NULL DEFAULT ''",
+    # NULL for every row predating this migration -- same "no stacking"
+    # default as the drive_queue column above.
+    "ALTER TABLE assignments ADD COLUMN stacked_on TEXT",
 ]
 
 

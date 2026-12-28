@@ -2886,6 +2886,16 @@ class QueueEntry:
     # see `format_intervention_reason` for how it overrides this row's
     # displayed reason while active.
     intervention: dict | None = None
+    # #4496: `<repo>#<issue>@<sha>` naming the in-flight hard pre-req (or
+    # inferred overlap edge, #2247) THIS row's Work leg actually dispatched
+    # from, instead of the repo's base branch. `""` (unset) for every row
+    # predating this column and for every row that still dispatches from
+    # the base branch as usual — which is every row today, since nothing
+    # resolves or writes a real value here yet (that is the dispatch-side
+    # follow-up tranche's job); this column and field exist now purely so
+    # that tranche has somewhere to write to and `coord drive-queue list`/
+    # `coord gates` have somewhere to read from.
+    stacked_on: str = ""
 
     @property
     def key(self) -> str:
@@ -2988,6 +2998,9 @@ class QueueEntry:
             ),
             legs_at_enqueue=int(row.get("legs_at_enqueue") or 0),
             intervention=cls._parse_intervention(row.get("intervention_json")),
+            # #4496: absent (a row predating this column) reads identically
+            # to "" — "not stacked", the pre-#4496 behaviour exactly.
+            stacked_on=str(row.get("stacked_on") or ""),
         )
 
     @staticmethod
