@@ -8288,6 +8288,13 @@ def test_board_handler_does_not_block_event_loop(
         return original_projection(self)
 
     monkeypatch.setattr(SqliteStore, "board_projection", slow_projection)
+    # Pin config resolution to this test's own small coordinator.yml. Both
+    # /healthz and board()'s inline change_token() resolve the `store:`
+    # block by YAML-parsing whatever `resolve_config_path()` finds; on a host
+    # with a large ~/.coord/coordinator.yml that parse alone takes ~0.1 s per
+    # call on the event loop, which this test would misread as board()
+    # blocking the loop.
+    monkeypatch.setenv("COORD_CONFIG", str(valid_config_path))
     # Stub build_board() so the threadpool doesn't hit the thread-bound
     # in-memory connection installed by the coord_db fixture (same cross-thread
     # restriction as in test_serve_board_picks_up_config_hand_edit).
