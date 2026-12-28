@@ -50,6 +50,7 @@ __all__ = [
     "ensure_feature_branch_exists",
     "fetch_issue_milestone_number",
     "StackPrereqFacts",
+    "StackDispatchResolution",
     "resolve_stacking_base",
     "gather_stack_prereq_facts",
     "resolve_stacking_for_dispatch",
@@ -297,17 +298,18 @@ def resolve_stacking_base(
 
 
 def _parse_dep_key(key: str) -> tuple[str, int] | None:
-    """Inverse of ``coord.drive_queue.entry_key``'s ``"repo#N"`` format,
-    duplicated here (rather than imported) to keep this module a leaf
-    dependency of ``coord.drive_queue`` — the same "deliberately NOT
-    wired" posture this module's own docstring already takes toward
-    heavier call sites. Splits on the LAST ``#`` so a repo name containing
-    one still parses.
+    """Inverse of ``coord.drive_queue.entry_key``'s ``"repo#N"`` format.
+
+    Delegates to ``coord.drive_queue.parse_key`` (the ONE implementation,
+    #2096: this module's stacking helpers already import ``coord.
+    drive_queue`` lazily elsewhere — see :func:`gather_stack_prereq_facts`
+    and :func:`resolve_stacking_for_dispatch` — so there is no longer a
+    reason to keep a second, independently-maintained copy of the same
+    ``rpartition("#")`` logic here).
     """
-    repo, sep, num = str(key).rpartition("#")
-    if not sep or not repo or not num.isdigit():
-        return None
-    return repo, int(num)
+    from coord.drive_queue import parse_key  # noqa: PLC0415
+
+    return parse_key(key)
 
 
 def gather_stack_prereq_facts(
@@ -405,13 +407,52 @@ def gather_stack_prereq_facts(
     )
 
 
+@dataclass(frozen=True)
+class StackDispatchResolution:
+    """#4497 review (blocking finding 1): the full dispatch-time verdict
+    for one row's stacking resolution — not just "which parent to stack
+    on", but also "is it even safe to fall back to the repo base branch".
+
+    :attr:`stack` is the parent to branch the Work leg from, or ``None``.
+
+    :attr:`blocked` is ``True`` when this row has a genuinely unmet hard
+    ``after=``/overlap edge that does NOT presently qualify as a stacking
+    parent — not in flight, an approval that no longer covers the
+    branch's current head, more than one edge still unmet, or an edge
+    this dispatch could not even read. The caller (``coord.dispatch.
+    dispatch``) MUST refuse the dispatch in that case rather than fall
+    back to :func:`resolve_base_branch`'s repo base branch: the row only
+    reached dispatch because an EARLIER, now-stale read (the drive-queue
+    tick's own cached pre-check, possibly minutes old) thought exactly
+    one edge was in-flight-and-approved. If that no longer holds at
+    dispatch time, the edge has not actually landed — launching from base
+    anyway would silently drop the ordering guarantee #4489 exists to
+    enforce, which is worse than today's plain wait-for-merge behavior.
+    Refusing here is a re-evaluable hold, not a terminal one: nothing is
+    persisted before this check runs, so the row is untouched and the
+    next tick/dispatch attempt re-derives this fresh, exactly like an
+    ordinary unmet pre-req leaves a row waiting today.
+
+    ``stack`` and ``blocked`` are never both truthy. Both are falsy when
+    every edge in ``after`` already reads as landed — the ordinary case
+    for a row that cleared its pre-reqs the regular way, not through the
+    stacking shortcut — in which case the repo base branch is exactly
+    right and nothing need be refused.
+    """
+
+    stack: "StackPrereqFacts | None" = None
+    blocked: bool = False
+
+
 def resolve_stacking_for_dispatch(
     after: Sequence[str],
     *,
     repo_github_for: Callable[[str], str | None],
     board: "Board | None",
+    entry_repo: str = "",
+    entry_issue: int = 0,
     issue_is_landed: Callable[[str, int], bool] | None = None,
-) -> "StackPrereqFacts | None":
+) -> "StackDispatchResolution":
     """#4497's dispatch-time stacking entry point.
 
     Re-derives — LIVE, independent of whatever the drive-queue tick
@@ -423,26 +464,56 @@ def resolve_stacking_for_dispatch(
     ``coord.dispatch.dispatch`` calls this itself rather than trusting
     whatever the queue tick's own (cache-based) pre-check decided.
 
-    *issue_is_landed* defaults to a live ``gh issue view`` closed check
-    (fail OPEN to "not landed" on any error, including no ``github`` slug
-    on file for that dep's repo — a transient failure can only push this
-    row back to today's ordinary wait-for-merge behavior, never a false
-    stack); injectable for tests.
+    *entry_repo*/*entry_issue* (#2096 review) are the DEPENDENT row's own
+    ``repo#N`` — ``proposal.repo_name``/``proposal.issue_number`` at the
+    one real call site — threaded into :func:`coord.drive_queue.
+    dep_landed_for_stacking` so a release-gated edge (#4346) reads as
+    unmet here exactly like it does at tick time, instead of the raw
+    "issue closed" witness this used to stop at. Defaults (``""``/``0``)
+    are safe for a caller/test with no real dependent row: they can never
+    match a configured ``release_dependencies`` entry or an auto-filed
+    upstream-gap marker, so they degrade to "not release-gated" — the
+    exact pre-#4346-awareness behavior.
+
+    *issue_is_landed* — despite the name, kept for injection in tests —
+    supplies only the CLOSED-OR-MERGED witness half of "is this edge
+    landed"; the release-gate half is always applied on top of it via
+    :func:`~coord.drive_queue.dep_landed_for_stacking`, so a caller can no
+    longer accidentally bypass that gate by injecting its own check.
+    Defaults to a live ``gh issue view`` closed check OR'd with the dep's
+    own persisted drive-queue row state (:data:`~coord.drive_queue.
+    STATE_DONE_LIKE`) — the live-data equivalent of the tick's own
+    ``facts.landed``/``already_done``/``states`` reads (#2096: the ONLY
+    part the two call sites source differently is this witness; both feed
+    it through the identical gating formula). Fails OPEN to "not landed"
+    on any error, including no ``github`` slug on file for that dep's
+    repo — a transient failure can only push this row back to today's
+    ordinary wait-for-merge behavior, never a false stack.
     """
+    from coord.drive_queue import STATE_DONE_LIKE, dep_landed_for_stacking  # noqa: PLC0415
+    from coord.state import get_drive_queue_entry  # noqa: PLC0415
+
     if not after:
-        return None
+        return StackDispatchResolution()
 
-    def _default_issue_is_landed(repo_name: str, issue_number: int) -> bool:
+    def _default_closed_or_merged(repo_name: str, issue_number: int) -> bool:
         repo_github = repo_github_for(repo_name)
-        if not repo_github:
-            return False
+        if repo_github:
+            try:
+                issue_data = github_ops.get_issue(repo_github, issue_number)
+                if str((issue_data or {}).get("state") or "").upper() == "CLOSED":
+                    return True
+            except Exception:  # noqa: BLE001 — fail open: fall through to the
+                # drive-queue-row witness below rather than treating a
+                # transient gh error as a confirmed "not closed".
+                pass
         try:
-            issue_data = github_ops.get_issue(repo_github, issue_number)
-        except Exception:  # noqa: BLE001 — fail open: unknown reads as "still open/unmet"
+            dep_row = get_drive_queue_entry(repo_name, issue_number)
+        except Exception:  # noqa: BLE001 — fail open: unknown reads as "still unmet"
             return False
-        return str((issue_data or {}).get("state") or "").upper() == "CLOSED"
+        return bool(dep_row and dep_row.get("state") in STATE_DONE_LIKE)
 
-    check = issue_is_landed or _default_issue_is_landed
+    closed_or_merged_for = issue_is_landed or _default_closed_or_merged
 
     def _dep_unmet(dep_key: str) -> bool:
         parsed = _parse_dep_key(dep_key)
@@ -453,16 +524,41 @@ def resolve_stacking_for_dispatch(
             # row's only holdout.
             return True
         try:
-            return not bool(check(*parsed))
+            closed_or_merged = bool(closed_or_merged_for(*parsed))
         except Exception:  # noqa: BLE001 — fail open: unknown reads as "still unmet"
-            return True
+            closed_or_merged = False
+        try:
+            landed = dep_landed_for_stacking(
+                entry_repo, entry_issue, dep_key, closed_or_merged=closed_or_merged,
+            )
+        except Exception:  # noqa: BLE001 — fail open: unknown reads as "still unmet"
+            landed = False
+        return not landed
 
     unmet = [dep for dep in after if _dep_unmet(dep)]
+    if not unmet:
+        # Every edge already reads as landed — the ordinary, non-stacking
+        # case (a row that cleared its pre-reqs the regular way). Nothing
+        # to stack on and nothing to refuse; the repo base branch is right.
+        return StackDispatchResolution()
     if len(unmet) != 1:
-        return None
-    return resolve_stacking_base(
+        # More than one edge still unmet at dispatch time — the tick's own
+        # stacking pre-check only ever fires on exactly one, so seeing more
+        # here means something changed (or a read failed) between tick and
+        # dispatch. Refuse rather than guess which edge to stack on.
+        return StackDispatchResolution(blocked=True)
+    stack = resolve_stacking_base(
         unmet_after=unmet,
         facts_for=lambda dep: gather_stack_prereq_facts(
             dep, repo_github_for=repo_github_for, board=board,
         ),
     )
+    if stack is None:
+        # The row's one remaining edge is still unmet AND does not
+        # presently qualify as a stacking parent (not in flight, approval
+        # invalidated, already stacked, or a read failed) — the #4497
+        # review's core finding: falling back to the repo base branch here
+        # would dispatch the Work leg with no ordering at all, which is
+        # worse than today's wait-for-merge. Refuse instead.
+        return StackDispatchResolution(blocked=True)
+    return StackDispatchResolution(stack=stack)

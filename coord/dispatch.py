@@ -1860,22 +1860,55 @@ def dispatch(
             row = None
         after = QueueEntry.from_row(row).after if row else ()
         if after:
-            stack = resolve_stacking_for_dispatch(
+            decision = resolve_stacking_for_dispatch(
                 after,
                 repo_github_for=lambda r: (
                     config.repo(r).github if config.repo(r) is not None else None
                 ),
                 board=board,
+                entry_repo=proposal.repo_name,
+                entry_issue=proposal.issue_number,
             )
-            if stack is not None:
-                default_branch = stack.branch
-                stacked_on = stack.label
-                try:
-                    update_drive_queue_entry(
-                        proposal.repo_name, proposal.issue_number, stacked_on=stacked_on,
-                    )
-                except Exception:  # noqa: BLE001 — best-effort: the dispatch itself must not fail
-                    pass
+            # #4497 review (blocking finding 1): the drive-queue tick that
+            # let this row launch only ever checked a cached, possibly
+            # several-minutes-stale snapshot of the SAME edges. If this
+            # fresh, dispatch-time re-derivation says the row's unmet
+            # edge(s) are NOT actually landed and do NOT qualify as a
+            # stacking parent right now, falling back to `default_branch`
+            # (the repo base branch) would dispatch the Work leg with no
+            # ordering guarantee at all — strictly worse than today's
+            # plain wait-for-merge behavior. Refuse instead: nothing has
+            # been persisted yet at this point in `dispatch()`, so this is
+            # a re-evaluable hold — the row is untouched and the next tick
+            # re-derives this fresh — exactly like an ordinary unmet
+            # pre-req leaves a row waiting today.
+            if decision.blocked:
+                raise ValueError(
+                    f"{proposal.repo_name}#{proposal.issue_number}: "
+                    "cannot dispatch — this row's hard after=/overlap "
+                    "pre-req(s) have not landed, and no longer qualify as "
+                    "an in-flight, approved stacking parent (#4497). "
+                    "Waiting for the pre-req to land or become stackable "
+                    "again."
+                )
+            if decision.stack is not None:
+                default_branch = decision.stack.branch
+                stacked_on = decision.stack.label
+        # #4497 review (non-blocking): keep the row's own persisted
+        # `stacked_on` in sync with THIS dispatch's verdict — including
+        # clearing it when this dispatch does not stack. Without this, a
+        # later re-dispatch of the same row (e.g. once the parent lands
+        # and a plain Work retry no longer needs to stack at all) would
+        # leave a stale parent on the row, which both reads as
+        # `already_stacked` to the row's own children and would feed
+        # #4498's merge-gate hold with a parent that is no longer real.
+        if row is not None and str(row.get("stacked_on") or "") != (stacked_on or ""):
+            try:
+                update_drive_queue_entry(
+                    proposal.repo_name, proposal.issue_number, stacked_on=stacked_on or "",
+                )
+            except Exception:  # noqa: BLE001 — best-effort: the dispatch itself must not fail
+                pass
 
     # #305: artifact_paths are only relevant for work assignments.  Skip for
     # review, smoke, refinement, and other non-work types.

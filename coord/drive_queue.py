@@ -5285,15 +5285,20 @@ def is_release_gated_upstream_gap(entry_repo: str, entry_issue: int, dep: str) -
     return is_upstream_gap_prereq(entry_repo, entry_issue, dep)
 
 
-def _release_gate_verdict(entry: "QueueEntry", dep: str) -> "_Verdict | None":
+def _release_gate_verdict_for(entry_repo: str, entry_issue: int, dep: str) -> "_Verdict | None":
     """``None`` unless *dep* is release-gated (see
     :func:`is_release_gated_upstream_gap`) — the shared check every
     `_resolve_prereqs` branch that would otherwise treat *dep* as landed
     consults before treating that landing as satisfying the edge (#4346):
     `facts.landed`/`already_done`, `dep_state in STATE_DONE_LIKE`, a
     `MARK_DONE` *prereq_truth*, and both `live_prereq_terminal` branches
-    (#2850 in-queue, #2602 not-queued)."""
-    if not is_release_gated_upstream_gap(entry.repo, entry.issue, dep):
+    (#2850 in-queue, #2602 not-queued). Keyed on the bare *entry_repo*/
+    *entry_issue* strings (not a full :class:`QueueEntry`) so
+    :func:`dep_landed_for_stacking` can call it from dispatch time, where
+    only ``proposal.repo_name``/``proposal.issue_number`` exist — see
+    :func:`_release_gate_verdict`, the ``QueueEntry``-based wrapper every
+    `_resolve_prereqs` branch still calls."""
+    if not is_release_gated_upstream_gap(entry_repo, entry_issue, dep):
         return None
     return _Verdict(
         False,
@@ -5309,15 +5314,50 @@ def _release_gate_verdict(entry: "QueueEntry", dep: str) -> "_Verdict | None":
     )
 
 
+def _release_gate_verdict(entry: "QueueEntry", dep: str) -> "_Verdict | None":
+    """``QueueEntry``-based wrapper around :func:`_release_gate_verdict_for`
+    — see that function's docstring for the actual check."""
+    return _release_gate_verdict_for(entry.repo, entry.issue, dep)
+
+
+def dep_landed_for_stacking(
+    entry_repo: str, entry_issue: int, dep: str, *, closed_or_merged: bool,
+) -> bool:
+    """The ONE formula answering "does *dep*'s edge into *entry_repo*#
+    *entry_issue* read as landed, for #4497 stacking purposes" (#2096
+    review of #4497) — true iff *closed_or_merged* (the caller's own
+    closed/merged witness) is true AND the edge is not release-gated
+    (:func:`is_release_gated_upstream_gap`, #4346).
+
+    *closed_or_merged* is the ONLY part either caller sources differently:
+    :func:`unmet_hard_after_for_stacking` (tick time) reads it off a
+    cached :class:`BoardView`'s ``facts.landed``/``already_done`` and the
+    tick's own ``states`` mapping; ``coord.branch_model.
+    resolve_stacking_for_dispatch`` (dispatch time) reads it LIVE, off a
+    fresh ``gh issue view`` plus the dep's own persisted drive-queue row
+    state. Centralising the gating step that comes AFTER that witness
+    means the two call sites can disagree only about data freshness,
+    never about what "landed" itself means — the previous shape (dispatch
+    time skipping the release-gate check entirely, and treating any
+    closed issue as landed regardless of merge/release status) let a
+    release-gated dep read as landed at dispatch while the identical edge
+    still read as unmet at the tick moments earlier.
+    """
+    if not closed_or_merged:
+        return False
+    return _release_gate_verdict_for(entry_repo, entry_issue, dep) is None
+
+
 def unmet_hard_after_for_stacking(
     entry: "QueueEntry", board: "BoardView", states: Mapping[str, str],
 ) -> list[str]:
     """Every edge in ``entry.after`` not yet landed, by a CONSERVATIVE
     subset of :func:`_resolve_prereqs`'s own positive "dep already
     satisfies this edge" checks (#4497) — ``facts.landed``/
-    ``already_done`` and ``dep_state in STATE_DONE_LIKE``, each still
-    gated by :func:`_release_gate_verdict` exactly like that walk gates
-    them.
+    ``already_done`` and ``dep_state in STATE_DONE_LIKE`` — fed into the
+    ONE shared :func:`dep_landed_for_stacking` formula (#2096 review) that
+    also gates on :func:`is_release_gated_upstream_gap`, exactly like
+    :func:`_release_gate_verdict` gates the main walk below.
 
     Deliberately does NOT attempt the walk's other, more nuanced release
     paths (merged-partial order-only, tranche/ride-along membership,
@@ -5340,15 +5380,14 @@ def unmet_hard_after_for_stacking(
     unmet: list[str] = []
     for dep in entry.after:
         facts = board.facts(dep)
-        if facts.landed or (facts.already_done and not facts.reopened):
-            if _release_gate_verdict(entry, dep) is None:
-                continue
-            unmet.append(dep)
-            continue
-        if states.get(dep) in STATE_DONE_LIKE:
-            if _release_gate_verdict(entry, dep) is None:
-                continue
-            unmet.append(dep)
+        closed_or_merged = (
+            facts.landed
+            or (facts.already_done and not facts.reopened)
+            or states.get(dep) in STATE_DONE_LIKE
+        )
+        if dep_landed_for_stacking(
+            entry.repo, entry.issue, dep, closed_or_merged=closed_or_merged,
+        ):
             continue
         unmet.append(dep)
     return unmet
