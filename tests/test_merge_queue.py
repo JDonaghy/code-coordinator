@@ -6470,8 +6470,10 @@ class TestStackedParentGate:
     ) -> None:
         """End-to-end through `merge_gate_failures`/`passes_merge_gates`:
         the parent's PR merged on GitHub, but nothing ever enqueued a
-        `MERGED` row for it (#4498 review)."""
+        `MERGED` row for it (#4498 review), and this row's own rebase-onto
+        sweep (#4491 tranche 3) has already caught up."""
         from coord.models import Repo
+        from coord.state import enqueue_drive_queue, update_drive_queue_entry
 
         cfg = self._config()
         work = self._work("w1", stacked_on="api#9@parentsha")
@@ -6480,6 +6482,8 @@ class TestStackedParentGate:
             completed=[work, parent], repos=[Repo(name="api", github="org/api")],
         )
         gh_ops = FakeGh(merged_branches={"issue-9-parent"})
+        enqueue_drive_queue("api", 1)
+        update_drive_queue_entry("api", 1, stacked_on="")
 
         failures = mq.merge_gate_failures(work, cfg, board, gh_ops)
 
@@ -6500,13 +6504,63 @@ class TestStackedParentGate:
         assert stacked_failure.reason == "waiting on stacked parent api#9"
         assert mq.passes_merge_gates(work, cfg, board) is False
 
-    def test_merge_gate_failures_clears_once_parent_merges(self, coord_db) -> None:
+    def test_merge_gate_failures_clears_once_parent_merges_and_row_rebased(
+        self, coord_db,
+    ) -> None:
+        """#4491 tranche 3: the parent merging alone is no longer enough —
+        this row's own LIVE drive-queue `stacked_on` must ALSO have been
+        cleared by the rebase-onto sweep (`coord.reconcile.
+        reconcile_stacked_children`) before the gate fully clears."""
+        from coord.state import enqueue_drive_queue, update_drive_queue_entry
+
         cfg = self._config()
         save_queue([_q("parent", repo="api", issue_number=9, state=MERGED)])
         work = self._work("w1", stacked_on="api#9@parentsha")
         board = self._board(completed=[work])
 
+        enqueue_drive_queue("api", 1)
+        update_drive_queue_entry("api", 1, stacked_on="")
+
         assert mq.passes_merge_gates(work, cfg, board) is True
+
+    def test_still_blocks_once_parent_merges_until_this_row_is_rebased(
+        self, coord_db,
+    ) -> None:
+        """The companion case: the parent merged, but this row's own LIVE
+        `stacked_on` has NOT been cleared yet — the rebase-onto sweep has
+        not caught up — so the gate stays shut even though
+        `stacked_parent_block_reason` alone would already clear."""
+        from coord.state import enqueue_drive_queue, update_drive_queue_entry
+
+        cfg = self._config()
+        save_queue([_q("parent", repo="api", issue_number=9, state=MERGED)])
+        work = self._work("w1", stacked_on="api#9@parentsha")
+        board = self._board(completed=[work])
+
+        enqueue_drive_queue("api", 1)
+        update_drive_queue_entry("api", 1, stacked_on="api#9@parentsha")
+
+        assert mq.stacked_parent_block_reason(work, board) is None
+        assert mq.passes_merge_gates(work, cfg, board) is False
+        failures = mq.merge_gate_failures(work, cfg, board)
+        assert any(
+            f.gate == "stacked_parent" and "not yet been rebased" in f.reason
+            for f in failures
+        )
+
+    def test_blocks_when_parent_merged_but_row_has_no_drive_queue_entry(
+        self, coord_db,
+    ) -> None:
+        """Fails CLOSED, not open, when there is no drive-queue row at all
+        to confirm the rebase landed — the cost of a false clear here is
+        merging a branch that still carries the parent's superseded
+        commits."""
+        cfg = self._config()
+        save_queue([_q("parent", repo="api", issue_number=9, state=MERGED)])
+        work = self._work("w1", stacked_on="api#9@parentsha")
+        board = self._board(completed=[work])
+
+        assert mq.passes_merge_gates(work, cfg, board) is False
 
     def test_not_stacked_is_unaffected_the_stacking_false_default(
         self, coord_db

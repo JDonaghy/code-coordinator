@@ -5476,6 +5476,220 @@ def is_interactive_merge_session(a: object) -> bool:
     )
 
 
+def reconcile_stacked_children(
+    board: Board,
+    config: Config,
+    *,
+    gh_ops=None,
+    local_repo_dir=None,
+    dry_run: bool = False,
+) -> list[str]:
+    """Keep every stacked row's branch tracking its recorded parent as the
+    parent moves, land it once the parent merges, and drop its commits
+    once the parent closes/is rejected without merging (#4489 tranche 3).
+
+    Candidates are every :data:`~coord.models.WORK_LIKE_TYPES` assignment
+    on *board* (active + completed) with a non-empty ``stacked_on`` and a
+    pushed branch, deduped to the latest assignment per issue the same way
+    :func:`coord.branch_model.gather_stack_prereq_facts` dedupes its own
+    candidate pool. The LIVE drive-queue row's own ``stacked_on``
+    (:func:`coord.state.get_drive_queue_entry`) is read as the authoritative
+    current value when available — the Assignment's own ``stacked_on``
+    attribute is a frozen record of the dispatch-time decision and never
+    updates — falling back to the Assignment's value only when the row
+    cannot be read at all.
+
+    For each candidate, gathers the parent's live status: merged
+    (:func:`coord.merge_queue.merged_issue_keys` /
+    :func:`coord.merge_queue._stacked_parent_landed_live` — the SAME
+    witness the merge gate itself uses, so the two can never disagree
+    about whether a parent has landed), closed/rejected without merging
+    (``github_ops.get_issue_state``), or still open with a possibly-moved
+    head (the latest work assignment for the parent issue on *board*), and
+    hands it to :func:`coord.branch_model.resolve_stacked_child_plan`.
+
+    A plan is carried out via :func:`coord.merge_queue.
+    apply_stacked_child_plan`. On success, the row's drive-queue
+    ``stacked_on`` is written to the plan's own ``new_stacked_on``
+    (cleared for land/unstack, updated for restack). On a rebase conflict,
+    hands the row to the EXISTING conflict-fix dispatch path
+    (:func:`coord.conflict_fix.dispatch_conflict_fix`) rather than
+    resolving it here — the dispatched worker's own briefing error text
+    names the exact ``git rebase --onto`` command the mechanical attempt
+    ran, since the ordinary conflict-fix briefing's default
+    ``git pull --rebase`` would replay the parent's own (possibly
+    abandoned) commits instead of dropping them. Any other failure (no
+    local checkout on this machine, a losing force-with-lease race) is
+    reported and left for the next tick to retry — nothing is written.
+
+    *dry_run* reports every action it WOULD take without running any git
+    or issuing any dispatch. *gh_ops*/*local_repo_dir* are forwarded to
+    :func:`~coord.merge_queue.apply_stacked_child_plan` — both exist for
+    tests to inject fakes.
+    """
+    from coord import github_ops  # noqa: PLC0415
+    from coord.branch_model import (  # noqa: PLC0415
+        StackedParentStatus,
+        parse_stacked_on,
+        resolve_base_branch_for_issue_number,
+        resolve_stacked_child_plan,
+    )
+    from coord.merge_queue import (  # noqa: PLC0415
+        QueuedMerge,
+        _stacked_parent_landed_live,
+        apply_stacked_child_plan,
+        merged_issue_keys,
+    )
+    from coord.models import effective_issue_number
+    from coord.state import get_drive_queue_entry, update_drive_queue_entry
+
+    _gh = gh_ops if gh_ops is not None else github_ops
+    actions: list[str] = []
+    pool = list(board.active) + list(board.completed)
+
+    candidates: dict[tuple[str, int], Assignment] = {}
+    for a in pool:
+        if a.type not in WORK_LIKE_TYPES or not getattr(a, "stacked_on", None) or not a.branch:
+            continue
+        key = (a.repo_name, effective_issue_number(a))
+        existing = candidates.get(key)
+        if existing is None or (a.dispatched_at or 0.0) > (existing.dispatched_at or 0.0):
+            candidates[key] = a
+
+    for (repo_name, issue_number), work in candidates.items():
+        repo_cfg = config.repo(repo_name)
+        if repo_cfg is None:
+            continue
+
+        try:
+            row = get_drive_queue_entry(repo_name, issue_number)
+        except Exception:  # noqa: BLE001 — best-effort read
+            row = None
+        live_stacked_on = str((row or {}).get("stacked_on") or "") or (work.stacked_on or "")
+        parsed = parse_stacked_on(live_stacked_on)
+        if parsed is None:
+            continue
+
+        merged = (parsed.repo, parsed.issue) in merged_issue_keys() or _stacked_parent_landed_live(
+            parsed.repo, parsed.issue, board, gh_ops,
+        )
+        terminal_unmerged = False
+        current_head_sha: str | None = None
+        if not merged:
+            parent_repo_cfg = config.repo(parsed.repo)
+            parent_github = getattr(parent_repo_cfg, "github", None)
+            if parent_github:
+                try:
+                    issue_state = _gh.get_issue_state(parent_github, parsed.issue)
+                except Exception:  # noqa: BLE001 — fail open: unknown is "still open"
+                    issue_state = None
+                if issue_state == "closed":
+                    terminal_unmerged = True
+            if not terminal_unmerged and parent_github:
+                parent_candidates = sorted(
+                    (
+                        a for a in pool
+                        if a.repo_name == parsed.repo
+                        and a.type in WORK_LIKE_TYPES
+                        and effective_issue_number(a) == parsed.issue
+                        and a.branch
+                    ),
+                    key=lambda a: a.dispatched_at or 0.0,
+                )
+                if parent_candidates:
+                    latest_parent = parent_candidates[-1]
+                    try:
+                        current_head_sha = _gh.get_branch_sha(
+                            parent_github, latest_parent.branch,
+                        )
+                    except Exception:  # noqa: BLE001
+                        current_head_sha = None
+
+        status = StackedParentStatus(
+            merged=merged,
+            terminal_unmerged=terminal_unmerged,
+            current_head_sha=current_head_sha,
+        )
+        target_branch = resolve_base_branch_for_issue_number(
+            repo_cfg, repo_cfg.github, issue_number,
+        )
+        plan = resolve_stacked_child_plan(
+            stacked_on=live_stacked_on,
+            repo_name=repo_name,
+            target_branch=target_branch,
+            status=status,
+        )
+        if plan is None:
+            continue
+
+        label = f"{repo_name}#{issue_number}"
+        if dry_run:
+            actions.append(f"{plan.action} {label} ({plan.reason}) [dry-run]")
+            continue
+
+        result = apply_stacked_child_plan(
+            plan,
+            assignment_id=work.assignment_id or "",
+            repo_name=repo_name,
+            repo_github=repo_cfg.github,
+            branch=work.branch or "",
+            board=board,
+            config=config,
+            gh_ops=gh_ops,
+            local_repo_dir=local_repo_dir,
+        )
+        if result.ok:
+            try:
+                update_drive_queue_entry(
+                    repo_name, issue_number, stacked_on=plan.new_stacked_on or "",
+                )
+            except Exception:  # noqa: BLE001 — best-effort: the rebase itself
+                # already landed; a failed bookkeeping write only means the
+                # next tick re-derives the SAME plan and re-applies it —
+                # idempotent (the branch is already caught up), never wrong.
+                pass
+            actions.append(f"{plan.action} {label}: {result.detail}")
+        elif result.conflict:
+            entry = QueuedMerge(
+                assignment_id=work.assignment_id or "",
+                repo_name=repo_name,
+                repo_github=repo_cfg.github,
+                branch=work.branch or "",
+                target_branch=plan.new_base_ref,
+                issue_number=issue_number,
+                issue_title=getattr(work, "issue_title", "") or "",
+                error=(
+                    f"stacked-child rebase conflict ({plan.reason}): "
+                    f"{result.detail}. This branch is STACKED on "
+                    f"{plan.parent_repo}#{plan.parent_issue} — the required "
+                    f"remedy is `git rebase --onto {plan.new_base_ref} "
+                    f"{plan.old_parent_sha}`, dropping that parent's own "
+                    "commits entirely rather than replaying them, NOT a "
+                    "plain `git pull --rebase`. Resolve any conflict that "
+                    "command itself produces, then continue with the "
+                    "ordinary conflict-fix steps below (test, push)."
+                ),
+            )
+            from coord.conflict_fix import dispatch_conflict_fix  # noqa: PLC0415
+
+            dispatched = dispatch_conflict_fix(entry, board, config)
+            if dispatched is not None:
+                actions.append(
+                    f"dispatched conflict-fix for {label}: stacked-child "
+                    f"rebase conflicted ({plan.reason})"
+                )
+            else:
+                actions.append(
+                    f"could not dispatch conflict-fix for {label}: "
+                    f"stacked-child rebase conflicted ({plan.reason}) and no "
+                    "capable machine/agent was available"
+                )
+        else:
+            actions.append(f"skip {label}: {result.detail}")
+
+    return actions
+
+
 def reconcile_board_merges(
     board: Board,
     config: Config,
@@ -5485,6 +5699,8 @@ def reconcile_board_merges(
     dry_run: bool = False,
     throttle_false_merge_audit: bool = False,
     skip_dormant_repos: bool = False,
+    stacked_gh_ops=None,
+    stacked_local_repo_dir=None,
 ) -> list[str]:
     """Reconcile done work assignments against git/GitHub reality.
 
@@ -5560,7 +5776,12 @@ def reconcile_board_merges(
     manual ``coord reconcile-merges``) is threaded through to sweep (c),
     :func:`close_stale_prs` — see its own docstring — so a repo with no open
     assignment, no drive-queue entry, and no coord-authored open PR doesn't
-    cost a ``list_open_prs`` call on every tick either.)
+    cost a ``list_open_prs`` call on every tick either.
+
+    Sweep (b2), :func:`reconcile_stacked_children`, runs right after sweep
+    (b) above — *stacked_gh_ops*/*stacked_local_repo_dir* are forwarded to
+    it unchanged, for tests that need to inject fakes for that sweep's own
+    live reads without touching every other sweep's defaults.)
     """
     from coord import github_ops, state  # noqa: PLC0415
 
@@ -5702,6 +5923,23 @@ def reconcile_board_merges(
                 ):
                     a.review_state = "done"
                     state.mark_work_review_settled(a.assignment_id or "")
+
+    # (b2) #4489 tranche 3 — keep every stacked row's branch tracking its
+    # recorded parent: rebase it past the parent once the parent merges
+    # (sweep (b) just above may have flipped that status=="merged" THIS
+    # same pass), restack it onto a moved-but-still-open parent, or drop
+    # its commits once the parent closes/is rejected without merging.
+    # Runs for every repo (not filtered by *repo*/*issue* — a stacked
+    # child can live in either), right after sweep (b) so a parent marked
+    # merged this pass is already visible to it.
+    actions.extend(
+        reconcile_stacked_children(
+            board, config,
+            gh_ops=stacked_gh_ops,
+            local_repo_dir=stacked_local_repo_dir,
+            dry_run=dry_run,
+        )
+    )
 
     # (c) #721 — close open PRs whose work has already landed.
     actions.extend(

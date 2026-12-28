@@ -57,6 +57,9 @@ __all__ = [
     "StackedOnRef",
     "parse_stacked_on",
     "resolve_review_diff_base",
+    "StackedParentStatus",
+    "StackedChildPlan",
+    "resolve_stacked_child_plan",
 ]
 
 # (repo_github, branch) -> exists on remote. Mirrors github_ops.branch_exists_on_remote.
@@ -699,3 +702,129 @@ def resolve_review_diff_base(
     if parsed is None or parsed.repo != repo_name:
         return fallback_base, None
     return parsed.head_sha, parsed
+
+
+# ── Stacked-child lifecycle (#4489/#4490's tranche 3) ───────────────────────
+#
+# A stacked row's recorded parent can only end up in one of three states
+# that require acting on the CHILD's own branch: the parent merged, the
+# parent moved while still open (a fix round, a conflict-fix push), or the
+# parent reached a terminal state WITHOUT merging (closed, rejected
+# premise, re-scoped). Everything else — parent still open, head unchanged
+# — needs no action at all. The decision below is pure: every live fact it
+# needs is gathered by the caller (``coord.reconcile.
+# reconcile_stacked_children``); the git/network work that actually carries
+# the decision out lives in ``coord.merge_queue.apply_stacked_child_plan``.
+
+
+@dataclass(frozen=True)
+class StackedParentStatus:
+    """Live facts about a stacked row's recorded parent — read-only input
+    to :func:`resolve_stacked_child_plan`.
+
+    :attr:`merged` — the parent's own work landed, through the merge queue
+    or out-of-band. :attr:`terminal_unmerged` — the parent's issue reached
+    a terminal state (closed, rejected premise, re-scoped) WITHOUT merging.
+    :attr:`current_head_sha` — the parent's live branch head, meaningful
+    only while the parent is still open and neither of the above holds.
+    """
+
+    merged: bool = False
+    terminal_unmerged: bool = False
+    current_head_sha: str | None = None
+
+
+@dataclass(frozen=True)
+class StackedChildPlan:
+    """What a stacked row's branch needs done to it right now, per
+    :func:`resolve_stacked_child_plan`.
+
+    :attr:`action` is one of:
+
+    - ``"land"`` — the parent merged. Drop every commit up to and
+      including :attr:`old_parent_sha` by rebasing onto
+      :attr:`new_base_ref` (the row's own base/milestone branch), then
+      clear ``stacked_on`` entirely (:attr:`new_stacked_on` is ``None``).
+    - ``"restack"`` — the parent is still open but its head moved. Rebase
+      the same way, but onto :attr:`new_base_ref` (the parent's NEW head
+      sha), then update ``stacked_on`` to :attr:`new_stacked_on` — still
+      stacked, just on a fresher parent head.
+    - ``"unstack"`` — the parent closed, was rejected, or was re-scoped
+      WITHOUT merging. Mechanically identical to ``"land"``: the parent's
+      abandoned commits must never ride along on this row's own PR.
+
+    :attr:`target_branch` is the row's own base/milestone branch. Kept
+    separate from :attr:`new_base_ref` because the two differ for
+    ``"restack"`` (whose rebase target is the parent's new head, not the
+    row's base) — the branch-wide patch-id a content-identical rebase
+    reaffirms a review against is always computed against the row's own
+    base/milestone branch, never a stacked parent sha.
+    """
+
+    action: str
+    parent_repo: str
+    parent_issue: int
+    old_parent_sha: str
+    new_base_ref: str
+    target_branch: str
+    new_stacked_on: str | None
+    reason: str
+
+
+def resolve_stacked_child_plan(
+    *,
+    stacked_on: str | None,
+    repo_name: str,
+    target_branch: str,
+    status: "StackedParentStatus",
+) -> "StackedChildPlan | None":
+    """The one git/bookkeeping action a stacked row's branch needs right
+    now, or ``None`` when there is nothing to do.
+
+    Pure decision logic — no git, no network, no board/DB access; every
+    live fact *status* needs comes from the caller. ``None`` whenever
+    *stacked_on* doesn't parse or names a parent outside *repo_name*
+    (stacking never crosses repos — see
+    :func:`resolve_stacking_for_dispatch`'s own single-repo posture), and
+    whenever the parent is still open with its head unchanged — the
+    ordinary nothing-to-do case for a fresh stack, or one already caught up
+    on its last tick's own action.
+    """
+    parsed = parse_stacked_on(stacked_on)
+    if parsed is None or parsed.repo != repo_name:
+        return None
+    if status.merged:
+        return StackedChildPlan(
+            action="land",
+            parent_repo=parsed.repo,
+            parent_issue=parsed.issue,
+            old_parent_sha=parsed.head_sha,
+            new_base_ref=target_branch,
+            target_branch=target_branch,
+            new_stacked_on=None,
+            reason=f"parent {parsed.repo}#{parsed.issue} merged",
+        )
+    if status.terminal_unmerged:
+        return StackedChildPlan(
+            action="unstack",
+            parent_repo=parsed.repo,
+            parent_issue=parsed.issue,
+            old_parent_sha=parsed.head_sha,
+            new_base_ref=target_branch,
+            target_branch=target_branch,
+            new_stacked_on=None,
+            reason=f"parent {parsed.repo}#{parsed.issue} closed without merging",
+        )
+    if status.current_head_sha and status.current_head_sha != parsed.head_sha:
+        new_label = f"{parsed.repo}#{parsed.issue}@{status.current_head_sha}"
+        return StackedChildPlan(
+            action="restack",
+            parent_repo=parsed.repo,
+            parent_issue=parsed.issue,
+            old_parent_sha=parsed.head_sha,
+            new_base_ref=status.current_head_sha,
+            target_branch=target_branch,
+            new_stacked_on=new_label,
+            reason=f"parent {parsed.repo}#{parsed.issue} moved to {status.current_head_sha}",
+        )
+    return None

@@ -1,0 +1,295 @@
+"""Tests for `coord.reconcile.reconcile_stacked_children` (#4489 tranche 3)
+— the sweep that decides, per stacked row, whether its parent landed,
+moved, or closed without merging, and carries out the resulting
+`coord.branch_model.StackedChildPlan` (or hands a rebase conflict to the
+existing conflict-fix dispatch path).
+
+The actual git rebase mechanics (`coord.merge_queue.
+apply_stacked_child_plan`) are covered separately with real git fixtures
+in `tests/test_merge_queue_stack_rebase_4491.py` — these tests stub it out
+to pin down the SWEEP's own decision wiring: which plan it derives from
+which live facts, and what it does with each plan's outcome.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from coord.config import Config
+from coord.merge_queue import StackRebaseResult
+from coord.models import Assignment, Board, Repo
+from coord.reconcile import reconcile_stacked_children
+
+
+@pytest.fixture
+def config() -> Config:
+    return Config(
+        repos=[
+            Repo(name="acme", github="acme/acme", default_branch="main"),
+        ],
+        machines=[],
+    )
+
+
+def _child_work(
+    *, stacked_on: str = "acme#10@deadbeef", issue_number: int = 11,
+    branch: str = "issue-11-child", status: str = "done",
+) -> Assignment:
+    return Assignment(
+        machine_name="laptop", repo_name="acme", issue_number=issue_number,
+        issue_title="child", status=status, assignment_id="child-1",
+        branch=branch, type="work", stacked_on=stacked_on,
+        dispatched_at=100.0,
+    )
+
+
+def _parent_work(
+    *, issue_number: int = 10, branch: str = "issue-10-parent",
+    status: str = "done", dispatched_at: float = 50.0,
+) -> Assignment:
+    return Assignment(
+        machine_name="laptop", repo_name="acme", issue_number=issue_number,
+        issue_title="parent", status=status, assignment_id="parent-1",
+        branch=branch, type="work", dispatched_at=dispatched_at,
+    )
+
+
+def _patch_drive_queue_row(monkeypatch, stacked_on: str | None):
+    from coord import state
+
+    calls: list[tuple] = []
+    if stacked_on is None:
+        monkeypatch.setattr(state, "get_drive_queue_entry", lambda repo, issue: None)
+    else:
+        monkeypatch.setattr(
+            state, "get_drive_queue_entry",
+            lambda repo, issue: {"stacked_on": stacked_on},
+        )
+
+    def _update(repo, issue, **fields):
+        calls.append((repo, issue, fields))
+        return True
+
+    monkeypatch.setattr(state, "update_drive_queue_entry", _update)
+    return calls
+
+
+class TestReconcileStackedChildrenNoop:
+    def test_no_stacked_rows_is_a_noop(self, config: Config) -> None:
+        board = Board(active=[], completed=[_parent_work()])
+        assert reconcile_stacked_children(board, config) == []
+
+    def test_parent_still_open_head_unchanged_is_a_noop(
+        self, config: Config, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from coord import github_ops, merge_queue as mq
+
+        child = _child_work(stacked_on="acme#10@parentsha")
+        parent = _parent_work()
+        board = Board(active=[], completed=[child, parent])
+        _patch_drive_queue_row(monkeypatch, "acme#10@parentsha")
+        monkeypatch.setattr(mq, "merged_issue_keys", lambda: set())
+        monkeypatch.setattr(
+            mq, "_stacked_parent_landed_live", lambda *a, **k: False,
+        )
+        monkeypatch.setattr(github_ops, "get_issue_state", lambda *a, **k: "open")
+        monkeypatch.setattr(
+            github_ops, "get_branch_sha", lambda *a, **k: "parentsha",
+        )
+        assert reconcile_stacked_children(board, config) == []
+
+
+class TestReconcileStackedChildrenLand:
+    def test_parent_merged_lands_and_clears_stacked_on(
+        self, config: Config, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from coord import merge_queue as mq
+
+        child = _child_work(stacked_on="acme#10@parentsha")
+        parent = _parent_work()
+        board = Board(active=[], completed=[child, parent])
+        calls = _patch_drive_queue_row(monkeypatch, "acme#10@parentsha")
+        monkeypatch.setattr(mq, "merged_issue_keys", lambda: {("acme", 10)})
+
+        applied = {}
+
+        def _fake_apply(plan, **kwargs):
+            applied["plan"] = plan
+            applied["kwargs"] = kwargs
+            return StackRebaseResult(
+                ok=True, conflict=False, old_head_sha="old", new_head_sha="new",
+                content_identical=True, reaffirmed_review_id=None,
+                detail="rebased and pushed",
+            )
+
+        monkeypatch.setattr(mq, "apply_stacked_child_plan", _fake_apply)
+
+        actions = reconcile_stacked_children(board, config)
+
+        assert applied["plan"].action == "land"
+        assert applied["plan"].old_parent_sha == "parentsha"
+        assert applied["kwargs"]["branch"] == "issue-11-child"
+        assert calls == [("acme", 11, {"stacked_on": ""})]
+        assert any("land acme#11" in a for a in actions)
+
+    def test_out_of_band_merge_also_lands(
+        self, config: Config, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """#4498's live fallback — a parent merged OUTSIDE the queue — must
+        also clear a stacked child, not just a `merged_issue_keys` hit."""
+        from coord import merge_queue as mq
+
+        child = _child_work(stacked_on="acme#10@parentsha")
+        parent = _parent_work()
+        board = Board(active=[], completed=[child, parent])
+        calls = _patch_drive_queue_row(monkeypatch, "acme#10@parentsha")
+        monkeypatch.setattr(mq, "merged_issue_keys", lambda: set())
+        monkeypatch.setattr(mq, "_stacked_parent_landed_live", lambda *a, **k: True)
+        monkeypatch.setattr(
+            mq, "apply_stacked_child_plan",
+            lambda plan, **kw: StackRebaseResult(
+                True, False, "old", "new", True, None, "ok",
+            ),
+        )
+
+        reconcile_stacked_children(board, config)
+        assert calls == [("acme", 11, {"stacked_on": ""})]
+
+    def test_dry_run_reports_without_mutating(
+        self, config: Config, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from coord import merge_queue as mq
+
+        child = _child_work(stacked_on="acme#10@parentsha")
+        parent = _parent_work()
+        board = Board(active=[], completed=[child, parent])
+        calls = _patch_drive_queue_row(monkeypatch, "acme#10@parentsha")
+        monkeypatch.setattr(mq, "merged_issue_keys", lambda: {("acme", 10)})
+
+        def _must_not_be_called(*a, **k):
+            raise AssertionError("apply_stacked_child_plan must not run under dry_run")
+
+        monkeypatch.setattr(mq, "apply_stacked_child_plan", _must_not_be_called)
+
+        actions = reconcile_stacked_children(board, config, dry_run=True)
+        assert calls == []
+        assert any("[dry-run]" in a for a in actions)
+
+
+class TestReconcileStackedChildrenRestack:
+    def test_parent_moved_restacks_and_updates_stacked_on(
+        self, config: Config, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from coord import github_ops, merge_queue as mq
+
+        child = _child_work(stacked_on="acme#10@oldparentsha")
+        parent = _parent_work()
+        board = Board(active=[], completed=[child, parent])
+        calls = _patch_drive_queue_row(monkeypatch, "acme#10@oldparentsha")
+        monkeypatch.setattr(mq, "merged_issue_keys", lambda: set())
+        monkeypatch.setattr(mq, "_stacked_parent_landed_live", lambda *a, **k: False)
+        monkeypatch.setattr(github_ops, "get_issue_state", lambda *a, **k: "open")
+        monkeypatch.setattr(
+            github_ops, "get_branch_sha", lambda *a, **k: "newparentsha",
+        )
+
+        applied = {}
+
+        def _fake_apply(plan, **kwargs):
+            applied["plan"] = plan
+            return StackRebaseResult(True, False, "old", "new", False, None, "ok")
+
+        monkeypatch.setattr(mq, "apply_stacked_child_plan", _fake_apply)
+
+        reconcile_stacked_children(board, config)
+
+        assert applied["plan"].action == "restack"
+        assert applied["plan"].new_base_ref == "newparentsha"
+        assert calls == [("acme", 11, {"stacked_on": "acme#10@newparentsha"})]
+
+
+class TestReconcileStackedChildrenUnstack:
+    def test_parent_closed_without_merging_unstacks(
+        self, config: Config, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from coord import github_ops, merge_queue as mq
+
+        child = _child_work(stacked_on="acme#10@parentsha")
+        parent = _parent_work()
+        board = Board(active=[], completed=[child, parent])
+        calls = _patch_drive_queue_row(monkeypatch, "acme#10@parentsha")
+        monkeypatch.setattr(mq, "merged_issue_keys", lambda: set())
+        monkeypatch.setattr(mq, "_stacked_parent_landed_live", lambda *a, **k: False)
+        monkeypatch.setattr(github_ops, "get_issue_state", lambda *a, **k: "closed")
+
+        applied = {}
+
+        def _fake_apply(plan, **kwargs):
+            applied["plan"] = plan
+            return StackRebaseResult(True, False, "old", "new", True, None, "ok")
+
+        monkeypatch.setattr(mq, "apply_stacked_child_plan", _fake_apply)
+
+        reconcile_stacked_children(board, config)
+
+        assert applied["plan"].action == "unstack"
+        assert calls == [("acme", 11, {"stacked_on": ""})]
+
+
+class TestReconcileStackedChildrenConflict:
+    def test_conflict_dispatches_conflict_fix_and_leaves_stacked_on_alone(
+        self, config: Config, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from coord import conflict_fix, merge_queue as mq
+
+        child = _child_work(stacked_on="acme#10@parentsha")
+        parent = _parent_work()
+        board = Board(active=[], completed=[child, parent])
+        calls = _patch_drive_queue_row(monkeypatch, "acme#10@parentsha")
+        monkeypatch.setattr(mq, "merged_issue_keys", lambda: {("acme", 10)})
+        monkeypatch.setattr(
+            mq, "apply_stacked_child_plan",
+            lambda plan, **kw: StackRebaseResult(
+                False, True, "old", None, False, None, "rebase conflicted",
+            ),
+        )
+
+        dispatched = {}
+
+        def _fake_dispatch(entry, board_arg, config_arg):
+            dispatched["entry"] = entry
+            return Assignment(
+                machine_name="laptop", repo_name="acme", issue_number=11,
+                issue_title="fix", assignment_id="fix-1", type="conflict-fix",
+            )
+
+        monkeypatch.setattr(conflict_fix, "dispatch_conflict_fix", _fake_dispatch)
+
+        actions = reconcile_stacked_children(board, config)
+
+        assert calls == []  # stacked_on untouched — nothing landed yet
+        assert dispatched["entry"].branch == "issue-11-child"
+        assert "STACKED on acme#10" in dispatched["entry"].error
+        assert "git rebase --onto" in dispatched["entry"].error
+        assert any("dispatched conflict-fix" in a for a in actions)
+
+    def test_no_capable_machine_reports_decline(
+        self, config: Config, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from coord import conflict_fix, merge_queue as mq
+
+        child = _child_work(stacked_on="acme#10@parentsha")
+        parent = _parent_work()
+        board = Board(active=[], completed=[child, parent])
+        _patch_drive_queue_row(monkeypatch, "acme#10@parentsha")
+        monkeypatch.setattr(mq, "merged_issue_keys", lambda: {("acme", 10)})
+        monkeypatch.setattr(
+            mq, "apply_stacked_child_plan",
+            lambda plan, **kw: StackRebaseResult(
+                False, True, "old", None, False, None, "rebase conflicted",
+            ),
+        )
+        monkeypatch.setattr(conflict_fix, "dispatch_conflict_fix", lambda *a, **k: None)
+
+        actions = reconcile_stacked_children(board, config)
+        assert any("could not dispatch conflict-fix" in a for a in actions)
