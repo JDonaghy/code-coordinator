@@ -552,6 +552,22 @@ def test_briefing_branch_diff_base_still_prefixed_with_origin() -> None:
     assert "origin/develop" in briefing
 
 
+def test_briefing_unnarrowed_stacked_note_does_not_claim_child_only_diff() -> None:
+    """When the caller couldn't narrow the diff (its compare-fetch for the
+    parent's head failed or returned nothing), the stacked note must not
+    claim the diff below is "only this issue's own commits" — that diff is
+    actually the unnarrowed one, still carrying the parent's part."""
+    briefing = build_review_briefing(
+        **_briefing_kwargs(
+            stacked_on_parent="api#1645", diff_base_is_sha=False,
+            diff_narrowed=False, default_branch="develop",
+        )
+    )
+    assert "stacked on api#1645" in briefing
+    assert "only this issue's own commits" not in briefing
+    assert "still includes api#1645's commits too" in briefing
+
+
 def test_briefing_includes_worker_completion_summary() -> None:
     briefing = build_review_briefing(
         **_briefing_kwargs(
@@ -4613,8 +4629,16 @@ def test_dispatch_review_narrows_diff_for_a_stacked_row(
     client = _FakeHTTPClient({"id": "stacked-review-1"})
 
     def _compare_diff(repo_github: str, base: str, head: str) -> str | None:
-        assert base == "parentsha123"
-        return "diff --git a/child.py b/child.py\n+child-only-change\n"
+        # #2364's cross-check also calls this fetcher, with `base_branch`
+        # (not the stacked parent sha) — branch on `base` rather than
+        # asserting, so that call runs for real instead of raising and
+        # being swallowed by the cross-check's fail-open `except Exception`.
+        if base == "parentsha123":
+            return "diff --git a/child.py b/child.py\n+child-only-change\n"
+        return (
+            "diff --git a/parent.py b/parent.py\n+parent-change\n"
+            "diff --git a/child.py b/child.py\n+child-only-change\n"
+        )
 
     result = dispatch_review(
         completed, board, two_machine_config,
@@ -4644,6 +4668,54 @@ def test_dispatch_review_narrows_diff_for_a_stacked_row(
     assert "parent-change" not in briefing
     assert "stacked on api#1645" in briefing
     assert "its changes are reviewed there" in briefing
+
+
+def test_dispatch_review_stacked_row_falls_back_when_narrowing_fails(
+    two_machine_config: Config,
+) -> None:
+    """When the stacked compare fetch raises (or returns `None`), the
+    briefing falls back to the unnarrowed diff — and must not claim that
+    fallback diff is child-only. #4490 review: an unconfirmed narrowing
+    success must not be asserted in the briefing anyway."""
+    board = Board()
+    completed = _completed_assignment(machine="laptop")
+    completed.stacked_on = "api#1645@parentsha123"
+    client = _FakeHTTPClient({"id": "stacked-fallback-review-1"})
+    full_diff = (
+        "diff --git a/parent.py b/parent.py\n+parent-change\n"
+        "diff --git a/child.py b/child.py\n+child-only-change\n"
+    )
+
+    def _compare_diff(repo_github: str, base: str, head: str) -> str | None:
+        if base == "parentsha123":
+            # The narrowing fetch itself fails for the stacked row.
+            raise RuntimeError("compare unavailable")
+        return full_diff
+
+    result = dispatch_review(
+        completed, board, two_machine_config,
+        http_client=client,
+        pr_lookup=lambda repo_github, **kw: {
+            "number": 9, "url": "https://github.com/acme/api/pull/9", "existed": True,
+        },
+        claude_md_reader=lambda p: "",
+        issue_body_fetcher=lambda repo, num: "",
+        remote_branch_checker=lambda repo, branch: True,
+        branch_sha_fetcher=lambda repo, branch: "livehead123",
+        diff_fetcher=lambda repo, num, **kw: full_diff,
+        compare_diff_fetcher=_compare_diff,
+        patch_id_computer=lambda diff_text: "stacked-fallback-patchid",
+    )
+
+    assert result is not None
+    _, payload = client.calls[0]
+    briefing = payload["briefing"]
+    # The diff handed to the reviewer still carries the parent's part...
+    assert "parent-change" in briefing
+    # ...so the briefing must not claim it was narrowed to only the
+    # child's own commits.
+    assert "only this issue's own commits" not in briefing
+    assert "stacked on api#1645" in briefing
 
 
 def test_dispatch_review_unstacked_row_diff_is_byte_identical_to_today(

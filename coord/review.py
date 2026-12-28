@@ -3236,6 +3236,7 @@ def build_review_briefing(
     native_evidence_producer: bool = True,
     stacked_on_parent: str | None = None,
     diff_base_is_sha: bool = False,
+    diff_narrowed: bool = True,
 ) -> str:
     """Assemble the reviewer's prompt. Pure function — easy to test.
 
@@ -3437,6 +3438,17 @@ def build_review_briefing(
     SHA rather than a branch name — the fallback ``git``-command text below
     must never prefix a bare SHA with ``origin/`` the way it does a real
     branch name, since ``origin/<sha>`` is not a valid ref.
+
+    *diff_narrowed* (also #4490) is the caller's record of whether the diff
+    it is handing to this briefing (``diff_text`` below) was actually
+    narrowed to the stacked row's own commits, or is the unnarrowed diff
+    against the real base branch (the caller's compare-fetch for the
+    parent's head failed or returned nothing, so it fell back). It only
+    changes the wording of the *stacked_on_parent* note — a diff that
+    wasn't narrowed must not be described as "only this issue's own
+    commits", since it still carries the parent's part. Defaults to
+    ``True`` (today's claim) so every existing non-stacked caller, which
+    never sets *stacked_on_parent* either, is unaffected.
     """
 
     # #4490: the fallback diff-command text names `default_branch` as
@@ -3470,12 +3482,23 @@ def build_review_briefing(
             "model family means shared blind spots — be extra rigorous."
         )
     if stacked_on_parent:
-        lines.append(
-            f"- Stacked (#4490): this row is stacked on {stacked_on_parent}; "
-            "its changes are reviewed there. The diff below is only this "
-            "issue's own commits on top of that parent's head — do not "
-            f"re-review {stacked_on_parent}'s part."
-        )
+        if diff_narrowed:
+            lines.append(
+                f"- Stacked: this row is stacked on {stacked_on_parent}; "
+                "its changes are reviewed there. The diff below is only this "
+                "issue's own commits on top of that parent's head — do not "
+                f"re-review {stacked_on_parent}'s part."
+            )
+        else:
+            lines.append(
+                f"- Stacked: this row is stacked on {stacked_on_parent}, "
+                "whose changes are reviewed there — but narrowing the diff "
+                "to this row's own commits was unavailable, so the diff "
+                f"below still includes {stacked_on_parent}'s commits too. "
+                "Focus your review on this issue's own changes; don't "
+                f"re-review {stacked_on_parent}'s part even though it's "
+                "present here."
+            )
     lines.append("")
 
     lines.append("## Issue")
@@ -6473,8 +6496,13 @@ def dispatch_review(
         # `coord.merge_queue.refresh_merge_queue_entry_metadata`), or an
         # approved stacked review would read as permanently stale at the
         # merge gate. Fail-safe: a fetch failure here falls back to the
-        # unnarrowed `diff_text`, never a blocked dispatch.
+        # unnarrowed `diff_text`, never a blocked dispatch — but
+        # `diff_narrowed` below records whether that fallback happened, so
+        # the briefing never claims a narrowed, child-only diff when the
+        # diff it actually hands the reviewer still carries the parent's
+        # commits.
         review_diff_text = diff_text
+        diff_narrowed = False
         if stacked_parent is not None:
             _compare_diff_for_stack = compare_diff_fetcher or github_ops.get_compare_diff
             try:
@@ -6485,6 +6513,7 @@ def dispatch_review(
                 _stacked_full_diff = None
             if _stacked_full_diff is not None:
                 review_diff_text = github_ops.truncate_diff_text(_stacked_full_diff)
+                diff_narrowed = True
 
         fetch_body = issue_body_fetcher or _fetch_issue_body
         issue_body = fetch_body(repo.github, completed.issue_number)
@@ -6937,14 +6966,19 @@ def dispatch_review(
                 repo_claude_md=claude_md,
                 review_head_sha=review_head_sha,
                 # #4490: narrows to the stacked parent's recorded head sha
-                # for a stacked row (`diff_base_branch`); byte-identical to
-                # `base_branch` for every other row.
-                default_branch=diff_base_branch,
-                diff_base_is_sha=stacked_parent is not None,
+                # for a stacked row that actually narrowed (`diff_narrowed`);
+                # byte-identical to `base_branch` for every other row, and
+                # also for a stacked row whose narrowing fetch failed — the
+                # diff handed to the reviewer in that case is the unnarrowed
+                # one computed against `base_branch`, so the fallback diff
+                # command text must name that, not the parent sha.
+                default_branch=diff_base_branch if diff_narrowed else base_branch,
+                diff_base_is_sha=diff_narrowed,
                 stacked_on_parent=(
                     f"{stacked_parent.repo}#{stacked_parent.issue}"
                     if stacked_parent is not None else None
                 ),
+                diff_narrowed=diff_narrowed,
                 # #476: a fix worker carries review_iteration > 0; its re-review is
                 # scoped to the fix delta rather than re-reviewing the whole PR.
                 review_iteration=getattr(completed, "review_iteration", 0) or 0,
