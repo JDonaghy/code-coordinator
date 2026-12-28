@@ -1420,6 +1420,87 @@ def test_clean_worktrees_skips_symlinks(tmp_path: Path) -> None:
     assert (target / "precious.txt").read_text() == "do not delete"
 
 
+# ── #4484: retry a cargo GC pass blocked by a live build ───────────────────
+
+
+def test_maybe_retry_cargo_gc_noop_when_last_sweep_was_not_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = _server(tmp_path)
+    assert server._cargo_gc_blocked_by_build is False
+
+    calls = []
+    monkeypatch.setattr(server, "_gc_cargo_cache", lambda: calls.append(1) or {})
+    server._maybe_retry_cargo_gc()
+    assert calls == []
+
+
+def test_maybe_retry_cargo_gc_fires_when_last_sweep_was_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4484: a sweep that left ``cargo_prune_blocked`` non-empty is retried
+    the moment something calls `_maybe_retry_cargo_gc` — never waiting for
+    the next hourly pass."""
+    server = _server(tmp_path)
+    server._cargo_gc_blocked_by_build = True
+
+    calls = []
+    monkeypatch.setattr(server, "_gc_cargo_cache", lambda: calls.append(1) or {})
+    server._maybe_retry_cargo_gc()
+    assert calls == [1]
+
+
+def test_maybe_retry_cargo_gc_never_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = _server(tmp_path)
+    server._cargo_gc_blocked_by_build = True
+    monkeypatch.setattr(
+        server, "_gc_cargo_cache",
+        lambda: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    server._maybe_retry_cargo_gc()  # must not raise
+
+
+def test_gc_cargo_cache_records_whether_a_live_build_blocked_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = _server(tmp_path)
+
+    monkeypatch.setattr(
+        agent.cargo_cache, "sweep",
+        lambda *a, **k: {"cargo_prune_blocked": ["api"]},
+    )
+    server._gc_cargo_cache()
+    assert server._cargo_gc_blocked_by_build is True
+
+    monkeypatch.setattr(
+        agent.cargo_cache, "sweep", lambda *a, **k: {"cargo_prune_blocked": []},
+    )
+    server._gc_cargo_cache()
+    assert server._cargo_gc_blocked_by_build is False
+
+
+def test_cleanup_worktree_triggers_cargo_gc_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4484: tearing down a worktree — the moment a leg on this machine
+    ends — is what calls the retry, regardless of how cleanup itself
+    turned out."""
+    server = _server(tmp_path)
+    repo = Path(server.repo_paths["api"])
+    spec = _spec(repo, type="work", branch="main")
+    assignment = AgentAssignment(id="a1", spec=spec, status=DONE)
+    # No real worktree on disk — cleanup degrades to a no-op, but the
+    # retry hook must still fire from the `finally`.
+    assignment.worktree_path = str(tmp_path / "state" / "worktrees" / "a1")
+
+    calls = []
+    monkeypatch.setattr(server, "_maybe_retry_cargo_gc", lambda: calls.append(1))
+    server._cleanup_worktree(assignment)
+    assert calls == [1]
+
+
 # ── #3670 review: _worktree_assignment_is_live is the ONE shared answer ─────
 
 
@@ -4328,6 +4409,246 @@ def test_gc_artifacts_keeps_recent_directories(tmp_path: Path) -> None:
     removed = server._gc_artifacts(ttl_days=3.0)
     assert removed == 0
     assert stash.exists()
+
+
+def test_gc_artifacts_under_pressure_prefers_closed_issue_over_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4484: below the free-space floor, a closed-issue stash is evicted
+    before an open one even though both are younger than the TTL."""
+    from types import SimpleNamespace
+
+    server = _server(tmp_path)
+    state_dir = Path(server.state_dir)
+
+    closed = state_dir / "artifacts" / "api" / "issue-1-closed-thing"
+    open_ = state_dir / "artifacts" / "api" / "issue-2-open-thing"
+    for d in (closed, open_):
+        d.mkdir(parents=True)
+        (d / "binary").write_bytes(b"x" * 4096)
+
+    monkeypatch.setattr(agent, "_infer_repo_github_slug", lambda _p: "acme/api")
+    monkeypatch.setattr(
+        "coord.github_ops.work_is_terminal",
+        lambda repo_github, issue_number, branch, **kw: issue_number == 1,
+    )
+    monkeypatch.setattr(agent.cargo_cache, "free_floor_bytes", lambda env=None: 10_000)
+    monkeypatch.setattr(
+        agent.shutil, "disk_usage",
+        lambda _p: SimpleNamespace(total=100_000, used=91_000, free=9_000),
+    )
+
+    removed = server._gc_artifacts(ttl_days=3.0)
+
+    assert removed == 1
+    assert not closed.exists()
+    assert open_.exists()
+
+
+def test_gc_artifacts_under_pressure_never_touches_a_live_assignments_stash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4484: a stash a pending/running assignment still owns is never
+    evicted, even when it is the oldest and its issue reads closed."""
+    from types import SimpleNamespace
+
+    server = _server(tmp_path)
+    state_dir = Path(server.state_dir)
+
+    live_branch = "issue-1-still-building"
+    live_dir = state_dir / "artifacts" / "api" / live_branch
+    live_dir.mkdir(parents=True)
+    (live_dir / "binary").write_bytes(b"x" * 4096)
+
+    with server._lock:
+        server._assignments["a1"] = AgentAssignment(
+            id="a1",
+            spec=AssignmentSpec(
+                repo_name="api", repo_path=str(Path(server.repo_paths["api"])),
+                issue_number=1, issue_title="still building", briefing="b",
+            ),
+            status=RUNNING,
+            branch=live_branch,
+        )
+
+    monkeypatch.setattr(agent, "_infer_repo_github_slug", lambda _p: "acme/api")
+    monkeypatch.setattr("coord.github_ops.work_is_terminal", lambda *a, **k: True)
+    monkeypatch.setattr(agent.cargo_cache, "free_floor_bytes", lambda env=None: 10 * 1024**3)
+    monkeypatch.setattr(
+        agent.shutil, "disk_usage",
+        lambda _p: SimpleNamespace(total=100, used=99, free=1),
+    )
+
+    removed = server._gc_artifacts(ttl_days=3.0)
+
+    assert removed == 0
+    assert live_dir.exists()
+
+
+def test_gc_artifacts_under_pressure_keeps_newest_open_issue_stash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4484: among several stashes for the SAME open issue, only the
+    newest is protected — older siblings are spent first."""
+    import os
+    from types import SimpleNamespace
+
+    server = _server(tmp_path)
+    state_dir = Path(server.state_dir)
+
+    older = state_dir / "artifacts" / "api" / "issue-9-retry-1"
+    newer = state_dir / "artifacts" / "api" / "issue-9-retry-2"
+    for d in (older, newer):
+        d.mkdir(parents=True)
+        (d / "binary").write_bytes(b"x" * 4096)
+    now = time.time()
+    os.utime(older, (now - 3600, now - 3600))
+    os.utime(newer, (now, now))
+
+    monkeypatch.setattr(agent, "_infer_repo_github_slug", lambda _p: "acme/api")
+    monkeypatch.setattr("coord.github_ops.work_is_terminal", lambda *a, **k: False)
+    monkeypatch.setattr(agent.cargo_cache, "free_floor_bytes", lambda env=None: 10_000)
+    monkeypatch.setattr(
+        agent.shutil, "disk_usage",
+        lambda _p: SimpleNamespace(total=100_000, used=91_000, free=9_000),
+    )
+
+    removed = server._gc_artifacts(ttl_days=3.0)
+
+    assert removed == 1
+    assert not older.exists()
+    assert newer.exists()
+
+
+def test_gc_artifacts_unchanged_with_headroom_and_under_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4484 acceptance: with enough free space and under the cap, the
+    plain TTL behaviour is unchanged — no GitHub calls, nothing extra
+    removed."""
+    server = _server(tmp_path)
+    state_dir = Path(server.state_dir)
+
+    stash = state_dir / "artifacts" / "api" / "issue-5-fine"
+    stash.mkdir(parents=True)
+    (stash / "binary").write_bytes(b"x" * 4096)
+
+    def _boom(*_a, **_k):
+        raise AssertionError("github_ops must not be consulted when under cap/floor")
+
+    monkeypatch.setattr("coord.github_ops.work_is_terminal", _boom)
+
+    removed = server._gc_artifacts(ttl_days=3.0)
+
+    assert removed == 0
+    assert stash.exists()
+
+
+def test_low_disk_reason_none_when_floor_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = _server(tmp_path)
+    monkeypatch.setattr(agent.cargo_cache, "free_floor_bytes", lambda env=None: None)
+    assert server._low_disk_reason() is None
+
+
+def test_low_disk_reason_reports_shortfall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    server = _server(tmp_path)
+    monkeypatch.setattr(agent.cargo_cache, "free_floor_bytes", lambda env=None: 10 * 1024**3)
+    monkeypatch.setattr(
+        agent.shutil, "disk_usage",
+        lambda _p: SimpleNamespace(total=100, used=99, free=1),
+    )
+    reason = server._low_disk_reason()
+    assert reason is not None
+    assert "free disk space" in reason
+
+
+def test_assign_refuses_work_leg_when_disk_is_low(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4484: a Work leg is refused, with the reason naming the disk, while
+    this machine is below the free-space floor."""
+    from types import SimpleNamespace
+
+    server = _server(tmp_path)
+    monkeypatch.setattr(agent.cargo_cache, "free_floor_bytes", lambda env=None: 10 * 1024**3)
+    monkeypatch.setattr(
+        agent.shutil, "disk_usage",
+        lambda _p: SimpleNamespace(total=100, used=99, free=1),
+    )
+    repo = Path(server.repo_paths["api"])
+    with pytest.raises(ValueError, match="disk"):
+        server.assign(_spec(repo, type="work"))
+
+
+def test_assign_refuses_smoke_leg_when_disk_is_low(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4484: the low-disk hold also covers the Test stage (type='smoke')."""
+    from types import SimpleNamespace
+
+    server = _server(tmp_path)
+    monkeypatch.setattr(agent.cargo_cache, "free_floor_bytes", lambda env=None: 10 * 1024**3)
+    monkeypatch.setattr(
+        agent.shutil, "disk_usage",
+        lambda _p: SimpleNamespace(total=100, used=99, free=1),
+    )
+    repo = Path(server.repo_paths["api"])
+    with pytest.raises(ValueError, match="disk"):
+        server.assign(_spec(repo, type="smoke"))
+
+
+def test_assign_allows_non_disk_gated_type_when_disk_is_low(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4484: a read-only ``plan`` leg is not gated by the low-disk hold —
+    only the types in ``DISK_HOLD_SPEC_TYPES`` build/stash real output."""
+    from types import SimpleNamespace
+
+    server = _server(tmp_path)
+    monkeypatch.setattr(agent.cargo_cache, "free_floor_bytes", lambda env=None: 10 * 1024**3)
+    monkeypatch.setattr(
+        agent.shutil, "disk_usage",
+        lambda _p: SimpleNamespace(total=100, used=99, free=1),
+    )
+    repo = Path(server.repo_paths["api"])
+    a = server.assign(_spec(repo, type="plan"))
+    server.wait_for(a.id, timeout=5)
+    server.shutdown()
+
+
+def test_assign_allows_work_leg_once_disk_is_no_longer_low(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#4484: dispatch resumes on its own once space is back — no sticky
+    "blocked" state survives a disk check that now passes."""
+    from types import SimpleNamespace
+
+    server = _server(tmp_path)
+    monkeypatch.setattr(agent.cargo_cache, "free_floor_bytes", lambda env=None: 10 * 1024**3)
+    monkeypatch.setattr(
+        agent.shutil, "disk_usage",
+        lambda _p: SimpleNamespace(total=100, used=99, free=1),
+    )
+    repo = Path(server.repo_paths["api"])
+    with pytest.raises(ValueError, match="disk"):
+        server.assign(_spec(repo, type="work", branch=None, fresh_branch=True))
+
+    # Space is back — re-check must pass with no further action needed.
+    monkeypatch.setattr(
+        agent.shutil, "disk_usage",
+        lambda _p: SimpleNamespace(
+            total=100 * 1024**3, used=1 * 1024**3, free=99 * 1024**3,
+        ),
+    )
+    a = server.assign(_spec(repo, type="work", branch=None, fresh_branch=True))
+    server.wait_for(a.id, timeout=5)
+    server.shutdown()
 
 
 def test_health_includes_artifact_bytes(tmp_path: Path) -> None:

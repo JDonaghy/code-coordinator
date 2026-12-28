@@ -198,6 +198,47 @@ def test_cargo_targets_totals_cache_and_checkout_dirs(tmp_path) -> None:
     assert {Path(d["path"]).name for d in result.values["dirs"]} == {"vimcode", "target"}
 
 
+def test_cargo_targets_reports_artifact_bytes_next_to_the_cache(tmp_path) -> None:
+    """#4484: ~/.coord/artifacts is totaled alongside the cargo cache."""
+    coord_dir = tmp_path / ".coord"
+    _write_bytes(coord_dir / "cargo-target" / "vimcode" / "blob", 4096)
+    _write_bytes(coord_dir / "artifacts" / "api" / "issue-1-x" / "bin", 2048)
+
+    result = cargo_targets.probe_cargo_targets(make_ctx(tmp_path, coord_dir=coord_dir))
+    assert result.values["artifact_bytes"] == 2048
+    # Never folded into the cargo total/severity this check has always graded.
+    assert result.values["total_bytes"] == 4096
+    assert "artifacts" in result.headroom
+
+
+def test_cargo_targets_artifacts_only_box_still_reports(tmp_path) -> None:
+    """#4484: a machine with stashed artifacts but no Rust still gets a
+    result — visibility must not depend on having a cargo cache too."""
+    coord_dir = tmp_path / ".coord"
+    _write_bytes(coord_dir / "artifacts" / "api" / "issue-1-x" / "bin", 2048)
+
+    result = cargo_targets.probe_cargo_targets(make_ctx(tmp_path, coord_dir=coord_dir))
+    assert result is not None
+    assert result.values["artifact_bytes"] == 2048
+    assert result.values["total_bytes"] == 0
+    assert result.severity is Severity.OK
+
+
+def test_cargo_targets_artifact_scan_budget_exhausted_is_none_not_zero(
+    tmp_path, monkeypatch
+) -> None:
+    """#4484: a truncated artifacts scan must not read as "0 bytes"."""
+    coord_dir = tmp_path / ".coord"
+    _write_bytes(coord_dir / "cargo-target" / "vimcode" / "blob", 1)
+    _write_bytes(coord_dir / "artifacts" / "api" / "issue-1-x" / "bin", 1)
+
+    monkeypatch.setattr(
+        cargo_targets, "_dir_size_budgeted", lambda p, d: (123, False)
+    )
+    result = cargo_targets.probe_cargo_targets(make_ctx(tmp_path, coord_dir=coord_dir))
+    assert result.values["artifact_bytes"] is None
+
+
 def test_cargo_targets_warn_and_crit_thresholds(tmp_path, monkeypatch) -> None:
     coord_dir = tmp_path / ".coord"
     _write_bytes(coord_dir / "cargo-target" / "vimcode" / "blob", 1)
