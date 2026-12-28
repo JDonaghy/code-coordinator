@@ -1562,6 +1562,66 @@ class TestVerifyPendingGap:
         assert "layout.rs:1" in result.detail
         assert "already present" in result.detail
 
+    def test_no_symbols_leg_refutation_without_citation_is_inconclusive(
+        self, verify_config,
+    ) -> None:
+        """A `missing: false` leg reply with an empty citation is exactly
+        as unusable as no answer at all — it must never read as a
+        confirmed refutation taken on the model's word alone (#4481)."""
+        issue = {"title": "Needs something", "body": "prose, no inline code at all."}
+        leg = lambda gap, **kw: json.dumps(
+            {"missing": False, "citation": "", "reasoning": "it's right there, trust me"}
+        )
+        with patch("coord.github_ops.get_issue", return_value=issue):
+            result = verify_pending_gap(self._pending(), config=verify_config, leg_runner=leg)
+        assert result.real is True
+        assert result.note != ""
+        assert "no citation" in result.note
+        assert "trust me" in result.note
+
+    def test_no_symbols_leg_refutation_with_unverifiable_citation_is_inconclusive(
+        self, verify_config,
+    ) -> None:
+        """A citation that does not resolve to a real file at the fetched
+        ref is also treated as inconclusive, never as a refutation."""
+        issue = {"title": "Needs something", "body": "prose, no inline code at all."}
+        leg = lambda gap, **kw: json.dumps(
+            {"missing": False, "citation": "nope/does-not-exist.rs:9", "reasoning": "sure"}
+        )
+        with patch("coord.github_ops.get_issue", return_value=issue):
+            result = verify_pending_gap(self._pending(), config=verify_config, leg_runner=leg)
+        assert result.real is True
+        assert result.note != ""
+        assert "not found" in result.note
+
+    def test_no_symbols_leg_runs_against_a_freshly_fetched_worktree(
+        self, verify_config, quadraui_checkout: Path,
+    ) -> None:
+        """The leg must read the upstream repo's own fetched default
+        branch, never whatever the local checkout's working tree happens
+        to be sitting on right now — `_verify_symbols` already refuses to
+        trust that tree, and the leg must too (#4481)."""
+        # Dirty the local checkout in a way that would leak into the leg's
+        # answer if it were handed `quadraui_checkout` directly.
+        (quadraui_checkout / "layout.rs").write_text("STALE DIRTY CONTENT\n")
+
+        issue = {"title": "Needs something", "body": "prose, no inline code at all."}
+        captured: dict = {}
+
+        def leg(gap, **kw):
+            cwd = Path(kw["cwd"])
+            captured["cwd"] = cwd
+            captured["layout_rs"] = (cwd / "layout.rs").read_text()
+            return json.dumps({"missing": True, "citation": "", "reasoning": "clean"})
+
+        with patch("coord.github_ops.get_issue", return_value=issue):
+            result = verify_pending_gap(self._pending(), config=verify_config, leg_runner=leg)
+
+        assert result.real is True
+        assert captured["cwd"] != quadraui_checkout
+        assert captured["layout_rs"] != "STALE DIRTY CONTENT\n"
+        assert "RowAlign" in captured["layout_rs"]
+
     def test_no_symbols_leg_wraps_a_claude_output_json_envelope(self, verify_config) -> None:
         """`--output-format json`'s own `{"result": "..."}` envelope, the
         same unwrap `_invoke_investigator_model` does for the #4126 model
@@ -1617,8 +1677,9 @@ class TestConfirmAndRefutePendingGap:
         )
         with patch("coord.github_ops.remove_issue_label") as remove_label, \
                 patch("coord.github_ops.issue_is_closed", return_value=False):
-            note = confirm_pending_gap(pending, config=config, detail="still missing")
+            enqueued, note = confirm_pending_gap(pending, config=config, detail="still missing")
 
+        assert enqueued is True
         remove_label.assert_called_once_with(
             "acme/quadraui", 501, STRANDED_PREREQ_OPT_OUT_LABEL,
         )
@@ -1626,6 +1687,23 @@ class TestConfirmAndRefutePendingGap:
         assert any(c[:2] == ("acme/quadraui", 501) for c in tracker.comments)
         rows = [r for r in state.list_drive_queue("quadraui") if r["issue_number"] == 501]
         assert len(rows) == 1  # queued as a fresh root
+
+    def test_confirm_reports_not_queued_when_enqueue_declines(self, tracker, config) -> None:
+        """`queue_prereq` can decline (the issue is already closed, or its
+        row is already terminally stuck) — the caller must learn that from
+        the return value, not assume "confirmed real" means "queued"
+        (#4481)."""
+        pending = PendingGapVerification(
+            upstream_repo="quadraui", upstream_number=501,
+            downstream_repo="vimcode", downstream_issue=42, dep_key="quadraui#501",
+        )
+        with patch("coord.github_ops.remove_issue_label"), \
+                patch("coord.github_ops.issue_is_closed", return_value=True):
+            enqueued, note = confirm_pending_gap(pending, config=config, detail="still missing")
+
+        assert enqueued is False
+        assert "not re-queued" in note
+        assert state.list_drive_queue("quadraui") == []
 
     def test_refute_closes_and_releases_the_edge(self, tracker, config) -> None:
         state.enqueue_drive_queue("vimcode", 42, after=["quadraui#501"])

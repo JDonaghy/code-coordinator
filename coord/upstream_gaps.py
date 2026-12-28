@@ -111,15 +111,18 @@ filing ever determined.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
 import re
 import subprocess
+import tempfile
 import textwrap
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 if TYPE_CHECKING:  # pragma: no cover
     from coord.config import Config
@@ -1758,6 +1761,81 @@ def _run_gap_verification_leg(gap: "UpstreamGap", *, cwd: Any, timeout: float = 
     return result.stdout
 
 
+@contextlib.contextmanager
+def _fetched_leg_worktree(repo_dir: Path, branch: str) -> Iterator[Path | None]:
+    """Fetch *branch* fresh from ``origin`` into *repo_dir* and hand the leg
+    a detached worktree pinned to that fetched commit — never *repo_dir*
+    itself (#4481).
+
+    :func:`_verify_symbols` already refuses to trust *repo_dir*'s working
+    tree: it fetches and ``git grep``\\ s ``FETCH_HEAD`` directly rather than
+    whatever branch/commit the local checkout happens to be sitting on
+    (stale, mid-feature-branch, dirty). The investigative leg reads real
+    files with Read/Grep/Glob instead of running `git grep`, so it needs an
+    actual checked-out tree — this gives it one of the SAME fetched commit,
+    via a scratch ``git worktree add --detach ... FETCH_HEAD``, so a stale
+    or mid-rebase local checkout can never leak into the leg's answer.
+
+    Yields ``None`` when the fetch or the worktree checkout itself fails —
+    the caller reads that exactly like :class:`_SymbolCheck`'s own
+    ``checked=False``: the check didn't run, which must never be read as a
+    refutation. The worktree (and its ``git worktree`` administrative
+    metadata) is always torn down on the way out, fetch failure or not.
+    """
+    try:
+        fetched = _run_git(["git", "fetch", "origin", branch], cwd=repo_dir, timeout=120)
+    except (subprocess.SubprocessError, OSError):
+        yield None
+        return
+    if fetched.returncode != 0:
+        yield None
+        return
+    with tempfile.TemporaryDirectory(prefix="gap-verify-leg-") as tmp:
+        worktree = Path(tmp) / "wt"
+        try:
+            added = _run_git(
+                ["git", "worktree", "add", "--detach", str(worktree), "FETCH_HEAD"],
+                cwd=repo_dir, timeout=60,
+            )
+        except (subprocess.SubprocessError, OSError):
+            yield None
+            return
+        if added.returncode != 0:
+            yield None
+            return
+        try:
+            yield worktree
+        finally:
+            try:
+                _run_git(
+                    ["git", "worktree", "remove", "--force", str(worktree)],
+                    cwd=repo_dir, timeout=60,
+                )
+            except (subprocess.SubprocessError, OSError):
+                pass
+
+
+def _citation_verifiable(worktree: Path, citation: str) -> bool:
+    """Whether *citation* (``"path/to/file.ext:123"`` or a bare path) names
+    a real file inside *worktree* (#4481).
+
+    A ``missing: false`` leg reply with no citation, or one pointing at a
+    file that does not exist at the fetched commit, is exactly as
+    unusable as no answer at all — the caller must treat it as
+    inconclusive, never as a confirmed refutation taken on the model's
+    word alone.
+    """
+    if not citation:
+        return False
+    path_part = citation.rsplit(":", 1)[0] if ":" in citation else citation
+    try:
+        root = worktree.resolve()
+        candidate = (root / path_part).resolve()
+    except OSError:
+        return False
+    return candidate.is_relative_to(root) and candidate.is_file()
+
+
 @dataclass(frozen=True)
 class _LegVerdict:
     """Outcome of :func:`_run_gap_verification_leg` parsed from its JSON
@@ -1887,39 +1965,70 @@ def verify_pending_gap(
             note=f"no local checkout of {upstream.name} configured on this machine — not re-verified",
         )
     run_leg = leg_runner or _run_gap_verification_leg
-    try:
-        raw = run_leg(gap, cwd=repo_dir)
-    except Exception as exc:  # noqa: BLE001 — fail toward real, see docstring
-        return _GapVerification(real=True, note=f"verification leg failed: {exc}")
-    verdict = _parse_gap_verification_leg(raw)
-    if not verdict.ran:
+    branch = upstream.default_branch or "main"
+    with _fetched_leg_worktree(repo_dir, branch) as worktree:
+        if worktree is None:
+            return _GapVerification(
+                real=True,
+                note=(
+                    f"could not fetch {upstream.name}@{branch} for leg "
+                    "verification — not re-verified"
+                ),
+            )
+        try:
+            raw = run_leg(gap, cwd=worktree)
+        except Exception as exc:  # noqa: BLE001 — fail toward real, see docstring
+            return _GapVerification(real=True, note=f"verification leg failed: {exc}")
+        verdict = _parse_gap_verification_leg(raw)
+        if not verdict.ran:
+            return _GapVerification(
+                real=True, note=f"verification leg gave no usable answer: {verdict.detail}",
+            )
+        if verdict.missing:
+            cite = f" ({verdict.citation})" if verdict.citation else ""
+            return _GapVerification(
+                real=True,
+                detail=f"verification leg confirmed still missing{cite}: {verdict.detail}",
+            )
+        if not _citation_verifiable(worktree, verdict.citation):
+            why = (
+                "gave no citation" if not verdict.citation
+                else f"cited {verdict.citation!r}, not found at {branch}"
+            )
+            return _GapVerification(
+                real=True,
+                note=(
+                    f"verification leg claimed it is already present but {why} "
+                    f"— treating as inconclusive, not refuted: {verdict.detail}"
+                ),
+            )
         return _GapVerification(
-            real=True, note=f"verification leg gave no usable answer: {verdict.detail}",
+            real=False,
+            detail=(
+                f"verification leg found it already present ({verdict.citation}): "
+                f"{verdict.detail}"
+            ),
         )
-    if verdict.missing:
-        cite = f" ({verdict.citation})" if verdict.citation else ""
-        return _GapVerification(
-            real=True,
-            detail=f"verification leg confirmed still missing{cite}: {verdict.detail}",
-        )
-    cite = f" ({verdict.citation})" if verdict.citation else ""
-    return _GapVerification(
-        real=False,
-        detail=f"verification leg found it already present{cite}: {verdict.detail}",
-    )
 
 
-def confirm_pending_gap(pending: PendingGapVerification, *, config: "Config", detail: str) -> str:
+def confirm_pending_gap(
+    pending: PendingGapVerification, *, config: "Config", detail: str,
+) -> tuple[bool, str]:
     """Act on a RE-CONFIRMED gap (#4481): drop the opt-out label, comment,
     and queue the upstream issue for drive — the coordinator confirmation
     :func:`_file_one`'s own docstring says this filing was always waiting
     on.
 
-    Returns a human-readable note. Raises on a hard failure (label drop,
-    comment, enqueue) rather than swallowing it — the caller records that
-    as an ``"error"`` outcome instead of silently reporting success for a
-    mutation that did not actually happen (#2096: a gate must be able to
-    fail).
+    Returns ``(enqueued_now, note)`` — *not* just the note — because
+    :func:`_queue_upstream` (:func:`queue_prereq`) can legitimately decline
+    to enqueue (the issue is already closed, or its row is already
+    ``blocked``/``failed``/landed): the caller must report what actually
+    happened, never assume "confirmed real" means "queued" (#4481).
+
+    Raises on a hard failure (label drop, comment, enqueue) rather than
+    swallowing it — the caller records that as an ``"error"`` outcome
+    instead of silently reporting success for a mutation that did not
+    actually happen (#2096: a gate must be able to fail).
     """
     from coord import github_ops  # noqa: PLC0415
     from coord.board_doctor import STRANDED_PREREQ_OPT_OUT_LABEL  # noqa: PLC0415
@@ -1939,10 +2048,10 @@ def confirm_pending_gap(pending: PendingGapVerification, *, config: "Config", de
         "is no longer withheld on this (#4481).",
         repo_github=upstream.github or None,
     )
-    _queued, note = _queue_upstream(
+    enqueued, note = _queue_upstream(
         upstream.name, pending.upstream_number, upstream_github=upstream.github or None,
     )
-    return f"confirmed real ({detail}); {note}"
+    return enqueued, f"confirmed real ({detail}); {note}"
 
 
 def refute_pending_gap(pending: PendingGapVerification, *, config: "Config", detail: str) -> str:
@@ -1984,8 +2093,8 @@ def refute_pending_gap(pending: PendingGapVerification, *, config: "Config", det
             note = f"; released {pending.dep_key} from {entry.key}'s after="
     except Exception as exc:  # noqa: BLE001 — best-effort, see docstring
         note = f"; could not release {pending.dep_key} from the downstream row: {exc}"
-    downstream = _resolve_repo(config, pending.downstream_repo)
     try:
+        downstream = _resolve_repo(config, pending.downstream_repo)
         comment_on_issue(
             pending.downstream_repo, pending.downstream_issue,
             f"Upstream gap {pending.dep_key} was re-checked and refuted: {detail}\n\n"
@@ -2005,11 +2114,15 @@ def run_pending_gap_verify_sweep(*, config: "Config", dry_run: bool = False) -> 
 
     Returns one dict per candidate — ``{"repo", "issue", "downstream_repo",
     "downstream_issue", "action", "detail"}`` with *action* one of
-    ``"queued"``/``"would-queue"`` (confirmed real), ``"closed"``/
-    ``"would-close"`` (refuted), ``"inconclusive"`` (neither confirmed nor
-    refuted this round — left exactly as it was) or ``"error"`` (an act
-    step raised; the verdict is recorded, the mutation is NOT assumed to
-    have happened).
+    ``"queued"``/``"would-queue"`` (confirmed real AND actually enqueued —
+    :func:`confirm_pending_gap` can decline, e.g. the issue is already
+    closed or its row is already ``blocked``/``failed``/landed, in which
+    case this reports ``"not-queued"`` instead so a declined enqueue is
+    never reported as "queued" (#4481)),
+    ``"closed"``/``"would-close"`` (refuted), ``"inconclusive"`` (neither
+    confirmed nor refuted this round — left exactly as it was) or
+    ``"error"`` (an act step raised; the verdict is recorded, the mutation
+    is NOT assumed to have happened).
 
     *dry_run* still runs the read-only verification and reports what it
     WOULD do, never mutating — the "classify, never mutate" contract every
@@ -2031,11 +2144,15 @@ def run_pending_gap_verify_sweep(*, config: "Config", dry_run: bool = False) -> 
                 results.append({**key, "action": "would-queue", "detail": verification.detail})
                 continue
             try:
-                note = confirm_pending_gap(pending, config=config, detail=verification.detail)
+                enqueued, note = confirm_pending_gap(
+                    pending, config=config, detail=verification.detail,
+                )
             except Exception as exc:  # noqa: BLE001 — recorded, never raised
                 results.append({**key, "action": "error", "detail": str(exc)})
                 continue
-            results.append({**key, "action": "queued", "detail": note})
+            results.append(
+                {**key, "action": "queued" if enqueued else "not-queued", "detail": note}
+            )
         else:
             if dry_run:
                 results.append({**key, "action": "would-close", "detail": verification.detail})
