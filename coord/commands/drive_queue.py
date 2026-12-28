@@ -4452,6 +4452,7 @@ def drive_queue_sweep(
                     ),
                     "config_drift_fix": list(report.config_drift_fix),
                     "already_done_verify": list(report.already_done_verify),
+                    "duplicate_verify": list(report.duplicate_verify),
                 }
             )
         )
@@ -4466,6 +4467,7 @@ def drive_queue_sweep(
         and not report.conflict_fix_ceiling_pending
         and not report.config_drift_fix
         and not report.already_done_verify
+        and not report.duplicate_verify
     ):
         if mechanical_only:
             # #4027 review: this invocation deliberately dropped every
@@ -4587,6 +4589,15 @@ def drive_queue_sweep(
                 f"  {outcome.get('repo')}#{outcome.get('issue')} "
                 f"action={outcome.get('action')}: {outcome.get('detail')}"
             )
+    # #4482: the duplicate-citation sibling of *already_done_verify* above --
+    # same "own section, may be the ONLY thing this round touched" shape.
+    if report.duplicate_verify:
+        click.echo("\nduplicate-citing premise refusal(s) verified:")
+        for outcome in report.duplicate_verify:
+            click.echo(
+                f"  {outcome.get('repo')}#{outcome.get('issue')} "
+                f"action={outcome.get('action')}: {outcome.get('detail')}"
+            )
     if dry_run:
         if report.followthrough or report.refile:
             click.echo(
@@ -4605,6 +4616,7 @@ def drive_queue_sweep(
         or report.conflict_fix_ceiling_pending
         or report.config_drift_fix
         or report.already_done_verify
+        or report.duplicate_verify
     ):
         click.echo(
             f"{report.rows_observed} row(s) observed and decided — read the log later with "

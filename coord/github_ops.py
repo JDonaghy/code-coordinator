@@ -1295,6 +1295,7 @@ def is_epic_issue(repo: str, issue_number: int) -> bool:
 
 def close_issue(
     repo: str, issue_number: int, *, comment: str | None = None, force: bool = False,
+    reason: str | None = None,
 ) -> None:
     """Close a GitHub issue, optionally posting *comment* first.
 
@@ -1314,6 +1315,10 @@ def close_issue(
     close path in the codebase funnels through here, so this single guard
     covers all of them.
 
+    *reason* (#4482) passes ``gh issue close --reason <reason>`` through
+    unchanged (e.g. ``"not_planned"`` for a confirmed duplicate) — ``None``
+    (the default) omits the flag entirely, GitHub's own "completed" default.
+
     Shells out directly rather than through :func:`_gh` because idempotency
     on "already closed" needs the exit code + stderr text *without*
     :func:`_gh`'s raise-on-nonzero contract in the way — but still records
@@ -1332,6 +1337,8 @@ def close_issue(
     if comment:
         post_issue_comment(repo, issue_number, comment)
     args = ["issue", "close", str(issue_number), "--repo", repo]
+    if reason:
+        args.extend(["--reason", reason])
     _t0 = time.monotonic()
     try:
         result = subprocess.run(
@@ -4078,6 +4085,96 @@ def branch_commits_ahead(repo: str, base: str, branch: str) -> int | None:
     if not isinstance(ahead, int) or isinstance(ahead, bool):
         return None
     return ahead
+
+
+def is_commit_reachable_from_branch(repo: str, base: str, sha: str) -> bool | None:
+    """Is *sha* an ancestor of (or equal to) *base*'s current tip — i.e. is
+    it actually merged on *base* — on GitHub's own three-dot compare API?
+
+    #4482: this is the mechanical half of "a premise refusal citing an
+    already-merged commit is a candidate for already-done/duplicate,
+    not just a worker's say-so" — the SAME ``compare/{base}...{head}`` call
+    :func:`branch_commits_ahead` already uses, read for its ``status``
+    field instead of ``ahead_by``: GitHub reports ``"identical"`` when
+    *sha* IS *base*'s tip and ``"behind"`` when *base* has moved past it
+    but *sha* is still an ancestor — either way, *sha* is reachable from
+    *base*. ``"ahead"``/``"diverged"`` mean *sha* is NOT on *base* (it adds
+    commits *base* doesn't have, or the two have no ancestor relationship
+    that compare could call out), both of which read ``False``.
+
+    Returns ``None`` — never a guessed ``True``/``False`` — on any ``gh``
+    failure, an unparseable payload, or a missing/unrecognised ``status``:
+    callers MUST treat ``None`` as "cannot confirm" and keep whatever park
+    they already had, the same fail-closed polarity every other verification
+    gate in this sweep uses.
+    """
+    if not repo or not base or not sha:
+        return None
+    try:
+        raw = _gh(
+            "api", f"repos/{repo}/compare/{base}...{sha}",
+            caller="github_ops.is_commit_reachable_from_branch",
+        )
+        cmp = json.loads(raw)
+    except Exception:  # noqa: BLE001 — unknown, never a guessed verdict
+        return None
+    if not isinstance(cmp, dict):
+        return None
+    status = cmp.get("status")
+    if status in ("identical", "behind"):
+        return True
+    if status in ("ahead", "diverged"):
+        return False
+    return None
+
+
+def issue_closed_by_merged_pr(repo: str, issue_number: int) -> str | None:
+    """The merge-commit SHA of the first MERGED pull request GitHub records
+    as having closed *issue_number*, or ``None`` when there isn't one (the
+    issue is open, was closed some other way, or no closing PR is merged).
+
+    #4482: the mechanical check for a premise refusal that cites a *closed
+    issue* rather than a commit SHA directly ("duplicate of #3647") —
+    reads the GraphQL ``closedByPullRequestsReferences`` connection (the
+    same "ask GitHub's own linkage, never re-derive it from prose" posture
+    as :func:`get_issue_parent`'s ``parent`` field) rather than guessing
+    from the issue's bare ``state``/``stateReason``, which cannot
+    distinguish "closed by a merge" from "closed by hand".
+
+    Returns ``None`` on any ``gh``/GraphQL failure or unparseable payload —
+    fail-closed, same polarity as :func:`is_commit_reachable_from_branch`.
+    """
+    try:
+        owner, name = repo.split("/", 1)
+    except ValueError:
+        return None
+    query = (
+        f"query {{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{\n"
+        f"  issue(number: {issue_number}) {{ closedByPullRequestsReferences(first: 10) {{\n"
+        f"    nodes {{ merged mergeCommit {{ oid }} }}\n"
+        f"  }} }}\n"
+        f"}} }}"
+    )
+    try:
+        data = _gh_json("api", "graphql", "-f", f"query={query}", default={},
+            caller="github_ops.issue_closed_by_merged_pr")
+    except RuntimeError:
+        return None
+    data_field = data.get("data") if isinstance(data, dict) else None
+    repo_data = data_field.get("repository") if isinstance(data_field, dict) else None
+    issue_data = repo_data.get("issue") if isinstance(repo_data, dict) else None
+    refs = issue_data.get("closedByPullRequestsReferences") if isinstance(issue_data, dict) else None
+    nodes = refs.get("nodes") if isinstance(refs, dict) else None
+    if not isinstance(nodes, list):
+        return None
+    for node in nodes:
+        if not isinstance(node, dict) or not node.get("merged"):
+            continue
+        merge_commit = node.get("mergeCommit")
+        oid = merge_commit.get("oid") if isinstance(merge_commit, dict) else None
+        if oid:
+            return str(oid)
+    return None
 
 
 def branch_commits_ahead_for_assignment(assignment: Any, config: Any) -> int | None:

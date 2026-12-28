@@ -819,6 +819,72 @@ def classify_zero_commit_outcome(
     return None
 
 
+# ── Duplicate-citing premise refusal (#4482) ────────────────────────────────
+#
+# A #3164 premise refusal can refute the issue's premise by pointing at a
+# SPECIFIC other issue or commit that already shipped the same work ("this
+# is a duplicate of #3647, already merged as `8413a672c`") rather than
+# either shape `classify_zero_commit_outcome` already recognises (an unmet
+# prerequisite, or a bare "already implemented" finding with no checkable
+# receipt). That citation is exactly what lets a sweep MECHANICALLY confirm
+# the finding — ask git/GitHub whether the named SHA is actually reachable
+# from the base branch, or whether the named issue is actually closed by a
+# merged PR — rather than trusting the worker's prose the way the #3931
+# already-done markers above do.
+#
+# Detected independently of `_PREMISE_REFUSAL_MARKERS`/`WORK_OUTCOME:`: a
+# citation is recognised whether or not the worker's wording also happens to
+# match one of those, since the citation is the strictly stronger,
+# checkable signal — this module stays the prose-reading half of #4482's
+# fix, and never itself calls `git`/`gh`; `coord.board_doctor` owns the
+# actual mechanical verification against the SHA/issue handed back here.
+_DUPLICATE_WORDING_RE = re.compile(
+    r"duplicate of|already merged|already landed|already shipped|"
+    r"already fixed|already on\b",
+    re.IGNORECASE,
+)
+#: A commit SHA the worker's own note quotes as inline code — the one
+#: formatting convention both #4482 field reports (quadraui#3735/#3898)
+#: used. Requires backticks rather than a bare hex run: an undelimited
+#: 7+ character lowercase-hex word turns up in ordinary English prose far
+#: too often (e.g. "a decade ago, deadline") to trust without one.
+_CITED_SHA_RE = re.compile(r"`([0-9a-f]{7,40})`")
+#: A `#N` issue reference anywhere in the note. Deliberately unanchored to
+#: a specific preceding keyword (unlike `_CITED_SHA_RE`'s backtick
+#: requirement) — "duplicate of #3647", "(Fixes #3887)", and "closed by
+#: #3887" all cite the same way GitHub's own closing-keyword convention
+#: does, and #4482's own evidence shows both shapes in the wild.
+_CITED_ISSUE_RE = re.compile(r"#(\d+)")
+
+
+@dataclass(frozen=True)
+class DuplicateCitation:
+    """A worker's own premise-refusal note citing a verifiable receipt
+    (#4482) for its "this is already done elsewhere" finding — a commit SHA
+    and/or a GitHub issue number. At least one of `sha`/`issue_number` is
+    always set; see :func:`extract_duplicate_citation`."""
+
+    sha: str = ""
+    issue_number: int | None = None
+
+
+def extract_duplicate_citation(text: str | None) -> DuplicateCitation | None:
+    """A verifiable commit-SHA and/or issue-number citation inside a
+    worker's premise-refusal note (#4482), or ``None`` when *text* does not
+    read as this shape at all (no "duplicate of"/"already merged" wording)
+    or reads as it but names nothing a sweep could actually go check.
+    """
+    if not text or not _DUPLICATE_WORDING_RE.search(text):
+        return None
+    sha_match = _CITED_SHA_RE.search(text)
+    issue_match = _CITED_ISSUE_RE.search(text)
+    sha = sha_match.group(1) if sha_match else ""
+    issue_number = int(issue_match.group(1)) if issue_match else None
+    if not sha and issue_number is None:
+        return None
+    return DuplicateCitation(sha=sha, issue_number=issue_number)
+
+
 # ── Field extraction helpers ────────────────────────────────────────────────
 
 
