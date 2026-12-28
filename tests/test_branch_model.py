@@ -362,18 +362,24 @@ class TestGatherStackPrereqFacts:
 
 class TestResolveStackingForDispatch:
     def test_empty_after_declines(self) -> None:
-        assert resolve_stacking_for_dispatch(
+        result = resolve_stacking_for_dispatch(
             [], repo_github_for=lambda r: "acme/api", board=_Board(),
-        ) is None
+        )
+        assert result.stack is None
+        assert result.blocked is False
 
-    def test_two_unmet_edges_declines(self) -> None:
+    def test_two_unmet_edges_blocks_dispatch(self) -> None:
+        """#4497 review (blocking finding 1): more than one genuinely unmet
+        edge at dispatch time must REFUSE, not silently fall back to the
+        repo base branch."""
         result = resolve_stacking_for_dispatch(
             ["acme#1", "acme#2"],
             repo_github_for=lambda r: "acme/api",
             board=_Board(),
             issue_is_landed=lambda repo, issue: False,
         )
-        assert result is None
+        assert result.stack is None
+        assert result.blocked is True
 
     def test_one_landed_one_stackable_edge_stacks(self) -> None:
         board = _Board(completed=[
@@ -396,8 +402,51 @@ class TestResolveStackingForDispatch:
                 board=board,
                 issue_is_landed=lambda repo, issue: issue == 1,
             )
-        assert result is not None
-        assert result.label == "acme#54@deadbeef"
+        assert result.blocked is False
+        assert result.stack is not None
+        assert result.stack.label == "acme#54@deadbeef"
+
+    def test_all_edges_landed_declines_without_blocking(self) -> None:
+        """Every edge already landed (the ordinary, non-stacking case) must
+        return a plain, non-blocking decline — the repo base branch is
+        exactly right here, nothing should be refused."""
+        result = resolve_stacking_for_dispatch(
+            ["acme#1"],
+            repo_github_for=lambda r: "acme/api",
+            board=_Board(),
+            issue_is_landed=lambda repo, issue: True,
+        )
+        assert result.stack is None
+        assert result.blocked is False
+
+    def test_one_unmet_edge_no_longer_stackable_blocks_dispatch(self) -> None:
+        """#4497 review (blocking finding 1): the tick's own stale read
+        thought this row's sole unmet edge was in-flight and approved;
+        a fresh dispatch-time read finds it no longer qualifies (e.g. the
+        approval no longer covers the branch's current head). Dispatch
+        must refuse, never fall back to the repo base branch."""
+        board = _Board(completed=[
+            _Assignment(
+                repo_name="acme", issue_number=54, branch="issue-54-x",
+                assignment_id="a1",
+            )
+        ])
+        import coord.branch_model as bm
+
+        with (
+            patch("coord.state.get_drive_queue_entry", lambda repo, issue: None),
+            patch.object(bm.github_ops, "find_pr_for_branch", lambda repo, branch: {"number": 1}),
+            patch.object(bm.github_ops, "get_branch_sha", lambda repo, branch: "deadbeef"),
+            patch("coord.merge_queue.head_already_approved", lambda board, **kw: False),
+        ):
+            result = resolve_stacking_for_dispatch(
+                ["acme#54"],
+                repo_github_for=lambda r: "acme/api",
+                board=board,
+                issue_is_landed=lambda repo, issue: False,
+            )
+        assert result.stack is None
+        assert result.blocked is True
 
     def test_default_issue_is_landed_uses_live_gh_check(self) -> None:
         import coord.branch_model as bm
@@ -406,21 +455,73 @@ class TestResolveStackingForDispatch:
             result = resolve_stacking_for_dispatch(
                 ["acme#1"], repo_github_for=lambda r: "acme/api", board=_Board(),
             )
-        # the only edge reads as landed -> nothing left to stack on
-        assert result is None
+        # the only edge reads as landed -> nothing left to stack on, and
+        # nothing to refuse either.
+        assert result.stack is None
+        assert result.blocked is False
+
+    def test_default_closed_or_merged_falls_back_to_drive_queue_row_state(self) -> None:
+        """#2096 review: a dep whose PR already merged into base but whose
+        GitHub issue stayed open (the quadraui-style case) must still read
+        as landed at dispatch time — via the dep's OWN persisted
+        drive-queue row state — exactly like `facts.landed`/`already_done`
+        already does at tick time."""
+        import coord.branch_model as bm
+
+        with (
+            patch.object(bm.github_ops, "get_issue", lambda repo, issue: {"state": "OPEN"}),
+            patch(
+                "coord.state.get_drive_queue_entry",
+                lambda repo, issue: {"state": "done"},
+            ),
+        ):
+            result = resolve_stacking_for_dispatch(
+                ["acme#1"], repo_github_for=lambda r: "acme/api", board=_Board(),
+            )
+        assert result.stack is None
+        assert result.blocked is False
+
+    def test_release_gated_closed_dep_still_reads_as_unmet(self) -> None:
+        """#2096 review: a release-gated upstream-gap dep (#4346) whose
+        issue is closed must NOT read as landed at dispatch time — exactly
+        like `unmet_hard_after_for_stacking` already refuses to treat it as
+        landed at tick time. Previously dispatch's raw `issue closed` check
+        ignored release-gating entirely."""
+        import coord.branch_model as bm
+
+        with (
+            patch.object(bm.github_ops, "get_issue", lambda repo, issue: {"state": "CLOSED"}),
+            patch("coord.drive_queue.is_release_gated_upstream_gap", lambda *a: True),
+        ):
+            result = resolve_stacking_for_dispatch(
+                ["acme#1"],
+                repo_github_for=lambda r: "acme/api",
+                board=_Board(),
+                entry_repo="acme",
+                entry_issue=99,
+            )
+        # the edge still reads as unmet (release-gated), and with only one
+        # edge and no stackable parent facts available, dispatch must
+        # refuse rather than silently use the base branch.
+        assert result.stack is None
+        assert result.blocked is True
 
     def test_default_issue_is_landed_fails_open_on_gh_error(self) -> None:
         """A gh error must read as "still unmet" (fail open to NOT landed),
-        never silently treated as landed."""
+        never silently treated as landed — and with no stackable parent
+        facts available either, dispatch must refuse rather than fall back
+        to the base branch."""
         import coord.branch_model as bm
 
         def boom(*a):
             raise RuntimeError("gh: not authenticated")
 
-        with patch.object(bm.github_ops, "get_issue", boom):
+        with (
+            patch.object(bm.github_ops, "get_issue", boom),
+            patch("coord.state.get_drive_queue_entry", lambda repo, issue: None),
+        ):
             result = resolve_stacking_for_dispatch(
                 ["acme#1"], repo_github_for=lambda r: "acme/api", board=_Board(),
             )
-        # unmet but no stackable facts available -> still None, but via the
-        # "no in-flight parent found" path, not a false "landed" reading.
-        assert result is None
+        assert result.stack is None
+        assert result.blocked is True

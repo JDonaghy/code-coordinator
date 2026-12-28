@@ -16,6 +16,7 @@ from coord.config import (
     AcceptanceDriverConfig,
     Config,
     ModelsConfig,
+    PipelineConfig,
     PreflightGuardConfig,
     PreflightGuardRepoConfig,
     ProviderDef,
@@ -23,6 +24,7 @@ from coord.config import (
     ReviewsConfig,
     SmokeRule,
     SmokeTestsConfig,
+    StackingConfig,
 )
 from coord.dispatch import (
     EPIC_DECOMPOSE_CONTRACT,
@@ -1195,6 +1197,119 @@ class TestDispatch:
         with pytest.raises(ValueError, match="repo_path") as exc:
             dispatch(p, cfg)
         assert not isinstance(exc.value, DispatchRefused)
+
+
+class TestStackingDispatch:
+    """#4497 (and its review): `dispatch()`'s own stacking wiring — the
+    chokepoint that re-derives the stacking decision fresh and acts on it,
+    independent of `TestResolveStackingForDispatch` in
+    `tests/test_branch_model.py`, which covers the resolution itself."""
+
+    def _stacking_config(self) -> Config:
+        return Config(
+            repos=[Repo(name="api", github="acme/api")],
+            machines=[Machine(
+                name="laptop", host="laptop.tailnet", repos=["api"],
+                repo_paths={"api": "/home/user/src/api"},
+            )],
+            pipeline=PipelineConfig(
+                stacking=StackingConfig(repo_overrides={"api": True}),
+            ),
+        )
+
+    @patch("coord.dispatch.httpx.post")
+    def test_stacking_disabled_by_default_leaves_branch_unchanged(
+        self, mock_post: MagicMock, config: Config, proposal: Proposal,
+    ) -> None:
+        """`stacking: false` (the default, `config` fixture has no
+        `pipeline.stacking` override) must change nothing — not even a
+        lookup of the drive-queue row."""
+        mock_post.return_value = MagicMock(json=MagicMock(return_value={"ok": True}))
+        with patch("coord.state.get_drive_queue_entry") as mock_get_row:
+            result = dispatch(proposal, config)
+        mock_get_row.assert_not_called()
+        assert mock_post.call_args.kwargs["json"]["branch"] == "main"
+        assert "_stacked_on" not in result
+
+    @patch("coord.dispatch.httpx.post")
+    def test_stacking_dispatches_from_parent_branch_and_persists_stacked_on(
+        self, mock_post: MagicMock, proposal: Proposal,
+    ) -> None:
+        """Acceptance criterion #1: a row with an in-flight, approved hard
+        pre-req, in a repo opted into `pipeline.stacking`, dispatches Work
+        from the parent's branch and records `stacked_on` — on the
+        drive-queue row AND on the dispatch result (#4496's seam)."""
+        from coord.branch_model import StackDispatchResolution, StackPrereqFacts
+
+        mock_post.return_value = MagicMock(json=MagicMock(return_value={"ok": True}))
+        row = {"repo_name": "api", "issue_number": 10, "after_json": ["api#5"]}
+        decision = StackDispatchResolution(
+            stack=StackPrereqFacts(
+                repo="api", issue=5, branch="issue-5-parent",
+                head_sha="deadbeef", pr_open=True, approved=True,
+            ),
+        )
+        with (
+            patch("coord.state.get_drive_queue_entry", return_value=row),
+            patch("coord.state.update_drive_queue_entry") as mock_update,
+            patch("coord.branch_model.resolve_stacking_for_dispatch", return_value=decision),
+        ):
+            result = dispatch(proposal, self._stacking_config())
+        assert mock_post.call_args.kwargs["json"]["branch"] == "issue-5-parent"
+        assert result["_stacked_on"] == "api#5@deadbeef"
+        mock_update.assert_called_once_with("api", 10, stacked_on="api#5@deadbeef")
+
+    @patch("coord.dispatch.httpx.post")
+    def test_stacking_blocked_refuses_dispatch(
+        self, mock_post: MagicMock, proposal: Proposal,
+    ) -> None:
+        """#4497 review (blocking finding 1): when the dispatch-time
+        re-derivation finds the row's pre-req no longer qualifies as a
+        stacking parent, `dispatch()` must refuse rather than silently
+        fall back to the repo base branch — nothing gets POSTed to the
+        agent."""
+        from coord.branch_model import StackDispatchResolution
+
+        row = {"repo_name": "api", "issue_number": 10, "after_json": ["api#5"]}
+        with (
+            patch("coord.state.get_drive_queue_entry", return_value=row),
+            patch("coord.state.update_drive_queue_entry") as mock_update,
+            patch(
+                "coord.branch_model.resolve_stacking_for_dispatch",
+                return_value=StackDispatchResolution(blocked=True),
+            ),
+            pytest.raises(ValueError),
+        ):
+            dispatch(proposal, self._stacking_config())
+        mock_post.assert_not_called()
+        mock_update.assert_not_called()
+
+    @patch("coord.dispatch.httpx.post")
+    def test_stacking_clears_stale_stacked_on_when_no_longer_stacking(
+        self, mock_post: MagicMock, proposal: Proposal,
+    ) -> None:
+        """#4497 review (non-blocking): a re-dispatch of a row that is no
+        longer stacking (e.g. the parent landed) must clear a previously
+        recorded `stacked_on`, not leave a stale parent on the row."""
+        from coord.branch_model import StackDispatchResolution
+
+        mock_post.return_value = MagicMock(json=MagicMock(return_value={"ok": True}))
+        row = {
+            "repo_name": "api", "issue_number": 10, "after_json": ["api#5"],
+            "stacked_on": "api#5@oldsha",
+        }
+        with (
+            patch("coord.state.get_drive_queue_entry", return_value=row),
+            patch("coord.state.update_drive_queue_entry") as mock_update,
+            patch(
+                "coord.branch_model.resolve_stacking_for_dispatch",
+                return_value=StackDispatchResolution(),
+            ),
+        ):
+            result = dispatch(proposal, self._stacking_config())
+        assert mock_post.call_args.kwargs["json"]["branch"] == "main"
+        assert "_stacked_on" not in result
+        mock_update.assert_called_once_with("api", 10, stacked_on="")
 
 
 class TestDispatchWithRetryForwardsPrLivenessEnsurer:
