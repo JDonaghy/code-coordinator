@@ -3117,7 +3117,7 @@ def duplicate_citation_evidence(
     note = _premise_refusal_worker_note(repo_name, issue_number, config=config)
     if not note:
         return None, ""
-    return extract_duplicate_citation(note), note
+    return extract_duplicate_citation(note, own_issue_number=issue_number), note
 
 
 def verify_duplicate_citation(
@@ -3140,6 +3140,17 @@ def verify_duplicate_citation(
     failure, a SHA that is NOT reachable, an issue that is NOT closed by a
     merged PR) — fails CLOSED, same posture as every other "may this sweep
     act" gate in this module.
+
+    The cited SHA is first compared against the branch's OWN current tip
+    (:func:`coord.github_ops.get_branch_sha`) and skipped — falling through
+    to the issue-number check instead of confirming — when it IS the tip
+    (full match or an abbreviation of it either way): the tip is always
+    trivially "reachable from itself", so a note that merely quotes the
+    commit a worker happened to run on (e.g. "worker on `b58b11dc73a1`",
+    next to unrelated "already on develop" wording) would otherwise verify
+    without ever confirming anything about the cited duplicate. A `gh`
+    failure here (``get_branch_sha`` returns ``None``) skips this guard
+    rather than blocking the ordinary reachability check below.
     """
     from coord import github_ops  # noqa: PLC0415
 
@@ -3147,7 +3158,16 @@ def verify_duplicate_citation(
     branch = (getattr(repo_cfg, "default_branch", None) or "main") if repo_cfg is not None else "main"
     github_repo = _github_slug(repo_name, config)
 
-    if citation.sha:
+    tip_sha = github_ops.get_branch_sha(github_repo, branch)
+    sha_is_branch_tip = bool(
+        citation.sha and tip_sha
+        and (
+            tip_sha.lower().startswith(citation.sha.lower())
+            or citation.sha.lower().startswith(tip_sha.lower())
+        )
+    )
+
+    if citation.sha and not sha_is_branch_tip:
         reachable = github_ops.is_commit_reachable_from_branch(github_repo, branch, citation.sha)
         if reachable:
             return AlreadyDoneVerification(
@@ -3166,7 +3186,12 @@ def verify_duplicate_citation(
             )
 
     detail_parts = []
-    if citation.sha:
+    if citation.sha and sha_is_branch_tip:
+        detail_parts.append(
+            f"commit `{citation.sha}` is just `origin/{branch}`'s own current "
+            "tip, which proves nothing about the cited duplicate"
+        )
+    elif citation.sha:
         detail_parts.append(f"commit `{citation.sha}` is not confirmed reachable from `origin/{branch}`")
     if citation.issue_number is not None:
         detail_parts.append(f"#{citation.issue_number} is not confirmed closed by a merged PR")
