@@ -8120,7 +8120,17 @@ def _fetch_live_prereq_terminal(
                 # resolves through the `dep_state is not None` branch
                 # instead, which the `targets`/`work_is_terminal` call
                 # below already covers).
-                if dep not in states:
+                #
+                # #4480 review: a `reopened` dep is excluded outright, not
+                # just left to the `pr_is_merged` probe below. `IssueFacts.
+                # landed` refuses a `merged` witness on purpose while the
+                # issue is open and reopened (#3384/#3380) — a second,
+                # disagreeing answer to "has this dep landed?" from this
+                # branch-scoped live probe would re-release the exact stale
+                # merge that guard exists to block (the dep's old
+                # `issue-N-*` branch tip is still the merged commit, since
+                # no rework has pushed yet). One question, one answer.
+                if dep not in states and not facts.reopened:
                     open_targets.add(dep)
                 continue
             targets.add(dep)

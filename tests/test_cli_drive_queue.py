@@ -2770,6 +2770,52 @@ def test_a_dependent_launches_when_its_open_unqueued_prereqs_branch_already_merg
     assert len(launches) == 1, launches
 
 
+def test_a_dependent_still_defers_when_its_reopened_prereqs_old_branch_merged(
+    cli, seed, launches, monkeypatch, coord_db
+):
+    """#4480 review: a REOPENED pre-req must not be released by the
+    branch-scoped `pr_is_merged` probe even though its OLD `issue-N-*`
+    branch tip is still the stale merged commit. `IssueFacts.landed`
+    already refuses a bare `merged` witness once the issue is open AND
+    carries GitHub's own `reopened` state reason (#3384/#3380 — a PR
+    merged with its goal unmet, reopened, and every `--after` entry
+    released anyway on the strength of that stale merge). The live probe
+    this fix adds (`_fetch_live_prereq_terminal`'s `open_targets` loop)
+    must answer the SAME way, not re-introduce the #3380 shape through a
+    second "has this landed?" check that disagrees with `IssueFacts.
+    landed`."""
+    seed(issues={1654: "open"})
+    backends.upsert_issue(
+        coord_db, repo_name=REPO, number=1650, title="issue 1650",
+        state="open", state_reason="reopened",
+    )
+    coord_db.commit()
+    cli("add", REPO, "1654", "--after", "1650")
+
+    import coord.github_ops as github_ops
+
+    monkeypatch.setattr(
+        github_ops,
+        "list_remote_branch_names",
+        lambda repo_github: (
+            {"issue-1650-fix"} if repo_github == "john/claude-coordinator" else set()
+        ),
+    )
+    monkeypatch.setattr(
+        github_ops,
+        "pr_is_merged",
+        lambda repo_github, branch: (
+            repo_github == "john/claude-coordinator" and branch == "issue-1650-fix"
+        ),
+    )
+
+    result = cli("tick")
+    assert result.exit_code == 0, result.output
+    dependent = queued(1654)
+    assert dependent["state"] == "waiting"  # NOT released on the stale merge
+    assert launches == []
+
+
 def test_a_leaf_blocked_entry_with_no_dependents_reconciles_to_done_via_a_live_recheck(
     cli, seed, launches, monkeypatch,
 ):
