@@ -5769,6 +5769,49 @@ def test_checks_pending_retries_for_real_without_spending_an_attempt():
         assert counters.merge_attempts == 0
 
 
+def test_pending_status_whose_own_last_attempt_saw_ci_running_does_not_spend_an_attempt():
+    """#4483 (quadraui#3885): the board's own `merge_reason` can lag this
+    drive's own last `coord merge --only` attempt — a status='PENDING'
+    reading with NO reason at all, right after a conflict-fix rebase
+    restarted CI, while that same last attempt's own captured diagnostic
+    plainly read `checks_pending — CI running: ...`. The
+    `is_ci_pending_reason(state.merge_reason)` branch above cannot catch
+    this (merge_reason is empty, not a status=="" case), but this drive's
+    own first-hand diagnostic already answers the question — no attempt
+    should be spent re-learning it."""
+    counters = DriveCounters()
+    opts = DriveOptions(machine="precision", max_merge_attempts=2)
+    counters.last_merge_diagnostic = (
+        "  quadraui #3885 (fix-3885): checks_pending — CI running: build, "
+        "test, gtk, quadraui-py\n\nSummary (--only): pending=1"
+    )
+    s = approved_work(merge_status="PENDING", merge_reason="")
+
+    for _ in range(5):
+        action = step(s, opts, counters=counters)
+        assert action.kind == RUN
+        assert action.command == ("merge", "--only", "w1", "--method", "rebase")
+        assert counters.merge_attempts == 0
+
+
+def test_pending_status_with_a_stale_ci_running_diagnostic_eventually_spends_once_resolved():
+    """Once a FRESH attempt's diagnostic no longer names CI as still
+    running (the status quo once it resolves one way or the other), this
+    drive falls back to spending an ordinary attempt — the #4483 exemption
+    only ever defers, never waives, the budget."""
+    counters = DriveCounters()
+    opts = DriveOptions(machine="precision", max_merge_attempts=2)
+    counters.last_merge_diagnostic = (
+        "  quadraui #3885 (fix-3885): checks_failed — checks failed: build "
+        "(failure)"
+    )
+    s = approved_work(merge_status="PENDING", merge_reason="")
+
+    action = step(s, opts, counters=counters)
+    assert action.kind == RUN
+    assert counters.merge_attempts == 1
+
+
 def test_checks_pending_reason_is_recognised_via_the_shared_predicate_not_ad_hoc_text():
     """Guards against a future edit accidentally narrowing the match to the
     board-render wording only — `process()`'s live `entry.error` uses the
