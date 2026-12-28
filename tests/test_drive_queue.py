@@ -43,6 +43,7 @@ from coord.drive_queue import (
     UNREACHABLE_WAIT_CAUSE_DISPATCH_FAILURE,
     UNREACHABLE_WAIT_CAUSE_NEEDS_DECOMPOSITION,
     UNREACHABLE_WAIT_CAUSE_NEVER_DISPATCHED,
+    UNREACHABLE_WAIT_CAUSE_OPEN_UNQUEUED_PREREQ,
     UNREACHABLE_WAIT_CAUSE_PREMISE_REFUSAL,
     UNREACHABLE_WAIT_CAUSE_UPSTREAM_GAP_PARK,
     UNREACHABLE_WAIT_MIN_DEFERRALS,
@@ -60,6 +61,8 @@ from coord.drive_queue import (
     detect_unreachable_waits,
     diagnose_blocked_after,
     is_benign_queue_alert_command,
+    is_open_unqueued_prereq_reason,
+    is_unreachable_wait,
     is_unreachable_wait_shape,
     compute_leg_counts,
     dispatch_type_for_labels,
@@ -4130,6 +4133,85 @@ def test_the_real_default_checkers_read_through_to_the_real_modules(monkeypatch)
     )
     assert plan.launch is not None
     assert plan.launch.issue == 70
+
+
+# ── #4480: an `after=` edge to a dep that is open on GitHub but has no
+# queue row at all — the beekeeper-quadraui#20/21/22/23/19 shape (a
+# hand-merged fork PR into a non-default branch never closes its issue).
+# An order-only edge has nothing left to order behind once that dep is
+# unqueued, so it releases; a hard edge still defers, UNLESS a live recheck
+# this tick already confirms the dep's own branch merged.
+
+
+def test_an_order_only_edge_to_an_open_unqueued_prereq_launches(monkeypatch):
+    monkeypatch.setattr(
+        "coord.drive_queue.is_ordering_only_after_edge", lambda repo, issue, dep: True,
+    )
+    dep_key = entry_key(REPO, 18)
+    entries = [entry(22, position=0, after=(dep_key,))]
+    plan = plan_tick(entries, board(open_=(18,)), capacity=1)
+    assert plan.launch is not None
+    assert plan.launch.issue == 22
+
+
+def test_a_plain_edge_to_an_open_unqueued_prereq_still_defers(monkeypatch):
+    """Unaffected control case: a plain operator/epic edge keeps the
+    pre-#4480 deferral — only a declared/predicted order-only edge may
+    skip ahead of a dep that was never queued."""
+    monkeypatch.setattr(
+        "coord.drive_queue.is_ordering_only_after_edge", lambda repo, issue, dep: False,
+    )
+    dep_key = entry_key(REPO, 18)
+    entries = [entry(22, position=0, after=(dep_key,))]
+    plan = plan_tick(entries, board(open_=(18,)), capacity=1)
+    assert plan.launch is None
+    [deferral] = plan.deferrals
+    assert deferral.key == entry_key(REPO, 22)
+    assert deferral.reason == f"waiting on {dep_key} (open, not queued)"
+
+
+def test_a_hard_edge_to_an_open_unqueued_prereq_launches_via_live_terminal_recheck(
+    monkeypatch,
+):
+    """#4480's third fix: a dep that stays open forever (a hand-merged PR
+    into a non-default branch) is only ever caught by a LIVE recheck —
+    `live_prereq_terminal` confirming *this tick* that its own branch
+    already merged, the same #2602 recovery signal every other "treat dep
+    as landed" branch in `_resolve_prereqs` already trusts."""
+    monkeypatch.setattr(
+        "coord.drive_queue.is_ordering_only_after_edge", lambda repo, issue, dep: False,
+    )
+    dep_key = entry_key(REPO, 18)
+    entries = [entry(22, position=0, after=(dep_key,))]
+    plan = plan_tick(
+        entries, board(open_=(18,)), capacity=1,
+        live_prereq_terminal={dep_key: True},
+    )
+    assert plan.launch is not None
+    assert plan.launch.issue == 22
+
+
+def test_a_release_gated_open_unqueued_prereq_blocks_despite_the_live_recheck(
+    monkeypatch,
+):
+    """#4346's gate applies here too: a release-gated dep (an auto-filed
+    `BLOCKED_ON_UPSTREAM` package dependency) that merely merged its own
+    branch is not the same fact as a published release."""
+    monkeypatch.setattr(
+        "coord.drive_queue.is_ordering_only_after_edge", lambda repo, issue, dep: False,
+    )
+    monkeypatch.setattr(
+        "coord.drive_queue.is_release_gated_upstream_gap",
+        lambda entry_repo, entry_issue, dep: True,
+    )
+    dep_key = entry_key(REPO, 18)
+    entries = [entry(22, position=0, after=(dep_key,))]
+    plan = plan_tick(
+        entries, board(open_=(18,)), capacity=1,
+        live_prereq_terminal={dep_key: True},
+    )
+    assert plan.launch is None
+    assert [b.key for b in plan.blocked] == [entry_key(REPO, 22)]
 
 
 # ── plan_tick: self-healing a `done` row written before the board caught
@@ -11444,6 +11526,89 @@ def test_describe_unreachable_wait_names_the_cause_and_age_when_a_clock_is_given
     assert "stuck 13h" in rendered
     # No clock given: the age clause degrades away rather than guessing one.
     assert "stuck" not in describe_unreachable_wait(waits[0])
+
+
+# ── #4480: a HARD `--after` edge to a dep that is open on GitHub but has no
+# queue row is a THIRD `is_unreachable_wait_shape`, for `waiting` rather than
+# `blocked`/`parked` rows — the beekeeper-quadraui#22 incident (deferrals=129,
+# `alert: (none)` the whole time).
+
+
+def test_is_unreachable_wait_shape_recognises_an_open_unqueued_prereq_wait():
+    stuck = entry(
+        22, state=STATE_WAITING, attempts=0, deferrals=130,
+        last_reason=f"waiting on {entry_key(REPO, 18)} (open, not queued)",
+    )
+    assert is_unreachable_wait_shape(stuck) is True
+    assert classify_unreachable_wait_cause(stuck) == UNREACHABLE_WAIT_CAUSE_OPEN_UNQUEUED_PREREQ
+
+
+def test_is_unreachable_wait_shape_rejects_a_plain_waiting_row():
+    """A `waiting` row deferring for any OTHER reason (a plain in-flight
+    pre-req, a pace hold, ...) must not be flagged — this shape is scoped
+    exactly to `_resolve_prereqs`'s own "open, not queued" text."""
+    plain = entry(23, state=STATE_WAITING, attempts=0, deferrals=130, last_reason="")
+    assert is_unreachable_wait_shape(plain) is False
+    queued_dep = entry(
+        24, state=STATE_WAITING, attempts=0, deferrals=130,
+        last_reason=f"waiting on {entry_key(REPO, 18)} (queued, running)",
+    )
+    assert is_unreachable_wait_shape(queued_dep) is False
+
+
+def test_open_unqueued_prereq_wait_needs_the_grace_window():
+    """Same `min_deferrals` grace every other ledger-only shape gets — a
+    row that just started deferring this way is not yet evidence of
+    anything, regardless of `attempts`."""
+    fresh = entry(
+        22, state=STATE_WAITING, attempts=3, deferrals=1,
+        last_reason=f"waiting on {entry_key(REPO, 18)} (open, not queued)",
+    )
+    assert is_unreachable_wait_shape(fresh) is True
+    assert is_unreachable_wait(fresh) is False
+
+    stuck = entry(
+        22, state=STATE_WAITING, attempts=3,
+        deferrals=UNREACHABLE_WAIT_MIN_DEFERRALS + 1,
+        last_reason=f"waiting on {entry_key(REPO, 18)} (open, not queued)",
+    )
+    assert is_unreachable_wait(stuck) is True
+
+
+def test_detect_unreachable_waits_names_both_issues_and_falls_back_to_list():
+    """#4480's own ask: "raise a status alert naming both issues" — the
+    dependent (`w.key`) and the pre-req (embedded in `w.last_reason`, which
+    `describe_unreachable_wait` now quotes verbatim). The remedy is the
+    read-only fallback, never `remove`+`add` on the dependent — re-declaring
+    the identical edge to the identical unqueued dep fixes nothing."""
+    dep_key = entry_key(REPO, 18)
+    root = entry(
+        22, state=STATE_WAITING, attempts=0,
+        deferrals=UNREACHABLE_WAIT_MIN_DEFERRALS + 1,
+        last_reason=f"waiting on {dep_key} (open, not queued)",
+    )
+    waits = detect_unreachable_waits([root])
+    assert len(waits) == 1
+    assert waits[0].cause == UNREACHABLE_WAIT_CAUSE_OPEN_UNQUEUED_PREREQ
+
+    rendered = describe_unreachable_wait(waits[0])
+    assert entry_key(REPO, 22) in rendered
+    assert dep_key in rendered
+
+    command = unreachable_wait_remedy_command(waits[0])
+    assert "remove" not in command
+    assert "coord drive-queue list" in command
+
+    alert = unreachable_wait_alert(waits)
+    assert entry_key(REPO, 22) in alert.reason
+    assert dep_key in alert.reason
+
+
+def test_is_open_unqueued_prereq_reason_matches_only_that_marker():
+    assert is_open_unqueued_prereq_reason("waiting on x#1 (open, not queued)")
+    assert not is_open_unqueued_prereq_reason("waiting on x#1 (queued, waiting)")
+    assert not is_open_unqueued_prereq_reason(None)
+    assert not is_open_unqueued_prereq_reason("")
 
 
 # ── #3016: the escalation-time remedy for a merge-gate block must be the ──

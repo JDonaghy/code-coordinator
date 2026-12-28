@@ -8031,11 +8031,18 @@ def _fetch_live_prereq_terminal(
     BOUNDED THE SAME WAY ITS SIBLINGS ARE. Only deps named by an entry
     currently ``waiting`` or ``blocked`` with a non-empty ``after=``, and
     only those the board does NOT already resolve on its own
-    (``facts.landed``, ``facts.open``, ``facts.active_work``, or a
-    ``STATE_DONE`` hit in this tick's own pre-reconcile ``states`` — i.e.
-    already known landed) make it into a live call. A queue with no
-    unresolved ``after=`` edge costs nothing here, same as
-    ``_fetch_live_blocked_gate`` costs nothing with no ``blocked`` rows.
+    (``facts.landed``, ``facts.active_work``, or a ``STATE_DONE`` hit in
+    this tick's own pre-reconcile ``states`` — i.e. already known landed)
+    make it into a live call. A queue with no unresolved ``after=`` edge
+    costs nothing here, same as ``_fetch_live_blocked_gate`` costs nothing
+    with no ``blocked`` rows.
+
+    #4480: ``facts.open`` is NOT one of those exclusions on its own — a dep
+    whose issue reads open gets its own, separate live call (branch-scoped
+    ``pr_is_merged``, never the issue-closed ``work_is_terminal`` call the
+    rest of this function makes) rather than being skipped outright, since
+    a fork/non-default-branch hand merge leaves the issue open forever and
+    ``facts.landed`` has no other way to ever see it land.
     ``states`` is approximated from *entries*' pre-tick ``state`` field
     (cheap, no I/O) rather than threaded from ``plan_tick``'s own
     in-progress reconcile — a false negative here (a dep this approximation
@@ -8073,14 +8080,48 @@ def _fetch_live_prereq_terminal(
     """
     states = {e.key: e.state for e in entries}
     targets: set[str] = set()
+    # #4480: a dep that has NO queue row at all (``dep not in states``) AND
+    # reads `facts.open` is excluded from `targets` above (the live call
+    # that builds `targets` only ever checks issue-closed, a guaranteed
+    # no-op against an issue the cache already shows open) but gets its OWN
+    # live probe here instead of being skipped outright: a hand-merged PR
+    # into a fork's non-default branch never closes its issue, so
+    # `facts.landed` never catches it either — `IssueFacts.landed`'s
+    # `merged` witness is populated only from a work-like ASSIGNMENT
+    # reaching `status == 'merged'`, which a hand merge with no coordinator
+    # assignment behind it never produces. A live, branch-scoped
+    # `pr_is_merged` read (`coord.github_ops.pr_is_merged`, the SAME
+    # "quadraui case" primitive `IssueFacts.landed`'s own docstring already
+    # names) is the only witness that can ever see this.
+    #
+    # Scoped to `dep not in states` ON PURPOSE, matching exactly the one
+    # `_resolve_prereqs` shape this feeds (its `facts.open` branch, reached
+    # only when `dep_state is None`): a dep that DOES have a queue row,
+    # whatever its state, is a case `_resolve_prereqs` resolves through an
+    # entirely different branch before `facts.open` is ever consulted, so a
+    # live call for it here would be pure waste — the #2850 bogus-`running`
+    # incident this module already handles via `targets` above, not this.
+    open_targets: set[str] = set()
     for e in entries:
         if e.state not in (STATE_WAITING, STATE_BLOCKED) or not e.after:
             continue
         for dep in e.after:
-            if dep in targets or states.get(dep) == STATE_DONE:
+            if dep in targets or dep in open_targets or states.get(dep) == STATE_DONE:
                 continue
             facts = board.facts(dep)
-            if facts.landed or facts.open or facts.active_work:
+            if facts.landed or facts.active_work:
+                continue
+            if facts.open:
+                # The #2850 bogus-`running`-row dep (present in `states`
+                # under some non-`STATE_DONE` value) is deliberately left
+                # OUT of `open_targets` — it already has a real queue row,
+                # which is exactly what keeps `_resolve_prereqs` from ever
+                # reaching its `facts.open` branch for it at all (that dep
+                # resolves through the `dep_state is not None` branch
+                # instead, which the `targets`/`work_is_terminal` call
+                # below already covers).
+                if dep not in states:
+                    open_targets.add(dep)
                 continue
             targets.add(dep)
     # #2850: a RUNNING entry about to be reconciled by `_reconcile_running`'s
@@ -8122,7 +8163,7 @@ def _fetch_live_prereq_terminal(
     # confirmation landing ahead of the cache would put it at odds with
     # the `#3863` done-row correction pass, which only ever reads the
     # cache.
-    if not targets:
+    if not targets and not open_targets:
         return {}
 
     try:
@@ -8160,6 +8201,36 @@ def _fetch_live_prereq_terminal(
                 out[dep] = True
         except Exception:  # noqa: BLE001 — leave this one dep to the fallback
             continue
+    # #4480: *dep*'s issue reads open on the cached board, so the
+    # issue-closed probe above is a guaranteed no-op for it — the only
+    # thing worth checking is whether a PR for its OWN branch already
+    # merged. There is no stored branch name for a bare `repo#issue` key
+    # (unlike a board assignment row), so this discovers it the same way
+    # `_fetch_live_dispatch_evidence` discovers an undispatched entry's
+    # branch: list the repo's remote branches and match the
+    # `issue-{N}-*` naming convention `coord assign` always uses.
+    for dep in open_targets:
+        parsed = parse_key(dep)
+        if parsed is None:
+            continue
+        repo_name, issue_number = parsed
+        repo_github = github_by_repo.get(repo_name)
+        if not repo_github:
+            continue
+        try:
+            names = _gh_ops.list_remote_branch_names(repo_github)
+        except Exception:  # noqa: BLE001 — leave this one dep to the fallback
+            continue
+        prefix = f"issue-{issue_number}-"
+        for name in names:
+            if not name.startswith(prefix):
+                continue
+            try:
+                if _gh_ops.pr_is_merged(repo_github, name):
+                    out[dep] = True
+                    break
+            except Exception:  # noqa: BLE001 — leave this one dep to the fallback
+                continue
     return out
 
 
