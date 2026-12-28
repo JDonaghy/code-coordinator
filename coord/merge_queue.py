@@ -2386,6 +2386,13 @@ class MergeGateFailure:
     waiver_flag: str   # "--skip-review" | "--skip-smoke" | "coord uat <id> --passed"
 
     def __str__(self) -> str:
+        # #4498 review: "stacked_parent" has no waiver at all (see the
+        # class docstring) — wrapping its `waiver_flag` in "waive with"
+        # reads as an instruction that doesn't exist. Every other gate's
+        # `waiver_flag` IS something to act on, so only this one skips the
+        # wrapper.
+        if self.gate == "stacked_parent":
+            return f"{self.gate} gate — {self.reason} ({self.waiver_flag})"
         return f"{self.gate} gate — {self.reason} (waive with {self.waiver_flag})"
 
 
@@ -2406,7 +2413,91 @@ def _parse_stacked_on(stacked_on: str) -> tuple[str, int] | None:
     return parse_key(repo_issue)
 
 
-def stacked_parent_block_reason(a, board=None) -> str | None:
+def _stacked_parent_landed_live(
+    parent_repo: str, parent_issue: int, board, gh_ops: "GhOps | None",
+) -> bool:
+    """Live fallback for :func:`stacked_parent_block_reason` when
+    :func:`merged_issue_keys` carries no ``MERGED`` row for the parent
+    (#4498 review).
+
+    That row only exists when the parent merged THROUGH this queue. A
+    parent merged outside it — a human merge on GitHub, or another
+    driver — never creates one, and :func:`prune_stale_queue_entries`
+    DELETES the stale non-``MERGED`` row once it notices (rather than
+    marking it ``MERGED``), so without this fallback a stacked child's
+    gate would never clear.
+
+    Checks the board's own merge witness first — any
+    :data:`~coord.models.WORK_LIKE_TYPES` assignment for the parent
+    already flipped to ``status == "merged"`` by
+    :func:`coord.reconcile.reconcile_board_merges`'s out-of-band sweep,
+    the same positive read :func:`coord.branch_model._board_work_witness`
+    gives dispatch — before paying for a live ``gh`` round trip. Falling
+    back further, it resolves the parent's most recently dispatched
+    branch off *board* and asks *gh_ops* directly: the issue closed (when
+    :func:`trust_issue_closed_for` trusts that for the parent's own
+    assignment type) OR that branch's current tip already merged — the
+    same two facts :func:`coord.github_ops.work_is_terminal` combines
+    everywhere else this module consults it.
+
+    Fails **closed** (``False``) on anything it cannot positively
+    confirm — a missing board, an unresolvable repo/branch, a missing or
+    erroring *gh_ops* method — the opposite of this module's usual
+    fail-open convention, because the cost of a false positive here is
+    letting a stacked row merge ahead of a parent that never actually
+    landed.
+    """
+    if board is None:
+        return False
+    pool = list(getattr(board, "completed", []) or []) + list(getattr(board, "active", []) or [])
+    for cand in pool:
+        if (
+            getattr(cand, "repo_name", None) == parent_repo
+            and getattr(cand, "type", None) in WORK_LIKE_TYPES
+            and getattr(cand, "issue_number", None) == parent_issue
+            and getattr(cand, "status", None) == "merged"
+        ):
+            return True
+
+    repo_cfg = board.repo(parent_repo) if hasattr(board, "repo") else None
+    repo_github = getattr(repo_cfg, "github", None)
+    if not repo_github:
+        return False
+
+    candidates = [
+        cand
+        for cand in pool
+        if getattr(cand, "repo_name", None) == parent_repo
+        and getattr(cand, "type", None) in WORK_LIKE_TYPES
+        and getattr(cand, "issue_number", None) == parent_issue
+        and getattr(cand, "branch", None)
+    ]
+    if not candidates:
+        return False
+    candidates.sort(key=lambda cand: getattr(cand, "dispatched_at", None) or 0.0)
+    latest = candidates[-1]
+
+    if gh_ops is None:
+        from coord import github_ops as gh_ops  # noqa: PLC0415
+
+    issue_is_closed = getattr(gh_ops, "issue_is_closed", None)
+    if issue_is_closed is not None and trust_issue_closed_for(getattr(latest, "type", None)):
+        try:
+            if issue_is_closed(repo_github, parent_issue):
+                return True
+        except Exception:  # noqa: BLE001 — fail closed, not open, for this gate
+            pass
+
+    pr_is_merged = getattr(gh_ops, "pr_is_merged", None)
+    if pr_is_merged is None:
+        return False
+    try:
+        return bool(pr_is_merged(repo_github, latest.branch))
+    except Exception:  # noqa: BLE001 — fail closed, not open, for this gate
+        return False
+
+
+def stacked_parent_block_reason(a, board=None, gh_ops: "GhOps | None" = None) -> str | None:
     """``None`` unless *a* (a work ``Assignment`` or a ``QueuedMerge``
     entry) is stacked on a parent pre-req (#4489/#4497) that has not itself
     merged yet — in which case this names the parent, so *a* can never
@@ -2441,7 +2532,10 @@ def stacked_parent_block_reason(a, board=None) -> str | None:
     dep closed without merging, or classified ``already_done`` — the right
     answer for "may a NEW branch stack on this", but the wrong one for "did
     the commits already in *a*'s history land on the target branch", which
-    is the question this gate asks.
+    is the question this gate asks. ``merged_issue_keys`` only ever learns
+    of a merge that happened THROUGH this queue, so a parent that landed
+    out-of-band falls through to :func:`_stacked_parent_landed_live`
+    (#4498 review) before this reports the row blocked.
     """
     stacked_on = getattr(a, "stacked_on", None)
     if not stacked_on:
@@ -2454,6 +2548,8 @@ def stacked_parent_block_reason(a, board=None) -> str | None:
         return None
     parent_repo, parent_issue = parsed
     if (parent_repo, parent_issue) in merged_issue_keys():
+        return None
+    if _stacked_parent_landed_live(parent_repo, parent_issue, board, gh_ops):
         return None
     return f"waiting on stacked parent {parent_repo}#{parent_issue}"
 
@@ -2484,12 +2580,12 @@ def merge_gate_failures(
     # #4489/#4498: checked first — merging a stacked row ahead of its
     # parent is wrong regardless of whether review/smoke/uat have already
     # passed, so there is no point evaluating those before this one.
-    _stacked_reason = stacked_parent_block_reason(a, board)
+    _stacked_reason = stacked_parent_block_reason(a, board, gh_ops)
     if _stacked_reason is not None:
         failures.append(MergeGateFailure(
             gate="stacked_parent",
             reason=_stacked_reason,
-            waiver_flag="none — clears automatically once the parent merges",
+            waiver_flag="not waivable — clears automatically once the parent merges",
         ))
         if stop_early:
             return failures
@@ -2616,6 +2712,13 @@ def scoped_review_block_reason_for_entry(
       review, never approved, still needs a FULL review, not a scoped one.
     """
     failures = merge_gate_failures(gate_entry, config, board, gh_ops)
+    # #4498 review: a stacked row waiting on its own parent (#4489/#4497)
+    # is a hold the scoped-review recovery path has no business widening —
+    # discard it before the "exactly one gate failing" check below, so a
+    # stacked entry whose review was voided by a bounded fix still gets
+    # scoped re-reviewed WHILE its parent is in flight, rather than only
+    # after the parent lands.
+    failures = [f for f in failures if f.gate != "stacked_parent"]
     if len(failures) != 1 or failures[0].gate != "review":
         return None
     prior_review = find_scoped_review_candidate(
@@ -5721,6 +5824,11 @@ def revalidation_candidates(
         failures = merge_gate_failures(entry, config, board, gh_ops)
         if skip_review:
             failures = [f for f in failures if f.gate != "review"]
+        # #4498 review: same reasoning as `scoped_review_block_reason_for_
+        # entry`'s own filter above — a stacked row's hold (#4489/#4497) is
+        # not a reason to also withhold a smoke re-test it would otherwise
+        # be eligible for while its parent is in flight.
+        failures = [f for f in failures if f.gate != "stacked_parent"]
         # Blocked *solely* on smoke — a review/other block means a human (or
         # another stage) still owes this entry something a re-test can't give.
         if len(failures) != 1 or failures[0].gate != "smoke":
@@ -8414,7 +8522,7 @@ def _entry_gate_status(
     of this function would otherwise say, and the plan view has no flag to
     override it (see :class:`MergeGateFailure`'s ``"stacked_parent"`` note).
     """
-    stacked_reason = stacked_parent_block_reason(entry, board)
+    stacked_reason = stacked_parent_block_reason(entry, board, gh_ops)
     if stacked_reason is not None:
         return PLAN_BLOCKED, stacked_reason
     smoke: "SmokeVerdictStatus | None" = None
@@ -11053,7 +11161,7 @@ def process(
                 # in-flight pre-req instead of the base branch (#4497) must
                 # never merge before that parent's own PR lands, regardless
                 # of what review/smoke would otherwise say.
-                _stacked_reason = stacked_parent_block_reason(entry, board)
+                _stacked_reason = stacked_parent_block_reason(entry, board, gh_ops)
                 if _stacked_reason is not None:
                     events.append(MergeEvent(
                         entry, "stacked_parent_required",
@@ -11609,7 +11717,7 @@ def process(
             # commits under this entry's PR, independent of whether review/
             # smoke/uat already passed. No skip flag: it clears itself the
             # moment the parent's own PR merges.
-            _stacked_reason = stacked_parent_block_reason(entry, board)
+            _stacked_reason = stacked_parent_block_reason(entry, board, gh_ops)
             if _stacked_reason is not None:
                 entry.error = _stacked_reason
                 events.append(
