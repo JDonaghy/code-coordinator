@@ -2460,6 +2460,12 @@ def drive_queue_list(repo: str | None, output_json: bool, config_path: Path) -> 
         bits = [f"{entry.position:>2}  {entry.key:<28} {state_label}"]
         if entry.machine:
             bits.append(f"machine={entry.machine}")
+        # #4489/#4498: the in-flight pre-req (or inferred overlap edge,
+        # #2247) this row's Work leg actually branched from instead of the
+        # repo's base branch (#4497) — empty for every row in a repo that
+        # hasn't opted into `pipeline.stacking`, which is every row today.
+        if entry.stacked_on:
+            bits.append(f"stacked_on={entry.stacked_on}")
         # Suppress `after=` entirely on a diagnosed row that is NOT
         # dependency-caused: every named pre-req is either satisfied or was
         # never the reason this row is stuck, so showing it invites exactly

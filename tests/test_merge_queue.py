@@ -6294,6 +6294,194 @@ class TestPassesMergeGates:
         assert review_failure.reason == mq.UNKNOWN_BRANCH_HEAD_REASON
 
 
+# ── #4489/#4498: a stacked row must never merge ahead of its parent ────────
+
+
+class TestStackedParentGate:
+    """`stacked_on` (`<repo>#<issue>@<sha>`, #4497) names the in-flight
+    pre-req a row's Work leg branched from instead of the repo's base
+    branch. The merge gate must refuse that row until the named parent has
+    actually merged — and must never touch a row whose `stacked_on` is
+    unset, which is every row in a repo that hasn't opted into
+    `pipeline.stacking` (the `stacking: false` default — #4489's own
+    regression bar)."""
+
+    @staticmethod
+    def _config():
+        from dataclasses import dataclass, field as dc_field
+
+        @dataclass
+        class _Reviews:
+            enabled: bool = False
+
+        @dataclass
+        class _Pipeline:
+            default_gates: list[str] | None = None
+
+        @dataclass
+        class _Cfg:
+            reviews: _Reviews = dc_field(default_factory=_Reviews)
+            pipeline: _Pipeline = dc_field(default_factory=_Pipeline)
+
+        cfg = _Cfg()
+        cfg.pipeline.default_gates = ["merge"]
+        return cfg
+
+    @staticmethod
+    def _board(active=None, completed=None):
+        from coord.models import Board
+        return Board(active=list(active or []), completed=list(completed or []))
+
+    @staticmethod
+    def _work(aid: str = "w1", *, stacked_on: str | None = None) -> Assignment:
+        return Assignment(
+            machine_name="m1", repo_name="api", issue_number=1, issue_title="t",
+            assignment_id=aid, type="work", status="done",
+            branch=f"issue-1-{aid}", test_state="passed", stacked_on=stacked_on,
+        )
+
+    # ── stacked_parent_block_reason() — the shared predicate ────────────
+
+    def test_none_when_not_stacked(self) -> None:
+        work = self._work("w1", stacked_on=None)
+        assert mq.stacked_parent_block_reason(work, self._board()) is None
+
+    def test_blocks_when_parent_has_not_merged(self, coord_db) -> None:
+        work = self._work("w1", stacked_on="api#9@parentsha")
+        reason = mq.stacked_parent_block_reason(work, self._board())
+        assert reason == "waiting on stacked parent api#9"
+
+    def test_clears_once_the_parent_has_actually_merged(self, coord_db) -> None:
+        save_queue([_q("parent", repo="api", issue_number=9, state=MERGED)])
+        work = self._work("w1", stacked_on="api#9@parentsha")
+        assert mq.stacked_parent_block_reason(work, self._board()) is None
+
+    def test_falls_back_to_the_board_assignment_for_a_persisted_entry(
+        self, coord_db
+    ) -> None:
+        """A `QueuedMerge` loaded from the queue DB never carries
+        `stacked_on` directly (no such column) — `stacked_parent_block_
+        reason` must re-derive it from the live work `Assignment` on
+        `board` with the same `assignment_id`, the same way `process()`
+        re-derives every other transient per-tick anchor."""
+        entry = _q("w1", repo="api")  # entry.stacked_on is None
+        work = self._work("w1", stacked_on="api#9@parentsha")
+        board = self._board(completed=[work])
+        reason = mq.stacked_parent_block_reason(entry, board)
+        assert reason == "waiting on stacked parent api#9"
+
+    def test_none_with_no_board_and_no_direct_attribute(self) -> None:
+        """Fails OPEN only for the fallback lookup itself — a bare
+        `QueuedMerge` with no board to consult cannot even confirm the row
+        IS stacked, so this never fabricates a block out of nothing."""
+        entry = _q("w1", repo="api")
+        assert mq.stacked_parent_block_reason(entry, None) is None
+
+    # ── merge_gate_failures() / passes_merge_gates() ─────────────────────
+
+    def test_merge_gate_failures_reports_stacked_parent(self, coord_db) -> None:
+        cfg = self._config()
+        work = self._work("w1", stacked_on="api#9@parentsha")
+        board = self._board(completed=[work])
+
+        failures = mq.merge_gate_failures(work, cfg, board)
+
+        assert any(f.gate == "stacked_parent" for f in failures)
+        stacked_failure = next(f for f in failures if f.gate == "stacked_parent")
+        assert stacked_failure.reason == "waiting on stacked parent api#9"
+        assert mq.passes_merge_gates(work, cfg, board) is False
+
+    def test_merge_gate_failures_clears_once_parent_merges(self, coord_db) -> None:
+        cfg = self._config()
+        save_queue([_q("parent", repo="api", issue_number=9, state=MERGED)])
+        work = self._work("w1", stacked_on="api#9@parentsha")
+        board = self._board(completed=[work])
+
+        assert mq.passes_merge_gates(work, cfg, board) is True
+
+    def test_not_stacked_is_unaffected_the_stacking_false_default(
+        self, coord_db
+    ) -> None:
+        """#4489's own regression bar: `stacked_on` unset (every row in a
+        repo that hasn't opted into `pipeline.stacking`) must never gain a
+        `stacked_parent` failure."""
+        cfg = self._config()
+        work = self._work("w1", stacked_on=None)
+        board = self._board(completed=[work])
+
+        failures = mq.merge_gate_failures(work, cfg, board)
+
+        assert all(f.gate != "stacked_parent" for f in failures)
+        assert mq.passes_merge_gates(work, cfg, board) is True
+
+    # ── process(): the row must not actually merge ahead of its parent ──
+
+    def test_process_live_refuses_and_does_not_merge(self, coord_db) -> None:
+        entry = _q("w1", repo="api", issue_number=1, pr=5)
+        entry.stacked_on = "api#9@parentsha"
+        board = self._board(completed=[self._work("w1")])
+        cfg = self._config()
+        gh_ops = FakeGh()
+
+        events = process([entry], gh_ops, config=cfg, board=board)
+
+        assert entry.state == PENDING
+        assert any(e.kind == "stacked_parent_required" for e in events)
+        assert "waiting on stacked parent api#9" in entry.error
+
+    def test_process_dry_run_previews_the_block(self, coord_db) -> None:
+        entry = _q("w1", repo="api", issue_number=1)
+        entry.stacked_on = "api#9@parentsha"
+        board = self._board(completed=[self._work("w1")])
+        cfg = self._config()
+        gh_ops = FakeGh()
+
+        events = process([entry], gh_ops, config=cfg, board=board, dry_run=True)
+
+        stacked_events = [e for e in events if e.kind == "stacked_parent_required"]
+        assert len(stacked_events) == 1
+        assert "waiting on stacked parent api#9" in stacked_events[0].message
+
+    def test_process_merges_once_the_parent_has_landed(self, coord_db) -> None:
+        save_queue([_q("parent", repo="api", issue_number=9, state=MERGED)])
+        entry = _q("w1", repo="api", issue_number=1, pr=5)
+        entry.stacked_on = "api#9@parentsha"
+        board = self._board(completed=[self._work("w1")])
+        cfg = self._config()
+        gh_ops = FakeGh()
+
+        events = process([entry], gh_ops, config=cfg, board=board)
+
+        assert not any(e.kind == "stacked_parent_required" for e in events)
+        assert entry.state == MERGED
+
+    # ── _entry_gate_status() / plan() ────────────────────────────────────
+
+    def test_plan_reports_blocked_for_a_stacked_row(self, coord_db) -> None:
+        save_queue([_q("w1", repo="api", issue_number=1)])
+        board = self._board(completed=[self._work("w1", stacked_on="api#9@parentsha")])
+        cfg = self._config()
+
+        plan = mq.plan(board, cfg)
+
+        assert len(plan) == 1
+        assert plan[0].status == mq.PLAN_BLOCKED
+        assert "waiting on stacked parent api#9" in plan[0].reason
+
+    def test_plan_reports_ready_once_the_parent_has_landed(self, coord_db) -> None:
+        save_queue([
+            _q("parent", repo="api", issue_number=9, state=MERGED),
+            _q("w1", repo="api", issue_number=1),
+        ])
+        board = self._board(completed=[self._work("w1", stacked_on="api#9@parentsha")])
+        cfg = self._config()
+
+        plan = mq.plan(board, cfg)
+
+        w1_plan = next(p for p in plan if p.assignment_id == "w1")
+        assert w1_plan.status == mq.PLAN_READY
+
+
 # ── #2809: structured rate-limit detail survives from a live `get_branch_sha`
 # call all the way to the operator-facing gate-refusal string, instead of
 # being swallowed into the generic UNKNOWN_BRANCH_HEAD_REASON sentence.
