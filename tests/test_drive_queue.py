@@ -1349,6 +1349,42 @@ def test_entries_from_rows_types_after_json_in_either_encoding():
     assert typed[2].after == ()
 
 
+# ── #4496 stacked_on storage plumbing (no behaviour change yet) ────────────
+
+
+def test_from_row_defaults_stacked_on_to_unset_for_a_row_predating_the_column():
+    """A row written before #4496's migration (no ``stacked_on`` key at
+    all) reads identically to an explicit ``""`` — "not stacked", today's
+    behaviour for every row since nothing resolves a real value yet."""
+    e = QueueEntry.from_row({"repo_name": REPO, "issue_number": 1})
+    assert e.stacked_on == ""
+
+
+def test_from_row_parses_a_real_stacked_on_value():
+    e = QueueEntry.from_row(
+        {"repo_name": REPO, "issue_number": 1, "stacked_on": "acme#99@abc123"}
+    )
+    assert e.stacked_on == "acme#99@abc123"
+
+
+def test_stacked_on_round_trips_through_enqueue_and_update(coord_db):
+    """The storage plumbing end to end: `enqueue_drive_queue` writes the
+    column's default, `update_drive_queue_entry` can set a real value, and
+    `QueueEntry.from_row` reads it back — the place the dispatch-side
+    follow-up tranche writes to and `coord drive-queue list`/`coord gates`
+    read from."""
+    from coord.state import enqueue_drive_queue, list_drive_queue, update_drive_queue_entry
+
+    enqueue_drive_queue(REPO, 55)
+    [row] = [r for r in list_drive_queue() if r["issue_number"] == 55]
+    assert row["stacked_on"] == ""
+
+    assert update_drive_queue_entry(REPO, 55, stacked_on="acme#54@deadbeef")
+    [row] = [r for r in list_drive_queue() if r["issue_number"] == 55]
+    assert row["stacked_on"] == "acme#54@deadbeef"
+    assert entries_from_rows([row])[0].stacked_on == "acme#54@deadbeef"
+
+
 # ── write_queue_after / record_predicted_after_drop ─────────────────────────
 
 

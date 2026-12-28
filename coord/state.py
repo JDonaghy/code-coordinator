@@ -11939,7 +11939,7 @@ _DRIVE_QUEUE_COLUMNS = (
     "hold_probes, launch_host, hold_scope, resumes, retry_backoff_at, "
     "max_fix_rounds, no_acceptance, plan_destructive, apply_verdict, "
     "apply_verdict_reason, apply_verdict_at, legs_at_enqueue, "
-    "intervention_json"
+    "intervention_json, stacked_on"
 )
 
 # Fields `update_drive_queue_entry` may write. Deliberately excludes the
@@ -11994,6 +11994,12 @@ _DRIVE_QUEUE_UPDATABLE = frozenset(
         # because it must be settable mid-queue-life, against a row the
         # operator never re-`add`s.
         "intervention_json",
+        # #4496: tick-owned, same provenance as `hold_state`/`session_name`
+        # above — resolved and written by the dispatch-side follow-up
+        # tranche when a row's hard pre-req is approved and in flight,
+        # never operator-declared at `add` time. Nothing writes a real
+        # value here yet; this just gives that tranche an update path.
+        "stacked_on",
     }
 )
 

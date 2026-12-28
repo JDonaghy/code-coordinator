@@ -2177,6 +2177,15 @@ class Assignment:
     # `CapabilityRouting.unmet_capabilities` — see
     # `coord.state._record_dispatched_local`.
     unsatisfied_capabilities: list[str] = field(default_factory=list)
+    # #4496: `<repo>#<issue>@<sha>` naming the in-flight hard pre-req (or
+    # inferred overlap edge, #2247) THIS Work leg actually dispatched from,
+    # instead of the repo's base branch — the parallel, assignment-side
+    # twin of `coord.drive_queue.QueueEntry.stacked_on`. `None` for every
+    # row predating this column and for every leg that dispatched from the
+    # base branch as usual — which is every leg today, since nothing
+    # resolves or writes a real value here yet (that is the dispatch-side
+    # follow-up tranche's job).
+    stacked_on: str | None = None
 
 
 def effective_issue_number(assignment: "Assignment | dict") -> int:

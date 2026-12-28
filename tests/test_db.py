@@ -2669,7 +2669,9 @@ class TestUatStateAndReasonColumns:
 # column — `_MIGRATE_ADD_COLUMNS`'s length is unchanged at 107, so only the
 # version moved) — same shape as #4199's `tranche_rows`/`tranche_children`
 # bump above.
-_PINNED_SCHEMA_VERSION_AND_MIGRATION_COUNT = (36, 108)
+# #4496 bumped this to (37, 110): two new COLUMNS, `drive_queue.stacked_on`
+# and `assignments.stacked_on`.
+_PINNED_SCHEMA_VERSION_AND_MIGRATION_COUNT = (37, 110)
 
 
 class TestMigrateAddColumnsVersionGuard:

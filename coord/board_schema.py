@@ -352,6 +352,13 @@ class BoardDriveQueueEntry:
     # which re-implements "is this row held" — show the identical sentence
     # `coord drive-queue list` does without reading this field at all.
     intervention_json: dict | None = None
+    # #4496: `<repo>#<issue>@<sha>` naming the in-flight hard pre-req (or
+    # inferred overlap edge, #2247) this row's Work leg actually dispatched
+    # from, instead of the repo's base branch — see
+    # `coord.drive_queue.QueueEntry.stacked_on`. `""` for every row
+    # predating this column and for every row that still dispatches from
+    # the base branch as usual.
+    stacked_on: str = ""
 
 
 # ── #3428 (#3408 item 3): concurrency ceilings + provenance + occupancy ──────
