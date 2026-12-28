@@ -509,6 +509,49 @@ def test_briefing_no_worker_claims_section_when_absent() -> None:
     assert "Worker's own claims" not in briefing
 
 
+# ── Stacked-row review diff base (#4489/#4490) ──────────────────────────────
+
+
+def test_briefing_names_the_stacked_parent() -> None:
+    """The briefing names the parent a stacked row is stacked on, in one
+    line — the parent's own review stays authoritative for its part."""
+    briefing = build_review_briefing(
+        **_briefing_kwargs(stacked_on_parent="api#1645", diff_base_is_sha=True,
+                           default_branch="deadbeef1234")
+    )
+    assert "stacked on api#1645" in briefing
+    assert "its changes are reviewed there" in briefing
+
+
+def test_briefing_omits_stacked_note_for_an_ordinary_row() -> None:
+    briefing = build_review_briefing(**_briefing_kwargs())
+    assert "stacked on" not in briefing
+
+
+def test_briefing_sha_diff_base_not_prefixed_with_origin() -> None:
+    """A stacked row's `default_branch` is the parent's recorded head SHA,
+    not a branch name — the fallback git-command text must never prefix it
+    with `origin/` (not a resolvable ref for a bare SHA)."""
+    briefing = build_review_briefing(
+        **_briefing_kwargs(
+            pr_number=None, diff_text=None,
+            default_branch="deadbeef1234", diff_base_is_sha=True,
+        )
+    )
+    assert "origin/deadbeef1234" not in briefing
+    assert "deadbeef1234" in briefing
+
+
+def test_briefing_branch_diff_base_still_prefixed_with_origin() -> None:
+    """Regression bar: an ordinary (non-stacked) row's fallback diff
+    command still prefixes the real branch name with `origin/`, exactly
+    like today — only a SHA diff base skips the prefix."""
+    briefing = build_review_briefing(
+        **_briefing_kwargs(pr_number=None, diff_text=None, default_branch="develop")
+    )
+    assert "origin/develop" in briefing
+
+
 def test_briefing_includes_worker_completion_summary() -> None:
     briefing = build_review_briefing(
         **_briefing_kwargs(
@@ -4551,6 +4594,90 @@ def test_dispatch_review_without_pr_diffs_resolved_sha_not_branch_ref(
     _, payload = client.calls[0]
     assert "resolved-sha-content" in payload["briefing"]
     assert "STALE-REF-NAME-CONTENT" not in payload["briefing"]
+
+
+# ── Stacked-row review diff base (#4489/#4490) ──────────────────────────────
+
+
+def test_dispatch_review_narrows_diff_for_a_stacked_row(
+    two_machine_config: Config,
+) -> None:
+    """A stacked row's review diff (and the briefing's diff instructions)
+    come from the recorded parent head, not the repo base branch — the
+    reviewer sees only this row's own commits. `full_diff_text`/
+    `review_patch_id` still come from the PR diff against the real base
+    (untouched), so the merge-time patch-id check never breaks."""
+    board = Board()
+    completed = _completed_assignment(machine="laptop")
+    completed.stacked_on = "api#1645@parentsha123"
+    client = _FakeHTTPClient({"id": "stacked-review-1"})
+
+    def _compare_diff(repo_github: str, base: str, head: str) -> str | None:
+        assert base == "parentsha123"
+        return "diff --git a/child.py b/child.py\n+child-only-change\n"
+
+    result = dispatch_review(
+        completed, board, two_machine_config,
+        http_client=client,
+        pr_lookup=lambda repo_github, **kw: {
+            "number": 9, "url": "https://github.com/acme/api/pull/9", "existed": True,
+        },
+        claude_md_reader=lambda p: "",
+        issue_body_fetcher=lambda repo, num: "",
+        remote_branch_checker=lambda repo, branch: True,
+        branch_sha_fetcher=lambda repo, branch: "livehead123",
+        diff_fetcher=lambda repo, num, **kw: (
+            "diff --git a/parent.py b/parent.py\n+parent-change\n"
+            "diff --git a/child.py b/child.py\n+child-only-change\n"
+        ),
+        compare_diff_fetcher=_compare_diff,
+        patch_id_computer=lambda diff_text: "stacked-patchid",
+    )
+
+    assert result is not None
+    # The merge-time patch-id invariant stays on the FULL diff (against the
+    # real base), never the narrowed one.
+    assert result.review_patch_id == "stacked-patchid"
+    _, payload = client.calls[0]
+    briefing = payload["briefing"]
+    assert "child-only-change" in briefing
+    assert "parent-change" not in briefing
+    assert "stacked on api#1645" in briefing
+    assert "its changes are reviewed there" in briefing
+
+
+def test_dispatch_review_unstacked_row_diff_is_byte_identical_to_today(
+    two_machine_config: Config,
+) -> None:
+    """Regression bar (#4490): a row with no `stacked_on` produces the
+    exact same briefed diff as before this feature existed — no
+    `stacked_on` means no narrowing and no stacked-parent note."""
+    board = Board()
+    completed = _completed_assignment(machine="laptop")
+    assert getattr(completed, "stacked_on", None) is None
+    client = _FakeHTTPClient({"id": "unstacked-review-1"})
+    full_diff = "diff --git a/f.py b/f.py\n+only-change\n"
+
+    result = dispatch_review(
+        completed, board, two_machine_config,
+        http_client=client,
+        pr_lookup=lambda repo_github, **kw: {
+            "number": 9, "url": "https://github.com/acme/api/pull/9", "existed": True,
+        },
+        claude_md_reader=lambda p: "",
+        issue_body_fetcher=lambda repo, num: "",
+        remote_branch_checker=lambda repo, branch: True,
+        branch_sha_fetcher=lambda repo, branch: "livehead123",
+        diff_fetcher=lambda repo, num, **kw: full_diff,
+        compare_diff_fetcher=lambda repo, base, head: full_diff,
+        patch_id_computer=lambda diff_text: "unstacked-patchid",
+    )
+
+    assert result is not None
+    _, payload = client.calls[0]
+    briefing = payload["briefing"]
+    assert "only-change" in briefing
+    assert "stacked on" not in briefing
 
 
 def test_dispatch_review_tolerates_patch_id_fetch_failure(

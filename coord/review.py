@@ -3234,6 +3234,8 @@ def build_review_briefing(
     native_visible: bool = False,
     native_evidence_comment_bodies: list[str] | None = None,
     native_evidence_producer: bool = True,
+    stacked_on_parent: str | None = None,
+    diff_base_is_sha: bool = False,
 ) -> str:
     """Assemble the reviewer's prompt. Pure function — easy to test.
 
@@ -3423,7 +3425,25 @@ def build_review_briefing(
     banner is replaced by an "evidence unavailable" note, matching the
     caller skipping the mechanical short-circuit for a repo that has no way
     to produce a capture.
+
+    *stacked_on_parent* (#4490) is the caller's pre-formatted ``repo#N``
+    display name for a stacked row's recorded parent
+    (:func:`coord.branch_model.resolve_review_diff_base`), or ``None`` for
+    every non-stacked row (today's behavior, unchanged). When given, a one
+    -line note names the parent right in the ``## Context`` section — the
+    parent's own review is authoritative for its part, so this review must
+    not re-litigate it. *diff_base_is_sha* (also #4490) is ``True`` exactly
+    when *default_branch* has been resolved to that parent's recorded head
+    SHA rather than a branch name — the fallback ``git``-command text below
+    must never prefix a bare SHA with ``origin/`` the way it does a real
+    branch name, since ``origin/<sha>`` is not a valid ref.
     """
+
+    # #4490: the fallback diff-command text names `default_branch` as
+    # `origin/<default_branch>` — correct for a real branch name, but
+    # `origin/<sha>` is not a resolvable ref when a stacked row resolved
+    # `default_branch` to its parent's recorded head SHA instead.
+    _diff_base_ref = default_branch if diff_base_is_sha else f"origin/{default_branch}"
 
     lines: list[str] = []
     lines.append(f"# Review assignment: {repo_github} PR #{pr_number}")
@@ -3448,6 +3468,13 @@ def build_review_briefing(
             f"({review_provider or 'claude'}) as the worker's own dispatch. "
             "Your session is still fresh (no shared context), but a shared "
             "model family means shared blind spots — be extra rigorous."
+        )
+    if stacked_on_parent:
+        lines.append(
+            f"- Stacked (#4490): this row is stacked on {stacked_on_parent}; "
+            "its changes are reviewed there. The diff below is only this "
+            "issue's own commits on top of that parent's head — do not "
+            f"re-review {stacked_on_parent}'s part."
         )
     lines.append("")
 
@@ -3897,7 +3924,7 @@ def build_review_briefing(
         lines.append("")
         lines.append(
             "1. See what changed since the last review: "
-            f"`git fetch origin && git log --oneline origin/{default_branch}..."
+            f"`git fetch origin && git log --oneline {_diff_base_ref}..."
             f"origin/{branch or 'HEAD'}`. The most recent commit(s) are the fix "
             "for the last review round — concentrate there."
         )
@@ -3931,7 +3958,7 @@ def build_review_briefing(
             )
         else:
             lines.append(
-                f"1. Get the diff: `git fetch origin && git diff origin/{default_branch}..."
+                f"1. Get the diff: `git fetch origin && git diff {_diff_base_ref}..."
                 f"origin/{branch or 'HEAD'}` or ask the coordinator for the diff."
             )
         lines.append("2. Run the project's test suite.")
@@ -3945,7 +3972,7 @@ def build_review_briefing(
         else:
             lines.append(
                 f"1. The worker pushed branch `{branch}` but no PR was opened. "
-                f"Get the diff: `git fetch origin && git diff origin/{default_branch}..."
+                f"Get the diff: `git fetch origin && git diff {_diff_base_ref}..."
                 f"origin/{branch or '<branch>'}`. Always diff against `origin/` after "
                 "fetching — a local base ref may be stale and would sweep in unrelated "
                 "already-merged commits."
@@ -6108,12 +6135,30 @@ def dispatch_review(
         # #934: resolve this issue's base branch — `feature/ms-NN` when it
         # belongs to a milestone and the repo opted into the git model,
         # `repo.default_branch` (today's behavior) otherwise. Resolved once and
-        # reused for the PR base, the diff-command text in the briefing, and the
-        # `branch` payload field below, so they never disagree. The milestone
-        # lookup itself is skipped entirely (no `gh` call) when the repo hasn't
-        # opted in — a non-opted-in repo pays zero extra cost.
+        # reused for the PR base, the zero-commit gate, the agent worktree
+        # base (`branch` payload field below), and the Test stage, so they
+        # never disagree. The milestone lookup itself is skipped entirely (no
+        # `gh` call) when the repo hasn't opted in — a non-opted-in repo pays
+        # zero extra cost.
         base_branch, _develop_branch_milestone_number = _resolve_pr_base_branch(
             completed, repo, milestone_fetcher=milestone_fetcher
+        )
+
+        # #4490: a STACKED row (`completed.stacked_on`, #4496/#4497) gets a
+        # narrower review DIFF base — the recorded parent head sha — while
+        # `base_branch` above keeps driving the PR/zero-commit-gate/Test
+        # stage against the full child-on-parent tree unchanged. The
+        # reviewer sees only this row's own commits; the parent's own
+        # review stays authoritative for its part. `stacked_parent` is
+        # `None` for every non-stacked row (today's behavior, unchanged)
+        # and whenever `stacked_on` fails to parse or names a parent in a
+        # different repo.
+        from coord.branch_model import resolve_review_diff_base  # noqa: PLC0415
+
+        diff_base_branch, stacked_parent = resolve_review_diff_base(
+            repo_name=completed.repo_name,
+            stacked_on=getattr(completed, "stacked_on", None),
+            fallback_base=base_branch,
         )
 
         # #1534: ZERO-COMMIT GATE.  Refuse to spend a metered review on a branch
@@ -6417,6 +6462,29 @@ def dispatch_review(
         diff_text = (
             github_ops.truncate_diff_text(full_diff_text) if full_diff_text is not None else None
         )
+
+        # #4490: for a stacked row, the reviewer is handed a SEPARATE,
+        # narrower diff — only the commits after the recorded parent head
+        # — instead of `diff_text` above. `diff_text`/`full_diff_text`
+        # themselves stay computed against `base_branch` unchanged: they
+        # feed `review_patch_id` below, which must keep agreeing with the
+        # merge-time `branch_patch_id` (also always computed against
+        # `base_branch`/`target_branch`, never a stacked parent sha —
+        # `coord.merge_queue.refresh_merge_queue_entry_metadata`), or an
+        # approved stacked review would read as permanently stale at the
+        # merge gate. Fail-safe: a fetch failure here falls back to the
+        # unnarrowed `diff_text`, never a blocked dispatch.
+        review_diff_text = diff_text
+        if stacked_parent is not None:
+            _compare_diff_for_stack = compare_diff_fetcher or github_ops.get_compare_diff
+            try:
+                _stacked_full_diff = _compare_diff_for_stack(
+                    repo.github, diff_base_branch, review_head_sha or completed.branch
+                )
+            except Exception:  # noqa: BLE001 — fail-safe: keep the unnarrowed diff
+                _stacked_full_diff = None
+            if _stacked_full_diff is not None:
+                review_diff_text = github_ops.truncate_diff_text(_stacked_full_diff)
 
         fetch_body = issue_body_fetcher or _fetch_issue_body
         issue_body = fetch_body(repo.github, completed.issue_number)
@@ -6868,11 +6936,19 @@ def dispatch_review(
                 reviews_cfg=config.reviews,
                 repo_claude_md=claude_md,
                 review_head_sha=review_head_sha,
-                default_branch=base_branch,
+                # #4490: narrows to the stacked parent's recorded head sha
+                # for a stacked row (`diff_base_branch`); byte-identical to
+                # `base_branch` for every other row.
+                default_branch=diff_base_branch,
+                diff_base_is_sha=stacked_parent is not None,
+                stacked_on_parent=(
+                    f"{stacked_parent.repo}#{stacked_parent.issue}"
+                    if stacked_parent is not None else None
+                ),
                 # #476: a fix worker carries review_iteration > 0; its re-review is
                 # scoped to the fix delta rather than re-reviewing the whole PR.
                 review_iteration=getattr(completed, "review_iteration", 0) or 0,
-                diff_text=diff_text,
+                diff_text=review_diff_text,
                 sealed_paths=sealed_paths,
                 sealed_entrypoints=sealed_entrypoints,
                 additive_only_entrypoints=additive_only_entrypoints,
