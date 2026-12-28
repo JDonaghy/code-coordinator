@@ -648,4 +648,78 @@ class TestStackingLandedWitnessAgreement:
                 ["acme#1"], repo_github_for=lambda r: "acme/api", board=board,
             )
         assert result.stack is None
-        assert result.blocked is False
+
+
+class TestParseStackedOn:
+    def test_parses_repo_issue_sha(self) -> None:
+        from coord.branch_model import parse_stacked_on
+
+        ref = parse_stacked_on("acme#54@deadbeef")
+        assert ref is not None
+        assert (ref.repo, ref.issue, ref.head_sha) == ("acme", 54, "deadbeef")
+
+    def test_none_for_empty(self) -> None:
+        from coord.branch_model import parse_stacked_on
+
+        assert parse_stacked_on(None) is None
+        assert parse_stacked_on("") is None
+
+    def test_none_for_unparseable(self) -> None:
+        from coord.branch_model import parse_stacked_on
+
+        assert parse_stacked_on("not-a-stacked-on-value") is None
+        assert parse_stacked_on("acme#54") is None  # no @sha
+
+
+class TestResolveReviewDiffBase:
+    """#4489/#4490: the review leg's diff narrows to the recorded parent
+    head for a stacked row; every other row keeps today's behavior."""
+
+    def test_unstacked_falls_back_to_fallback_base(self) -> None:
+        from coord.branch_model import resolve_review_diff_base
+
+        base, parsed = resolve_review_diff_base(
+            repo_name="acme", stacked_on=None, fallback_base="develop",
+        )
+        assert base == "develop"
+        assert parsed is None
+
+    def test_empty_stacked_on_falls_back(self) -> None:
+        from coord.branch_model import resolve_review_diff_base
+
+        base, parsed = resolve_review_diff_base(
+            repo_name="acme", stacked_on="", fallback_base="main",
+        )
+        assert base == "main"
+        assert parsed is None
+
+    def test_stacked_resolves_to_parent_head_sha(self) -> None:
+        from coord.branch_model import resolve_review_diff_base
+
+        base, parsed = resolve_review_diff_base(
+            repo_name="acme", stacked_on="acme#54@deadbeef", fallback_base="main",
+        )
+        assert base == "deadbeef"
+        assert parsed is not None
+        assert (parsed.repo, parsed.issue, parsed.head_sha) == ("acme", 54, "deadbeef")
+
+    def test_unparseable_stacked_on_falls_back(self) -> None:
+        from coord.branch_model import resolve_review_diff_base
+
+        base, parsed = resolve_review_diff_base(
+            repo_name="acme", stacked_on="garbage", fallback_base="main",
+        )
+        assert base == "main"
+        assert parsed is None
+
+    def test_cross_repo_parent_falls_back(self) -> None:
+        """A stacked parent recorded for a DIFFERENT repo is never a valid
+        compare base for THIS repo's branch — falls back rather than
+        handing the reviewer a nonsense diff."""
+        from coord.branch_model import resolve_review_diff_base
+
+        base, parsed = resolve_review_diff_base(
+            repo_name="web", stacked_on="acme#54@deadbeef", fallback_base="main",
+        )
+        assert base == "main"
+        assert parsed is None

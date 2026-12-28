@@ -54,6 +54,9 @@ __all__ = [
     "resolve_stacking_base",
     "gather_stack_prereq_facts",
     "resolve_stacking_for_dispatch",
+    "StackedOnRef",
+    "parse_stacked_on",
+    "resolve_review_diff_base",
 ]
 
 # (repo_github, branch) -> exists on remote. Mirrors github_ops.branch_exists_on_remote.
@@ -616,3 +619,83 @@ def resolve_stacking_for_dispatch(
         # worse than today's wait-for-merge. Refuse instead.
         return StackDispatchResolution(blocked=True)
     return StackDispatchResolution(stack=stack)
+
+
+# ── Review diff base for a stacked row (#4489/#4490) ────────────────────────
+#
+# A stacked row's branch carries its own commits on top of the parent's —
+# diffing it against the repo base/milestone branch (the PR's real base,
+# unchanged for the PR itself/the Test stage) would hand the reviewer the
+# parent's commits too, which the parent's own review already covers. The
+# review DIFF alone narrows to "only the commits after the recorded parent
+# head" via the two helpers below.
+
+
+@dataclass(frozen=True)
+class StackedOnRef:
+    """One parsed ``stacked_on`` value — the #4496 seam's
+    ``<repo>#<issue>@<sha>`` triple (:attr:`StackPrereqFacts.label`'s
+    format), split apart for :func:`resolve_review_diff_base`.
+
+    ``coord.merge_queue._parse_stacked_on`` answers the narrower "which
+    issue is the parent" question (repo + issue only — it discards the
+    sha, since it only needs to know which issue to wait on for the merge
+    gate). This keeps the sha too, for a caller that needs the exact
+    commit the child branched from.
+    """
+
+    repo: str
+    issue: int
+    head_sha: str
+
+
+def parse_stacked_on(stacked_on: str | None) -> "StackedOnRef | None":
+    """Parse a ``stacked_on`` seam value into its ``(repo, issue, sha)``
+    parts, or ``None`` when *stacked_on* is empty or doesn't parse.
+
+    Fail-open, like every other helper in this module: an unparseable or
+    missing value just reads as "not stacked" — never raises.
+    """
+    if not stacked_on:
+        return None
+    repo_issue, sep, sha = stacked_on.rpartition("@")
+    if not sep or not sha:
+        return None
+    from coord.drive_queue import parse_key  # noqa: PLC0415 — avoid import cycle
+
+    parsed = parse_key(repo_issue)
+    if parsed is None:
+        return None
+    repo, issue = parsed
+    return StackedOnRef(repo=repo, issue=issue, head_sha=sha)
+
+
+def resolve_review_diff_base(
+    *, repo_name: str, stacked_on: str | None, fallback_base: str,
+) -> tuple[str, "StackedOnRef | None"]:
+    """#4490: the ref a stacked row's REVIEW DIFF should compare against —
+    the recorded parent head sha — or *fallback_base* unchanged for every
+    other row.
+
+    Returns ``(diff_base, parsed_ref)``. ``parsed_ref`` is ``None``
+    whenever this falls back to *fallback_base*: *stacked_on* is absent or
+    unparseable (today's behavior, unchanged — #4489's opt-in posture), or
+    it names a parent in a DIFFERENT repo than *repo_name*. Stacking only
+    ever branches a row's Work leg from a pre-req in its OWN repo (see
+    :func:`resolve_stacking_for_dispatch`'s call site in
+    ``coord.dispatch.dispatch`` — it only stacks onto a pre-req for the
+    SAME ``proposal.repo_name``), so a parent sha naming another repo is
+    never a valid compare base for *this* repo's branch; this guards that
+    explicitly rather than handing a reviewer a nonsense diff.
+
+    Only the review DIFF narrows this way. The PR's real base branch
+    (``coord.review._resolve_pr_base_branch``), the zero-commit-ahead
+    gate, and the Test stage's worktree base all keep comparing/running
+    against *fallback_base* untouched — the Test stage still exercises the
+    full child-on-parent tree even though the reviewer only sees the
+    child's own commits.
+    """
+    parsed = parse_stacked_on(stacked_on)
+    if parsed is None or parsed.repo != repo_name:
+        return fallback_base, None
+    return parsed.head_sha, parsed
