@@ -1756,6 +1756,64 @@ def test_pipeline_all_known_gate_names_still_load(tmp_path: Path) -> None:
     assert cfg.pipeline.gates_for_label("full") == ["test", "review", "uat", "merge"]
 
 
+# ── #4489/#4497: pipeline.stacking ──────────────────────────────────────────
+
+
+def test_pipeline_stacking_defaults_every_repo_to_false() -> None:
+    """Regression test: with no `pipeline.stacking` key at all (the common
+    case for every repo today), `for_repo` must read `False` for any
+    repo name — the pre-#4497 behaviour, unconditionally."""
+    cfg = PipelineConfig()
+    assert cfg.stacking.for_repo("acme") is False
+    assert cfg.stacking.for_repo("anything") is False
+
+
+def test_pipeline_stacking_opts_in_named_repo_only(tmp_path: Path) -> None:
+    p = tmp_path / "coordinator.yml"
+    p.write_text(
+        "repos:\n"
+        "  - name: api\n    github: a/a\n"
+        "  - name: web\n    github: a/w\n"
+        "machines:\n"
+        "  - name: m\n    host: h\n    repos: [api, web]\n"
+        "pipeline:\n"
+        "  stacking:\n"
+        "    api: true\n"
+    )
+    cfg = load(p)
+    assert cfg.pipeline.stacking.for_repo("api") is True
+    assert cfg.pipeline.stacking.for_repo("web") is False
+
+
+def test_pipeline_stacking_rejects_non_mapping(tmp_path: Path) -> None:
+    p = tmp_path / "coordinator.yml"
+    p.write_text(
+        "repos:\n"
+        "  - name: api\n    github: a/a\n"
+        "machines:\n"
+        "  - name: m\n    host: h\n    repos: [api]\n"
+        "pipeline:\n"
+        "  stacking: true\n"
+    )
+    with pytest.raises(ConfigError, match="pipeline.stacking"):
+        load(p)
+
+
+def test_pipeline_stacking_rejects_non_bool_value(tmp_path: Path) -> None:
+    p = tmp_path / "coordinator.yml"
+    p.write_text(
+        "repos:\n"
+        "  - name: api\n    github: a/a\n"
+        "machines:\n"
+        "  - name: m\n    host: h\n    repos: [api]\n"
+        "pipeline:\n"
+        "  stacking:\n"
+        "    api: yes-please\n"
+    )
+    with pytest.raises(ConfigError, match="pipeline.stacking"):
+        load(p)
+
+
 # ── #846: attention_thresholds / convergence_rounds ─────────────────────────
 
 

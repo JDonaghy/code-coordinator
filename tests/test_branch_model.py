@@ -200,3 +200,227 @@ class TestEnsureFeatureBranchExists:
             raise AssertionError("expected RuntimeError")
         except RuntimeError:
             pass
+
+
+# ── #4489/#4497 branch stacking ─────────────────────────────────────────────
+
+from unittest.mock import patch
+
+from coord.branch_model import (
+    StackPrereqFacts,
+    gather_stack_prereq_facts,
+    resolve_stacking_base,
+    resolve_stacking_for_dispatch,
+)
+
+
+def _facts(**kw) -> StackPrereqFacts:
+    base = dict(repo="acme", issue=54, branch="issue-54-x", head_sha="deadbeef",
+                pr_open=True, approved=True, already_stacked=False)
+    base.update(kw)
+    return StackPrereqFacts(**base)
+
+
+class TestStackPrereqFacts:
+    def test_in_flight_approved_requires_all_three(self) -> None:
+        assert _facts().in_flight_approved is True
+        assert _facts(branch="").in_flight_approved is False
+        assert _facts(pr_open=False).in_flight_approved is False
+        assert _facts(approved=False).in_flight_approved is False
+
+    def test_label_format(self) -> None:
+        assert _facts().label == "acme#54@deadbeef"
+
+
+class TestResolveStackingBase:
+    def test_no_unmet_edges_declines(self) -> None:
+        assert resolve_stacking_base(unmet_after=[], facts_for=lambda d: _facts()) is None
+
+    def test_more_than_one_unmet_edge_declines(self) -> None:
+        assert resolve_stacking_base(
+            unmet_after=["acme#54", "acme#55"], facts_for=lambda d: _facts()
+        ) is None
+
+    def test_exactly_one_in_flight_approved_edge_stacks(self) -> None:
+        result = resolve_stacking_base(unmet_after=["acme#54"], facts_for=lambda d: _facts())
+        assert result is not None
+        assert result.label == "acme#54@deadbeef"
+
+    def test_not_approved_declines(self) -> None:
+        assert resolve_stacking_base(
+            unmet_after=["acme#54"], facts_for=lambda d: _facts(approved=False)
+        ) is None
+
+    def test_no_open_pr_declines(self) -> None:
+        assert resolve_stacking_base(
+            unmet_after=["acme#54"], facts_for=lambda d: _facts(pr_open=False)
+        ) is None
+
+    def test_already_stacked_declines_one_level_only(self) -> None:
+        """#4489's own scope: never chain onto a parent that is itself
+        stacked on another parent."""
+        assert resolve_stacking_base(
+            unmet_after=["acme#54"], facts_for=lambda d: _facts(already_stacked=True)
+        ) is None
+
+    def test_facts_for_returning_none_declines(self) -> None:
+        assert resolve_stacking_base(unmet_after=["acme#54"], facts_for=lambda d: None) is None
+
+
+class _Assignment:
+    """Minimal `coord.models.Assignment`-shaped stand-in."""
+
+    def __init__(self, **kw) -> None:
+        self.repo_name = kw.get("repo_name")
+        self.issue_number = kw.get("issue_number")
+        self.type = kw.get("type", "work")
+        self.branch = kw.get("branch")
+        self.assignment_id = kw.get("assignment_id")
+        self.dispatched_at = kw.get("dispatched_at", 0.0)
+        self.for_issue_number = kw.get("for_issue_number")
+
+
+class _Board:
+    def __init__(self, active=(), completed=()) -> None:
+        self.active = list(active)
+        self.completed = list(completed)
+
+
+class TestGatherStackPrereqFacts:
+    def test_already_stacked_dep_short_circuits(self) -> None:
+        with patch(
+            "coord.state.get_drive_queue_entry",
+            lambda repo, issue: {"stacked_on": "other#1@abc"},
+        ):
+            facts = gather_stack_prereq_facts(
+                "acme#54", repo_github_for=lambda r: "acme/api", board=_Board(),
+            )
+        assert facts is not None
+        assert facts.already_stacked is True
+        assert facts.in_flight_approved is False
+
+    def test_no_work_assignment_on_board_declines(self) -> None:
+        with patch("coord.state.get_drive_queue_entry", lambda repo, issue: None):
+            facts = gather_stack_prereq_facts(
+                "acme#54", repo_github_for=lambda r: "acme/api", board=_Board(),
+            )
+        assert facts is None
+
+    def test_no_github_slug_for_dep_repo_declines(self) -> None:
+        board = _Board(completed=[
+            _Assignment(repo_name="acme", issue_number=54, branch="issue-54-x")
+        ])
+        with patch("coord.state.get_drive_queue_entry", lambda repo, issue: None):
+            facts = gather_stack_prereq_facts(
+                "acme#54", repo_github_for=lambda r: None, board=board,
+            )
+        assert facts is None
+
+    def test_full_in_flight_approved_chain(self) -> None:
+        board = _Board(completed=[
+            _Assignment(
+                repo_name="acme", issue_number=54, branch="issue-54-x",
+                assignment_id="a1", dispatched_at=100.0,
+            )
+        ])
+        import coord.branch_model as bm
+
+        with (
+            patch("coord.state.get_drive_queue_entry", lambda repo, issue: None),
+            patch.object(bm.github_ops, "find_pr_for_branch", lambda repo, branch: {"number": 1}),
+            patch.object(bm.github_ops, "get_branch_sha", lambda repo, branch: "deadbeef"),
+            patch("coord.merge_queue.head_already_approved", lambda board, **kw: True),
+        ):
+            facts = gather_stack_prereq_facts(
+                "acme#54", repo_github_for=lambda r: "acme/api", board=board,
+            )
+        assert facts is not None
+        assert facts.in_flight_approved is True
+        assert facts.branch == "issue-54-x"
+        assert facts.head_sha == "deadbeef"
+
+    def test_no_open_pr_declines(self) -> None:
+        board = _Board(completed=[
+            _Assignment(repo_name="acme", issue_number=54, branch="issue-54-x")
+        ])
+        import coord.branch_model as bm
+
+        with (
+            patch("coord.state.get_drive_queue_entry", lambda repo, issue: None),
+            patch.object(bm.github_ops, "find_pr_for_branch", lambda repo, branch: None),
+        ):
+            facts = gather_stack_prereq_facts(
+                "acme#54", repo_github_for=lambda r: "acme/api", board=board,
+            )
+        assert facts is None
+
+    def test_unparseable_dep_key_declines(self) -> None:
+        assert gather_stack_prereq_facts(
+            "not-a-valid-key", repo_github_for=lambda r: "acme/api", board=_Board(),
+        ) is None
+
+
+class TestResolveStackingForDispatch:
+    def test_empty_after_declines(self) -> None:
+        assert resolve_stacking_for_dispatch(
+            [], repo_github_for=lambda r: "acme/api", board=_Board(),
+        ) is None
+
+    def test_two_unmet_edges_declines(self) -> None:
+        result = resolve_stacking_for_dispatch(
+            ["acme#1", "acme#2"],
+            repo_github_for=lambda r: "acme/api",
+            board=_Board(),
+            issue_is_landed=lambda repo, issue: False,
+        )
+        assert result is None
+
+    def test_one_landed_one_stackable_edge_stacks(self) -> None:
+        board = _Board(completed=[
+            _Assignment(
+                repo_name="acme", issue_number=54, branch="issue-54-x",
+                assignment_id="a1",
+            )
+        ])
+        import coord.branch_model as bm
+
+        with (
+            patch("coord.state.get_drive_queue_entry", lambda repo, issue: None),
+            patch.object(bm.github_ops, "find_pr_for_branch", lambda repo, branch: {"number": 1}),
+            patch.object(bm.github_ops, "get_branch_sha", lambda repo, branch: "deadbeef"),
+            patch("coord.merge_queue.head_already_approved", lambda board, **kw: True),
+        ):
+            result = resolve_stacking_for_dispatch(
+                ["acme#1", "acme#54"],
+                repo_github_for=lambda r: "acme/api",
+                board=board,
+                issue_is_landed=lambda repo, issue: issue == 1,
+            )
+        assert result is not None
+        assert result.label == "acme#54@deadbeef"
+
+    def test_default_issue_is_landed_uses_live_gh_check(self) -> None:
+        import coord.branch_model as bm
+
+        with patch.object(bm.github_ops, "get_issue", lambda repo, issue: {"state": "CLOSED"}):
+            result = resolve_stacking_for_dispatch(
+                ["acme#1"], repo_github_for=lambda r: "acme/api", board=_Board(),
+            )
+        # the only edge reads as landed -> nothing left to stack on
+        assert result is None
+
+    def test_default_issue_is_landed_fails_open_on_gh_error(self) -> None:
+        """A gh error must read as "still unmet" (fail open to NOT landed),
+        never silently treated as landed."""
+        import coord.branch_model as bm
+
+        def boom(*a):
+            raise RuntimeError("gh: not authenticated")
+
+        with patch.object(bm.github_ops, "get_issue", boom):
+            result = resolve_stacking_for_dispatch(
+                ["acme#1"], repo_github_for=lambda r: "acme/api", board=_Board(),
+            )
+        # unmet but no stackable facts available -> still None, but via the
+        # "no in-flight parent found" path, not a false "landed" reading.
+        assert result is None

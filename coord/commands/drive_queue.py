@@ -125,6 +125,7 @@ from coord.drive_queue import (
     resolve_max_parallel_per_repo,
     resolve_repo_ceilings,
     test_routing_recovery_unconfirmed_reason,
+    unmet_hard_after_for_stacking,
     unreachable_wait_alert,
     validate_apply_gate,
     validate_enqueue,
@@ -154,6 +155,7 @@ from coord.overlap_predict import (
 )
 
 if TYPE_CHECKING:  # pragma: no cover — typing only
+    from coord.branch_model import StackPrereqFacts
     from coord.client import DriveQueueRead
     from coord.config import Config
     from coord.merge_queue import QueuedMerge
@@ -8274,6 +8276,76 @@ def _fetch_live_prereq_terminal(
     return out
 
 
+def _fetch_stack_candidates(
+    entries: list, board: BoardView, config_path: Path | None
+) -> "dict[str, StackPrereqFacts]":
+    """``{dep_key: StackPrereqFacts}`` for every ``after=`` edge worth a
+    LIVE #4497 stacking check this tick — the same bounded, fail-soft
+    posture :func:`_fetch_live_prereq_terminal` takes just above: nothing
+    here costs anything when no repo has opted into ``pipeline.stacking``
+    (``coord.config.StackingConfig``), and otherwise only the deps that
+    could plausibly matter (a `waiting` entry's own single remaining
+    unmet edge, never every edge of every entry) ever reach a `gh` call.
+
+    Threaded straight into ``plan_tick``'s ``stack_candidates`` parameter,
+    which ``coord.drive_queue._resolve_prereqs`` consults for its
+    one-level-only stacking pre-check — see both docstrings for the full
+    reasoning. Returns ``{}`` on any config/board read failure (advisory,
+    best-effort, mirroring :func:`_pipeline_max_fix_rounds_default`'s own
+    posture): an empty mapping disables the pre-check entirely for this
+    tick, never a false stack.
+    """
+    try:
+        from coord.commands._common import _load_config  # noqa: PLC0415
+
+        cfg = _load_config(config_path)
+    except Exception:  # noqa: BLE001 — see the fail-soft note above
+        return {}
+
+    stacking_waiting = [
+        e
+        for e in entries
+        if e.state == STATE_WAITING and e.after and cfg.pipeline.stacking.for_repo(e.repo)
+    ]
+    if not stacking_waiting:
+        return {}
+
+    states = {e.key: e.state for e in entries}
+    candidate_deps: set[str] = set()
+    for e in stacking_waiting:
+        unmet = unmet_hard_after_for_stacking(e, board, states)
+        if len(unmet) == 1:
+            candidate_deps.add(unmet[0])
+    if not candidate_deps:
+        return {}
+
+    try:
+        from coord.board_service import read_board  # noqa: PLC0415
+
+        raw_board = read_board()
+    except Exception:  # noqa: BLE001 — see the fail-soft note above
+        return {}
+
+    from coord.branch_model import gather_stack_prereq_facts  # noqa: PLC0415
+
+    github_by_repo = {r.name: r.github for r in cfg.repos}
+
+    def _repo_github_for(repo_name: str) -> str | None:
+        return github_by_repo.get(repo_name)
+
+    out: dict[str, "StackPrereqFacts"] = {}
+    for dep in candidate_deps:
+        try:
+            facts = gather_stack_prereq_facts(
+                dep, repo_github_for=_repo_github_for, board=raw_board,
+            )
+        except Exception:  # noqa: BLE001 — leave this one dep to the fallback
+            continue
+        if facts is not None:
+            out[dep] = facts
+    return out
+
+
 def _fetch_live_dispatch_evidence(
     entries: list, board: BoardView | None, config_path: Path | None
 ) -> dict[str, bool]:
@@ -10990,6 +11062,13 @@ def drive_queue_tick(
         # chained `--after` it, recoverable only by a manual remove+add).
         live_prereq_terminal = _fetch_live_prereq_terminal(entries, board, config_path)
 
+        # #4497: a live one-level-only stacking check for every `waiting`
+        # entry (in a repo that opted into `pipeline.stacking`) whose ONLY
+        # outstanding `after=` edge might be a legitimate stacking parent
+        # — see `_fetch_stack_candidates`'s own docstring. Costs nothing
+        # when no repo has opted in.
+        stack_candidates = _fetch_stack_candidates(entries, board, config_path)
+
         # #4227: which issues an in-flight tranche row's single closing PR
         # is going to close — the children riding it have no queue row of
         # their own, so an `after=` edge naming one has nothing to read
@@ -11060,6 +11139,7 @@ def drive_queue_tick(
             merge_only_ready=merge_only_ready,
             roll_pending_reason=roll_pending.describe() if roll_pending is not None else "",
             live_prereq_terminal=live_prereq_terminal,
+            stack_candidates=stack_candidates,
             # #2972: the SAME `pipeline.max_fix_rounds` reading `_launch_argv`
             # uses below (see `_pipeline_max_fix_rounds_default`'s docstring)
             # — so `_reconcile_running`'s fix-round ceiling and the launch it

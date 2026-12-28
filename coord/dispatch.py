@@ -1827,6 +1827,56 @@ def dispatch(
     else:
         default_branch = "main"
 
+    # #4489/#4497: a row whose only unmet hard `after=` pre-req (or
+    # inferred overlap edge, #2247) is itself in flight and approved
+    # stacks its Work leg's branch on that pre-req's own branch instead,
+    # when the repo opted into `pipeline.stacking`
+    # (`coord.config.StackingConfig`). Re-derived fresh HERE, independent
+    # of whatever the drive-queue tick's own (cache-based) pre-check
+    # decided several minutes earlier — the same "never trust a threaded
+    # decision" posture `resolve_base_branch` above already takes — so a
+    # stale tick-time read can never land a worker on a branch that has
+    # since stopped qualifying. `stacked_on` (the #4496 seam) is written
+    # onto the drive-queue row right here, the moment this dispatch
+    # actually commits to it; `None` for every repo that hasn't opted in
+    # and for every `type` other than `work`, reproducing today's
+    # behavior exactly.
+    stacked_on: str | None = None
+    if (
+        repo is not None
+        and proposal.type == "work"
+        and config.pipeline.stacking.for_repo(proposal.repo_name)
+    ):
+        from coord.branch_model import resolve_stacking_for_dispatch  # noqa: PLC0415
+        from coord.drive_queue import QueueEntry  # noqa: PLC0415
+        from coord.state import (  # noqa: PLC0415
+            get_drive_queue_entry,
+            update_drive_queue_entry,
+        )
+
+        try:
+            row = get_drive_queue_entry(proposal.repo_name, proposal.issue_number)
+        except Exception:  # noqa: BLE001 — best-effort; unreadable row disables stacking
+            row = None
+        after = QueueEntry.from_row(row).after if row else ()
+        if after:
+            stack = resolve_stacking_for_dispatch(
+                after,
+                repo_github_for=lambda r: (
+                    config.repo(r).github if config.repo(r) is not None else None
+                ),
+                board=board,
+            )
+            if stack is not None:
+                default_branch = stack.branch
+                stacked_on = stack.label
+                try:
+                    update_drive_queue_entry(
+                        proposal.repo_name, proposal.issue_number, stacked_on=stacked_on,
+                    )
+                except Exception:  # noqa: BLE001 — best-effort: the dispatch itself must not fail
+                    pass
+
     # #305: artifact_paths are only relevant for work assignments.  Skip for
     # review, smoke, refinement, and other non-work types.
     artifact_paths: list[str] = []
@@ -2379,6 +2429,18 @@ def dispatch(
     # every other dispatch kind.
     if capability_routing is not None and capability_routing.unmet_capabilities:
         result["_unsatisfied_capabilities"] = list(capability_routing.unmet_capabilities)
+    # #4497: same "attach to the response, let the caller persist it"
+    # discipline as `_provider_name`/`_unsatisfied_capabilities` above —
+    # `None`/absent for every dispatch that didn't stack (every repo that
+    # hasn't opted into `pipeline.stacking`, and every `type` other than
+    # `work`). The drive-queue row's own `stacked_on` is already written
+    # above, directly, the moment this dispatch commits to it; this is
+    # the parallel seam for whichever caller builds this dispatch's
+    # `Assignment` record to persist the SAME value onto it (#4496's
+    # `Assignment.stacked_on` field) rather than this function reaching
+    # into that record itself.
+    if stacked_on:
+        result["_stacked_on"] = stacked_on
     return result
 
 
