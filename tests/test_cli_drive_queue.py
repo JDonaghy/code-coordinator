@@ -404,6 +404,32 @@ def test_add_writes_a_row_visible_in_list(cli):
     assert f"after={REPO}#1645" in listed.output
 
 
+def test_list_shows_stacked_on_for_a_stacked_row(cli):
+    """#4489/#4498: `stacked_on` (`<repo>#<issue>@<sha>`, #4497) is the
+    in-flight pre-req a row's Work leg actually branched from instead of
+    the repo's base branch — `list` must surface it so an operator can see
+    which rows the merge gate is holding, and why."""
+    assert cli("add", REPO, "1650").exit_code == 0
+    state.update_drive_queue_entry(
+        REPO, 1650, stacked_on=f"{REPO}#1645@deadbeef",
+    )
+
+    listed = cli("list")
+    assert listed.exit_code == 0, listed.output
+    assert f"stacked_on={REPO}#1645@deadbeef" in listed.output
+
+
+def test_list_omits_stacked_on_for_an_ordinary_row(cli):
+    """#4489's own regression bar: a row that never stacked (every row in
+    a repo with the `stacking: false` default) must not grow a
+    `stacked_on=` bit at all."""
+    assert cli("add", REPO, "1650").exit_code == 0
+
+    listed = cli("list")
+    assert listed.exit_code == 0, listed.output
+    assert "stacked_on=" not in listed.output
+
+
 def test_add_resolves_a_bare_after_against_the_entrys_repo(cli):
     assert cli("add", REPO, "1654", "--after", "1650").exit_code == 0
     assert queued(1654)["after_json"] == [f"{REPO}#1650"]

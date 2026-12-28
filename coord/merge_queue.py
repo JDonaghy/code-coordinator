@@ -2372,14 +2372,90 @@ class MergeGateFailure:
     the field is repurposed as "the thing that clears this", not narrowed to
     literally "a waiver", so :func:`describe_merge_gate_failures` still
     prints one actionable line per failure without a third field.
+
+    #4489/#4498: ``"stacked_parent"`` has no waiver either, for the same
+    reason ``"uat"`` doesn't — the row branched its Work leg off an
+    in-flight pre-req instead of the repo's base branch (#4497), so merging
+    it before that parent lands would ship the parent's own commits under
+    THIS row's PR. Nothing should ever force that; it clears itself the
+    moment the parent's own PR merges.
     """
 
-    gate: str          # "review" | "smoke" | "uat"
+    gate: str          # "review" | "smoke" | "uat" | "stacked_parent"
     reason: str        # short human-readable cause
     waiver_flag: str   # "--skip-review" | "--skip-smoke" | "coord uat <id> --passed"
 
     def __str__(self) -> str:
         return f"{self.gate} gate — {self.reason} (waive with {self.waiver_flag})"
+
+
+def _parse_stacked_on(stacked_on: str) -> tuple[str, int] | None:
+    """``(parent_repo, parent_issue)`` out of a ``stacked_on`` value, or
+    ``None`` when it doesn't parse.
+
+    ``stacked_on`` is always written in ``coord.branch_model.
+    StackPrereqFacts.label``'s ``<repo>#<issue>@<sha>`` form (#4489/#4497).
+    Every caller here only needs to know WHICH issue to wait on, never
+    which head the row stacked from, so the ``@<sha>`` suffix is discarded.
+    """
+    repo_issue, sep, _sha = stacked_on.rpartition("@")
+    if not sep:
+        return None
+    from coord.drive_queue import parse_key  # noqa: PLC0415 — avoid import cycle
+
+    return parse_key(repo_issue)
+
+
+def stacked_parent_block_reason(a, board=None) -> str | None:
+    """``None`` unless *a* (a work ``Assignment`` or a ``QueuedMerge``
+    entry) is stacked on a parent pre-req (#4489/#4497) that has not itself
+    merged yet — in which case this names the parent, so *a* can never
+    merge ahead of it.
+
+    Merging a stacked row before its parent's own PR lands would ship the
+    parent's commits (already part of *a*'s branch history) under *a*'s PR
+    instead of the parent's — silently attributing the parent's work and
+    skipping whatever gate sequencing the parent's own merge was waiting
+    on. #4489's "one level only" stacking rule means a stacked row's own
+    parent is never itself stacked, so this never needs more than one hop.
+
+    ``stacked_on`` is read straight off *a* when present — true for a raw
+    ``Assignment`` and for a :class:`QueuedMerge` built by
+    :func:`live_gate_entry` (which copies it from the ``Assignment`` it was
+    built from). A ``QueuedMerge`` loaded from the queue DB via
+    :func:`load_queue` never carries it directly (no such column — see
+    :class:`QueuedMerge`'s own ``stacked_on`` field comment), so this falls
+    back to the live work ``Assignment`` on *board* with the same
+    ``assignment_id`` (:func:`_work_assignment_for_entry`) — the same
+    source :func:`process` re-derives every other transient per-tick anchor
+    (``branch_head_sha``/``branch_patch_id``) from. ``board=None`` degrades
+    to "cannot confirm, treat as not stacked" for that fallback path only —
+    matching every other call site in this module that fails OPEN on a
+    missing board for data it has no other way to source, never fails
+    closed on a row that may not even be stacked at all.
+
+    Uses :func:`merged_issue_keys` — the merge queue's own record of what
+    has actually merged — rather than the broader "is this dep satisfied"
+    reading :func:`coord.drive_queue.dep_landed_for_stacking` answers for
+    #4497's OWN stacking-eligibility question: that formula also accepts a
+    dep closed without merging, or classified ``already_done`` — the right
+    answer for "may a NEW branch stack on this", but the wrong one for "did
+    the commits already in *a*'s history land on the target branch", which
+    is the question this gate asks.
+    """
+    stacked_on = getattr(a, "stacked_on", None)
+    if not stacked_on:
+        work = _work_assignment_for_entry(a, board) if hasattr(a, "assignment_id") else None
+        stacked_on = getattr(work, "stacked_on", None) if work is not None else None
+    if not stacked_on:
+        return None
+    parsed = _parse_stacked_on(stacked_on)
+    if parsed is None:
+        return None
+    parent_repo, parent_issue = parsed
+    if (parent_repo, parent_issue) in merged_issue_keys():
+        return None
+    return f"waiting on stacked parent {parent_repo}#{parent_issue}"
 
 
 def merge_gate_failures(
@@ -2405,6 +2481,18 @@ def merge_gate_failures(
     never makes a second round trip) just to answer yes/no.
     """
     failures: list[MergeGateFailure] = []
+    # #4489/#4498: checked first — merging a stacked row ahead of its
+    # parent is wrong regardless of whether review/smoke/uat have already
+    # passed, so there is no point evaluating those before this one.
+    _stacked_reason = stacked_parent_block_reason(a, board)
+    if _stacked_reason is not None:
+        failures.append(MergeGateFailure(
+            gate="stacked_parent",
+            reason=_stacked_reason,
+            waiver_flag="none — clears automatically once the parent merges",
+        ))
+        if stop_early:
+            return failures
     if requires_review(a, config):
         review_scan = scan_approved_reviews(a, board, gh_ops, config=config)
         if not review_scan.approved:
@@ -5957,6 +6045,19 @@ class QueuedMerge:
     # means "no override" for both fresh entries and rows predating this
     # column (NULL decodes to []) — both fall back identically.
     required_gates: list[str] = field(default_factory=list)
+    # #4489/#4498: the originating work `Assignment`'s own `stacked_on`
+    # (`<repo>#<issue>@<sha>`, #4497) when `live_gate_entry` built this
+    # entry straight from that `Assignment`. Transient like
+    # `branch_head_sha`/`branch_patch_id`/`target_branch_head_sha` above —
+    # there is no queue-DB column for it, so a `QueuedMerge` loaded via
+    # `load_queue()` always starts back at `None` here; `stacked_parent_
+    # block_reason` falls back to re-deriving it from the live board's own
+    # work `Assignment` (`_work_assignment_for_entry`) for that case,
+    # exactly how `process()` re-derives the other transient anchors every
+    # tick instead of persisting them. `None` for every entry whose Work
+    # leg dispatched from the repo's base branch as usual — which is every
+    # entry in a repo that hasn't opted into `pipeline.stacking`.
+    stacked_on: str | None = None
     # #1892: count of automatic `CiStore.rerun_for_pr` calls `process()` has
     # issued for this entry's CURRENT run of verdictless CI failures —
     # capped at `MAX_CI_INFRA_RERUNS`. Persists across ticks (unlike the
@@ -6494,6 +6595,11 @@ def live_gate_entry(
         issue_title=getattr(a, "issue_title", None) or "",
         assignment_type=getattr(a, "type", None) or "work",
         required_gates=list(getattr(a, "required_gates", None) or []),
+        # #4489/#4498: carried straight off the raw Assignment — see
+        # `QueuedMerge.stacked_on`'s own field comment for why this is the
+        # one construction site that can read it directly rather than
+        # falling back to a board lookup.
+        stacked_on=getattr(a, "stacked_on", None),
     )
     live_anchor_entry(entry, gh_ops)
     return entry
@@ -8302,7 +8408,15 @@ def _entry_gate_status(
     catches. Reported with the :data:`CI_STALE_PREFIX` wording, distinct from
     "CI failed"/"CI running" so an operator (and :func:`ci_revalidation_candidates`,
     which keys off the same prefix) can tell the three apart.
+
+    #4489/#4498: checked first, ahead of every other gate — a stacked row
+    must never merge ahead of its own parent regardless of what the rest
+    of this function would otherwise say, and the plan view has no flag to
+    override it (see :class:`MergeGateFailure`'s ``"stacked_parent"`` note).
     """
+    stacked_reason = stacked_parent_block_reason(entry, board)
+    if stacked_reason is not None:
+        return PLAN_BLOCKED, stacked_reason
     smoke: "SmokeVerdictStatus | None" = None
     if config is not None and board is not None:
         # #1506: pass gh_ops through so a null branch_patch_id (e.g. an entry
@@ -10934,6 +11048,19 @@ def process(
                             entry.repo_github, entry.target_branch
                         )
                     entry.target_branch_head_sha = _group_target_branch_head_sha
+                # #4489/#4498: stacked-parent gate preview, ahead of every
+                # other gate — a row that branched its Work leg from an
+                # in-flight pre-req instead of the base branch (#4497) must
+                # never merge before that parent's own PR lands, regardless
+                # of what review/smoke would otherwise say.
+                _stacked_reason = stacked_parent_block_reason(entry, board)
+                if _stacked_reason is not None:
+                    events.append(MergeEvent(
+                        entry, "stacked_parent_required",
+                        f"(dry run) would be blocked: {_stacked_reason} "
+                        f"for {entry.branch}",
+                    ))
+                    continue
                 # #292 (Defect 4): apply the review gate in dry-run so output
                 # reflects real behaviour.  CI cannot be checked in dry-run
                 # (no PR exists yet), so review and smoke gates are evaluated.
@@ -11475,6 +11602,20 @@ def process(
                         entry.repo_github, entry.target_branch
                     )
                 entry.target_branch_head_sha = _group_target_branch_head_sha
+            # Stacked-parent gate (#4489/#4498): refuse to merge ahead of
+            # the in-flight pre-req this entry's Work leg branched from
+            # instead of the repo's base branch (#4497). Ordered before
+            # every other gate — merging early would ship the parent's own
+            # commits under this entry's PR, independent of whether review/
+            # smoke/uat already passed. No skip flag: it clears itself the
+            # moment the parent's own PR merges.
+            _stacked_reason = stacked_parent_block_reason(entry, board)
+            if _stacked_reason is not None:
+                entry.error = _stacked_reason
+                events.append(
+                    MergeEvent(entry, "stacked_parent_required", _stacked_reason)
+                )
+                continue  # skip this entry; try the next in the group
             # Review gate (#253/#821): refuse to merge when a review is required
             # by the pipeline policy but no approved review is on the board.
             # --skip-review bypasses for trivial/docs-only merges where the
