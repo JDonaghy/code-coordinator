@@ -2349,7 +2349,25 @@ def dispatch(
     try:
         resp.raise_for_status()
     except httpx.HTTPStatusError as e:
-        raise _reraise_with_body(e, machine.name) from e
+        reraised = _reraise_with_body(e, machine.name)
+        # The agent's low-disk refusal (`AgentServer.assign`,
+        # coord/agent.py) crosses this HTTP boundary as a plain 400 —
+        # indistinguishable, to a bare `httpx.HTTPStatusError`, from any
+        # other dispatch-time rejection. `classify_error`/`is_retryable`
+        # (coord/network.py) map a 400 to the retryable `HTTP_ERROR`
+        # state, so recognising `cargo_cache.LOW_DISK_HOLD_MARKER` in the
+        # folded-in body here and raising `DispatchRefused` instead gives
+        # this the exact same re-evaluable-refusal shape
+        # `enforce_preflight_guard`'s `SIZE_TRIAGE_PENDING_MARKER` refusal
+        # has: never retried by `dispatch_with_retry` (a `ValueError`
+        # subclass), and parked rather than blocked by
+        # `coord.drive_queue`'s reconciliation once it recognises the same
+        # marker in the row's own exit reason.
+        from coord import cargo_cache  # noqa: PLC0415
+
+        if cargo_cache.is_low_disk_hold_reason(str(reraised)):
+            raise DispatchRefused(str(reraised)) from e
+        raise reraised from e
     result = resp.json()
     # #324: attach the resolved provider name to the response dict so callers
     # that record the dispatched assignment (cli.py, dashboard/server.py) can

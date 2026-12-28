@@ -699,6 +699,18 @@ def test_free_floor_and_stale_env_overrides() -> None:
     assert cargo_cache.stale_secs({cargo_cache.STALE_DAYS_ENV: "0"}) is None
 
 
+def test_is_low_disk_hold_reason() -> None:
+    """The marker `AgentServer.assign`'s low-disk refusal embeds, and
+    `coord.dispatch`/`coord.drive_queue` recognise, to tell a transient,
+    self-clearing disk hold apart from any other dispatch refusal."""
+    assert cargo_cache.is_low_disk_hold_reason(
+        f"refusing: disk is low. {cargo_cache.LOW_DISK_HOLD_MARKER}"
+    )
+    assert not cargo_cache.is_low_disk_hold_reason("refusing: repo path missing")
+    assert not cargo_cache.is_low_disk_hold_reason(None)
+    assert not cargo_cache.is_low_disk_hold_reason("")
+
+
 # ── #2919: per-checkout target/ dirs, outside the cache root ───────────────
 #
 # The free-space floor could previously only ever reclaim from the shared

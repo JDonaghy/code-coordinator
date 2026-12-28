@@ -6910,6 +6910,121 @@ def test_a_test_reservation_refusal_still_reconciles_to_done_if_it_lands_by_hand
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+# A Work/Test dispatch refused because this machine's free disk space is
+# below `cargo_cache.free_floor_bytes()` is transient and entirely
+# self-clearing — the floor is re-evaluated fresh on every `/assign`
+# attempt (`AgentServer._low_disk_reason`) — so it must not be charged like
+# a real dispatch failure either. Mirrors the Test-reservation park's own
+# test shape above byte-for-byte: same parks-without-spending-an-attempt
+# outcome, same backoff-gated resume.
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def _low_disk_hold_reason(*, issue: int = 171) -> str:
+    """A realistic `own_reason` string for a `running` entry whose launch
+    died on `AgentServer.assign`'s low-disk refusal — i.e. what
+    `coord/commands/drive_queue.py`'s `_fetch_exit_reasons` would read back
+    from the `drive_exited` audit row once `coord.drive.Driver._spawn`
+    folds the child's stderr into the summary — mirrors
+    `_test_reservation_refusal_reason`'s shape above for the Test-
+    reservation park it tests.
+    """
+    from coord.cargo_cache import LOW_DISK_HOLD_MARKER
+
+    refusal = (
+        "laptop rejected the assignment: refusing to accept a 'work' "
+        "assignment on this machine: free disk space (1.0G) is below the "
+        f"10.0G floor (COORD_CARGO_FREE_FLOOR_GB). Retry once space is "
+        f"freed. {LOW_DISK_HOLD_MARKER}"
+    )
+    return (
+        f"drive exited for {REPO}#{issue} (exit_code=5): dispatch refused: "
+        f"{refusal}"
+    )
+
+
+def test_a_low_disk_hold_refusal_parks_without_spending_an_attempt():
+    reason = _low_disk_hold_reason()
+    entries = [entry(171, position=3, state=STATE_RUNNING, attempts=0)]
+    plan = plan_tick(
+        entries, board(), capacity=1, now=NOW,
+        exit_reasons={entry_key(REPO, 171): reason},
+    )
+    reconcile = plan.reconciles[0]
+    assert reconcile.outcome == "parked"
+    assert reconcile.updates["state"] == STATE_PARKED
+    assert "attempts" not in reconcile.updates
+    assert plan.blocked == ()  # NOT terminal `blocked`
+    assert plan.launch is None
+
+
+def test_a_low_disk_hold_refusal_deep_into_the_attempt_budget_still_spends_none():
+    reason = _low_disk_hold_reason()
+    entries = [entry(171, state=STATE_RUNNING, attempts=DEFAULT_MAX_ATTEMPTS - 1)]
+    plan = plan_tick(
+        entries, board(), capacity=1, now=NOW,
+        exit_reasons={entry_key(REPO, 171): reason},
+    )
+    assert plan.reconciles[0].outcome == "parked"  # not "exhausted"
+    assert plan.blocked == ()
+
+
+def test_a_parked_low_disk_hold_stays_parked_before_the_backoff_clears():
+    reason = _low_disk_hold_reason()
+    entries = [
+        entry(171, position=3, state="parked", attempts=0,
+              last_reason=reason, reason_at=NOW)
+    ]
+    plan = plan_tick(
+        entries, board(), capacity=1,
+        now=NOW + DISPATCH_FAILURE_MIN_BACKOFF_SECONDS - 1.0,
+    )
+    assert plan.reconciles == ()  # still parked — backoff has not cleared yet
+    assert plan.launch is None
+
+
+def test_a_parked_low_disk_hold_resumes_once_the_backoff_passes():
+    """No operator action, no `remove` + `add` — the row requeues itself
+    once the floor has had real time to clear, with its attempt budget
+    intact."""
+    reason = _low_disk_hold_reason()
+    entries = [
+        entry(171, position=3, state="parked", attempts=1,
+              last_reason=reason, reason_at=NOW)
+    ]
+    plan = plan_tick(
+        entries, board(), capacity=1,
+        now=NOW + DISPATCH_FAILURE_MIN_BACKOFF_SECONDS + 1.0,
+    )
+    reconcile = plan.reconciles[0]
+    assert reconcile.outcome == "resumed"
+    assert reconcile.updates["state"] == STATE_WAITING
+    assert reconcile.updates["attempts"] == 0
+
+
+def test_a_parked_low_disk_hold_with_no_clock_never_resumes():
+    """`now=None` (a pure-logic caller) must never guess a resume — same
+    fail-closed posture the Test-reservation park uses for the same
+    input."""
+    reason = _low_disk_hold_reason()
+    entries = [
+        entry(171, position=3, state="parked", attempts=0, last_reason=reason)
+    ]
+    plan = plan_tick(entries, board(), capacity=1)
+    assert plan.reconciles == ()
+
+
+def test_a_low_disk_hold_refusal_still_reconciles_to_done_if_it_lands_by_hand():
+    reason = _low_disk_hold_reason()
+    entries = [entry(171, position=3, state="parked", attempts=0,
+                      last_reason=reason)]
+    plan = plan_tick(entries, board(merged=(171,)), capacity=1)
+    reconcile = plan.reconciles[0]
+    assert reconcile.outcome == "done"
+    assert reconcile.updates["state"] == STATE_DONE
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 # #2850: a drive that exits 0 having MERGED must reconcile straight to
 # `done`, never `retry` — before this fix, `own_reason` carried the drive's
 # own "✓ MERGED — … has landed" text but `_reconcile_running` never read it
