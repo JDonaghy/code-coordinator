@@ -112,13 +112,14 @@ filing ever determined.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 import subprocess
 import textwrap
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:  # pragma: no cover
     from coord.config import Config
@@ -129,14 +130,20 @@ log = logging.getLogger(__name__)
 __all__ = [
     "UPSTREAM_GAP_MARKER",
     "UPSTREAM_GAP_SOURCE",
+    "PendingGapVerification",
     "UpstreamGap",
     "UpstreamGapOutcome",
+    "confirm_pending_gap",
     "final_message_from_log_text",
     "gap_key",
     "is_upstream_gap_prereq",
     "parse_upstream_markers",
+    "pending_gap_verification_candidates",
     "process_upstream_gaps",
     "queue_prereq",
+    "refute_pending_gap",
+    "run_pending_gap_verify_sweep",
+    "verify_pending_gap",
 ]
 
 UPSTREAM_GAP_MARKER = "BLOCKED_ON_UPSTREAM"
@@ -1578,3 +1585,465 @@ def process_upstream_gaps(
         )
         outcomes.append(outcome)
     return outcomes
+
+
+# ── pending-verification doctor tier (#4481) ────────────────────────────────
+#
+# `_file_one` leaves an unverified gap filed but deliberately unqueued (see
+# this module's own docstring, "An unverified filing...") so a worker is
+# never spent on a gap taken on the reporting worker's word alone — but
+# nothing ever came BACK to confirm or refute it, so the downstream row it
+# blocks (`coord.drive_queue._resolve_prereqs`'s plain "open, not queued"
+# deferral) waited forever, needing a human to notice, re-grep the upstream
+# repo by hand, and `coord drive-queue add` it — exactly the quadraui#3905 /
+# beekeeper-quadraui#23 incident this closes. #4480 already makes a HARD
+# `after=` edge in this shape surface through `coord drive-queue status`
+# instead of `alert: (none)` once it has sat past the usual grace window;
+# this section is what actually clears it: re-run the SAME `_verify_symbols`
+# check `_verify_gap` ran at filing time (a local checkout that did not exist
+# then may exist now), and — only when the gap names no checkable symbol at
+# all — fall back to a bounded, read-only `claude -p` leg scoped to the
+# upstream repo's own checkout. A confirmed-real gap gets its opt-out label
+# dropped and is queued for drive; a refuted one is closed with the evidence
+# and the downstream row's `after=` edge to it is released, rather than
+# leaving the dependent waiting on an issue that will never reopen.
+
+
+@dataclass(frozen=True)
+class PendingGapVerification:
+    """One auto-filed, unverified upstream-gap issue (#3977's
+    :data:`_UNVERIFIED_FILED_MARK`) still stranding a queued dependent —
+    :func:`pending_gap_verification_candidates`'s own result shape."""
+
+    upstream_repo: str
+    upstream_number: int
+    downstream_repo: str
+    downstream_issue: int
+    #: The `after=` key the downstream row's queue entry actually carries
+    #: for this gap, e.g. ``"quadraui#3905"`` — not necessarily
+    #: ``entry_key(upstream_repo, upstream_number)`` byte-for-byte (an
+    #: operator could in principle hand-edit the queue), so this is read
+    #: off the live row rather than re-derived.
+    dep_key: str
+
+
+def _unverified_filed_entry(
+    downstream_repo: str, downstream_issue: int, upstream_name: str, upstream_number: int,
+) -> dict | None:
+    """The downstream issue's own ledger entry recording THIS upstream
+    filing as unverified (:data:`_UNVERIFIED_FILED_MARK`), if any.
+
+    Ground truth for "was this filed on the worker's word alone", read
+    back from the SAME record :func:`_file_one` wrote — never re-derived
+    from the issue's current live labels, which a coordinator or an
+    unrelated sweep may have touched since filing (#2096: one question,
+    one answer, and this module's own filing-time ledger is the one
+    authority on what IT asserted).
+    """
+    from coord.state import list_issue_context  # noqa: PLC0415
+
+    prefix = f"Blocked on upstream {upstream_name}#{upstream_number}:"
+    for entry in list_issue_context(downstream_repo, downstream_issue):
+        body = entry.get("body") or ""
+        if (
+            entry.get("source") == UPSTREAM_GAP_SOURCE
+            and prefix in body
+            and _UNVERIFIED_FILED_MARK in body
+        ):
+            return entry
+    return None
+
+
+def pending_gap_verification_candidates(*, config: "Config") -> list[PendingGapVerification]:
+    """Every live drive-queue row stranded on an unverified, auto-filed
+    upstream gap (#4481) — the shape nothing ever revisited before this.
+
+    Walks the FULL live queue (one cheap read, no `gh`) rather than
+    anything `coord.board_doctor.collect_rows` already classified: that
+    module's own `CAUSE_STRANDED_PREREQ_BLOCKED` deliberately routes an
+    opted-out dep straight to the alert tier and stops there (see that
+    cause's own docstring) — this is an independent pass over the same raw
+    shape, narrowed to the one sub-case this module can actually act on: a
+    dep whose last reason is the plain "open, not queued" deferral
+    (:func:`coord.drive_queue.is_open_unqueued_prereq_reason`), whose
+    `after=` key is itself a `BLOCKED_ON_UPSTREAM` auto-filing
+    (:func:`is_upstream_gap_prereq`) that THIS module's own ledger recorded
+    as unverified (:func:`_unverified_filed_entry`) — never a plain
+    operator/epic opt-out, which stays exactly where
+    `coord.board_doctor.stranded_prereq_guard` already leaves it.
+    """
+    from coord.board_doctor import stranded_prereq_dep  # noqa: PLC0415
+    from coord.drive_queue import (  # noqa: PLC0415
+        STATE_WAITING,
+        entries_from_rows,
+        is_open_unqueued_prereq_reason,
+        parse_key,
+    )
+    from coord.state import list_drive_queue  # noqa: PLC0415
+
+    candidates: list[PendingGapVerification] = []
+    for entry in entries_from_rows(list_drive_queue()):
+        if entry.state != STATE_WAITING or not is_open_unqueued_prereq_reason(entry.last_reason):
+            continue
+        dep = stranded_prereq_dep(entry.last_reason)
+        if dep is None or not is_upstream_gap_prereq(entry.repo, entry.issue, dep):
+            continue
+        parsed = parse_key(dep)
+        if parsed is None:
+            continue
+        upstream_name, upstream_number = parsed
+        if _unverified_filed_entry(entry.repo, entry.issue, upstream_name, upstream_number) is None:
+            continue
+        candidates.append(
+            PendingGapVerification(
+                upstream_repo=upstream_name, upstream_number=upstream_number,
+                downstream_repo=entry.repo, downstream_issue=entry.issue, dep_key=dep,
+            )
+        )
+    return candidates
+
+
+_GAP_VERIFY_LEG_SYSTEM_PROMPT = """\
+You are verifying whether a reported capability gap genuinely exists in \
+the repository checked out at your current working directory, at its \
+current HEAD. You will be given the gap's title and description. Use ONLY \
+the Read/Grep/Glob tools (you have no Edit/Write/Bash access) to look for \
+the described capability. Decide whether it is MISSING (the gap is real) \
+or already present there.
+
+Respond with ONLY a single JSON object, no prose, no code fences:
+{"missing": <true/false>, "citation": "<file:line of the relevant code, or \
+empty if you found nothing relevant>", "reasoning": "<one sentence>"}
+"""
+
+
+def _run_gap_verification_leg(gap: "UpstreamGap", *, cwd: Any, timeout: float = 180.0) -> str:
+    """One bounded, read-only ``claude -p`` call answering whether *gap* is
+    still real, scoped to *cwd* (#4481's mechanical complement to
+    :func:`_verify_symbols`, for a marker that names no checkable inline-
+    code symbol at all and so can never be grepped).
+
+    Mirrors `coord.board_doctor_policy._invoke_investigator_model`'s own
+    directly-shelled, ``--output-format json`` call (never `coord.brain.
+    call_claude`'s oneshot path, which threads neither a `cwd` nor a tool
+    allowlist) but additionally scopes the working directory to the
+    upstream repo's own checkout and denies every mutating/shell tool
+    outright via ``--disallowedTools`` — unlike that call, this one reads a
+    REPO rather than just a text prompt, and must never be able to touch
+    it.
+    """
+    from coord.agent import DEFAULT_WORKER_BINARY  # noqa: PLC0415
+
+    cmd = [
+        DEFAULT_WORKER_BINARY, "-p", "--system-prompt", _GAP_VERIFY_LEG_SYSTEM_PROMPT,
+        "--allowedTools", "Read,Grep,Glob",
+        "--disallowedTools", "Edit,Write,NotebookEdit,Bash,WebFetch,WebSearch",
+        "--output-format", "json",
+    ]
+    prompt = f"Title: {gap.title}\n\n{gap.body or '(no further detail given.)'}"
+    result = subprocess.run(
+        cmd, cwd=str(cwd), input=prompt, capture_output=True, text=True, timeout=timeout,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"gap verification leg failed (exit {result.returncode}): "
+            f"{result.stderr.strip()}"
+        )
+    try:
+        outer = json.loads(result.stdout)
+        if isinstance(outer, dict) and "result" in outer:
+            return outer["result"]
+    except (json.JSONDecodeError, ValueError):
+        pass
+    return result.stdout
+
+
+@dataclass(frozen=True)
+class _LegVerdict:
+    """Outcome of :func:`_run_gap_verification_leg` parsed from its JSON
+    reply — whether the call itself produced an answer this module trusts,
+    separate from what that answer was (the same split
+    :class:`_SymbolCheck` draws for the mechanical check, via its own
+    ``checked`` flag)."""
+
+    ran: bool
+    # Fails toward "still a real gap", same posture as `_GapVerification.
+    # real`'s own default — an unusable reply must never read as a
+    # confirmed refutation.
+    missing: bool = True
+    citation: str = ""
+    detail: str = ""
+
+
+def _parse_gap_verification_leg(text: str) -> _LegVerdict:
+    """Parse :func:`_run_gap_verification_leg`'s JSON reply.
+
+    Never raises: an unparseable reply, a non-object, or a non-bool
+    ``missing`` all read as ``ran=False`` — the call produced nothing this
+    module can act on, which the caller then treats exactly like "the
+    check itself could not run" and leaves the filing exactly as it was,
+    rather than guess.
+    """
+    cleaned = (text or "").strip()
+    fence = re.match(r"^```(?:json)?\s*\n(.*?)```\s*$", cleaned, re.DOTALL)
+    if fence:
+        cleaned = fence.group(1).strip()
+    try:
+        data = json.loads(cleaned)
+    except (json.JSONDecodeError, ValueError) as exc:
+        return _LegVerdict(ran=False, detail=f"unparseable leg response: {exc}")
+    if not isinstance(data, dict):
+        return _LegVerdict(ran=False, detail="leg response was not a JSON object")
+    missing = data.get("missing")
+    if not isinstance(missing, bool):
+        return _LegVerdict(ran=False, detail=f"leg returned invalid 'missing' {missing!r}")
+    citation = str(data.get("citation") or "").strip()
+    reasoning = str(data.get("reasoning") or "").strip()
+    return _LegVerdict(ran=True, missing=missing, citation=citation, detail=reasoning)
+
+
+def verify_pending_gap(
+    pending: PendingGapVerification,
+    *,
+    config: "Config",
+    leg_runner: Callable[..., str] | None = None,
+) -> _GapVerification:
+    """Re-check whether *pending*'s upstream gap is still real (#4481).
+
+    Re-reads the upstream issue's OWN current title/body (never the
+    downstream ledger's cached copy — an operator may have edited the
+    issue since filing) and re-runs :func:`_verify_symbols` against it
+    exactly as :func:`_verify_gap` did at filing time: a local checkout
+    that did not exist then may exist now. Only when the issue names no
+    checkable symbol at all does this fall back to *leg_runner* (default
+    :func:`_run_gap_verification_leg`), a bounded, read-only investigative
+    leg scoped to the upstream checkout — tests inject a stub so this
+    never shells out to a real ``claude -p``.
+
+    Same fail-toward-real posture as :func:`_verify_gap`: anything this
+    could not actually confirm (an unresolvable repo, an unreadable issue,
+    a check that could not run, an unparseable leg reply) comes back
+    ``real=True`` with a non-empty ``note`` — a tool failure must never
+    silently refute a real gap, and the caller treats a non-empty ``note``
+    as "inconclusive, leave it exactly where it was" regardless of
+    ``real``.
+    """
+    from coord import github_ops  # noqa: PLC0415
+
+    upstream = _resolve_repo(config, pending.upstream_repo)
+    if upstream is None:
+        return _GapVerification(
+            real=True,
+            note=f"{pending.upstream_repo!r} is no longer a repo in coordinator.yml — not re-verified",
+        )
+    try:
+        issue = github_ops.get_issue(upstream.github or upstream.name, pending.upstream_number)
+    except Exception as exc:  # noqa: BLE001 — fail toward real, see docstring
+        return _GapVerification(
+            real=True,
+            note=f"could not read {upstream.name}#{pending.upstream_number}: {exc}",
+        )
+    if not issue:
+        return _GapVerification(
+            real=True,
+            note=f"could not read {upstream.name}#{pending.upstream_number} — empty response",
+        )
+    gap = UpstreamGap(
+        repo=upstream.name, title=issue.get("title") or "", body=issue.get("body") or "",
+    )
+    symbols = _named_symbols(gap)
+    if symbols:
+        check = _verify_symbols(upstream, config, symbols)
+        if check.checked:
+            branch = upstream.default_branch or "main"
+            if check.missing:
+                return _GapVerification(
+                    real=True,
+                    detail=(
+                        "named symbol(s) still confirmed missing from "
+                        f"{upstream.name}@{branch}: "
+                        + ", ".join(f"`{s}`" for s in check.missing)
+                    ),
+                )
+            locations = "; ".join(
+                f"`{s}` ({check.found_at[s]})" for s in symbols if s in check.found_at
+            )
+            return _GapVerification(
+                real=False,
+                detail=f"{locations} already on {upstream.name}@{branch} — not real",
+            )
+        return _GapVerification(
+            real=True, note=f"re-verification could not run: {check.detail}",
+        )
+
+    # No checkable symbol named at all — the cheap mechanical check has
+    # nothing to grep for; fall back to a bounded, read-only leg.
+    from coord.revalidate import local_repo_dir  # noqa: PLC0415
+
+    repo_dir = local_repo_dir(config, upstream.name)
+    if repo_dir is None or not repo_dir.exists():
+        return _GapVerification(
+            real=True,
+            note=f"no local checkout of {upstream.name} configured on this machine — not re-verified",
+        )
+    run_leg = leg_runner or _run_gap_verification_leg
+    try:
+        raw = run_leg(gap, cwd=repo_dir)
+    except Exception as exc:  # noqa: BLE001 — fail toward real, see docstring
+        return _GapVerification(real=True, note=f"verification leg failed: {exc}")
+    verdict = _parse_gap_verification_leg(raw)
+    if not verdict.ran:
+        return _GapVerification(
+            real=True, note=f"verification leg gave no usable answer: {verdict.detail}",
+        )
+    if verdict.missing:
+        cite = f" ({verdict.citation})" if verdict.citation else ""
+        return _GapVerification(
+            real=True,
+            detail=f"verification leg confirmed still missing{cite}: {verdict.detail}",
+        )
+    cite = f" ({verdict.citation})" if verdict.citation else ""
+    return _GapVerification(
+        real=False,
+        detail=f"verification leg found it already present{cite}: {verdict.detail}",
+    )
+
+
+def confirm_pending_gap(pending: PendingGapVerification, *, config: "Config", detail: str) -> str:
+    """Act on a RE-CONFIRMED gap (#4481): drop the opt-out label, comment,
+    and queue the upstream issue for drive — the coordinator confirmation
+    :func:`_file_one`'s own docstring says this filing was always waiting
+    on.
+
+    Returns a human-readable note. Raises on a hard failure (label drop,
+    comment, enqueue) rather than swallowing it — the caller records that
+    as an ``"error"`` outcome instead of silently reporting success for a
+    mutation that did not actually happen (#2096: a gate must be able to
+    fail).
+    """
+    from coord import github_ops  # noqa: PLC0415
+    from coord.board_doctor import STRANDED_PREREQ_OPT_OUT_LABEL  # noqa: PLC0415
+    from coord.state import comment_on_issue  # noqa: PLC0415
+
+    upstream = _resolve_repo(config, pending.upstream_repo)
+    if upstream is None:
+        raise RuntimeError(f"{pending.upstream_repo!r} is no longer a repo in coordinator.yml")
+    github_ops.remove_issue_label(
+        upstream.github or upstream.name, pending.upstream_number, STRANDED_PREREQ_OPT_OUT_LABEL,
+    )
+    comment_on_issue(
+        upstream.name, pending.upstream_number,
+        "## Board doctor: verified real\n\n"
+        f"Independently re-checked this gap against {upstream.name}: {detail}\n\n"
+        f"Queued for drive (`{STRANDED_PREREQ_OPT_OUT_LABEL}` dropped) — a worker "
+        "is no longer withheld on this (#4481).",
+        repo_github=upstream.github or None,
+    )
+    _queued, note = _queue_upstream(
+        upstream.name, pending.upstream_number, upstream_github=upstream.github or None,
+    )
+    return f"confirmed real ({detail}); {note}"
+
+
+def refute_pending_gap(pending: PendingGapVerification, *, config: "Config", detail: str) -> str:
+    """Act on a REFUTED gap (#4481): close the upstream issue with the
+    evidence and release the downstream row's `after=` edge to it —
+    otherwise the dependent would wait on a now-closed issue forever, the
+    same "open, not queued" shape #4480 already surfaces, just for a dep
+    that will never open again.
+
+    Returns a human-readable note. Raises on a hard failure (the close
+    itself) rather than swallowing it, same reasoning as
+    :func:`confirm_pending_gap`. A missing/already-released queue row or
+    edge is tolerated (best-effort) — the close is the fact that matters
+    most, and a stray edge is caught by #4480's own alerting if it somehow
+    survives this.
+    """
+    from coord import github_ops  # noqa: PLC0415
+    from coord.drive_queue import QueueEntry, write_queue_after  # noqa: PLC0415
+    from coord.state import comment_on_issue, list_drive_queue  # noqa: PLC0415
+
+    upstream = _resolve_repo(config, pending.upstream_repo)
+    if upstream is None:
+        raise RuntimeError(f"{pending.upstream_repo!r} is no longer a repo in coordinator.yml")
+    github_ops.close_issue(
+        upstream.github or upstream.name, pending.upstream_number,
+        comment=(
+            "## Board doctor: verified not real\n\n"
+            f"Independently re-checked this gap against {upstream.name}: {detail}\n\n"
+            "Closing — the downstream dependent's wait on this is released (#4481)."
+        ),
+        reason="not_planned",
+    )
+    note = ""
+    try:
+        entries = [QueueEntry.from_row(r) for r in list_drive_queue(pending.downstream_repo)]
+        entry = next((e for e in entries if e.issue == pending.downstream_issue), None)
+        if entry is not None and pending.dep_key in entry.after:
+            write_queue_after(entry, [a for a in entry.after if a != pending.dep_key])
+            note = f"; released {pending.dep_key} from {entry.key}'s after="
+    except Exception as exc:  # noqa: BLE001 — best-effort, see docstring
+        note = f"; could not release {pending.dep_key} from the downstream row: {exc}"
+    downstream = _resolve_repo(config, pending.downstream_repo)
+    try:
+        comment_on_issue(
+            pending.downstream_repo, pending.downstream_issue,
+            f"Upstream gap {pending.dep_key} was re-checked and refuted: {detail}\n\n"
+            "Closed as not planned; this issue's drive-queue row no longer waits "
+            "on it (#4481).",
+            repo_github=downstream.github if downstream is not None else None,
+        )
+    except Exception as exc:  # noqa: BLE001 — the upstream close already recorded why
+        note += f"; downstream comment failed: {exc}"
+    return f"refuted ({detail}); closed {upstream.name}#{pending.upstream_number}{note}"
+
+
+def run_pending_gap_verify_sweep(*, config: "Config", dry_run: bool = False) -> list[dict]:
+    """#4481 production entry point: verify and act on every pending
+    upstream-gap filing (:func:`pending_gap_verification_candidates`) still
+    stranding a queued dependent.
+
+    Returns one dict per candidate — ``{"repo", "issue", "downstream_repo",
+    "downstream_issue", "action", "detail"}`` with *action* one of
+    ``"queued"``/``"would-queue"`` (confirmed real), ``"closed"``/
+    ``"would-close"`` (refuted), ``"inconclusive"`` (neither confirmed nor
+    refuted this round — left exactly as it was) or ``"error"`` (an act
+    step raised; the verdict is recorded, the mutation is NOT assumed to
+    have happened).
+
+    *dry_run* still runs the read-only verification and reports what it
+    WOULD do, never mutating — the "classify, never mutate" contract every
+    other sweep in :mod:`coord.board_doctor` keeps for its own *dry_run*.
+    """
+    results: list[dict] = []
+    for pending in pending_gap_verification_candidates(config=config):
+        verification = verify_pending_gap(pending, config=config)
+        key = {
+            "repo": pending.upstream_repo, "issue": pending.upstream_number,
+            "downstream_repo": pending.downstream_repo,
+            "downstream_issue": pending.downstream_issue,
+        }
+        if verification.note:
+            results.append({**key, "action": "inconclusive", "detail": verification.note})
+            continue
+        if verification.real:
+            if dry_run:
+                results.append({**key, "action": "would-queue", "detail": verification.detail})
+                continue
+            try:
+                note = confirm_pending_gap(pending, config=config, detail=verification.detail)
+            except Exception as exc:  # noqa: BLE001 — recorded, never raised
+                results.append({**key, "action": "error", "detail": str(exc)})
+                continue
+            results.append({**key, "action": "queued", "detail": note})
+        else:
+            if dry_run:
+                results.append({**key, "action": "would-close", "detail": verification.detail})
+                continue
+            try:
+                note = refute_pending_gap(pending, config=config, detail=verification.detail)
+            except Exception as exc:  # noqa: BLE001 — recorded, never raised
+                results.append({**key, "action": "error", "detail": str(exc)})
+                continue
+            results.append({**key, "action": "closed", "detail": note})
+    return results

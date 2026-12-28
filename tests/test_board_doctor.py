@@ -16010,6 +16010,136 @@ class TestRunSweepRelatednessClusterIntegration:
         assert report.relatedness_clusters == []
 
 
+def test_run_pending_upstream_gap_verify_sweep_delegates_to_upstream_gaps(
+    monkeypatch,
+) -> None:
+    """#4481: the thin seam forwards *config*/*dry_run* unchanged to
+    :func:`coord.upstream_gaps.run_pending_gap_verify_sweep` — the same
+    "sweep calls into the module that owns the shape" wiring
+    :func:`_process_upstream_gaps_for_followthrough` already uses."""
+    import coord.board_doctor as board_doctor_mod
+    import coord.upstream_gaps as upstream_gaps_mod
+
+    seen: dict[str, Any] = {}
+
+    def fake(*, config, dry_run):
+        seen["config"] = config
+        seen["dry_run"] = dry_run
+        return [{"repo": "quadraui", "issue": 501}]
+
+    monkeypatch.setattr(upstream_gaps_mod, "run_pending_gap_verify_sweep", fake)
+    config = Config(repos=[], machines=[])
+
+    result = board_doctor_mod.run_pending_upstream_gap_verify_sweep(
+        dry_run=True, config=config,
+    )
+
+    assert result == [{"repo": "quadraui", "issue": 501}]
+    assert seen == {"config": config, "dry_run": True}
+
+
+class TestRunSweepVerifiesPendingUpstreamGaps:
+    """#4481: ``run_sweep`` wires the pending upstream-gap verification
+    sweep in the same advisory, kill-switched way it already wires
+    :func:`sweep_predicted_after_edges`/:func:`sweep_merged_partial_
+    dependent_holds` — a standalone pass over the live queue, never
+    through the StuckRow/queue_diagnose cause-tier pipeline."""
+
+    def _run_sweep_with_no_rows(self, monkeypatch, **overrides):
+        import coord.board_doctor as board_doctor_mod
+
+        monkeypatch.setattr(
+            board_doctor_mod, "_collect_rows_with_board",
+            lambda **_: ([], Board()),
+        )
+        config = Config(repos=[], machines=[])
+        return board_doctor_mod.run_sweep(
+            config=config,
+            auto_refile=False, followthrough=False,
+            drop_predicted_after_edges=False, hold_merged_partial_dependents=False,
+            conflict_fix_ceiling_requeue=False, config_drift_autofix_apply=False,
+            base_sync_fix_ceiling_dispatch=False, auto_close_already_done=False,
+            **overrides,
+        )
+
+    def test_default_on_reports_the_sweeps_own_result(self, monkeypatch) -> None:
+        fake_result = [{
+            "repo": "quadraui", "issue": 501, "downstream_repo": "vimcode",
+            "downstream_issue": 42, "action": "queued", "detail": "confirmed real",
+        }]
+
+        report = self._run_sweep_with_no_rows(
+            monkeypatch, pending_upstream_gap_verify_sweep=lambda **_kw: fake_result,
+        )
+
+        assert report.pending_upstream_gap_verify == fake_result
+
+    def test_dry_run_is_threaded_through(self, monkeypatch) -> None:
+        seen: dict[str, Any] = {}
+
+        def fake_sweep(*, dry_run, config):
+            seen["dry_run"] = dry_run
+            return []
+
+        self._run_sweep_with_no_rows(
+            monkeypatch, dry_run=True, pending_upstream_gap_verify_sweep=fake_sweep,
+        )
+
+        assert seen["dry_run"] is True
+
+    def test_explicit_false_disables_the_pass(self, monkeypatch) -> None:
+        def never_call(**_kwargs):
+            raise AssertionError(
+                "run_sweep must not call the pending upstream-gap verify "
+                "sweep when verify_pending_upstream_gaps=False"
+            )
+
+        report = self._run_sweep_with_no_rows(
+            monkeypatch,
+            verify_pending_upstream_gaps=False,
+            pending_upstream_gap_verify_sweep=never_call,
+        )
+
+        assert report.pending_upstream_gap_verify == []
+
+    def test_a_failure_is_advisory_and_never_sinks_the_report(self, monkeypatch) -> None:
+        def boom(**_kw):
+            raise RuntimeError("daemon unreachable")
+
+        report = self._run_sweep_with_no_rows(
+            monkeypatch, pending_upstream_gap_verify_sweep=boom,
+        )
+
+        assert report.pending_upstream_gap_verify == []
+
+    def test_mechanical_causes_filter_skips_the_pass(self, monkeypatch) -> None:
+        def never_call(**_kwargs):
+            raise AssertionError(
+                "a mechanical_causes-filtered call must never pay for this "
+                "sweep's own extra queue read"
+            )
+
+        import coord.board_doctor as board_doctor_mod
+
+        monkeypatch.setattr(
+            board_doctor_mod, "_collect_rows_with_board",
+            lambda **_: ([], Board()),
+        )
+        config = Config(repos=[], machines=[])
+
+        report = board_doctor_mod.run_sweep(
+            config=config,
+            mechanical_causes=frozenset({queue_diagnose.CAUSE_UNKNOWN}),
+            auto_refile=False, followthrough=False,
+            drop_predicted_after_edges=False, hold_merged_partial_dependents=False,
+            conflict_fix_ceiling_requeue=False, config_drift_autofix_apply=False,
+            base_sync_fix_ceiling_dispatch=False, auto_close_already_done=False,
+            pending_upstream_gap_verify_sweep=never_call,
+        )
+
+        assert report.pending_upstream_gap_verify == []
+
+
 class TestOpenPrStallRows:
     """coord.board_doctor.open_pr_stall_rows -- the impure collector for
     the open-PR stall sweep: walks every configured repo's open PRs on an

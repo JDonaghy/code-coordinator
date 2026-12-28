@@ -3849,6 +3849,16 @@ class SweepReport:
     #: nobody has queued them yet), so there is no `StuckRow`, no cause, no
     #: convergence counter to thread through :func:`sweep` for them.
     relatedness_clusters: list[dict] = field(default_factory=list)
+    #: #4481: one dict per :class:`~coord.upstream_gaps.PendingGapVerification`
+    #: :func:`run_pending_upstream_gap_verify_sweep` evaluated this round —
+    #: ``{"repo", "issue", "downstream_repo", "downstream_issue", "action",
+    #: "detail"}``. Same "not a tier/auto_dispatchers/convergence decision"
+    #: shape as *relatedness_clusters* above: an auto-filed, unverified
+    #: `BLOCKED_ON_UPSTREAM` gap is deliberately left unqueued at filing
+    #: time (#3977) for a coordinator to confirm by hand, so there is no
+    #: `StuckRow`/cause/convergence counter of its own to thread through
+    #: :func:`sweep` — this is the sweep that actually does the confirming.
+    pending_upstream_gap_verify: list[dict] = field(default_factory=list)
 
 
 def merge_queue_rows(
@@ -6887,6 +6897,23 @@ def sweep_predicted_after_edges(
     )
 
 
+def run_pending_upstream_gap_verify_sweep(
+    *, dry_run: bool = False, config: Any = None,
+) -> list[dict]:
+    """``coord.upstream_gaps.run_pending_gap_verify_sweep`` seam for
+    :func:`run_sweep` (#4481) — the same "sweep calls into the module that
+    owns the shape it's acting on" wrapper :func:`_process_upstream_gaps_
+    for_followthrough` already uses for filing (#2096, one question, one
+    answer): :mod:`coord.upstream_gaps` is the sole authority on what an
+    auto-filed, unverified ``BLOCKED_ON_UPSTREAM`` gap is and how to
+    confirm/refute it, so this stays a thin pass-through rather than a
+    second implementation here.
+    """
+    from coord.upstream_gaps import run_pending_gap_verify_sweep  # noqa: PLC0415
+
+    return run_pending_gap_verify_sweep(config=config, dry_run=dry_run)
+
+
 #: #3929 (#3918 gap 1, second half): a merge-queue entry that has NEVER been
 #: attempted at all (``entry.last_attempt is None``) is invisible to both
 #: :func:`merge_queue_rows` (its own #3918-review carve-out: a `pending`
@@ -9903,6 +9930,10 @@ def run_sweep(
     duplicate_verify_sweep: Callable[..., list[dict]] = run_duplicate_verify_sweep,
     discover_relatedness_clusters_sweep: bool | None = None,
     relatedness_cluster_sweep: Callable[..., list[dict]] = run_relatedness_cluster_sweep,
+    verify_pending_upstream_gaps: bool = True,
+    pending_upstream_gap_verify_sweep: Callable[..., list[dict]] = (
+        run_pending_upstream_gap_verify_sweep
+    ),
 ) -> SweepReport:
     """Production entry point: :func:`collect_rows` then :func:`sweep` (#3758).
 
@@ -10125,6 +10156,18 @@ def run_sweep(
     pays for N fresh `gh` reads no existing `run_sweep` call should have to
     opt out of by hand. No drive-queue row exists yet for the issues it
     clusters — discovering that is the whole point.
+
+    #4481: *pending_upstream_gap_verify_sweep* (default
+    :func:`run_pending_upstream_gap_verify_sweep`) runs once per call,
+    gated by *verify_pending_upstream_gaps* AND ``mechanical_causes is
+    None`` — same posture as *predicted_after_edges_sweep*/*relatedness_
+    cluster_sweep* above, including the advisory-only failure handling. It
+    reports onto :attr:`SweepReport.pending_upstream_gap_verify`: for every
+    auto-filed, unverified ``BLOCKED_ON_UPSTREAM`` gap still stranding a
+    queued dependent, it re-verifies the gap and either drops the opt-out
+    label and queues it (confirmed real) or closes it and releases the
+    dependent's `after=` edge (refuted) — the confirmation #3977 left for a
+    coordinator to do by hand, done here instead.
     """
     board_doctor_cfg = getattr(config, "board_doctor", None)
     if discover_relatedness_clusters_sweep is None:
@@ -10513,6 +10556,16 @@ def run_sweep(
         except Exception:  # noqa: BLE001 — advisory, see docstring
             _log.warning(
                 "board-doctor: relatedness-cluster discovery sweep failed this round",
+                exc_info=True,
+            )
+    if verify_pending_upstream_gaps and mechanical_causes is None:
+        try:
+            report.pending_upstream_gap_verify = pending_upstream_gap_verify_sweep(
+                dry_run=dry_run, config=config,
+            )
+        except Exception:  # noqa: BLE001 — advisory, see docstring
+            _log.warning(
+                "board-doctor: pending upstream-gap verification sweep failed this round",
                 exc_info=True,
             )
     return report
