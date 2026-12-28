@@ -339,6 +339,36 @@ def free_floor_bytes(env: dict[str, str] | None = None) -> int | None:
     return int(gb * 1024 * 1024 * 1024)
 
 
+# The machine-readable tag `AgentServer.assign` (coord/agent.py) embeds in
+# the low-disk refusal it raises for a `work`/`fix`/`conflict-fix`/`smoke`
+# dispatch while this machine is below `free_floor_bytes()` above. A bare
+# `ValueError` crosses the `/assign` HTTP boundary as a generic 400 that
+# `coord.network.classify_error` maps to the retryable `HTTP_ERROR` state,
+# so without this marker `coord.dispatch.dispatch_with_retry` would sleep
+# and re-POST to the SAME low-disk machine, and `coord.drive_queue` would
+# count the whole dispatch as a spent attempt toward `MAX_BLOCKED_RESUMES`.
+#
+# `coord.dispatch.dispatch()` recognises this marker in the 400 body and
+# raises `coord.dispatch.DispatchRefused` instead of a generic
+# `httpx.HTTPStatusError` — the SAME re-evaluable-refusal shape
+# `is_size_triage_pending_reason` (coord/decomposition_chat.py) gives a
+# pending-but-not-permanent condition: `dispatch_with_retry` never retries
+# a `DispatchRefused` (it is a `ValueError` subclass), and
+# `coord.drive_queue`'s reconciliation recognises the SAME marker in the
+# row's own exit reason and parks it — no attempt spent, no operator
+# surgery — rather than falling into the ordinary `exit_refused` -> `blocked`
+# branch every other `DispatchRefused` takes. The free-space check itself is
+# re-evaluated fresh on every dispatch attempt (`_low_disk_reason`), so the
+# park clears itself the moment space is back above the floor.
+LOW_DISK_HOLD_MARKER = "[low-disk-hold #4484]"
+
+
+def is_low_disk_hold_reason(text: str | None) -> bool:
+    """Whether *text* is a low-disk-hold refusal (re-evaluable, not
+    permanent — see :data:`LOW_DISK_HOLD_MARKER`)."""
+    return bool(text) and LOW_DISK_HOLD_MARKER in text
+
+
 def stale_secs(env: dict[str, str] | None = None) -> float | None:
     """Age at which a profile dir counts as stale, or ``None`` when disabled."""
     days = _float_env(env, STALE_DAYS_ENV, DEFAULT_STALE_DAYS)

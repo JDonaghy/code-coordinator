@@ -9632,6 +9632,14 @@ class AgentServer:
         :func:`coord.cargo_cache.free_floor_bytes` is breached, so a healthy
         machine pays nothing beyond the plain TTL sweep it always ran.
 
+        The free-space floor is checked with a single cheap
+        ``shutil.disk_usage`` call *before* sizing anything — sizing every
+        surviving stash (``_dir_size`` — a full tree walk per stash) is
+        skipped entirely unless the cap is configured at all or the floor
+        is actually breached right now, so a healthy machine with the
+        floor enabled (the default) but headroom to spare pays for
+        neither.
+
         Eviction order, once pressure is confirmed:
 
         1. Never touch a stash whose ``(repo, branch)`` belongs to a
@@ -9661,21 +9669,28 @@ class AgentServer:
         if cap is None and floor is None:
             return 0
 
-        sizes = {id(e): _dir_size(e["path"]) for e in entries}
-        total = sum(sizes.values())
-
-        need = 0
-        if cap is not None and total > cap:
-            need = max(need, total - cap)
+        # The floor check is a single cheap `disk_usage` syscall — resolve
+        # it FIRST so the expensive part (sizing every surviving stash, a
+        # full tree walk each) only runs when there is actually a
+        # shortfall to close, or the cap is configured at all and needs
+        # `total` to evaluate against.
+        floor_shortfall = 0
         if floor is not None:
             try:
                 usage = shutil.disk_usage(str(artifacts_base))
             except OSError:  # pragma: no cover - defensive
                 usage = None
             if usage is not None:
-                shortfall = floor - usage.free
-                if shortfall > 0:
-                    need = max(need, shortfall)
+                floor_shortfall = max(0, floor - usage.free)
+        if cap is None and floor_shortfall <= 0:
+            return 0
+
+        sizes = {id(e): _dir_size(e["path"]) for e in entries}
+        total = sum(sizes.values())
+
+        need = floor_shortfall
+        if cap is not None and total > cap:
+            need = max(need, total - cap)
         if need <= 0:
             return 0
 
@@ -9686,6 +9701,14 @@ class AgentServer:
                 if a.status in (PENDING, RUNNING)
             }
 
+        # This only protects a stash THIS agent still has a
+        # pending/running assignment for. A Test leg on another machine
+        # that pulled this stash via `coord pull-artifact` is not in
+        # `self._assignments` at all, so it relies entirely on the
+        # newest-per-open-issue protection (`protected_newest` below) —
+        # which still leaves an older-retry stash, or one whose issue
+        # number can't be parsed from its branch name, evictable out from
+        # under a remote consumer.
         candidates = [
             e for e in entries if (e["repo"], e["branch"]) not in live_branches
         ]
@@ -9736,7 +9759,11 @@ class AgentServer:
                 if freed >= need:
                     break
                 try:
-                    shutil.rmtree(e["path"], ignore_errors=True)
+                    # No `ignore_errors=True`: a failed removal must raise
+                    # so the `except OSError` below can skip counting it —
+                    # otherwise this pass could stop early believing a
+                    # shortfall was covered when the dir is still there.
+                    shutil.rmtree(e["path"])
                 except OSError:
                     continue
                 removed += 1
@@ -10199,6 +10226,16 @@ class AgentServer:
             else:
                 kept += 1
 
+        # #1402: bound the shared cargo cache FIRST. On a machine below
+        # the free-space floor because the cargo cache is far over its own
+        # cap, running the artifact pressure pass before this one would
+        # evict stashes — including open-issue ones — to cover a
+        # shortfall the cargo eviction right after would have covered on
+        # its own. Running cargo first means `_gc_artifacts` below sees
+        # whatever free space THIS pass already bought back, so it only
+        # ever evicts a stash the cargo GC couldn't have saved.
+        cargo_gc_result = self._gc_cargo_cache()
+
         # #305: GC old artifact stashes in the same pass so callers don't
         # need a separate endpoint.  Default TTL is 3 days.
         self._gc_artifacts()
@@ -10207,8 +10244,7 @@ class AgentServer:
             "cleaned": cleaned,
             "kept": kept,
             "bytes_freed": bytes_freed,
-            # #1402: bound the shared cargo cache in the same sweep.
-            **self._gc_cargo_cache(),
+            **cargo_gc_result,
         }
 
     def _gc_cargo_cache(self) -> dict:
@@ -10877,6 +10913,14 @@ class AgentServer:
         # call, so dispatch resumes on its own the moment clean-up (or an
         # operator) frees space back above the floor — no separate "is this
         # still blocked" state to go stale.
+        #
+        # This refusal crosses the `/assign` HTTP boundary as a plain 400
+        # — `cargo_cache.LOW_DISK_HOLD_MARKER` is embedded in the message
+        # precisely so the coordinator-side caller (`coord.dispatch.
+        # dispatch()`) can tell this refusal apart from any other 400 and
+        # turn it into a re-evaluable, zero-attempt-spent `DispatchRefused`
+        # instead of a plain retryable `httpx.HTTPError` — see
+        # `LOW_DISK_HOLD_MARKER`'s own docstring for the full chain.
         if spec.type in DISK_HOLD_SPEC_TYPES:
             disk_reason = self._low_disk_reason()
             if disk_reason is not None:
@@ -10885,7 +10929,7 @@ class AgentServer:
                     f"machine: {disk_reason}. Retry once space is freed — "
                     "this agent re-checks free space on every dispatch "
                     "attempt, so nothing further needs to be done here once "
-                    "the floor is cleared."
+                    f"the floor is cleared. {cargo_cache.LOW_DISK_HOLD_MARKER}"
                 )
 
         if spec.pull_repos:

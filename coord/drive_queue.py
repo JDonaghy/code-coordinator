@@ -92,6 +92,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence, TypedDict
 
+from coord import cargo_cache
 from coord.decomposition_chat import is_size_triage_pending_reason
 from coord.dispatch import is_test_reservation_refusal_reason
 from coord.dispatch_liveness import is_credential_probe_refusal_reason
@@ -8782,6 +8783,42 @@ def _reconcile_running(
             None,
         )
 
+    # Rides the SAME "fleet-wide, self-clearing, this entry had nothing to
+    # do with it" shape as the Test-reservation park just above, for
+    # `AgentServer.assign`'s low-disk refusal (coord/agent.py): the
+    # free-space floor it checks is this MACHINE's, not this row's, and
+    # clears the moment clean-up (or an operator) frees space, never
+    # something a fix to this row's own issue could change. `coord.
+    # dispatch.dispatch()` recognises `cargo_cache.LOW_DISK_HOLD_MARKER` in
+    # the agent's 400 body and raises `DispatchRefused`, so it reaches here
+    # as `own_reason` with the marker intact. Parks WITHOUT spending an
+    # attempt; `plan_tick`'s parked-entry sweep resumes it on its own once
+    # `DISPATCH_FAILURE_MIN_BACKOFF_SECONDS` has passed (see the matching
+    # check next to the Test-reservation one it sits beside) — no live
+    # re-check needed, the free-space floor is re-evaluated for free the
+    # next time `coord drive` actually tries to dispatch.
+    if own_reason and cargo_cache.is_low_disk_hold_reason(own_reason):
+        reason = (
+            f"{own_reason} — parking without spending an attempt; the free "
+            "disk floor is expected to clear on its own once clean-up (or "
+            "an operator) frees space, so the queue retries after a "
+            "backoff with no operator needed (#4484)"
+        )
+        return (
+            Reconcile(
+                entry.key,
+                "parked",
+                reason,
+                occupies=False,
+                updates={
+                    "state": STATE_PARKED,
+                    "last_reason": reason,
+                    "session_name": None,
+                },
+            ),
+            None,
+        )
+
     # #4004 rides the SAME `exit_refused` evidence as the generic `permanent`
     # branch immediately below, but reaches the OPPOSITE conclusion for ONE
     # specific `(#1844)`-shaped refusal: `check_dispatch_liveness`'s
@@ -12632,6 +12669,43 @@ def plan_tick(
                 f"{entry.key} has had {DISPATCH_FAILURE_MIN_BACKOFF_SECONDS / 60:.0f}m+ "
                 "to clear on its own — resuming without spending an attempt "
                 "(#4353)"
+            )
+            reconciles.append(
+                Reconcile(
+                    entry.key,
+                    "resumed",
+                    reason,
+                    occupies=False,
+                    updates={
+                        "state": STATE_WAITING,
+                        "attempts": 0,
+                        "last_reason": reason,
+                    },
+                )
+            )
+            states[entry.key] = STATE_WAITING
+            effective_attempts[entry.key] = 0
+            continue
+        # Rides the SAME "relaunching IS the re-check, no live probe
+        # needed" shape as the Test-reservation park just above, for
+        # `AgentServer.assign`'s low-disk refusal: the free-space floor is
+        # re-evaluated fresh on every `/assign` attempt (`AgentServer.
+        # _low_disk_reason`), so waiting out a fixed backoff and resuming
+        # is sufficient — a machine still below the floor just re-parks
+        # here again next tick, still without spending an attempt. Reuses
+        # `DISPATCH_FAILURE_MIN_BACKOFF_SECONDS` rather than a new
+        # tunable: a generic "give a transient, code-independent dispatch
+        # condition real time to clear" window.
+        if cargo_cache.is_low_disk_hold_reason(entry.last_reason):
+            if now is None:
+                continue
+            age = now - entry.reason_at if entry.reason_at is not None else None
+            if age is None or age < DISPATCH_FAILURE_MIN_BACKOFF_SECONDS:
+                continue
+            reason = (
+                f"the low-disk hold that parked {entry.key} has had "
+                f"{DISPATCH_FAILURE_MIN_BACKOFF_SECONDS / 60:.0f}m+ to clear "
+                "on its own — resuming without spending an attempt (#4484)"
             )
             reconciles.append(
                 Reconcile(

@@ -4693,6 +4693,67 @@ class TestDispatchErrorSurfacing:
         state, reason = classify_error(exc)
         assert "unhandled repo" in reason
 
+    @patch("coord.dispatch.httpx.post")
+    def test_low_disk_400_raises_dispatch_refused_not_http_error(
+        self, mock_post: MagicMock, config: Config, proposal: Proposal,
+    ) -> None:
+        """The agent's low-disk refusal (`AgentServer.assign`,
+        coord/agent.py) must not be retried by `dispatch_with_retry` or
+        counted as an ordinary dispatch failure by `coord.drive_queue` —
+        both would otherwise hammer/penalize a machine for a purely
+        transient, self-clearing condition. `dispatch()` recognises
+        `cargo_cache.LOW_DISK_HOLD_MARKER` in the 400 body and raises
+        `DispatchRefused` (a `ValueError` subclass) instead of a retryable
+        `httpx.HTTPStatusError`."""
+        import httpx
+
+        from coord import cargo_cache
+
+        request = httpx.Request("POST", "http://laptop.tailnet:7433/assign")
+        mock_post.return_value = httpx.Response(
+            400,
+            json={
+                "error": (
+                    "refusing to accept a 'work' assignment on this "
+                    "machine: free disk space (1.0G) is below the 10.0G "
+                    f"floor. {cargo_cache.LOW_DISK_HOLD_MARKER}"
+                ),
+            },
+            request=request,
+        )
+        with pytest.raises(DispatchRefused) as exc_info:
+            dispatch(proposal, config)
+        message = str(exc_info.value)
+        assert "laptop" in message
+        assert cargo_cache.is_low_disk_hold_reason(message)
+
+    @patch("coord.dispatch.httpx.post")
+    def test_low_disk_refusal_is_not_retried(
+        self, mock_post: MagicMock, config: Config, proposal: Proposal,
+    ) -> None:
+        """`dispatch_with_retry` must give up immediately on a low-disk
+        refusal rather than sleeping and re-POSTing to the same low-disk
+        machine three times."""
+        import httpx
+
+        from coord import cargo_cache
+
+        request = httpx.Request("POST", "http://laptop.tailnet:7433/assign")
+        mock_post.return_value = httpx.Response(
+            400,
+            json={
+                "error": (
+                    f"refusing: disk is low. {cargo_cache.LOW_DISK_HOLD_MARKER}"
+                ),
+            },
+            request=request,
+        )
+        with pytest.raises(DispatchRefused):
+            dispatch_with_retry(proposal, config, max_retries=3, backoff_base=0.0)
+        # Exactly one POST — no retry loop at all, unlike a plain
+        # retryable httpx error (which would post up to max_retries + 1 times).
+        assert mock_post.call_count == 1
+
 
 class TestProviderNamePersistence:
     """#324: record_dispatched() persists provider_name on the assignment row."""
