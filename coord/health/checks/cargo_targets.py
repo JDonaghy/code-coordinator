@@ -298,13 +298,26 @@ def fix_cargo_targets(ctx: HealthContext, result: CheckResult) -> FixOutcome:
     fix=fix_cargo_targets,
 )
 def probe_cargo_targets(ctx: HealthContext) -> CheckResult | None:
-    """One machine-scope result: the total, with the biggest offenders named."""
+    """One machine-scope result: the total, with the biggest offenders named.
+
+    #4484: also totals ``~/.coord/artifacts`` (the per-branch build-output
+    stash ``coord.agent`` keeps after a worktree is torn down) alongside the
+    cargo cache — the two are the biggest disk consumers a busy machine
+    accumulates, GC'd on independent schedules, and an operator reading
+    `coord doctor` needs both numbers side by side to tell which one is
+    actually filling the disk. Visibility only: nothing here decides to
+    delete anything (``AgentServer._gc_artifacts`` already does, on its own
+    schedule) — a scan that runs out of budget degrades the ``artifacts``
+    value to ``None`` rather than reporting a truncated total as complete.
+    """
     from coord.cargo_cache import checkout_stale_secs, target_dir_age_secs  # noqa: PLC0415
 
     th = ctx.thresholds
     dirs = _candidate_dirs(ctx)
-    if not dirs:
-        return None  # no Rust on this box — silence beats a green line
+    artifacts_dir = ctx.coord_dir / "artifacts"
+    has_artifacts = artifacts_dir.is_dir()
+    if not dirs and not has_artifacts:
+        return None  # no Rust and no stashed build artifacts on this box
 
     deadline = time.monotonic() + max(0.05, float(th.cargo_scan_budget_secs))
     sizes: list[tuple[Path, int]] = []
@@ -368,6 +381,20 @@ def probe_cargo_targets(ctx: HealthContext) -> CheckResult | None:
             if nbytes > 0:
                 reclaimed_by_tier[tier] = nbytes
 
+    # #4484: ~/.coord/artifacts next to the cargo cache — reuses the same
+    # scan deadline (so a budget-exhausted cargo scan doesn't then spend
+    # more wall-clock walking the artifact stash) and never affects
+    # `complete`/`severity`: those stay scoped to the cargo total this check
+    # has always graded, and an artifacts scan that itself runs out of
+    # budget degrades to `None` rather than reporting a lower bound as if it
+    # were the real total.
+    artifact_bytes: int | None = None
+    artifact_scan_complete = True
+    if has_artifacts:
+        artifact_bytes, artifact_scan_complete = _dir_size_budgeted(artifacts_dir, deadline)
+        if not artifact_scan_complete:
+            artifact_bytes = None
+
     biggest = sorted(sizes, key=lambda pair: pair[1], reverse=True)[:3]
     breakdown = ", ".join(
         f"{shorten_path(str(p), str(ctx.home))} {human_bytes(s)}" for p, s in biggest if s > 0
@@ -375,6 +402,10 @@ def probe_cargo_targets(ctx: HealthContext) -> CheckResult | None:
     headroom = human_bytes(total)
     if breakdown:
         headroom = f"{headroom}  ({breakdown})"
+    if artifact_bytes is not None:
+        headroom = f"{headroom}; artifacts {human_bytes(artifact_bytes)}"
+    elif has_artifacts:
+        headroom = f"{headroom}; artifacts [scan budget exhausted]"
     if reclaimed_by_tier:
         reclaimed = ", ".join(
             f"{tier} {human_bytes(n)}" for tier, n in reclaimed_by_tier.items()
@@ -453,6 +484,10 @@ def probe_cargo_targets(ctx: HealthContext) -> CheckResult | None:
             # #2919: size + age for every per-checkout target/ dir, reported
             # (never acted on) so a stale one is visible without a manual du.
             "checkout_targets": checkout_targets,
+            # #4484: ~/.coord/artifacts total, reported next to the cargo
+            # cache. `None` means either there is no artifacts dir at all,
+            # or the scan ran out of budget — both distinct from "0 bytes".
+            "artifact_bytes": artifact_bytes,
             "warn_gb": th.cargo_target_warn_gb,
             "crit_gb": th.cargo_target_crit_gb,
         },

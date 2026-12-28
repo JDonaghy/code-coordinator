@@ -579,6 +579,23 @@ _HOST_SLEEP_DIVERGENCE_S = 60.0
 RUNTIME_CEILING_REASON_PREFIX = "runtime ceiling — "
 HOST_SLEEP_REASON_PREFIX = "host sleep detected — "
 
+# #4484: total cap across every ``~/.coord/artifacts`` stash dir, bytes.
+# Mirrors ``coord.cargo_cache``'s own ``COORD_CARGO_CACHE_CAP_GB`` env-var
+# convention with its own knob — artifacts and the cargo cache are
+# reclaimed on independent schedules (TTL + disk pressure vs. LRU + disk
+# pressure) and neither total bounds the other. ``<= 0`` disables the cap;
+# the TTL and the shared free-space floor (``cargo_cache.free_floor_bytes``)
+# still apply.
+ARTIFACT_CACHE_CAP_ENV = "COORD_ARTIFACT_CACHE_CAP_GB"
+DEFAULT_ARTIFACT_CACHE_CAP_GB = 40.0
+
+# #4484: assignment types the low-disk hold in `assign()` gates — the ones
+# that build/stash real compiled output from a cold worktree, matching what
+# the issue calls "Work or Test" legs. Review/Merge/Plan/chat types read
+# and reason about code but don't pay a cold-build cost the same way, so
+# refusing them over disk would not buy back the thing actually filling it.
+DISK_HOLD_SPEC_TYPES: frozenset[str] = frozenset({"work", "fix", "conflict-fix", "smoke"})
+
 
 def format_runtime_ceiling_reason(wall_elapsed_s: float, ceiling_s: float) -> str:
     """Render the one-liner stamped onto `failure_reason` for a runtime-
@@ -2376,6 +2393,51 @@ def _sanitize_branch(branch: str) -> str:
     is safe to use as a single path segment (no embedded ``/``).
     """
     return re.sub(r"[^a-zA-Z0-9._-]+", "-", branch).strip("-")
+
+
+def _artifact_cache_cap_bytes(env: dict[str, str] | None = None) -> int | None:
+    """Total cap across every ``~/.coord/artifacts`` stash dir, bytes, or
+    ``None`` when disabled (#4484: ``ARTIFACT_CACHE_CAP_ENV`` <= 0)."""
+    raw = (os.environ if env is None else env).get(ARTIFACT_CACHE_CAP_ENV)
+    gb = DEFAULT_ARTIFACT_CACHE_CAP_GB
+    if raw is not None:
+        try:
+            gb = float(raw)
+        except (TypeError, ValueError):
+            gb = DEFAULT_ARTIFACT_CACHE_CAP_GB
+    if gb <= 0:
+        return None
+    return int(gb * 1024 * 1024 * 1024)
+
+
+# #4484: a coord-generated work branch is always ``issue-<N>-<slug>`` (see
+# `_assignment_branch_guess` below and `clean_worktrees`'s identical inline
+# derivation) — matched at the start only, so a human-named branch or one
+# this doesn't recognize simply yields no issue number rather than a wrong
+# one.
+_ISSUE_BRANCH_RE = re.compile(r"^issue-(\d+)-")
+
+
+def _issue_number_from_branch(branch: str) -> int | None:
+    """Best-effort issue number encoded in a coord-generated branch name
+    (#4484). ``None`` for anything that doesn't match — a human-named
+    branch, or a shape this agent didn't generate itself."""
+    m = _ISSUE_BRANCH_RE.match(branch)
+    return int(m.group(1)) if m else None
+
+
+def _assignment_branch_guess(assignment: "AgentAssignment") -> str:
+    """Best-effort branch name for *assignment*, even before ``_reap`` has
+    recorded ``assignment.branch`` (#4484).
+
+    Mirrors the inline derivation :meth:`AgentServer.clean_worktrees` already
+    uses for its own ``pending_branches``/``terminal_branch`` computations —
+    kept as a separate helper here (rather than factored into a shared call
+    site) to avoid touching that already-reviewed code for this issue.
+    """
+    return assignment.branch or assignment.spec.target_branch or (
+        f"issue-{assignment.spec.issue_number}-{_slugify(assignment.spec.issue_title)}"
+    )
 
 
 # Regex that matches git's "branch/path already used by worktree at '<path>'"
@@ -7974,6 +8036,14 @@ class AgentServer:
         self._artifact_bytes_cache: tuple[float, int] | None = None  # (computed_at, bytes)
         self._artifact_bytes_ttl: float = 30.0  # seconds
 
+        # #4484: set by `_gc_cargo_cache` whenever its last sweep left a
+        # repo's cache over cap specifically because a live build blocked
+        # pruning it (`cargo_prune_blocked`) — the one case worth retrying
+        # the moment a build/leg on this machine ends, rather than waiting
+        # for the next hourly `clean_worktrees` pass. Cleared once a retry
+        # sweep comes back with nothing blocked.
+        self._cargo_gc_blocked_by_build: bool = False
+
         # #1570 B: cache for /health tool_versions — each probe shells out
         # (`git --version`, `gh --version`, ...), so a naive per-poll probe
         # would spawn a handful of subprocesses on every TUI health tick.
@@ -9475,12 +9545,25 @@ class AgentServer:
                 self._artifact_bytes_cache = None
 
     def _gc_artifacts(self, ttl_days: float = 3.0) -> int:
-        """Remove artifact stash directories older than *ttl_days* days.
+        """Remove artifact stash directories older than *ttl_days* days, then,
+        if free space or the total artifact cap is still breached, evict
+        more of the young ones too (#4484).
 
         Uses the stash directory's ``mtime`` as the age proxy — each
         successful ``_stash_artifacts`` call touches the stash directory
         explicitly after copying, so the TTL is effectively a "last-written"
         window even when re-stashing an existing branch.
+
+        The plain age sweep below is unconditional and unchanged from
+        before #4484 — a machine with plenty of free space and a total
+        under :func:`_artifact_cache_cap_bytes` behaves exactly as it always
+        has. Only when that sweep leaves the disk over the free-space floor
+        (:func:`coord.cargo_cache.free_floor_bytes` — the same floor
+        :meth:`_gc_cargo_cache` already enforces for the cargo cache; one
+        floor for one physical disk, not two independently-tuned guesses)
+        or the surviving total over the cap does :meth:`_gc_artifacts_under_pressure`
+        reach for younger stashes, oldest first, with closed-issue/merged-
+        branch ones spent before open ones.
 
         Returns the count of directories removed.
         """
@@ -9490,6 +9573,7 @@ class AgentServer:
 
         cutoff = time.time() - ttl_days * 86400
         removed = 0
+        survivors: list[dict] = []
 
         try:
             repo_dirs = list(artifacts_base.iterdir())
@@ -9499,6 +9583,7 @@ class AgentServer:
         for repo_dir in repo_dirs:
             if not repo_dir.is_dir():
                 continue
+            repo_name = repo_dir.name
             try:
                 branch_dirs = list(repo_dir.iterdir())
             except OSError:
@@ -9516,10 +9601,156 @@ class AgentServer:
                         removed += 1
                     except OSError:
                         pass
+                    continue
+                survivors.append(
+                    {
+                        "repo": repo_name,
+                        "branch": branch_dir.name,
+                        "path": branch_dir,
+                        "mtime": mtime,
+                    }
+                )
+
+        removed += self._gc_artifacts_under_pressure(survivors, artifacts_base)
 
         if removed:
             # Invalidate the artifact_bytes cache after GC.
             self._artifact_bytes_cache = None
+
+        return removed
+
+    def _gc_artifacts_under_pressure(
+        self, entries: list[dict], artifacts_base: Path,
+    ) -> int:
+        """#4484: evict stash dirs younger than the TTL when free space or
+        the total artifact cap is still breached after the age sweep.
+
+        *entries* is the age sweep's survivor list from :meth:`_gc_artifacts`
+        — ``{"repo", "branch", "path", "mtime"}`` per stash dir still
+        standing. Returns immediately (no ``gh`` calls, no extra disk scan)
+        when neither :func:`_artifact_cache_cap_bytes` nor
+        :func:`coord.cargo_cache.free_floor_bytes` is breached, so a healthy
+        machine pays nothing beyond the plain TTL sweep it always ran.
+
+        Eviction order, once pressure is confirmed:
+
+        1. Never touch a stash whose ``(repo, branch)`` belongs to a
+           pending/running assignment on *this* agent — it may still be
+           building.
+        2. Among the rest, closed-issue/merged-branch stashes
+           (``github_ops.work_is_terminal`` — the same "issue closed OR PR
+           merged" chokepoint :meth:`_prune_terminal_advisory` already
+           trusts) go before open-issue ones, oldest first within each
+           group. When the issue state can't be read (no inferable GitHub
+           slug, or a ``gh`` failure), the stash is treated as open — age
+           decides, it is never treated as closed.
+        3. The single newest stash per ``(repo, open issue number)`` is
+           protected — never spent — unless every other candidate has
+           already been exhausted and the shortfall still isn't closed, in
+           which case the protected ones are spent too, oldest first,
+           rather than leaving the machine stuck over the floor forever. A
+           stash whose branch name doesn't encode a recognizable issue
+           number has no sibling to compare against and is never granted
+           this protection.
+        """
+        if not entries:
+            return 0
+
+        cap = _artifact_cache_cap_bytes()
+        floor = cargo_cache.free_floor_bytes()
+        if cap is None and floor is None:
+            return 0
+
+        sizes = {id(e): _dir_size(e["path"]) for e in entries}
+        total = sum(sizes.values())
+
+        need = 0
+        if cap is not None and total > cap:
+            need = max(need, total - cap)
+        if floor is not None:
+            try:
+                usage = shutil.disk_usage(str(artifacts_base))
+            except OSError:  # pragma: no cover - defensive
+                usage = None
+            if usage is not None:
+                shortfall = floor - usage.free
+                if shortfall > 0:
+                    need = max(need, shortfall)
+        if need <= 0:
+            return 0
+
+        with self._lock:
+            live_branches = {
+                (a.spec.repo_name, _sanitize_branch(_assignment_branch_guess(a)))
+                for a in self._assignments.values()
+                if a.status in (PENDING, RUNNING)
+            }
+
+        candidates = [
+            e for e in entries if (e["repo"], e["branch"]) not in live_branches
+        ]
+        if not candidates:
+            return 0
+
+        from coord import github_ops  # noqa: PLC0415
+
+        slug_cache: dict[str, str | None] = {}
+        terminal_cache: dict = {}
+        for e in candidates:
+            repo_path = self.repo_paths.get(e["repo"])
+            repo_github = None
+            if repo_path:
+                if repo_path not in slug_cache:
+                    slug_cache[repo_path] = _infer_repo_github_slug(
+                        str(Path(repo_path).expanduser())
+                    )
+                repo_github = slug_cache[repo_path]
+            issue_number = _issue_number_from_branch(e["branch"])
+            terminal = False
+            if repo_github:
+                try:
+                    terminal = github_ops.work_is_terminal(
+                        repo_github, issue_number, e["branch"], cache=terminal_cache,
+                    )
+                except Exception:  # noqa: BLE001 — unreadable state: age decides
+                    terminal = False
+            e["terminal"] = terminal
+            e["issue_number"] = issue_number
+
+        newest_open: dict[tuple[str, int], dict] = {}
+        for e in candidates:
+            if e["terminal"] or e["issue_number"] is None:
+                continue
+            key = (e["repo"], e["issue_number"])
+            cur = newest_open.get(key)
+            if cur is None or e["mtime"] > cur["mtime"]:
+                newest_open[key] = e
+        protected_newest = {id(e) for e in newest_open.values()}
+
+        # Closed/merged before open; oldest first within each group.
+        ordered = sorted(candidates, key=lambda e: (not e["terminal"], e["mtime"]))
+
+        def _spend(pool: list[dict], freed: int) -> int:
+            nonlocal removed
+            for e in pool:
+                if freed >= need:
+                    break
+                try:
+                    shutil.rmtree(e["path"], ignore_errors=True)
+                except OSError:
+                    continue
+                removed += 1
+                freed += sizes[id(e)]
+            return freed
+
+        removed = 0
+        last_resort = [e for e in ordered if id(e) in protected_newest]
+        freed = _spend([e for e in ordered if id(e) not in protected_newest], 0)
+        if freed < need and last_resort:
+            # Nothing else is left and the shortfall still isn't covered —
+            # spend the protected "newest for an open issue" entries too,
+            # oldest first, rather than staying stuck over the floor.
+            _spend(sorted(last_resort, key=lambda e: e["mtime"]), freed)
 
         return removed
 
@@ -10033,7 +10264,75 @@ class AgentServer:
                 result.get("cargo_over_cap_reason") or "unknown reason",
             )
         cargo_cache.write_gc_status(self.state_dir, result)
+        # #4484: remember whether THIS sweep was blocked by a live build —
+        # `_maybe_retry_cargo_gc` consults this to decide whether the next
+        # build/leg finishing on this machine is worth an immediate retry,
+        # rather than waiting for the next hourly pass.
+        self._cargo_gc_blocked_by_build = bool(result.get("cargo_prune_blocked"))
         return result
+
+    def _maybe_retry_cargo_gc(self) -> None:
+        """#4484: retry the cargo-cache GC right when a build/leg on this
+        machine ends, if the last sweep could not get under cap/floor
+        specifically because a live build blocked pruning.
+
+        ``_gc_cargo_cache`` already runs on an hourly cadence via
+        ``clean_worktrees``; a machine busy enough to always have SOME
+        build live can miss every one of those passes (see #4484's
+        incident — three consecutive hourly sweeps all found a live build
+        in the same repo). Calling this from :meth:`_cleanup_worktree_locked`
+        — reached right after a worker's process has exited and its
+        worktree is torn down, whether it finished, was cancelled, or
+        failed to even write to its worktree — means the retry fires at
+        the one moment the build that was blocking the GC is most likely
+        to have just ended, no matter which repo it was for: a cheap,
+        best-effort nudge, never a correctness requirement (the hourly
+        pass is still the backstop). Never raises: a failure here must
+        not interrupt worktree cleanup.
+        """
+        if not self._cargo_gc_blocked_by_build:
+            return
+        try:
+            self._gc_cargo_cache()
+        except Exception:  # noqa: BLE001 — best-effort nudge, never abort cleanup
+            _log.warning("cargo cache GC retry after leg completion failed", exc_info=True)
+
+    def _low_disk_reason(self) -> str | None:
+        """``None`` when this machine's disk has room, otherwise why not.
+
+        #4484: the ONE "is this machine too low on disk to start new work"
+        question — :meth:`assign`'s low-disk hold is the only caller today,
+        but the floor itself (:func:`coord.cargo_cache.free_floor_bytes`) is
+        the exact same one :meth:`_gc_cargo_cache` and
+        :meth:`_gc_artifacts_under_pressure` already enforce for the cargo
+        cache and the artifact stash respectively — one physical disk, one
+        floor, never three independently-tuned guesses about the same free-
+        space number.
+
+        Reads free space on the filesystem backing ``self.state_dir``
+        (where both ``cargo-target/`` and ``artifacts/`` actually live) via
+        a fresh ``shutil.disk_usage`` call every time — no caching, so a
+        human freeing space (or a GC pass finishing) is visible on the very
+        next dispatch attempt. Fails open (``None``, i.e. "not low") on any
+        ``OSError`` reading disk usage, and when the floor is disabled
+        (``COORD_CARGO_FREE_FLOOR_GB=0``) — a probe failure must never by
+        itself block dispatch.
+        """
+        floor = cargo_cache.free_floor_bytes()
+        if not floor:
+            return None
+        try:
+            free = shutil.disk_usage(str(self.state_dir)).free
+        except OSError:  # pragma: no cover - defensive
+            return None
+        if free >= floor:
+            return None
+        floor_gb = floor / (1024.0 ** 3)
+        free_gb = free / (1024.0 ** 3)
+        return (
+            f"free disk space ({free_gb:.1f}G) is below the {floor_gb:.1f}G floor "
+            f"(COORD_CARGO_FREE_FLOOR_GB)"
+        )
 
     def active_assignment_count(self, *, now: float | None = None) -> int:
         """How many assignments are genuinely still in flight right now.
@@ -10571,6 +10870,23 @@ class AgentServer:
         repo_path = Path(spec.repo_path).expanduser()
         if not repo_path.exists():
             raise ValueError(f"repo path does not exist: {repo_path}")
+
+        # #4484: refuse a new Work/Test leg while this machine is below the
+        # shared free-space floor — the one check `_low_disk_reason` answers
+        # for every caller (see there). Resolved fresh on every `assign()`
+        # call, so dispatch resumes on its own the moment clean-up (or an
+        # operator) frees space back above the floor — no separate "is this
+        # still blocked" state to go stale.
+        if spec.type in DISK_HOLD_SPEC_TYPES:
+            disk_reason = self._low_disk_reason()
+            if disk_reason is not None:
+                raise ValueError(
+                    f"refusing to accept a {spec.type!r} assignment on this "
+                    f"machine: {disk_reason}. Retry once space is freed — "
+                    "this agent re-checks free space on every dispatch "
+                    "attempt, so nothing further needs to be done here once "
+                    "the floor is cleared."
+                )
 
         if spec.pull_repos:
             unknown = [r for r in spec.pull_repos if r not in self.repo_paths]
@@ -11531,6 +11847,21 @@ class AgentServer:
         self, assignment: AgentAssignment, *, push_mode: str = "branch"
     ) -> None:
         """Body of `_cleanup_worktree`, run under the assignment's lock."""
+        # #4484: whatever happens below, this is the moment a leg on this
+        # machine has finished — the one point worth retrying a cargo-cache
+        # GC that a live build previously blocked, instead of waiting for
+        # the next hourly `clean_worktrees` pass. `finally` so every exit
+        # path below (rescued-dirty-worktree early return included) gets
+        # the same nudge.
+        try:
+            self._cleanup_worktree_locked_body(assignment, push_mode=push_mode)
+        finally:
+            self._maybe_retry_cargo_gc()
+
+    def _cleanup_worktree_locked_body(
+        self, assignment: AgentAssignment, *, push_mode: str = "branch"
+    ) -> None:
+        """The actual teardown work for :meth:`_cleanup_worktree_locked`."""
         wt_path = Path(assignment.worktree_path)
         repo_path = Path(assignment.spec.repo_path).expanduser()
 

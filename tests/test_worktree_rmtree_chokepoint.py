@@ -365,6 +365,9 @@ _ALLOWED_RMTREE: dict[str, set[tuple[str, str]]] = {
         ("_safe_remove_worktree", "target"),
         ("stash_artifacts_for_branch", "stash_dir"),
         ("_gc_artifacts", "branch_dir"),
+        # #4484: `_gc_artifacts_under_pressure`'s disk-pressure eviction —
+        # also an artifact-stash directory, never a worktree.
+        ("_spend", "e['path']"),
     },
     "coord/interactive.py": set(),
     "coord/commands/sessions.py": set(),
