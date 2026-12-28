@@ -648,6 +648,7 @@ class TestStackingLandedWitnessAgreement:
                 ["acme#1"], repo_github_for=lambda r: "acme/api", board=board,
             )
         assert result.stack is None
+        assert result.blocked is False
 
 
 class TestParseStackedOn:
