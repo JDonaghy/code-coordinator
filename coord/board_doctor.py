@@ -72,6 +72,7 @@ if TYPE_CHECKING:
     from coord.drive_queue import QueueEntry
     from coord.entry_truth import EntryTruth
     from coord.failure_class import FailureClassification
+    from coord.worker_events import DuplicateCitation
 
 _log = logging.getLogger(__name__)
 
@@ -3067,6 +3068,268 @@ def run_already_done_verify_sweep(
     return results
 
 
+# ── #4482: verify-and-close a duplicate-citing premise refusal ─────────────
+#
+# A sibling narrower shape of the #4261 already-done sweep above: a #3164
+# premise refusal that refutes the issue by citing a SPECIFIC other issue or
+# commit already merged on the base branch ("duplicate of #3647, already
+# merged as `8413a672c`") rather than a bare, unverifiable "already
+# implemented" claim. `coord.worker_events.extract_duplicate_citation`
+# recognises the wording and pulls out whatever SHA/issue number the note
+# names; this section independently re-confirms THAT SPECIFIC citation —
+# the SHA is reachable from the base branch, or the cited issue is closed
+# by a merged PR — never the worker's say-so, and never by re-running the
+# whole suite (#4261's heavier verification answers a different question:
+# "does the suite pass at HEAD", not "is the cited receipt real"). Only on
+# a confirmed pass does this close the issue as **not planned** (a
+# duplicate, not a completed deliverable) and clear the row.
+
+#: :func:`run_duplicate_verify_sweep`'s own `board_doctor_log` action for a
+#: row it actually closed — distinct from `ACTION_ALREADY_DONE_VERIFIED_
+#: CLOSED` above since the evidence and verification are each a different
+#: shape, even though both end in the same close+dequeue+audit disposition.
+ACTION_DUPLICATE_VERIFIED_CLOSED = "duplicate-verified-closed"
+
+#: ``gh issue close --reason`` value for a confirmed duplicate (#4482) —
+#: the work is real but already landed elsewhere, not "completed" under
+#: *this* issue, so GitHub's "not planned" close reason fits better than
+#: its "completed" default.
+_DUPLICATE_CLOSE_REASON = "not_planned"
+
+
+def duplicate_citation_evidence(
+    repo_name: str, issue_number: int, *, config: Any,
+) -> tuple["DuplicateCitation | None", str]:
+    """``(citation, note)`` for *repo_name*#*issue_number*'s most recent
+    #3164 premise refusal (#4482).
+
+    Reads the SAME worker note :func:`already_done_premise_evidence` reads
+    (:func:`_premise_refusal_worker_note` — one GitHub read, re-used by
+    both evidence readers rather than two independent fetches) and hands it
+    to :func:`coord.worker_events.extract_duplicate_citation`, which is the
+    one place that decides whether a note names a checkable SHA/issue at
+    all (#2096: one question, one answer). ``citation`` is ``None`` when
+    there is no comment, no note, or the note names nothing checkable —
+    every one of those keeps today's park.
+    """
+    from coord.worker_events import extract_duplicate_citation  # noqa: PLC0415
+
+    note = _premise_refusal_worker_note(repo_name, issue_number, config=config)
+    if not note:
+        return None, ""
+    return extract_duplicate_citation(note), note
+
+
+def verify_duplicate_citation(
+    repo_name: str,
+    issue_number: int,
+    citation: "DuplicateCitation",
+    *,
+    config: Any,
+) -> AlreadyDoneVerification:
+    """Independently re-confirm *citation* — never the worker's own claim —
+    against *repo_name*'s real history/GitHub state (#4482).
+
+    Tries the cited commit SHA first (:func:`coord.github_ops.
+    is_commit_reachable_from_branch` against the repo's own
+    *default_branch*) when one was given — the strongest, most direct
+    receipt — and only falls back to the cited issue number
+    (:func:`coord.github_ops.issue_closed_by_merged_pr`) when the SHA check
+    is absent or itself inconclusive. ``confirmed=False`` for every outcome
+    neither check positively confirms (no citation at all, a ``gh``
+    failure, a SHA that is NOT reachable, an issue that is NOT closed by a
+    merged PR) — fails CLOSED, same posture as every other "may this sweep
+    act" gate in this module.
+    """
+    from coord import github_ops  # noqa: PLC0415
+
+    repo_cfg = config.repo(repo_name) if config is not None else None
+    branch = (getattr(repo_cfg, "default_branch", None) or "main") if repo_cfg is not None else "main"
+    github_repo = _github_slug(repo_name, config)
+
+    if citation.sha:
+        reachable = github_ops.is_commit_reachable_from_branch(github_repo, branch, citation.sha)
+        if reachable:
+            return AlreadyDoneVerification(
+                True,
+                f"commit `{citation.sha}` is reachable from `origin/{branch}`",
+                citation.sha,
+            )
+
+    if citation.issue_number is not None:
+        merge_sha = github_ops.issue_closed_by_merged_pr(github_repo, citation.issue_number)
+        if merge_sha:
+            return AlreadyDoneVerification(
+                True,
+                f"#{citation.issue_number} is closed by a merged PR (`{merge_sha}`)",
+                merge_sha,
+            )
+
+    detail_parts = []
+    if citation.sha:
+        detail_parts.append(f"commit `{citation.sha}` is not confirmed reachable from `origin/{branch}`")
+    if citation.issue_number is not None:
+        detail_parts.append(f"#{citation.issue_number} is not confirmed closed by a merged PR")
+    detail = (
+        "; ".join(detail_parts)
+        or f"{repo_name}#{issue_number}: citation named nothing to verify"
+    )
+    return AlreadyDoneVerification(False, detail)
+
+
+def _duplicate_citation_candidates(
+    rows: Sequence[StuckRow], *, config: Any, exclude: frozenset[tuple[str, int]],
+) -> list[tuple[str, int]]:
+    """Same opt-in candidate filter as :func:`_already_done_premise_
+    candidates` (#4482 is a sibling policy of the SAME ``board_doctor.
+    auto_close_already_done`` fleet-wide opt-in, not a second knob), minus
+    *exclude* — the keys THIS round's already-done sweep already closed, so
+    the duplicate sweep never re-reads/re-verifies a row that is already
+    gone.
+    """
+    return [
+        key for key in _already_done_premise_candidates(rows, config=config)
+        if key not in exclude
+    ]
+
+
+def run_duplicate_verify_sweep(
+    rows: Sequence[StuckRow],
+    *,
+    config: Any,
+    dry_run: bool = False,
+    exclude: frozenset[tuple[str, int]] = frozenset(),
+    evidence_fetcher: Callable[[str, int], tuple[Any, str]] | None = None,
+    verifier: Callable[[str, int, Any], AlreadyDoneVerification] | None = None,
+    closer: Callable[[str, int, str], None] | None = None,
+    remover: Callable[[str, int], bool] | None = None,
+    record: Callable[[dict], None] | None = None,
+) -> list[dict]:
+    """#4482: for every opted-in, premise-refusal candidate not already
+    closed this round by :func:`run_already_done_verify_sweep` (*exclude*),
+    read the worker's own note for a duplicate citation
+    (:func:`duplicate_citation_evidence`) and, ONLY when one names a
+    checkable SHA/issue, independently re-verify it
+    (:func:`verify_duplicate_citation`) — closing the issue as **not
+    planned**, clearing the drive-queue row, and recording an audit row
+    only on a confirmed pass.
+
+    Same shape as :func:`run_already_done_verify_sweep` in every other
+    respect: a candidate whose note names nothing checkable, or whose
+    citation fails verification, is left exactly where it was for the
+    ordinary alert tier; *dry_run* still runs the read-only fetch+verify
+    and reports ``"would-close"`` instead of mutating anything.
+
+    *evidence_fetcher*/*verifier*/*closer*/*remover*/*record* default to
+    :func:`duplicate_citation_evidence`/:func:`verify_duplicate_citation`/
+    `coord.github_ops.close_issue`/`coord.state.dequeue_drive_queue`/
+    `coord.state.record_board_doctor_decision`; all five are injectable so
+    a test never needs a live `gh` call or a real drive-queue write.
+    """
+    from coord import github_ops  # noqa: PLC0415
+
+    fetch_evidence = evidence_fetcher or (
+        lambda repo_name, issue_number: duplicate_citation_evidence(
+            repo_name, issue_number, config=config,
+        )
+    )
+    verify = verifier or (
+        lambda repo_name, issue_number, citation: verify_duplicate_citation(
+            repo_name, issue_number, citation, config=config,
+        )
+    )
+
+    def _default_close(repo_name: str, issue_number: int, comment: str) -> None:
+        github_ops.close_issue(
+            _github_slug(repo_name, config), issue_number, comment=comment,
+            reason=_DUPLICATE_CLOSE_REASON,
+        )
+
+    def _default_remove(repo_name: str, issue_number: int) -> bool:
+        from coord.state import dequeue_drive_queue  # noqa: PLC0415
+
+        # operator=False: this is an automated sweep's own self-heal, not a
+        # human's decision — see the matching comment on `_default_remove`
+        # in `run_already_done_verify_sweep` above.
+        result = dequeue_drive_queue(repo_name, issue_number, operator=False)
+        return bool(result.get("removed"))
+
+    close = closer or _default_close
+    remove = remover or _default_remove
+
+    from coord.state import record_board_doctor_decision  # noqa: PLC0415
+
+    do_record = record or record_board_doctor_decision
+
+    results: list[dict] = []
+    for repo_name, issue_number in _duplicate_citation_candidates(rows, config=config, exclude=exclude):
+        citation, note = fetch_evidence(repo_name, issue_number)
+        if citation is None:
+            # #4482 fix: no duplicate citation (no comment, no note, or a
+            # note that names no checkable SHA/issue) — keep today's alert.
+            continue
+
+        key = f"{repo_name}#{issue_number}"
+        verification = verify(repo_name, issue_number, citation)
+        if not verification.confirmed:
+            results.append({
+                "repo": repo_name, "issue": issue_number,
+                "action": "verify-failed", "detail": verification.detail,
+            })
+            continue
+
+        detail = f"{key}: duplicate premise refusal verified — {verification.detail}"
+        if dry_run:
+            results.append({
+                "repo": repo_name, "issue": issue_number,
+                "action": "would-close", "detail": detail,
+            })
+            continue
+
+        comment = (
+            "## Board doctor: verified duplicate\n\n"
+            "A worker's own `refused_premise` finding on this issue reported "
+            "it is a duplicate of work already merged on the base branch. "
+            "Board-doctor independently re-confirmed that citation: "
+            f"{verification.detail}\n\n"
+            "### Worker's own evidence\n"
+            f"{note}\n"
+        )
+        try:
+            close(repo_name, issue_number, comment)
+        except Exception as exc:  # noqa: BLE001 — recorded, never raised; the row stays for a human
+            results.append({
+                "repo": repo_name, "issue": issue_number,
+                "action": "close-failed", "detail": str(exc),
+            })
+            continue
+        try:
+            removed = remove(repo_name, issue_number)
+        except Exception:  # noqa: BLE001 — best-effort: the issue is already
+            # closed; a stray drive-queue row is a smaller problem than a
+            # failed close, and the next sweep's own absence check (the
+            # issue reads closed) still clears it without this sweep's help.
+            removed = False
+        do_record({
+            "queue": "drive-queue",
+            "key": key,
+            "cause": queue_diagnose.CAUSE_PREMISE_REFUSAL,
+            "tier": TIER_AUTO,
+            "action": ACTION_DUPLICATE_VERIFIED_CLOSED,
+            "count": 0,
+            "escalated": False,
+            "confidence": queue_diagnose.CONFIDENCE_HIGH,
+            "evidence": [verification.detail, note],
+            "dry_run": False,
+            "removed": removed,
+        })
+        results.append({
+            "repo": repo_name, "issue": issue_number,
+            "action": "closed", "detail": detail, "removed": removed,
+        })
+    return results
+
+
 #: Default ceiling on how many eligible ``merged-partial`` rows
 #: :func:`run_followthrough_sweep` will actually dispatch a plan leg for
 #: in ONE call, when the caller passes no *max_rows* of its own. Each
@@ -3522,6 +3785,13 @@ class SweepReport:
     #: auto_dispatchers/convergence decision" shape as
     #: *base_sync_fix_ceiling_dispatch* above.
     already_done_verify: list[dict] = field(default_factory=list)
+    #: #4482: one dict per candidate :func:`run_duplicate_verify_sweep`
+    #: evaluated this round — same shape as *already_done_verify* above
+    #: (``{"repo", "issue", "action", "detail"}`` plus ``"removed"`` on a
+    #: ``"closed"`` action), for the sibling "cites a specific already-
+    #: merged commit/issue" evidence shape that sweep does not itself
+    #: handle.
+    duplicate_verify: list[dict] = field(default_factory=list)
     #: #4435: one dict per :class:`~coord.preflight_size.RelatednessCluster`
     #: :func:`run_relatedness_cluster_sweep` found this round —
     #: ``{"repo", "issue_numbers", "confidence", "rationale", "alerted"}``.
@@ -9506,6 +9776,7 @@ def run_sweep(
     already_done_verify_sweep: Callable[..., list[dict]] = (
         run_already_done_verify_sweep
     ),
+    duplicate_verify_sweep: Callable[..., list[dict]] = run_duplicate_verify_sweep,
     discover_relatedness_clusters_sweep: bool | None = None,
     relatedness_cluster_sweep: Callable[..., list[dict]] = run_relatedness_cluster_sweep,
 ) -> SweepReport:
@@ -9681,6 +9952,18 @@ def run_sweep(
     is left in the ordinary row walk so the #3164 alert keeps firing
     exactly as it did before this opt-in existed.
 
+    #4482: *duplicate_verify_sweep* (default :func:`run_duplicate_verify_
+    sweep`) runs right after *already_done_verify_sweep* above, over the
+    SAME opted-in :data:`queue_diagnose.CAUSE_PREMISE_REFUSAL` candidates
+    minus whatever the already-done pass just closed this round
+    (*exclude=already_done_closed_keys*) — a sibling evidence/verification
+    shape (a note citing a SPECIFIC already-merged commit/issue, verified
+    mechanically via a compare/GraphQL call rather than a full suite
+    re-run) for the SAME ``auto_close_already_done`` opt-in, not a second
+    knob. Closed keys from both passes union into
+    *premise_refusal_closed_keys*, which the row walk below withdraws
+    exactly like *already_done_closed_keys* alone used to.
+
     #4210: this call always passes ``resolve_test_failure_evidence=
     mechanical_causes is None`` to :func:`_collect_rows_with_board` —
     the plain (unfiltered) call resolves live Test-failure evidence from
@@ -9846,6 +10129,36 @@ def run_sweep(
         for outcome in already_done_results
         if outcome.get("action") == "closed"
     )
+    # #4482: the duplicate-citing sibling of *already_done_results* above —
+    # same "run before `sweep()` sees *rows*, dry_run is read-only not a
+    # hard skip" posture, gated by the SAME *auto_close_already_done*
+    # fleet-wide opt-in (a sibling evidence/verification shape for the
+    # same policy, not a second knob). *exclude=already_done_closed_keys*
+    # so this pass never re-reads/re-verifies a row the pass above already
+    # closed this round.
+    duplicate_results: list[dict] = []
+    if auto_close_already_done and mechanical_causes is None:
+        try:
+            duplicate_results = duplicate_verify_sweep(
+                rows, config=config, dry_run=dry_run, exclude=already_done_closed_keys,
+            )
+        except Exception:  # noqa: BLE001 — advisory, same posture as every
+            # other best-effort pass in this function: a failed attempt
+            # this round never takes the rest of this report down, and the
+            # row stays exactly as `drive_queue_rows` found it for the next
+            # sweep (or an operator) to act on.
+            _log.warning(
+                "board-doctor: duplicate verify sweep failed this round",
+                exc_info=True,
+            )
+    # Same "withdraw only what this round confirmed" rule as
+    # *already_done_closed_keys* above.
+    duplicate_closed_keys = frozenset(
+        (outcome["repo"], outcome["issue"])
+        for outcome in duplicate_results
+        if outcome.get("action") == "closed"
+    )
+    premise_refusal_closed_keys = already_done_closed_keys | duplicate_closed_keys
     # #4048: run the Apply+Refund+requeue attempt BEFORE `sweep()` sees
     # *rows* at all — never after, unlike *conflict_fix_ceiling_sweep*
     # (which only ever waits on live CI, never mutates a second git
@@ -9915,11 +10228,16 @@ def run_sweep(
             from coord.drive_queue import parse_key as _parse_row_key  # noqa: PLC0415
 
             parsed = _parse_row_key(r.key)
-            if parsed is not None and parsed in already_done_closed_keys:
-                # #4261: the issue is closed and the drive-queue row is
-                # gone — dropped entirely, same as `CAUSE_MERGED_PARTIAL`/
+            if parsed is not None and parsed in premise_refusal_closed_keys:
+                # #4261/#4482: the issue is closed and the drive-queue row
+                # is gone — dropped entirely, same as `CAUSE_MERGED_PARTIAL`/
                 # `CAUSE_BRANCH_MERGED_GUARD` above, never `suppressed=True`
                 # (there is no row left for a later sweep to un-suppress).
+                # `premise_refusal_closed_keys` unions BOTH premise-refusal
+                # sweeps' own closed keys (already-done evidence, #4261;
+                # duplicate-citation evidence, #4482) — one row can only
+                # ever be closed by one of the two, but the row walk here
+                # does not need to know which.
                 continue
         other_rows.append(r)
     if mechanical_causes is not None:
@@ -9989,6 +10307,7 @@ def run_sweep(
     report.config_drift_fix = config_drift_fix_results
     report.base_sync_fix_ceiling_dispatch = base_sync_fix_results
     report.already_done_verify = already_done_results
+    report.duplicate_verify = duplicate_results
     if followthrough and followthrough_rows:
         try:
             report.followthrough = followthrough_sweep(

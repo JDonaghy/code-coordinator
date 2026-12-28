@@ -10325,6 +10325,86 @@ def test_sweep_json_includes_already_done_verify(cli, monkeypatch):
     }]
 
 
+# ── duplicate-citation verify (#4482): sibling CLI surface to the
+# already-done block above, for `SweepReport.duplicate_verify`.
+
+
+def _stub_duplicate_report(outcomes, *, dry_run=False):
+    from coord.board_doctor import SweepReport
+
+    def _fake_run_sweep(**kwargs):
+        return SweepReport(
+            sweep_id="s-duplicate", dry_run=dry_run,
+            rows_observed=1, duplicate_verify=list(outcomes),
+        )
+
+    return _fake_run_sweep
+
+
+def test_sweep_dry_run_reports_would_close_for_a_duplicate_citation(
+    cli, monkeypatch,
+):
+    monkeypatch.setattr(
+        "coord.board_doctor.run_sweep",
+        _stub_duplicate_report(
+            [{
+                "repo": REPO, "issue": 65, "action": "would-close",
+                "detail": f"{REPO}#65: duplicate premise refusal verified — commit reachable",
+            }],
+            dry_run=True,
+        ),
+    )
+
+    result = cli("sweep", "--dry-run")
+
+    assert result.exit_code == 0, result.output
+    assert "nothing stuck" not in result.output
+    assert "duplicate-citing premise refusal(s) verified:" in result.output
+    assert f"{REPO}#65 action=would-close" in result.output
+
+
+def test_sweep_reports_closed_for_a_verified_duplicate_citation(cli, monkeypatch):
+    """A real (non-dry-run) run that closed a duplicate-citing refusal and
+    touched nothing else must not fall through to "nothing stuck"."""
+    monkeypatch.setattr(
+        "coord.board_doctor.run_sweep",
+        _stub_duplicate_report([{
+            "repo": REPO, "issue": 65, "action": "closed",
+            "detail": f"{REPO}#65: duplicate premise refusal verified — commit reachable",
+            "removed": True,
+        }]),
+    )
+
+    result = cli("sweep")
+
+    assert result.exit_code == 0, result.output
+    assert "nothing stuck" not in result.output
+    assert "duplicate-citing premise refusal(s) verified:" in result.output
+    assert f"{REPO}#65 action=closed" in result.output
+    assert "row(s) observed and decided" in result.output
+
+
+def test_sweep_json_includes_duplicate_verify(cli, monkeypatch):
+    monkeypatch.setattr(
+        "coord.board_doctor.run_sweep",
+        _stub_duplicate_report([{
+            "repo": REPO, "issue": 65, "action": "closed",
+            "detail": f"{REPO}#65: duplicate premise refusal verified — commit reachable",
+            "removed": True,
+        }]),
+    )
+
+    result = cli("sweep", "--json")
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["duplicate_verify"] == [{
+        "repo": REPO, "issue": 65, "action": "closed",
+        "detail": f"{REPO}#65: duplicate premise refusal verified — commit reachable",
+        "removed": True,
+    }]
+
+
 def test_doctor_log_reads_back_recorded_decisions(cli):
     """The durable decision log, read through the CLI the same shape
     `sweep` writes it in — filterable, and summarizable."""

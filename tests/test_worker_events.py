@@ -11,6 +11,7 @@ from coord.worker_events import (
     USAGE_LIMIT_REASON_PREFIX,
     WORK_OUTCOME_ALREADY_DONE,
     WORK_OUTCOME_NEEDS_DECOMPOSITION,
+    DuplicateCitation,
     WorkerEvent,
     WorkerSummary,
     WorkOutcome,
@@ -19,6 +20,7 @@ from coord.worker_events import (
     detect_anomalies,
     detect_usage_limit_kill,
     detect_usage_limit_kill_in_log,
+    extract_duplicate_citation,
     format_api_error_reason,
     format_important_event,
     format_usage_limit_reason,
@@ -1949,3 +1951,56 @@ class TestClassifyZeroCommitOutcomeCrash:
             "setup step below crashed\n" + _DELL64_CONNECT_TIMEOUT_TRACEBACK
         )
         assert classify_zero_commit_outcome(text) == "already_done"
+
+
+class TestExtractDuplicateCitation:
+    """#4482: a premise refusal citing a SPECIFIC already-merged commit or
+    issue is a candidate for mechanical verify-and-close, not just today's
+    alert-only park."""
+
+    def test_duplicate_of_issue_plus_backtick_sha_extracts_both(self) -> None:
+        citation = extract_duplicate_citation(
+            "This is a duplicate of #3647, already merged as `8413a672c`, "
+            "with rect on MenuRequested/OverflowRequested."
+        )
+        assert citation == DuplicateCitation(sha="8413a672c", issue_number=3647)
+
+    def test_already_on_branch_in_sha_with_fixes_keyword(self) -> None:
+        citation = extract_duplicate_citation(
+            "The fix is already on develop in `fbb54cee8` (Fixes #3887)."
+        )
+        assert citation == DuplicateCitation(sha="fbb54cee8", issue_number=3887)
+
+    def test_sha_only_with_no_issue_number_still_extracts(self) -> None:
+        citation = extract_duplicate_citation(
+            "Already shipped in `deadbeef12` on main."
+        )
+        assert citation == DuplicateCitation(sha="deadbeef12", issue_number=None)
+
+    def test_issue_only_with_no_sha_still_extracts(self) -> None:
+        citation = extract_duplicate_citation(
+            "This is a duplicate of #42 — no commit was quoted."
+        )
+        assert citation == DuplicateCitation(sha="", issue_number=42)
+
+    def test_a_bare_hex_run_without_backticks_is_not_a_sha_citation(self) -> None:
+        """An undelimited hex-looking word is too easy to false-positive on
+        ordinary prose -- only a backtick-quoted SHA counts."""
+        citation = extract_duplicate_citation(
+            "Already merged as 8413a672c with no formatting at all."
+        )
+        assert citation is None
+
+    def test_no_duplicate_wording_at_all_is_not_a_citation(self) -> None:
+        assert extract_duplicate_citation(
+            "The prerequisite does not exist yet on main."
+        ) is None
+
+    def test_duplicate_wording_naming_nothing_checkable_is_not_a_citation(self) -> None:
+        assert extract_duplicate_citation(
+            "This is a duplicate of other work, already merged a while back."
+        ) is None
+
+    def test_empty_text_is_not_a_citation(self) -> None:
+        assert extract_duplicate_citation("") is None
+        assert extract_duplicate_citation(None) is None

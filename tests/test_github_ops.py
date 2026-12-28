@@ -805,6 +805,29 @@ class TestCloseIssueGuard:
             "gh", "issue", "close", "1041", "--repo", "acme/api",
         ]
 
+    def test_reason_is_passed_through_as_a_gh_flag(self) -> None:
+        """#4482: a confirmed duplicate closes `not_planned`, not GitHub's
+        `completed` default."""
+        with patch("coord.github_ops._gh", return_value=_REGULAR_ISSUE), \
+             patch(
+                 "coord.github_ops.subprocess.run",
+                 return_value=_FakeCompletedProcess(),
+             ) as mock_run:
+            github_ops.close_issue("acme/api", 42, reason="not_planned")
+        assert mock_run.call_args.args[0] == [
+            "gh", "issue", "close", "42", "--repo", "acme/api",
+            "--reason", "not_planned",
+        ]
+
+    def test_no_reason_omits_the_flag_entirely(self) -> None:
+        with patch("coord.github_ops._gh", return_value=_REGULAR_ISSUE), \
+             patch(
+                 "coord.github_ops.subprocess.run",
+                 return_value=_FakeCompletedProcess(),
+             ) as mock_run:
+            github_ops.close_issue("acme/api", 42)
+        assert "--reason" not in mock_run.call_args.args[0]
+
     def test_regular_issue_closes_unchanged(self) -> None:
         # No regression for the common case: an issue with no children
         # closes exactly as before, guard lookup included.
@@ -2029,6 +2052,125 @@ class TestBranchCommitsAhead:
         ) as gh:
             assert github_ops.branch_commits_ahead("acme/api", "main", "issue-1-x") == 3
         gh.assert_called_once()
+
+
+class TestIsCommitReachableFromBranch:
+    """#4482: the mechanical check behind "a premise refusal citing an
+    already-merged SHA is a candidate for verify-and-close" -- the SAME
+    compare API :func:`branch_commits_ahead` uses, read for ``status``
+    instead of ``ahead_by``."""
+
+    def test_identical_status_is_reachable(self) -> None:
+        with patch(
+            "coord.github_ops._gh", return_value=json.dumps({"status": "identical"}),
+        ) as gh:
+            assert github_ops.is_commit_reachable_from_branch(
+                "acme/api", "main", "8413a672c",
+            ) is True
+        assert "repos/acme/api/compare/main...8413a672c" in gh.call_args.args
+
+    def test_behind_status_is_reachable(self) -> None:
+        with patch(
+            "coord.github_ops._gh", return_value=json.dumps({"status": "behind"}),
+        ):
+            assert github_ops.is_commit_reachable_from_branch(
+                "acme/api", "main", "8413a672c",
+            ) is True
+
+    def test_ahead_status_is_not_reachable(self) -> None:
+        with patch(
+            "coord.github_ops._gh", return_value=json.dumps({"status": "ahead"}),
+        ):
+            assert github_ops.is_commit_reachable_from_branch(
+                "acme/api", "main", "8413a672c",
+            ) is False
+
+    def test_diverged_status_is_not_reachable(self) -> None:
+        with patch(
+            "coord.github_ops._gh", return_value=json.dumps({"status": "diverged"}),
+        ):
+            assert github_ops.is_commit_reachable_from_branch(
+                "acme/api", "main", "8413a672c",
+            ) is False
+
+    def test_gh_failure_is_none(self) -> None:
+        with patch("coord.github_ops._gh", side_effect=RuntimeError("boom")):
+            assert github_ops.is_commit_reachable_from_branch(
+                "acme/api", "main", "8413a672c",
+            ) is None
+
+    def test_unparseable_payload_is_none(self) -> None:
+        with patch("coord.github_ops._gh", return_value="not json"):
+            assert github_ops.is_commit_reachable_from_branch(
+                "acme/api", "main", "8413a672c",
+            ) is None
+
+    def test_unrecognised_status_is_none(self) -> None:
+        with patch(
+            "coord.github_ops._gh", return_value=json.dumps({"status": "something_new"}),
+        ):
+            assert github_ops.is_commit_reachable_from_branch(
+                "acme/api", "main", "8413a672c",
+            ) is None
+
+    def test_blank_args_never_spend_a_call(self) -> None:
+        with patch("coord.github_ops._gh") as gh:
+            assert github_ops.is_commit_reachable_from_branch("acme/api", "main", "") is None
+        gh.assert_not_called()
+
+
+class TestIssueClosedByMergedPr:
+    """#4482: the mechanical check for a premise refusal that cites a
+    *closed issue* instead of (or alongside) a commit SHA -- reads
+    GitHub's own ``closedByPullRequestsReferences`` linkage rather than
+    guessing from the issue's bare state."""
+
+    def _payload(self, nodes: list[dict]) -> str:
+        return json.dumps({
+            "data": {
+                "repository": {
+                    "issue": {
+                        "closedByPullRequestsReferences": {"nodes": nodes},
+                    },
+                },
+            },
+        })
+
+    def test_a_merged_closing_pr_returns_its_merge_sha(self) -> None:
+        payload = self._payload([
+            {"merged": True, "mergeCommit": {"oid": "8413a672cdeadbeef"}},
+        ])
+        with patch("coord.github_ops._gh_json", return_value=json.loads(payload)):
+            assert github_ops.issue_closed_by_merged_pr(
+                "acme/api", 3647,
+            ) == "8413a672cdeadbeef"
+
+    def test_an_unmerged_closing_pr_is_none(self) -> None:
+        payload = self._payload([{"merged": False, "mergeCommit": None}])
+        with patch("coord.github_ops._gh_json", return_value=json.loads(payload)):
+            assert github_ops.issue_closed_by_merged_pr("acme/api", 3647) is None
+
+    def test_the_first_merged_pr_among_several_wins(self) -> None:
+        payload = self._payload([
+            {"merged": False, "mergeCommit": None},
+            {"merged": True, "mergeCommit": {"oid": "deadbeef1234"}},
+        ])
+        with patch("coord.github_ops._gh_json", return_value=json.loads(payload)):
+            assert github_ops.issue_closed_by_merged_pr(
+                "acme/api", 3647,
+            ) == "deadbeef1234"
+
+    def test_no_closing_pr_at_all_is_none(self) -> None:
+        payload = self._payload([])
+        with patch("coord.github_ops._gh_json", return_value=json.loads(payload)):
+            assert github_ops.issue_closed_by_merged_pr("acme/api", 3647) is None
+
+    def test_gh_failure_is_none(self) -> None:
+        with patch("coord.github_ops._gh_json", side_effect=RuntimeError("boom")):
+            assert github_ops.issue_closed_by_merged_pr("acme/api", 3647) is None
+
+    def test_malformed_repo_slug_is_none(self) -> None:
+        assert github_ops.issue_closed_by_merged_pr("not-a-slug", 3647) is None
 
 
 class TestGetBaseDivergence:

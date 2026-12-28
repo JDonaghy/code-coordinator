@@ -61,6 +61,7 @@ from coord.board_doctor import (
     TEST_FAILURE_EDGE_COUNTER_NAMESPACE,
     TIER_ALERT,
     TIER_AUTO,
+    ACTION_DUPLICATE_VERIFIED_CLOSED,
     AlreadyDoneVerification,
     StuckRow,
     _already_done_premise_candidates,
@@ -90,6 +91,7 @@ from coord.board_doctor import (
     dispatch_plan_leg,
     drive_queue_rows,
     drop_stale_predicted_after_edges,
+    duplicate_citation_evidence,
     escalate_pr_closed_rows,
     idle_fleet_root_rows,
     merge_queue_rows,
@@ -103,11 +105,13 @@ from coord.board_doctor import (
     run_already_done_verify_sweep,
     run_base_sync_fix_ceiling_sweep,
     run_conflict_fix_ceiling_pending_sweep,
+    run_duplicate_verify_sweep,
     run_followthrough_sweep,
     run_open_pr_stall_sweep,
     run_pending_refile_close_sweep,
     run_refile_sweep,
     run_relatedness_cluster_sweep,
+    run_sweep,
     smoke_no_verdict_rows,
     stranded_prereq_dep,
     stranded_prereq_guard,
@@ -115,6 +119,7 @@ from coord.board_doctor import (
     sweep,
     sweep_merged_partial_dependent_holds,
     sweep_predicted_after_edges,
+    verify_duplicate_citation,
 )
 from coord.config import (
     BoardDoctorConfig,
@@ -14830,6 +14835,7 @@ class TestRunSweepAlreadyDoneIntegration:
             already_done_verify_sweep=lambda rows, **kw: [
                 {"repo": "acme/widgets", "issue": 65, "action": "closed", "detail": "closed"},
             ],
+            duplicate_verify_sweep=lambda rows, **kw: [],
             auto_refile=False, followthrough=False,
             drop_predicted_after_edges=False, hold_merged_partial_dependents=False,
             conflict_fix_ceiling_requeue=False, config_drift_autofix_apply=False,
@@ -14857,6 +14863,7 @@ class TestRunSweepAlreadyDoneIntegration:
             already_done_verify_sweep=lambda rows, **kw: [
                 {"repo": "acme/widgets", "issue": 66, "action": "verify-failed", "detail": "failed"},
             ],
+            duplicate_verify_sweep=lambda rows, **kw: [],
             auto_refile=False, followthrough=False,
             drop_predicted_after_edges=False, hold_merged_partial_dependents=False,
             conflict_fix_ceiling_requeue=False, config_drift_autofix_apply=False,
@@ -14882,6 +14889,7 @@ class TestRunSweepAlreadyDoneIntegration:
             already_done_verify_sweep=lambda rows, **kw: [
                 {"repo": "acme/widgets", "issue": 67, "action": "would-close", "detail": "would close"},
             ],
+            duplicate_verify_sweep=lambda rows, **kw: [],
             auto_refile=False, followthrough=False,
             drop_predicted_after_edges=False, hold_merged_partial_dependents=False,
             conflict_fix_ceiling_requeue=False, config_drift_autofix_apply=False,
@@ -14891,6 +14899,438 @@ class TestRunSweepAlreadyDoneIntegration:
         assert report.already_done_verify == [
             {"repo": "acme/widgets", "issue": 67, "action": "would-close", "detail": "would close"},
         ]
+
+
+class TestDuplicateCitationEvidence:
+    """#4482: coord.board_doctor.duplicate_citation_evidence -- reads the
+    SAME worker note already_done_premise_evidence reads, and hands it to
+    coord.worker_events.extract_duplicate_citation rather than a second,
+    independently-maintained guess."""
+
+    @staticmethod
+    def _config() -> Config:
+        return Config(repos=[Repo(name="acme/widgets", github="acme/widgets")], machines=[])
+
+    def test_a_duplicate_citing_note_extracts_sha_and_issue(self) -> None:
+        from coord.comments import format_refused_premise
+        from coord.worker_events import DuplicateCitation
+
+        body = format_refused_premise(
+            assignment_id="a1", machine_name="laptop", repo_name="acme/widgets",
+            issue_number=65,
+            reason=(
+                "This is a duplicate of #3647, already merged as `8413a672c`, "
+                "with the same rect behaviour."
+            ),
+        )
+        with patch("coord.github_ops.get_issue_comments", return_value=[{"body": body}]):
+            citation, note = duplicate_citation_evidence(
+                "acme/widgets", 65, config=self._config(),
+            )
+
+        assert citation == DuplicateCitation(sha="8413a672c", issue_number=3647)
+        assert "duplicate of #3647" in note
+
+    def test_a_missing_prerequisite_note_is_no_citation(self) -> None:
+        from coord.comments import format_refused_premise
+
+        body = format_refused_premise(
+            assignment_id="a2", machine_name="laptop", repo_name="acme/widgets",
+            issue_number=66,
+            reason="The prerequisite does not exist yet on main.",
+        )
+        with patch("coord.github_ops.get_issue_comments", return_value=[{"body": body}]):
+            citation, note = duplicate_citation_evidence(
+                "acme/widgets", 66, config=self._config(),
+            )
+
+        assert citation is None
+        assert "prerequisite" in note
+
+    def test_no_refused_premise_comment_is_no_evidence(self) -> None:
+        with patch("coord.github_ops.get_issue_comments", return_value=[]):
+            citation, note = duplicate_citation_evidence(
+                "acme/widgets", 67, config=self._config(),
+            )
+
+        assert citation is None
+        assert note == ""
+
+
+class TestVerifyDuplicateCitation:
+    """#4482: coord.board_doctor.verify_duplicate_citation -- always
+    independently re-checks the cited SHA/issue against real git/GitHub
+    state rather than trusting the worker's own claim."""
+
+    @staticmethod
+    def _config() -> Config:
+        return Config(repos=[Repo(name="acme/widgets", github="acme/widgets")], machines=[])
+
+    def test_a_reachable_sha_confirms(self) -> None:
+        from coord.worker_events import DuplicateCitation
+
+        with patch(
+            "coord.github_ops.is_commit_reachable_from_branch", return_value=True,
+        ) as mock_reachable:
+            result = verify_duplicate_citation(
+                "acme/widgets", 65,
+                DuplicateCitation(sha="8413a672c", issue_number=3647),
+                config=self._config(),
+            )
+
+        assert result.confirmed is True
+        assert result.commit_sha == "8413a672c"
+        assert "8413a672c" in result.detail
+        mock_reachable.assert_called_once_with("acme/widgets", "main", "8413a672c")
+
+    def test_an_unreachable_sha_falls_back_to_the_issue_check(self) -> None:
+        from coord.worker_events import DuplicateCitation
+
+        with patch(
+            "coord.github_ops.is_commit_reachable_from_branch", return_value=False,
+        ), patch(
+            "coord.github_ops.issue_closed_by_merged_pr", return_value="deadbeef1234",
+        ):
+            result = verify_duplicate_citation(
+                "acme/widgets", 65,
+                DuplicateCitation(sha="8413a672c", issue_number=3647),
+                config=self._config(),
+            )
+
+        assert result.confirmed is True
+        assert result.commit_sha == "deadbeef1234"
+
+    def test_issue_only_citation_checks_closed_by_merged_pr(self) -> None:
+        from coord.worker_events import DuplicateCitation
+
+        with patch(
+            "coord.github_ops.issue_closed_by_merged_pr", return_value="deadbeef1234",
+        ) as mock_closed:
+            result = verify_duplicate_citation(
+                "acme/widgets", 65,
+                DuplicateCitation(sha="", issue_number=3647),
+                config=self._config(),
+            )
+
+        assert result.confirmed is True
+        mock_closed.assert_called_once_with("acme/widgets", 3647)
+
+    def test_neither_check_confirming_fails_closed(self) -> None:
+        from coord.worker_events import DuplicateCitation
+
+        with patch(
+            "coord.github_ops.is_commit_reachable_from_branch", return_value=False,
+        ), patch(
+            "coord.github_ops.issue_closed_by_merged_pr", return_value=None,
+        ):
+            result = verify_duplicate_citation(
+                "acme/widgets", 65,
+                DuplicateCitation(sha="8413a672c", issue_number=3647),
+                config=self._config(),
+            )
+
+        assert result.confirmed is False
+
+    def test_an_unconfirmed_sha_reachability_is_never_treated_as_a_pass(self) -> None:
+        """`is_commit_reachable_from_branch` returning `None` ("couldn't
+        tell") must not read as either a pass OR skip the issue fallback."""
+        from coord.worker_events import DuplicateCitation
+
+        with patch(
+            "coord.github_ops.is_commit_reachable_from_branch", return_value=None,
+        ), patch(
+            "coord.github_ops.issue_closed_by_merged_pr", return_value="deadbeef1234",
+        ):
+            result = verify_duplicate_citation(
+                "acme/widgets", 65,
+                DuplicateCitation(sha="8413a672c", issue_number=3647),
+                config=self._config(),
+            )
+
+        assert result.confirmed is True
+        assert result.commit_sha == "deadbeef1234"
+
+
+class TestRunDuplicateVerifySweep:
+    """#4482's own acceptance bullets, at the sweep level: a duplicate
+    citation in an opted-in repo with a confirmed verification closes +
+    dequeues + audits as 'not planned'; a failing verification or missing
+    citation keeps today's alert; a key already closed by the #4261
+    already-done sweep this round is never re-verified."""
+
+    @staticmethod
+    def _config(*, opted_in: bool = True) -> Config:
+        return Config(repos=[
+            Repo(
+                name="acme/widgets", github="acme/widgets",
+                board_doctor=BoardDoctorRepoConfig(auto_close_already_done=opted_in),
+            ),
+        ], machines=[])
+
+    @staticmethod
+    def _row() -> StuckRow:
+        return _row("acme/widgets#65", queue_diagnose.CAUSE_PREMISE_REFUSAL)
+
+    def test_confirmed_citation_closes_not_planned_dequeues_and_audits(self) -> None:
+        from coord.worker_events import DuplicateCitation
+
+        closed: list[tuple] = []
+        removed: list[tuple] = []
+        recorded: list[dict] = []
+
+        results = run_duplicate_verify_sweep(
+            [self._row()], config=self._config(), dry_run=False,
+            evidence_fetcher=lambda repo, issue: (
+                DuplicateCitation(sha="8413a672c", issue_number=3647),
+                "duplicate of #3647, already merged as `8413a672c`",
+            ),
+            verifier=lambda repo, issue, citation: AlreadyDoneVerification(
+                True, "commit `8413a672c` is reachable from `origin/main`", "8413a672c",
+            ),
+            closer=lambda repo, issue, comment: closed.append((repo, issue, comment)),
+            remover=lambda repo, issue: (removed.append((repo, issue)), True)[1],
+            record=lambda entry: recorded.append(entry),
+        )
+
+        assert results == [{
+            "repo": "acme/widgets", "issue": 65,
+            "action": "closed",
+            "detail": (
+                "acme/widgets#65: duplicate premise refusal verified — "
+                "commit `8413a672c` is reachable from `origin/main`"
+            ),
+            "removed": True,
+        }]
+        assert len(closed) == 1
+        assert closed[0][:2] == ("acme/widgets", 65)
+        assert "duplicate of #3647" in closed[0][2]
+        assert removed == [("acme/widgets", 65)]
+        assert len(recorded) == 1
+        assert recorded[0]["action"] == ACTION_DUPLICATE_VERIFIED_CLOSED
+        assert recorded[0]["cause"] == queue_diagnose.CAUSE_PREMISE_REFUSAL
+
+    def test_a_failing_verification_alerts_and_never_closes(self) -> None:
+        from coord.worker_events import DuplicateCitation
+
+        closed: list[tuple] = []
+
+        results = run_duplicate_verify_sweep(
+            [self._row()], config=self._config(), dry_run=False,
+            evidence_fetcher=lambda repo, issue: (
+                DuplicateCitation(sha="8413a672c", issue_number=None),
+                "already merged as `8413a672c`",
+            ),
+            verifier=lambda repo, issue, citation: AlreadyDoneVerification(
+                False, "commit `8413a672c` is not confirmed reachable",
+            ),
+            closer=lambda repo, issue, comment: closed.append((repo, issue)),
+        )
+
+        assert results == [{
+            "repo": "acme/widgets", "issue": 65, "action": "verify-failed",
+            "detail": "commit `8413a672c` is not confirmed reachable",
+        }]
+        assert closed == []
+
+    def test_no_citation_is_never_acted_on(self) -> None:
+        verifier_calls: list[tuple] = []
+
+        results = run_duplicate_verify_sweep(
+            [self._row()], config=self._config(), dry_run=False,
+            evidence_fetcher=lambda repo, issue: (None, "the dependency is not landed yet"),
+            verifier=lambda repo, issue, citation: verifier_calls.append((repo, issue)),
+        )
+
+        assert results == []
+        assert verifier_calls == []
+
+    def test_a_repo_that_is_not_opted_in_is_never_acted_on(self) -> None:
+        from coord.worker_events import DuplicateCitation
+
+        verifier_calls: list[tuple] = []
+
+        results = run_duplicate_verify_sweep(
+            [self._row()], config=self._config(opted_in=False), dry_run=False,
+            evidence_fetcher=lambda repo, issue: (
+                DuplicateCitation(sha="8413a672c", issue_number=None), "already merged",
+            ),
+            verifier=lambda repo, issue, citation: verifier_calls.append((repo, issue)),
+        )
+
+        assert results == []
+        assert verifier_calls == []
+
+    def test_an_excluded_key_is_never_re_verified(self) -> None:
+        """A key THIS round's already-done sweep already closed must never
+        be re-read/re-verified by the duplicate sweep."""
+        from coord.worker_events import DuplicateCitation
+
+        evidence_calls: list[tuple] = []
+
+        results = run_duplicate_verify_sweep(
+            [self._row()], config=self._config(), dry_run=False,
+            exclude=frozenset({("acme/widgets", 65)}),
+            evidence_fetcher=lambda repo, issue: evidence_calls.append((repo, issue)) or (
+                DuplicateCitation(sha="8413a672c", issue_number=None), "already merged"
+            ),
+        )
+
+        assert results == []
+        assert evidence_calls == []
+
+    def test_dry_run_reports_would_close_and_mutates_nothing(self) -> None:
+        from coord.worker_events import DuplicateCitation
+
+        closed: list[tuple] = []
+        removed: list[tuple] = []
+        recorded: list[dict] = []
+
+        results = run_duplicate_verify_sweep(
+            [self._row()], config=self._config(), dry_run=True,
+            evidence_fetcher=lambda repo, issue: (
+                DuplicateCitation(sha="8413a672c", issue_number=None), "already merged",
+            ),
+            verifier=lambda repo, issue, citation: AlreadyDoneVerification(
+                True, "commit reachable", "8413a672c",
+            ),
+            closer=lambda repo, issue, comment: closed.append((repo, issue)),
+            remover=lambda repo, issue: removed.append((repo, issue)),
+            record=lambda entry: recorded.append(entry),
+        )
+
+        assert len(results) == 1
+        assert results[0]["action"] == "would-close"
+        assert closed == []
+        assert removed == []
+        assert recorded == []
+
+    def test_the_default_closer_passes_the_not_planned_reason(self) -> None:
+        from coord.worker_events import DuplicateCitation
+
+        close_calls: list[dict] = []
+
+        def _fake_close_issue(repo, issue_number, *, comment=None, reason=None, force=False):
+            close_calls.append({"repo": repo, "issue": issue_number, "reason": reason})
+
+        with patch("coord.github_ops.close_issue", side_effect=_fake_close_issue), \
+             patch("coord.github_ops.get_issue", return_value={}), \
+             patch("coord.state.dequeue_drive_queue", return_value={"removed": True}):
+            results = run_duplicate_verify_sweep(
+                [self._row()], config=self._config(), dry_run=False,
+                evidence_fetcher=lambda repo, issue: (
+                    DuplicateCitation(sha="8413a672c", issue_number=None), "already merged",
+                ),
+                verifier=lambda repo, issue, citation: AlreadyDoneVerification(
+                    True, "commit reachable", "8413a672c",
+                ),
+            )
+
+        assert results[0]["action"] == "closed"
+        assert close_calls == [{"repo": "acme/widgets", "issue": 65, "reason": "not_planned"}]
+
+    def test_the_default_remover_dequeues_as_an_automated_self_heal(self) -> None:
+        from coord.worker_events import DuplicateCitation
+
+        dequeue_calls: list[tuple] = []
+
+        def _fake_dequeue(repo_name, issue_number, *, operator=True):
+            dequeue_calls.append((repo_name, issue_number, operator))
+            return {"removed": True}
+
+        with patch("coord.state.dequeue_drive_queue", side_effect=_fake_dequeue), \
+             patch("coord.github_ops.close_issue", return_value=None), \
+             patch("coord.github_ops.get_issue", return_value={}):
+            results = run_duplicate_verify_sweep(
+                [self._row()], config=self._config(), dry_run=False,
+                evidence_fetcher=lambda repo, issue: (
+                    DuplicateCitation(sha="8413a672c", issue_number=None), "already merged",
+                ),
+                verifier=lambda repo, issue, citation: AlreadyDoneVerification(
+                    True, "commit reachable", "8413a672c",
+                ),
+            )
+
+        assert dequeue_calls == [("acme/widgets", 65, False)]
+        assert results[0]["action"] == "closed"
+
+
+class TestRunSweepDuplicateIntegration:
+    """#4482: coord.board_doctor.run_sweep withdraws a row THIS round's
+    duplicate verify sweep actually closed from the ordinary alert path,
+    the same way #4261's already-done sweep's own closed keys already do
+    -- and the two sweeps' closed keys union so a row closed by either
+    lane is dropped."""
+
+    @staticmethod
+    def _config() -> Config:
+        return Config(repos=[
+            Repo(
+                name="acme/widgets", github="acme/widgets",
+                board_doctor=BoardDoctorRepoConfig(auto_close_already_done=True),
+            ),
+        ], machines=[])
+
+    def test_a_row_closed_by_the_duplicate_sweep_never_reaches_the_alert_dispatcher(
+        self, monkeypatch,
+    ) -> None:
+        import coord.board_doctor as board_doctor_mod
+
+        row = _row("acme/widgets#65", queue_diagnose.CAUSE_PREMISE_REFUSAL)
+        monkeypatch.setattr(
+            board_doctor_mod, "_collect_rows_with_board",
+            lambda **_: ([row], Board()),
+        )
+        alerted: list[StuckRow] = []
+
+        report = board_doctor_mod.run_sweep(
+            config=self._config(),
+            alert_dispatcher=lambda r: alerted.append(r) or True,
+            already_done_verify_sweep=lambda rows, **kw: [],
+            duplicate_verify_sweep=lambda rows, **kw: [
+                {"repo": "acme/widgets", "issue": 65, "action": "closed", "detail": "closed"},
+            ],
+            auto_refile=False, followthrough=False,
+            drop_predicted_after_edges=False, hold_merged_partial_dependents=False,
+            conflict_fix_ceiling_requeue=False, config_drift_autofix_apply=False,
+            base_sync_fix_ceiling_dispatch=False,
+        )
+
+        assert alerted == []
+        assert report.duplicate_verify == [
+            {"repo": "acme/widgets", "issue": 65, "action": "closed", "detail": "closed"},
+        ]
+
+    def test_the_already_done_sweeps_own_closed_keys_are_passed_as_exclude(
+        self, monkeypatch,
+    ) -> None:
+        """The duplicate sweep must never re-verify a key the already-done
+        sweep already confirmed and closed THIS round."""
+        import coord.board_doctor as board_doctor_mod
+
+        row = _row("acme/widgets#65", queue_diagnose.CAUSE_PREMISE_REFUSAL)
+        monkeypatch.setattr(
+            board_doctor_mod, "_collect_rows_with_board",
+            lambda **_: ([row], Board()),
+        )
+        seen_excludes: list[frozenset] = []
+
+        def _fake_duplicate_sweep(rows, *, config, dry_run, exclude):
+            seen_excludes.append(exclude)
+            return []
+
+        board_doctor_mod.run_sweep(
+            config=self._config(),
+            already_done_verify_sweep=lambda rows, **kw: [
+                {"repo": "acme/widgets", "issue": 65, "action": "closed", "detail": "closed"},
+            ],
+            duplicate_verify_sweep=_fake_duplicate_sweep,
+            auto_refile=False, followthrough=False,
+            drop_predicted_after_edges=False, hold_merged_partial_dependents=False,
+            conflict_fix_ceiling_requeue=False, config_drift_autofix_apply=False,
+            base_sync_fix_ceiling_dispatch=False,
+        )
+
+        assert seen_excludes == [frozenset({("acme/widgets", 65)})]
 
 
 class TestIssueCarriesEpicLabel:
