@@ -724,3 +724,90 @@ class TestResolveReviewDiffBase:
         )
         assert base == "main"
         assert parsed is None
+
+
+class TestResolveStackedChildPlan:
+    """#4491 tranche 3: the pure "what does this stacked row's branch need
+    right now" decision — no git, no network, every live fact supplied by
+    the caller via `StackedParentStatus`."""
+
+    def test_not_stacked_at_all_is_a_noop(self) -> None:
+        from coord.branch_model import StackedParentStatus, resolve_stacked_child_plan
+
+        plan = resolve_stacked_child_plan(
+            stacked_on=None, repo_name="acme", target_branch="main",
+            status=StackedParentStatus(),
+        )
+        assert plan is None
+
+    def test_cross_repo_parent_is_a_noop(self) -> None:
+        from coord.branch_model import StackedParentStatus, resolve_stacked_child_plan
+
+        plan = resolve_stacked_child_plan(
+            stacked_on="other#54@deadbeef", repo_name="acme", target_branch="main",
+            status=StackedParentStatus(merged=True),
+        )
+        assert plan is None
+
+    def test_parent_still_open_head_unchanged_is_a_noop(self) -> None:
+        from coord.branch_model import StackedParentStatus, resolve_stacked_child_plan
+
+        plan = resolve_stacked_child_plan(
+            stacked_on="acme#54@deadbeef", repo_name="acme", target_branch="main",
+            status=StackedParentStatus(current_head_sha="deadbeef"),
+        )
+        assert plan is None
+
+    def test_parent_merged_lands_onto_target_branch_and_clears(self) -> None:
+        from coord.branch_model import StackedParentStatus, resolve_stacked_child_plan
+
+        plan = resolve_stacked_child_plan(
+            stacked_on="acme#54@deadbeef", repo_name="acme", target_branch="main",
+            status=StackedParentStatus(merged=True),
+        )
+        assert plan is not None
+        assert plan.action == "land"
+        assert (plan.parent_repo, plan.parent_issue) == ("acme", 54)
+        assert plan.old_parent_sha == "deadbeef"
+        assert plan.new_base_ref == "main"
+        assert plan.target_branch == "main"
+        assert plan.new_stacked_on is None
+
+    def test_parent_terminal_unmerged_unstacks_and_clears(self) -> None:
+        from coord.branch_model import StackedParentStatus, resolve_stacked_child_plan
+
+        plan = resolve_stacked_child_plan(
+            stacked_on="acme#54@deadbeef", repo_name="acme", target_branch="main",
+            status=StackedParentStatus(terminal_unmerged=True),
+        )
+        assert plan is not None
+        assert plan.action == "unstack"
+        assert plan.old_parent_sha == "deadbeef"
+        assert plan.new_base_ref == "main"
+        assert plan.new_stacked_on is None
+
+    def test_parent_moved_restacks_onto_new_head_and_updates(self) -> None:
+        from coord.branch_model import StackedParentStatus, resolve_stacked_child_plan
+
+        plan = resolve_stacked_child_plan(
+            stacked_on="acme#54@deadbeef", repo_name="acme", target_branch="main",
+            status=StackedParentStatus(current_head_sha="cafef00d"),
+        )
+        assert plan is not None
+        assert plan.action == "restack"
+        assert plan.old_parent_sha == "deadbeef"
+        assert plan.new_base_ref == "cafef00d"
+        assert plan.target_branch == "main"
+        assert plan.new_stacked_on == "acme#54@cafef00d"
+
+    def test_merged_wins_over_a_stale_moved_head(self) -> None:
+        """A parent that merged is reported as `land`, never `restack`,
+        even if the caller also supplies a (now-irrelevant) moved head."""
+        from coord.branch_model import StackedParentStatus, resolve_stacked_child_plan
+
+        plan = resolve_stacked_child_plan(
+            stacked_on="acme#54@deadbeef", repo_name="acme", target_branch="main",
+            status=StackedParentStatus(merged=True, current_head_sha="cafef00d"),
+        )
+        assert plan is not None
+        assert plan.action == "land"

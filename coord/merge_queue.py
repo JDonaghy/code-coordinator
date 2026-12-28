@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Mapping, NamedTuple, Protocol
 
 if TYPE_CHECKING:
+    from coord.branch_model import StackedChildPlan
     from coord.config import Config
     from coord.models import Board, IntegrationSurface, TrancheRow
 
@@ -2554,6 +2555,74 @@ def stacked_parent_block_reason(a, board=None, gh_ops: "GhOps | None" = None) ->
     return f"waiting on stacked parent {parent_repo}#{parent_issue}"
 
 
+def stacked_rebase_pending_reason(
+    a, board=None, gh_ops: "GhOps | None" = None,
+) -> str | None:
+    """``None`` unless *a* is stacked on a parent that has already merged
+    but this row's own branch has not yet been rebased past it.
+
+    :func:`stacked_parent_block_reason` only answers "has the recorded
+    parent landed" — the instant it has, that gate clears. This is the
+    narrower follow-on question: has
+    :func:`coord.reconcile.reconcile_stacked_children`'s rebase-onto sweep
+    actually caught this row up yet. That sweep clears the row's LIVE
+    drive-queue ``stacked_on`` (:func:`coord.state.get_drive_queue_entry`)
+    once it has — distinct from *a*'s own ``stacked_on`` attribute, a
+    frozen record of the dispatch-time decision that never updates, so a
+    merge-gate read keyed only on that attribute could never see the
+    rebase land.
+
+    "Has the parent merged" is answered the SAME way
+    :func:`stacked_parent_block_reason` answers it —
+    :func:`merged_issue_keys` OR the live :func:`_stacked_parent_landed_live`
+    fallback for a parent that merged outside the queue — so the two gates
+    can never disagree about whether a parent has landed at all; only
+    whether THIS row has caught up with it.
+
+    Fails CLOSED whenever the live read cannot confirm the clear — a
+    missing *repo_name*/*issue_number*, an unreadable drive-queue row — the
+    same posture :func:`_stacked_parent_landed_live` uses for the mirror
+    question, since the cost of a false negative here is merging a branch
+    that still carries a superseded copy of the parent's own commits.
+    """
+    stacked_on = getattr(a, "stacked_on", None)
+    if not stacked_on:
+        work = _work_assignment_for_entry(a, board) if hasattr(a, "assignment_id") else None
+        stacked_on = getattr(work, "stacked_on", None) if work is not None else None
+    if not stacked_on:
+        return None
+    parsed = _parse_stacked_on(stacked_on)
+    if parsed is None:
+        return None
+    parent_repo, parent_issue = parsed
+    merged = (parent_repo, parent_issue) in merged_issue_keys() or _stacked_parent_landed_live(
+        parent_repo, parent_issue, board, gh_ops,
+    )
+    if not merged:
+        return None
+    repo_name = getattr(a, "repo_name", None)
+    issue_number = getattr(a, "issue_number", None)
+    if not repo_name or not issue_number:
+        return None
+    from coord.state import get_drive_queue_entry  # noqa: PLC0415
+
+    try:
+        row = get_drive_queue_entry(repo_name, issue_number)
+    except Exception:  # noqa: BLE001 — fail closed: cannot confirm the clear
+        row = None
+    if row is None:
+        return (
+            f"stacked parent {parent_repo}#{parent_issue} merged, but this "
+            "row's own rebase-onto cleanup could not be confirmed"
+        )
+    if not str(row.get("stacked_on") or ""):
+        return None
+    return (
+        f"stacked parent {parent_repo}#{parent_issue} merged, but this row "
+        "has not yet been rebased past it"
+    )
+
+
 def merge_gate_failures(
     a,
     config,
@@ -2586,6 +2655,19 @@ def merge_gate_failures(
             gate="stacked_parent",
             reason=_stacked_reason,
             waiver_flag="not waivable — clears automatically once the parent merges",
+        ))
+        if stop_early:
+            return failures
+    # Checked immediately after: the parent may have ALREADY merged (the
+    # check above cleared) while this row's own branch has not yet been
+    # rebased past it — see stacked_rebase_pending_reason's own docstring
+    # for why that is a separate question from "has the parent landed".
+    _stacked_rebase_reason = stacked_rebase_pending_reason(a, board, gh_ops)
+    if _stacked_rebase_reason is not None:
+        failures.append(MergeGateFailure(
+            gate="stacked_parent",
+            reason=_stacked_rebase_reason,
+            waiver_flag="not waivable — clears automatically once the rebase-onto sweep lands",
         ))
         if stop_early:
             return failures
@@ -13794,3 +13876,322 @@ def open_tranche_closing_pr(
         )
     except Exception:  # noqa: BLE001 — fail-safe: a gh failure must not raise
         return None
+
+
+# ── Stacked-child rebase execution (#4489 tranche 3) ────────────────────────
+#
+# coord.branch_model.resolve_stacked_child_plan decides WHAT a stacked row's
+# branch needs (land its parent's merge, restack onto the parent's new head,
+# or unstack from an abandoned one); this section does it. There is no `gh`
+# API for "replay this branch's own commits onto a new base, dropping
+# everything up to a given sha" — a plain PR merge is not that operation —
+# so this uses the same local-worktree-plus-push posture
+# merge_tranche_children already established for this module's other
+# locally-run git work.
+
+
+_FULL_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+
+
+@dataclass(frozen=True)
+class StackRebaseResult:
+    """Outcome of :func:`apply_stacked_child_plan`.
+
+    ``ok`` is True only once the rebased branch is pushed and the push is
+    reconfirmed against the remote — never from the push subprocess's exit
+    code alone. ``conflict`` is True only when the rebase itself produced a
+    textual conflict, distinct from every other failure shape (no local
+    checkout, a losing force-with-lease race), neither of which warrants
+    dispatching a conflict-fix worker.
+
+    ``content_identical`` is True when the row's own commits — the range
+    strictly after the OLD parent sha, both before and after the rebase —
+    hash to the same patch-id (``coord.github_ops.compute_patch_id``, the
+    same #1475 content fingerprint every other rebase carry-forward in this
+    module uses), i.e. the rebase replayed them byte-identical.
+    ``reaffirmed_review_id`` names the review assignment this result
+    re-pointed onto the new head when that held AND an approving review
+    covered the pre-rebase head; ``None`` otherwise, including when
+    ``content_identical`` is True but no such review existed to reaffirm.
+    """
+
+    ok: bool
+    conflict: bool
+    old_head_sha: str | None
+    new_head_sha: str | None
+    content_identical: bool
+    reaffirmed_review_id: str | None
+    detail: str
+
+
+def _stack_rebase_worktree_path(repo_name: str, branch: str) -> Path:
+    """Throwaway worktree for one stacked-child rebase attempt — its own
+    directory under ``~/.coord/``, separate from this module's tranche-
+    integration worktrees and `coord.conflict_fix`'s own, namespaced by
+    repo/branch so two rows never collide."""
+    from coord.state import COORD_DIR  # noqa: PLC0415
+
+    name = f"{repo_name}-{branch}".replace("/", "-")
+    return COORD_DIR / "stack-rebase-worktrees" / name
+
+
+def _remove_stack_rebase_worktree(repo_dir: Path, wt_path: Path) -> None:
+    """Best-effort cleanup of *wt_path*. Never raises; called from a
+    ``finally`` block."""
+    for args in (
+        ["git", "worktree", "remove", "--force", str(wt_path)],
+        ["git", "worktree", "prune"],
+    ):
+        _tranche_merge_run(args, cwd=repo_dir, timeout=60)
+    shutil.rmtree(wt_path, ignore_errors=True)
+
+
+def _reaffirm_stacked_review(
+    *,
+    assignment_id: str,
+    branch: str,
+    repo_github: str | None,
+    target_branch: str,
+    old_head_sha: str,
+    new_head_sha: str,
+    board,
+    gh_ops: "GhOps | None",
+) -> str | None:
+    """Re-point the one approving review covering *old_head_sha* onto
+    *new_head_sha*, when one exists — the carry-forward
+    :func:`apply_stacked_child_plan` applies after a content-identical
+    rebase, so a stacked row never needs a fresh review just because its
+    parent landed, moved, or closed out from under it.
+
+    ``None`` when no approval currently covers *old_head_sha* (nothing to
+    carry forward — the ordinary review/re-review path is untouched) or
+    the durable write fails. Fail-safe either way: the rebase itself has
+    already succeeded by the time this runs, so this never undoes it — a
+    review left un-reaffirmed just goes stale and is picked up by the
+    ordinary re-review path instead.
+    """
+    from coord.state import record_review_reaffirm  # noqa: PLC0415
+
+    probe = _ApprovalProbe(
+        assignment_id=assignment_id, branch=branch, branch_head_sha=old_head_sha,
+    )
+    scan = scan_approved_reviews(probe, board, gh_ops)
+    review = scan.review_assignment
+    if review is None or getattr(review, "review_head_sha", None) != old_head_sha:
+        return None
+    new_patch_id = None
+    if gh_ops is not None and repo_github:
+        try:
+            new_patch_id = gh_ops.get_branch_patch_id(repo_github, target_branch, branch)
+        except Exception:  # noqa: BLE001 — best-effort; a missing patch-id
+            # still lets the SHA-match path cover this on the very next read
+            new_patch_id = None
+    review_assignment_id = getattr(review, "assignment_id", None)
+    if not review_assignment_id:
+        return None
+    try:
+        record_review_reaffirm(
+            review_assignment_id=review_assignment_id,
+            new_head_sha=new_head_sha,
+            new_patch_id=new_patch_id,
+            reason=(
+                "stacked-child rebase replayed this row's own commits "
+                "byte-identical onto its parent's new base — reaffirmed "
+                "without a re-review"
+            ),
+            actor="daemon",
+            conflict_fix_only=None,
+        )
+    except Exception:  # noqa: BLE001 — fail-safe: leave the review to go
+        # stale and fall through to the ordinary re-review path instead
+        return None
+    review.review_head_sha = new_head_sha
+    review.review_patch_id = new_patch_id
+    return review_assignment_id
+
+
+def apply_stacked_child_plan(
+    plan: "StackedChildPlan",
+    *,
+    assignment_id: str,
+    repo_name: str,
+    repo_github: str | None,
+    branch: str,
+    board,
+    config: "Config | None",
+    gh_ops: "GhOps | None" = None,
+    local_repo_dir=None,
+) -> StackRebaseResult:
+    """Carry out *plan* (``coord.branch_model.resolve_stacked_child_plan``)
+    against *branch*'s actual git history, in a throwaway local worktree.
+
+    Rebases *branch* onto *plan.new_base_ref*, dropping every commit up to
+    and including *plan.old_parent_sha* (``git rebase --onto``) — the one
+    operation that drops a specific, already-known commit range regardless
+    of whether those commits are independently reachable from the new
+    base, which is what distinguishes this from an ordinary
+    ``git pull --rebase``.
+
+    On a clean rebase: pushes the result with
+    ``--force-with-lease=<branch>:<old head>`` and reconfirms it against
+    the remote; when the row's own commits — the delta between the OLD
+    parent sha and the pre-rebase head, versus the delta between the NEW
+    base and the post-rebase head — hash identically (the #1475 content
+    fingerprint, scoped to just this row's own patches rather than the
+    whole branch), also reaffirms any review that covered the pre-rebase
+    head (:func:`_reaffirm_stacked_review`). Declines (``conflict=True``,
+    no push attempted) the instant the rebase itself reports a textual
+    conflict — the caller is responsible for routing that to a worker,
+    never for resolving it here.
+
+    *local_repo_dir* defaults to :func:`coord.revalidate.local_repo_dir`
+    (lazily imported, mirrors :func:`merge_tranche_children`); injectable
+    for tests. Declines gracefully (``ok=False, conflict=False``) when no
+    local checkout for *repo_name* is configured on this machine.
+    """
+    if local_repo_dir is None:
+        from coord.revalidate import local_repo_dir as _default_local_repo_dir  # noqa: PLC0415
+
+        local_repo_dir = _default_local_repo_dir
+
+    if config is None:
+        return StackRebaseResult(False, False, None, None, False, None, "no config available")
+    repo_dir = local_repo_dir(config, repo_name)
+    if repo_dir is None or not repo_dir.exists():
+        return StackRebaseResult(
+            False, False, None, None, False, None,
+            "no local repo checkout available on this machine",
+        )
+
+    fetched = _tranche_merge_run(["git", "fetch", "origin", "--prune"], cwd=repo_dir, timeout=120)
+    if fetched.returncode != 0:
+        return StackRebaseResult(
+            False, False, None, None, False, None,
+            f"git fetch failed: {_tranche_merge_tail(fetched.stderr)}",
+        )
+
+    wt_path = _stack_rebase_worktree_path(repo_name, branch)
+    _remove_stack_rebase_worktree(repo_dir, wt_path)
+    try:
+        wt_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        return StackRebaseResult(
+            False, False, None, None, False, None,
+            f"could not create worktree parent directory: {e}",
+        )
+
+    added = _tranche_merge_run(
+        ["git", "worktree", "add", "--force", "--detach", str(wt_path), f"origin/{branch}"],
+        cwd=repo_dir, timeout=120,
+    )
+    if added.returncode != 0:
+        return StackRebaseResult(
+            False, False, None, None, False, None,
+            f"could not create worktree at origin/{branch}: "
+            f"{_tranche_merge_tail(added.stderr)}",
+        )
+
+    try:
+        old_head_sha = _tranche_rev_parse(wt_path, "HEAD")
+        if not old_head_sha:
+            return StackRebaseResult(
+                False, False, None, None, False, None,
+                "could not resolve the branch's current head sha",
+            )
+
+        base_ref = (
+            plan.new_base_ref if _FULL_SHA_RE.match(plan.new_base_ref)
+            else f"origin/{plan.new_base_ref}"
+        )
+        new_base_sha = _tranche_rev_parse(wt_path, base_ref)
+        if not new_base_sha:
+            return StackRebaseResult(
+                False, False, old_head_sha, None, False, None,
+                f"could not resolve new base ref {base_ref!r}",
+            )
+
+        rebased = _tranche_merge_run(
+            ["git", "rebase", "--onto", new_base_sha, plan.old_parent_sha],
+            cwd=wt_path, timeout=300,
+        )
+        if rebased.returncode != 0:
+            _tranche_merge_run(["git", "rebase", "--abort"], cwd=wt_path, timeout=60)
+            return StackRebaseResult(
+                False, True, old_head_sha, None, False, None,
+                f"git rebase --onto {new_base_sha} {plan.old_parent_sha} "
+                f"conflicted: {_tranche_merge_tail(rebased.stdout + rebased.stderr)}",
+            )
+
+        new_head_sha = _tranche_rev_parse(wt_path, "HEAD")
+        if not new_head_sha:
+            return StackRebaseResult(
+                False, False, old_head_sha, None, False, None,
+                "rebase succeeded but could not read the new HEAD sha",
+            )
+
+        content_identical = False
+        old_diff = _tranche_merge_run(
+            ["git", "diff", plan.old_parent_sha, old_head_sha], cwd=wt_path, timeout=120,
+        )
+        new_diff = _tranche_merge_run(
+            ["git", "diff", new_base_sha, new_head_sha], cwd=wt_path, timeout=120,
+        )
+        if old_diff.returncode == 0 and new_diff.returncode == 0:
+            from coord.github_ops import compute_patch_id  # noqa: PLC0415
+
+            old_patch_id = compute_patch_id(old_diff.stdout)
+            new_patch_id = compute_patch_id(new_diff.stdout)
+            content_identical = bool(old_patch_id) and old_patch_id == new_patch_id
+
+        pushed = _tranche_merge_run(
+            ["git", "push", f"--force-with-lease={branch}:{old_head_sha}",
+             "origin", f"HEAD:{branch}"],
+            cwd=wt_path, timeout=180,
+        )
+        if pushed.returncode != 0:
+            return StackRebaseResult(
+                False, False, old_head_sha, None, content_identical, None,
+                f"push failed: {_tranche_merge_tail(pushed.stderr)}",
+            )
+
+        confirm = _tranche_merge_run(
+            ["git", "ls-remote", "origin", f"refs/heads/{branch}"], cwd=wt_path, timeout=60,
+        )
+        remote_sha = confirm.stdout.split()[0] if confirm.stdout.strip() else None
+        if confirm.returncode != 0 or not remote_sha:
+            return StackRebaseResult(
+                False, False, old_head_sha, None, content_identical, None,
+                "push reported success but the remote ref could not be "
+                "re-confirmed afterward",
+            )
+        if remote_sha != new_head_sha:
+            return StackRebaseResult(
+                False, False, old_head_sha, None, content_identical, None,
+                f"push reported success but {branch} now reads {remote_sha}, "
+                f"not the pushed {new_head_sha}",
+            )
+
+        reaffirmed_id = None
+        if content_identical:
+            reaffirmed_id = _reaffirm_stacked_review(
+                assignment_id=assignment_id,
+                branch=branch,
+                repo_github=repo_github,
+                target_branch=plan.target_branch,
+                old_head_sha=old_head_sha,
+                new_head_sha=new_head_sha,
+                board=board,
+                gh_ops=gh_ops,
+            )
+
+        detail = (
+            f"rebased {branch} onto {new_base_sha} (dropping commits up to "
+            f"{plan.old_parent_sha}), pushed {new_head_sha}"
+        )
+        if reaffirmed_id:
+            detail += f"; reaffirmed review {reaffirmed_id}"
+        return StackRebaseResult(
+            True, False, old_head_sha, new_head_sha, content_identical, reaffirmed_id, detail,
+        )
+    finally:
+        _remove_stack_rebase_worktree(repo_dir, wt_path)

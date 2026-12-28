@@ -9270,6 +9270,39 @@ def _merge_only_landed(entry: QueueEntry) -> bool:
     return False
 
 
+def _reconcile_stacked_children_best_effort(config_path: Path | None) -> None:
+    """Best-effort call into ``coord.reconcile.reconcile_stacked_children``
+    for THIS tick (#4491 tranche 3) — loads a fresh ``Board``/``Config`` and
+    runs the sweep, echoing whatever it did.
+
+    Never raises: an unreadable config/board, or the sweep itself raising,
+    is swallowed and silently skipped — this tick's own queue-state
+    reconciliation (the whole rest of ``drive_queue_tick``) must not be
+    put at risk by a sweep that is also covered by the daemon's own
+    periodic ``reconcile_board_merges`` tick regardless of whether this
+    one runs at all. ``coord drive-queue tick`` is documented to run
+    safely from any machine, including one with no local git checkout for
+    any configured repo — on such a host every stacked row's rebase
+    attempt declines gracefully on its own (see
+    ``coord.merge_queue.apply_stacked_child_plan``'s own "no local repo
+    checkout" decline), so calling this unconditionally here costs
+    nothing on a host that cannot act on it.
+    """
+    try:
+        from coord.commands._common import _load_config  # noqa: PLC0415
+        from coord.reconcile import reconcile_stacked_children  # noqa: PLC0415
+        from coord.state import load_board  # noqa: PLC0415
+
+        config = _load_config(config_path)
+        board = load_board()
+        if config is None or board is None:
+            return
+        for line in reconcile_stacked_children(board, config):
+            click.echo(f"(stacked-child: {line})")
+    except Exception:  # noqa: BLE001 — best-effort; see docstring
+        pass
+
+
 def _run_merge_only_candidates(plan: TickPlan, config_path: Path | None) -> None:
     """#2350: attempt ``coord merge --only`` directly, THIS tick, for every
     entry :func:`coord.drive_queue.plan_tick` marked ``merge_only`` — no
@@ -11368,6 +11401,21 @@ def drive_queue_tick(
                 # backoff deferral elsewhere in this module.
                 bumped = _bump_roll_pending_deferral(roll_pending)
                 write_roll_pending(bumped)
+
+        # #4491 tranche 3: keep every stacked row's branch tracking its
+        # recorded parent — right before the merge attempts below, so a
+        # row whose parent merged this same tick is already rebased past
+        # it before `_run_merge_only_candidates`/a live `coord merge`
+        # checks its gates. Best-effort and silent on any failure: the
+        # daemon's own periodic `coord.reconcile.reconcile_board_merges`
+        # tick (which this same sweep is also wired into) is the
+        # authoritative, always-on path — this call only closes the race
+        # for a tick running on a host with its own local checkout,
+        # between this tick's reconciliation and a `coord merge` attempt
+        # it triggers moments later. Skipped under `--reconcile-only`, for
+        # the same reason sweep below skips a live external action.
+        if not explicit_reconcile_only:
+            _reconcile_stacked_children_best_effort(config_path)
 
         # #2350: attempt the direct merges `plan_tick` marked `merge_only`,
         # right after the rest of the plan's writes have landed. Skipped
