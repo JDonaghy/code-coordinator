@@ -307,6 +307,13 @@ COMMANDS_ALLOWLIST: dict[str, set[tuple[str, str]]] = {
         # `save_tranche_row`, and every leg it dispatches goes through
         # `advance_tranche_row`'s own routed helpers.
         ("_advance_tranche_rows", "load_board"),
+        # Thin-client-guarded: `_reconcile_stacked_children_best_effort` keeps
+        # stacked rows' branches tracking their parent during a tick. The
+        # `if resolve_board_service() is not None: return` early return sits
+        # ABOVE the `from coord.state import load_board` import, so only the
+        # daemon host reaches it. Read-only: load_board only, no save_board,
+        # wrapped in a fail-soft `except Exception`.
+        ("_reconcile_stacked_children_best_effort", "load_board"),
     },
     # #4095-guarded: `mechanic_dispatch` is `coord drive`'s one call site for
     # the #4094 mechanic leg, and carries the same guard in the same place as

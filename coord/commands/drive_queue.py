@@ -9287,13 +9287,21 @@ def _reconcile_stacked_children_best_effort(config_path: Path | None) -> None:
     ``coord.merge_queue.apply_stacked_child_plan``'s own "no local repo
     checkout" decline), so calling this unconditionally here costs
     nothing on a host that cannot act on it.
+
+    A board_service-configured thin client returns before importing the
+    local board read: the board lives on the daemon host, whose own tick
+    runs this sweep against the real copy.
     """
+    from coord.board_service import resolve as resolve_board_service  # noqa: PLC0415
+
+    if resolve_board_service() is not None:
+        return
     try:
-        from coord.commands._common import _load_config  # noqa: PLC0415
+        from coord.commands._common import resolve_and_load_config  # noqa: PLC0415
         from coord.reconcile import reconcile_stacked_children  # noqa: PLC0415
         from coord.state import load_board  # noqa: PLC0415
 
-        config = _load_config(config_path)
+        config = resolve_and_load_config(config_path)
         board = load_board()
         if config is None or board is None:
             return
