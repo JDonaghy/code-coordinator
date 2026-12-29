@@ -293,3 +293,55 @@ class TestReconcileStackedChildrenConflict:
 
         actions = reconcile_stacked_children(board, config)
         assert any("could not dispatch conflict-fix" in a for a in actions)
+
+
+class TestTickStackedSweepBestEffort:
+    """The drive-queue tick's stacked-child sweep never takes the tick down."""
+
+    def test_unloadable_config_does_not_exit(self, monkeypatch):
+        from coord.commands import _common
+        from coord.commands import drive_queue as dq
+        from coord.config import ConfigError
+
+        monkeypatch.setattr("coord.board_service.resolve", lambda: None)
+
+        def _boom(*_a, **_kw):
+            raise ConfigError("no coordinator.yml")
+
+        monkeypatch.setattr(_common, "resolve_and_load_config", _boom)
+        called: list[object] = []
+        monkeypatch.setattr(
+            "coord.reconcile.reconcile_stacked_children",
+            lambda *a, **kw: called.append(a) or [],
+        )
+
+        dq._reconcile_stacked_children_best_effort(None)
+
+        assert called == []
+
+    def test_thin_client_skips_the_local_board(self, monkeypatch):
+        from coord.commands import drive_queue as dq
+
+        monkeypatch.setattr("coord.board_service.resolve", lambda: object())
+
+        def _forbidden():
+            raise AssertionError("thin client must not read the local board")
+
+        monkeypatch.setattr("coord.state.load_board", _forbidden)
+        dq._reconcile_stacked_children_best_effort(None)
+
+    def test_runs_the_sweep_and_echoes_its_lines(self, monkeypatch, capsys, config):
+        from coord.commands import _common
+        from coord.commands import drive_queue as dq
+
+        monkeypatch.setattr("coord.board_service.resolve", lambda: None)
+        monkeypatch.setattr(_common, "resolve_and_load_config", lambda _p: config)
+        monkeypatch.setattr("coord.state.load_board", lambda: Board())
+        monkeypatch.setattr(
+            "coord.reconcile.reconcile_stacked_children",
+            lambda board, cfg: ["restacked repo#2 onto repo#1"],
+        )
+
+        dq._reconcile_stacked_children_best_effort(None)
+
+        assert "(stacked-child: restacked repo#2 onto repo#1)" in capsys.readouterr().out
