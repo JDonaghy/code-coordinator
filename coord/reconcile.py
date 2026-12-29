@@ -5492,12 +5492,20 @@ def reconcile_stacked_children(
     on *board* (active + completed) with a non-empty ``stacked_on`` and a
     pushed branch, deduped to the latest assignment per issue the same way
     :func:`coord.branch_model.gather_stack_prereq_facts` dedupes its own
-    candidate pool. The LIVE drive-queue row's own ``stacked_on``
+    candidate pool. A candidate whose own issue is already in
+    :func:`coord.merge_queue.merged_issue_keys` is dropped before any plan
+    is derived — its PR has already landed, so re-rebasing or re-unstacking
+    it would replay already-merged commits onto a base that has moved on.
+
+    The LIVE drive-queue row's own ``stacked_on``
     (:func:`coord.state.get_drive_queue_entry`) is read as the authoritative
-    current value when available — the Assignment's own ``stacked_on``
-    attribute is a frozen record of the dispatch-time decision and never
-    updates — falling back to the Assignment's value only when the row
-    cannot be read at all.
+    current value whenever the row EXISTS — including an empty string,
+    which is how a prior successful land/unstack records "no longer
+    stacked" (see the ``update_drive_queue_entry`` call below). The
+    Assignment's own ``stacked_on`` attribute is a frozen record of the
+    dispatch-time decision and never updates, so it is used only when the
+    row cannot be read at all (missing or unreadable), never to override an
+    existing row's empty value.
 
     For each candidate, gathers the parent's live status: merged
     (:func:`coord.merge_queue.merged_issue_keys` /
@@ -5556,7 +5564,16 @@ def reconcile_stacked_children(
         if existing is None or (a.dispatched_at or 0.0) > (existing.dispatched_at or 0.0):
             candidates[key] = a
 
+    own_merged = merged_issue_keys()
+
     for (repo_name, issue_number), work in candidates.items():
+        if (repo_name, issue_number) in own_merged:
+            # This row's own PR already merged (a previous tick's "land" or a
+            # merge from outside this sweep) — nothing left to restack, land,
+            # or unstack. Skip it rather than re-deriving a plan against a
+            # branch that's already gone or ahead of its recorded parent sha.
+            continue
+
         repo_cfg = config.repo(repo_name)
         if repo_cfg is None:
             continue
@@ -5565,7 +5582,17 @@ def reconcile_stacked_children(
             row = get_drive_queue_entry(repo_name, issue_number)
         except Exception:  # noqa: BLE001 — best-effort read
             row = None
-        live_stacked_on = str((row or {}).get("stacked_on") or "") or (work.stacked_on or "")
+        # A drive-queue row that EXISTS is the authoritative current value,
+        # even when its own `stacked_on` is empty — that's how a prior
+        # successful land/unstack records "no longer stacked" (see the
+        # `update_drive_queue_entry(..., stacked_on="")` call below). Falling
+        # back to the Assignment's frozen dispatch-time value in that case
+        # would re-derive the SAME land/unstack plan forever. Only fall back
+        # to the Assignment when the row itself is missing.
+        if row is not None:
+            live_stacked_on = str(row.get("stacked_on") or "")
+        else:
+            live_stacked_on = work.stacked_on or ""
         parsed = parse_stacked_on(live_stacked_on)
         if parsed is None:
             continue
@@ -5655,7 +5682,14 @@ def reconcile_stacked_children(
                 repo_name=repo_name,
                 repo_github=repo_cfg.github,
                 branch=work.branch or "",
-                target_branch=plan.new_base_ref,
+                # The row's own base/milestone branch (always a real,
+                # resolvable ref) — NOT `plan.new_base_ref`, which for a
+                # "restack" plan is the parent's head SHA, not a branch.
+                # `coord.conflict_fix`'s briefing interpolates this into
+                # `git pull --rebase origin {target_branch}` and
+                # `origin/{target_branch}...HEAD`, neither of which
+                # resolves against a bare sha.
+                target_branch=plan.target_branch,
                 issue_number=issue_number,
                 issue_title=getattr(work, "issue_title", "") or "",
                 error=(
