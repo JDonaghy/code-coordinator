@@ -3925,6 +3925,109 @@ class TestRecordTestVerdictInfraReclassification:
         assert abandoned_background_smoke_tally(2) in row["test_reason"]
 
 
+class TestRecordTestVerdictMirrorClearedOnRegression:
+    """#4505: the legacy `smoke_test` mirror must never outlive the
+    `test_state` it was derived from. A row whose `test_state` regresses
+    back to `None` (a #3309 stale-verdict clear) or `"running"` (a fresh
+    dispatch's stamp) previously left a PRIOR terminal verdict's mirror
+    (`smoke_test='pass'`/`'fail'`) standing untouched — `coord.pipeline`'s
+    status rendering and `coord fix`'s `smoke_test`-gated dispatch both read
+    that stale mirror as a real, current verdict, producing the exact
+    board-vs-gate disagreement #4505 reported: `coord gates` correctly
+    blocks on "no verdict recorded" (it reads the canonical `test_state`
+    column) while `coord status`/the dashboard show `smoke_passed`/
+    `awaiting review` (they also consult the mirror)."""
+
+    @staticmethod
+    def _seed_assignment(coord_db, *, assignment_id="aid-1"):
+        coord_db.execute(
+            "INSERT INTO assignments (assignment_id, machine_name, repo_name, "
+            "issue_number, issue_title, branch, type, status) VALUES "
+            "(?, 'm1', 'api', 1, 't', ?, 'work', 'done')",
+            (assignment_id, f"worker/{assignment_id}"),
+        )
+        coord_db.commit()
+
+    def test_clearing_a_stale_passed_verdict_also_clears_the_mirror(
+        self, coord_db,
+    ) -> None:
+        """Mirrors `dispatch_pending_smoke`'s own #3309 stale-verdict clear:
+        `record_test_verdict(test_state=None, ...)` on a row that already
+        carries `smoke_test='pass'` from an earlier terminal verdict."""
+        self._seed_assignment(coord_db)
+
+        record_test_verdict(
+            assignment_id="aid-1", test_state="passed", test_reason="headless smoke",
+        )
+        row = coord_db.execute(
+            "SELECT test_state, smoke_test FROM assignments WHERE assignment_id='aid-1'"
+        ).fetchone()
+        assert row["test_state"] == "passed"
+        assert row["smoke_test"] == "pass"
+
+        record_test_verdict(
+            assignment_id="aid-1", test_state=None,
+            test_reason="Cleared a #1479-stale 'passed' Test verdict for re-dispatch.",
+        )
+        row = coord_db.execute(
+            "SELECT test_state, smoke_test FROM assignments WHERE assignment_id='aid-1'"
+        ).fetchone()
+        assert row["test_state"] is None
+        assert row["smoke_test"] is None, (
+            "a cleared test_state must never leave a stale 'pass' mirror "
+            "behind — that is the exact board-vs-gate disagreement #4505 "
+            "reported"
+        )
+
+    def test_stamping_running_over_a_prior_passed_verdict_clears_the_mirror(
+        self, coord_db,
+    ) -> None:
+        """Mirrors `_dispatch_smoke_single_leg`'s `test_state='running'`
+        dispatch stamp, which never supplies its own `smoke_test` and must
+        not inherit a prior round's mirror."""
+        self._seed_assignment(coord_db)
+
+        record_test_verdict(
+            assignment_id="aid-1", test_state="failed", test_reason="assertion failed",
+        )
+        row = coord_db.execute(
+            "SELECT smoke_test FROM assignments WHERE assignment_id='aid-1'"
+        ).fetchone()
+        assert row["smoke_test"] == "fail"
+
+        record_test_verdict(
+            assignment_id="aid-1", test_state="running",
+            test_reason="dispatched: Test stage running (#1426)",
+        )
+        row = coord_db.execute(
+            "SELECT test_state, smoke_test FROM assignments WHERE assignment_id='aid-1'"
+        ).fetchone()
+        assert row["test_state"] == "running"
+        assert row["smoke_test"] is None, (
+            "a fresh 'running' stamp must not leave an earlier round's "
+            "'fail' mirror standing — that reads as a decided verdict on a "
+            "leg that hasn't reported yet"
+        )
+
+    def test_fresh_dispatch_with_no_prior_verdict_leaves_mirror_null(
+        self, coord_db,
+    ) -> None:
+        """The common, non-regressing case: a row's very first dispatch has
+        no prior verdict to clear — `smoke_test` stays `NULL`, not touched
+        either way."""
+        self._seed_assignment(coord_db)
+
+        record_test_verdict(
+            assignment_id="aid-1", test_state="running",
+            test_reason="dispatched: Test stage running (#1426)",
+        )
+        row = coord_db.execute(
+            "SELECT test_state, smoke_test FROM assignments WHERE assignment_id='aid-1'"
+        ).fetchone()
+        assert row["test_state"] == "running"
+        assert row["smoke_test"] is None
+
+
 class TestRecordTestVerdictBaselineRedStreak:
     """#3386 (item 3 of #3378): `_record_test_verdict_local` is the single
     write choke point (#1337) both the automatic `SMOKE: baseline-red` path
