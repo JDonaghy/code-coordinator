@@ -2069,14 +2069,22 @@ def _record_test_verdict_local(
             smoke_test, smoke_test_reason = "pass", None
         elif test_state == "failed":
             smoke_test, smoke_test_reason = "fail", test_reason
-        elif reclassified_away_from_failed:
-            # #3670 review (nit): the infra reclassifier above just moved
-            # `test_state` off `"failed"` — if a PRIOR genuine failure on
-            # this same row already wrote `smoke_test='fail'`, that stale
-            # mirror must be cleared too, or `coord fix` (which gates on
-            # `smoke_test == "fail"`, see the write below) still drives a
-            # fix round on a row that no longer carries a failed verdict —
-            # exactly the fix round this whole reclassify exists to avoid.
+        elif reclassified_away_from_failed or test_state in (None, "running"):
+            # #4505: `test_state` is regressing to "no verdict yet"/"in
+            # flight" — either the #3670 infra reclassifier above just moved
+            # it off `"failed"`, or a caller is clearing a stale verdict for
+            # re-dispatch (`dispatch_pending_smoke`'s #3309 clear) or
+            # stamping a fresh dispatch's "running" marker
+            # (`_dispatch_smoke_single_leg`/`_dispatch_smoke_fanout`). Any
+            # PRIOR terminal verdict's mirror (`smoke_test='pass'`/``'fail'``)
+            # must be cleared along with it — leaving it standing makes the
+            # row read `test_state='running', smoke_test='pass'`, which
+            # `coord.pipeline`'s status rendering (and `coord fix`'s
+            # `smoke_test == 'fail'` gate) reads as a stale, already-decided
+            # verdict even though the canonical `test_state` column says
+            # "no verdict recorded" — the exact board-vs-gate disagreement
+            # #4505 reported ("board shows smoke_test=pass" while `coord
+            # gates` blocks on "no verdict recorded").
             force_clear_smoke_mirror = True
         # "skipped" (and any other unknown, non-reclassified state) leaves
         # smoke_test NULL untouched — the same choice `coord test

@@ -5328,9 +5328,19 @@ def test_dispatch_pending_smoke_isolates_a_row_whose_dispatch_raises(
 
     monkeypatch.setattr("coord.state.get_issue_test_mode", lambda *a, **k: None)
 
-    good_a = replace(_completed(), assignment_id="w1", issue_number=1)
-    poison = replace(_completed(), assignment_id="poison7", issue_number=7)
-    good_b = replace(_completed(), assignment_id="w2", issue_number=2)
+    # #4505: distinct branches per row — three DIFFERENT issues sharing one
+    # branch would make `superseding_work_row` (#1819) treat the
+    # alphabetically-later assignment id as superseding the others, which
+    # has nothing to do with what this test is isolating.
+    good_a = replace(
+        _completed(branch="issue-1-fix"), assignment_id="w1", issue_number=1,
+    )
+    poison = replace(
+        _completed(branch="issue-7-fix"), assignment_id="poison7", issue_number=7,
+    )
+    good_b = replace(
+        _completed(branch="issue-2-fix"), assignment_id="w2", issue_number=2,
+    )
     board = Board(completed=[good_a, poison, good_b])
 
     def _dispatch_smoke_legs(completed, board, config, **kw):
@@ -6122,6 +6132,189 @@ def test_dispatch_pending_smoke_redispatch_round_trip_records_new_verdict_not_st
     )
 
 
+def test_dispatch_pending_smoke_stale_clear_does_not_clobber_a_concurrent_fresh_verdict(
+    gtk_and_server_config: Config, monkeypatch,
+) -> None:
+    """#4505: `_test_verdict_is_stale` does a live `gh` round trip — the
+    slowest step in this loop — and a completion can land on the SAME row
+    while that probe is still in flight (a leg this scan read as a stale
+    `passed` moments ago, or a human's `coord test`, recording a FRESH
+    verdict). Before this fix, the #3309 clear that follows trusted the
+    now-stale in-memory snapshot unconditionally and overwrote whatever had
+    just landed back to `None` "for re-dispatch" — the
+    `test_state='running'`-stamped-over-`'passed'` shape #4505 reported,
+    which then re-dispatches yet another redundant Test-stage leg. The fix
+    re-reads the authoritative `test_state` immediately before the
+    destructive write and backs off the moment it has changed."""
+    from unittest.mock import patch as _patch
+
+    from coord.state import (
+        _record_dispatched_assignment_local,
+        load_assignment_test_reason,
+        load_assignment_test_state,
+        record_test_verdict,
+    )
+
+    monkeypatch.setattr("coord.state.get_issue_test_mode", lambda *a, **k: None)
+
+    row = replace(_completed(), assignment_id="work-race-1")
+    _record_dispatched_assignment_local(assignment=row, repo_github="acme/api")
+    record_test_verdict(
+        assignment_id="work-race-1", test_state="passed",
+        test_reason="headless smoke, round 1",
+    )
+    row.test_state = "passed"
+
+    def _stale_but_racy(completed, board, config, gh_ops):
+        # Simulate a second Test-stage leg's completion landing on this
+        # EXACT row while this (slow, live-`gh`) staleness probe is still
+        # running — the fresh verdict a concurrent `coord.notify` reap just
+        # recorded.
+        record_test_verdict(
+            assignment_id="work-race-1", test_state="passed",
+            test_reason="headless smoke, round 2 — freshly observed",
+        )
+        return True  # stale, per the (now outdated) snapshot this call saw
+
+    monkeypatch.setattr("coord.smoke._test_verdict_is_stale", _stale_but_racy)
+
+    board = Board(completed=[row])
+    with _patch("coord.smoke._dispatch_smoke_legs") as mock_dispatch:
+        result = dispatch_pending_smoke(board, gtk_and_server_config, gh_ops=object())
+
+    assert result == []
+    assert not mock_dispatch.called, (
+        "a verdict that changed while the staleness probe was in flight "
+        "must never reach a fresh dispatch this same tick — the next tick "
+        "re-evaluates it from the now-current state"
+    )
+    assert load_assignment_test_state("work-race-1") == "passed"
+    assert load_assignment_test_reason("work-race-1") == (
+        "headless smoke, round 2 — freshly observed"
+    ), (
+        "the concurrently-landed fresh verdict must survive untouched — "
+        "not be overwritten by the #3309 'Cleared a stale ... verdict' text"
+    )
+
+
+def test_dispatch_pending_smoke_incident_4505_three_leg_sequence(
+    gtk_and_server_config: Config, monkeypatch, tmp_path: Path,
+) -> None:
+    """#4505 regression: the exact quadraui#4003 incident shape. Leg 1
+    passed against an old head; the branch then genuinely moved (a real
+    rebase, not just the base), so leg 1's verdict goes #1479-stale and
+    `dispatch_pending_smoke` correctly clears it and dispatches leg 2. Leg 2
+    then passes on the branch's now-CURRENT head. The acceptance bar: once
+    leg 2's pass is recorded, `dispatch_pending_smoke` must NOT dispatch a
+    third, redundant leg against the same (unmoved-since) head — the
+    `[leg1 pass → stale → leg2 pass → leg3 pass (redundant)]` loop the
+    incident reported, broken only by a human's `coord test --passed`."""
+    import coord.smoke as smoke_mod
+    from coord.notify import EVENT_COMPLETION, Transition, _record_smoke_verdict
+    from coord.state import (
+        _record_dispatched_assignment_local,
+        load_assignment_test_state,
+        record_test_verdict,
+    )
+
+    monkeypatch.setattr("coord.state.get_issue_test_mode", lambda *a, **k: None)
+
+    # `coord.state._stamp_test_staleness_anchor` (the write every genuine
+    # `passed`/`skipped` verdict goes through) does its OWN live `config.
+    # load()`/`coord.github_ops` round trip, independent of the `gh_ops`
+    # stub `dispatch_pending_smoke` is handed directly — pin both to the
+    # SAME fake SHAs so leg 2's own anchor-stamp lands deterministically,
+    # rather than depending on whether this machine happens to have a
+    # `coordinator.yml` on disk (which would make the anchor silently fall
+    # back to `None` via that function's best-effort `except Exception`).
+    gh = _FakeGh(branch_sha="headafterleg2", base_sha="newbase", patch_id="samepatch")
+    monkeypatch.setattr("coord.config.load", lambda *a, **k: gtk_and_server_config)
+    monkeypatch.setattr("coord.github_ops.get_branch_sha", gh.get_branch_sha)
+    monkeypatch.setattr("coord.github_ops.get_branch_patch_id", gh.get_branch_patch_id)
+
+    parent = Assignment(
+        assignment_id="work-1", machine_name="server", repo_name="api",
+        issue_number=287, issue_title="GTK key routing fix", type="work",
+        status="done", branch="issue-1-fix",
+    )
+    _record_dispatched_assignment_local(assignment=parent, repo_github="acme/api")
+    # Leg 1's pass, anchored to the OLD head — genuinely stale once the
+    # branch moves (#3443: the branch head itself must move, not just the
+    # base, or this never counts as stale at all).
+    record_test_verdict(
+        assignment_id="work-1", test_state="passed",
+        test_reason="headless smoke, leg 1",
+    )
+
+    row = replace(
+        parent, test_state="passed", test_reason="headless smoke, leg 1",
+        test_head_sha="headafterleg1", test_base_sha="oldbase",
+    )
+    board = Board(completed=[row])
+
+    real_dispatch_smoke_legs = smoke_mod._dispatch_smoke_legs
+    fake_client = _FakeClient({"id": "smoke-2"})
+
+    def _stubbed_network(completed, board, config, *, now=None, **kwargs):
+        return real_dispatch_smoke_legs(
+            completed, board, config,
+            http_client=fake_client, diff_lookup=lambda r, b: [], now=now,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(smoke_mod, "_dispatch_smoke_legs", _stubbed_network)
+
+    # Tick 1: leg 1's verdict is stale (the branch moved) — cleared, and
+    # leg 2 is dispatched against the branch's CURRENT head.
+    dispatched = dispatch_pending_smoke(board, gtk_and_server_config, gh_ops=gh)
+    assert len(dispatched) == 1
+    leg2 = dispatched[0]
+    assert leg2.assignment_id == "smoke-2"
+
+    # Leg 2 completes: `SMOKE: pass`, on the branch's current head.
+    _record_dispatched_assignment_local(assignment=leg2, repo_github="acme/api")
+    log_path = tmp_path / "smoke-2.log"
+    log_path.write_text("SMOKE: pass\n", encoding="utf-8")
+    transition = Transition(
+        assignment_id="smoke-2", machine_name=leg2.machine_name,
+        repo_name="api", issue_number=287, event=EVENT_COMPLETION, exit_code=0,
+    )
+    entry = {
+        "started_at": 1000.0, "finished_at": 1010.0,
+        "branch": "issue-1-fix", "log_path": str(log_path),
+        "spec": {"plain_runner": True},
+    }
+    _record_smoke_verdict(transition, entry, "work-1")
+
+    assert load_assignment_test_state("work-1") == "passed", (
+        "leg 2's SMOKE: pass on the branch's current head must land as "
+        "test_state='passed'"
+    )
+
+    # Tick 2: a FRESH board read (mirroring a real `coord notify`/`coord
+    # serve` tick, which always re-reads the board from the DB rather than
+    # reusing the previous tick's in-memory snapshot) — so leg 2's own
+    # freshly-stamped anchors (`test_head_sha="headafterleg2"`, captured by
+    # `_record_smoke_verdict` at completion time) are what this tick
+    # actually evaluates, not leg 1's stale ones. Nothing on the branch has
+    # moved since leg 2's pass — the #3443 escape hatch (confirmed-
+    # unchanged branch head) must keep this verdict fresh, and no third,
+    # redundant leg may be dispatched.
+    from coord.state import build_board  # noqa: PLC0415
+
+    board2 = build_board()
+    with __import__("unittest.mock", fromlist=["patch"]).patch(
+        "coord.smoke._dispatch_smoke_legs",
+    ) as mock_dispatch_tick2:
+        result_tick2 = dispatch_pending_smoke(board2, gtk_and_server_config, gh_ops=gh)
+    assert result_tick2 == []
+    assert not mock_dispatch_tick2.called, (
+        "a THIRD leg must never be dispatched once leg 2's pass is "
+        "recorded against the branch's current (unmoved-since) head"
+    )
+    assert load_assignment_test_state("work-1") == "passed"
+
+
 def _audit_event_types(coord_db, assignment_id: str) -> set[str]:
     return {
         row["event_type"]
@@ -6412,6 +6605,56 @@ def test_dispatch_smoke_never_targets_a_superseded_work_row(
     # ...and the row is left untouched: no "running" marker on a row nothing
     # is going to run.
     assert round1.test_state is None
+
+
+def test_dispatch_pending_smoke_never_clears_a_superseded_rows_stale_verdict(
+    gtk_and_server_config: Config, monkeypatch,
+) -> None:
+    """#4505 (quadraui#4003 incident): row `round1` is superseded by `round2`
+    on the same branch and carries a STALE terminal verdict of its own (an
+    old `failed`, anchored to a head the branch has since moved past).
+    Before this fix, `dispatch_pending_smoke`'s own #3309 staleness handling
+    ran UNCONDITIONALLY for every row carrying a terminal verdict — superseded
+    or not — so it did a live `gh` staleness probe and then CLEARED
+    `round1`'s verdict back to `None` "for re-dispatch", even though the real
+    dispatch call a few lines later (`_dispatch_smoke_legs`) was always going
+    to refuse it as superseded anyway. That left `round1` eligible again on
+    every subsequent tick — re-probing GitHub and re-clearing an already-
+    cleared verdict forever, exactly the `dispatch_pending_smoke: ... row
+    7fe804a04c5d carries a 'failed' Test verdict ... re-dispatching` log loop
+    from the incident. The superseded check must run BEFORE any of that, so
+    a superseded row's own recorded verdict — stale or not — is left
+    completely untouched."""
+    from unittest.mock import patch as _patch
+
+    monkeypatch.setattr("coord.state.get_issue_test_mode", lambda *a, **k: None)
+
+    round1, round2 = _fix_round_pair()
+    round1 = replace(
+        round1, test_state="failed", test_reason="headless smoke: old failure",
+    )
+    # round2 (the superseding row) has never been dispatched at all — a
+    # genuine, separate dispatch candidate in its own right, so this test
+    # must not assert "nothing was dispatched at all", only that round1
+    # specifically is never touched.
+    board = Board(completed=[round1, round2])
+    # A `gh_ops` that WOULD report staleness if the probe ever ran — proving
+    # the early-exit, not merely a probe that happens to agree the row is
+    # fresh.
+    gh = _FakeGh(branch_sha="newbranchsha", base_sha="newbase", patch_id="newpatch")
+
+    with _patch("coord.smoke._dispatch_smoke_legs", return_value=[]) as mock_dispatch:
+        dispatch_pending_smoke(board, gtk_and_server_config, gh_ops=gh)
+
+    dispatched_rows = [call.args[0] for call in mock_dispatch.call_args_list]
+    assert round1 not in dispatched_rows, (
+        "a superseded row must never reach real dispatch processing at all"
+    )
+    assert round1.test_state == "failed", (
+        "a superseded row's own verdict must be left exactly as it was — "
+        "never cleared 'for re-dispatch' on a row nothing will ever "
+        "re-dispatch"
+    )
 
 
 def test_dispatch_smoke_superseded_by_a_still_running_fix_round(
