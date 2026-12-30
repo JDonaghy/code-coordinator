@@ -6844,6 +6844,100 @@ def _reclassify_blocked_on_prereq(
     return reclassified
 
 
+#: #4509: a `parked` drive-queue row still carrying `coord.dispatch.
+#: enforce_preflight_guard`'s size-triage-pending refusal
+#: (`coord.decomposition_chat.SIZE_TRIAGE_PENDING_MARKER`,
+#: `coord.drive_queue.is_size_triage_pending_reason`) whose matching
+#: size-triage review leg has since gone terminal — the same "external
+#: verdict posted" shape `coord.drive_queue.plan_tick`'s own size-triage
+#: branch resumes on every ordinary tick (#3971), but for a row that
+#: ordinary tick is not still reaching (quadraui#4026: three successive
+#: board-doctor sweeps reclassified the row `blocked-on-prereq` ->
+#: `stranded-prereq-blocked` -> `no-pr` instead, because nothing in this
+#: module's rule chain recognised the park's own `last_reason` marker, so
+#: it fell through to whatever generic PR/prereq-shaped rule matched a
+#: row with no PR and, in that incident, a now-landed `after=` dependency
+#: — never requeued, needing a manual `remove`+`add`). Always relabels off
+#: *entry*'s own `last_reason`, never off *row*'s already-computed cause
+#: (unlike :data:`_AFTER_PREREQS_LANDED_SAFE_CAUSES`'s incoming-cause
+#: gate) — exactly the drift the quadraui#4026 incident showed: whichever
+#: generic cause this row most recently drifted into must never block the
+#: reclassification back to the one cause that is actually true of it.
+CAUSE_SIZE_TRIAGE_PROCEEDED = "size-triage-proceeded"
+
+
+def size_triage_proceeded_for_entry(entry: Any) -> bool:
+    """Has *entry*'s size-triage-pending park (#3971) already been posted a
+    verdict — the ONE predicate both :func:`_reclassify_size_triage_
+    proceeded` (classification) and `coord.board_doctor_policy.
+    _requeue_size_triage_proceeded`'s pre-dispatch live re-check call,
+    rather than two independently-maintained copies of the same question
+    (#2096).
+
+    Delegates to :func:`coord.commands.drive_queue._fetch_size_triage_
+    pending` — the SAME board read `coord.drive_queue.plan_tick`'s own
+    size-triage branch consults every ordinary tick (#3971) — rather than
+    a second, independent notion of "has the triage leg finished". That
+    function fails CLOSED (an unreadable board, or a matching
+    `review_target` row whose status it cannot confirm terminal, both read
+    "still pending"), so this does too: ``True`` only on a CONFIRMED
+    terminal reading, never on "could not tell".
+    """
+    from coord.drive_queue import (  # noqa: PLC0415
+        STATE_PARKED,
+        is_size_triage_pending_reason,
+    )
+
+    if entry.state != STATE_PARKED:
+        return False
+    if not is_size_triage_pending_reason(entry.last_reason):
+        return False
+
+    from coord.commands.drive_queue import (  # noqa: PLC0415
+        _fetch_size_triage_pending,
+    )
+
+    pending = _fetch_size_triage_pending([entry])
+    return not pending.get(entry.key, True)
+
+
+def _reclassify_size_triage_proceeded(
+    rows: list[StuckRow], entries_by_key: Mapping[str, Any],
+) -> list[StuckRow]:
+    """Relabel a `parked` drive-queue row whose size-triage-pending park
+    (#3971) has already been posted a verdict (#4509).
+
+    Runs BEFORE :func:`_reclassify_after_prereqs_landed`/:func:`_reclassify_
+    blocked_on_prereq` in :func:`collect_rows`'s pipeline, same "classify
+    first, reclassify a narrow confirmed subset second" shape every other
+    reclassifier in this module uses — but, unlike those two, matches
+    EVERY incoming `row.cause` rather than a narrow safe set
+    (:data:`_AFTER_PREREQS_LANDED_SAFE_CAUSES`): the quadraui#4026 incident
+    this closes saw the row drift through three DIFFERENT generic causes
+    across successive sweeps, and gating on any one of them would have
+    missed the other two. Relabelling first here also means those two
+    reclassifiers, which DO gate on incoming cause, never see a row this
+    one has already claimed.
+    """
+    reclassified: list[StuckRow] = []
+    for row in rows:
+        if row.queue == "drive-queue" and row.fresh:
+            entry = entries_by_key.get(row.key)
+            if entry is not None and size_triage_proceeded_for_entry(entry):
+                row = replace(
+                    row,
+                    cause=CAUSE_SIZE_TRIAGE_PROCEEDED,
+                    evidence=row.evidence
+                    + (
+                        "drive_queue: this row's size-triage-pending park's "
+                        "matching review leg has gone terminal — resuming, "
+                        "not blocked on a prereq (#4509)",
+                    ),
+                )
+        reclassified.append(row)
+    return reclassified
+
+
 #: #4310: a `blocked` row whose `resumes` counter has already reached
 #: `coord.drive_queue.MAX_BLOCKED_RESUMES` — but from the row's OWN capped
 #: oscillation note (`_reconcile_blocked`/`_reconcile_blocked_test_routing`/
@@ -8489,6 +8583,7 @@ def _collect_rows_with_board(
     rows = _reclassify_merge_attempts_exhausted(rows, config=config)
     rows = _reclassify_merge_gate_disagreement(rows, entries_by_key)
     rows = _reclassify_stale_latch(rows, merge_entries, board=board, config=config)
+    rows = _reclassify_size_triage_proceeded(rows, entries_by_key)
     rows = _reclassify_after_prereqs_landed(
         rows, entries_by_key, board=board, board_view=board_view,
     )

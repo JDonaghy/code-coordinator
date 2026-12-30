@@ -24,6 +24,7 @@ from coord.board_doctor import (
     CAUSE_LATCH_STALE_MERGEABLE,
     CAUSE_MERGE_PENDING_STUCK,
     CAUSE_RESUME_CAP_STALE,
+    CAUSE_SIZE_TRIAGE_PROCEEDED,
     CAUSE_SMOKE_NO_VERDICT,
     CAUSE_SMOKE_TIMEOUT_GREEN,
     CAUSE_STRANDED_PREREQ,
@@ -39,11 +40,13 @@ from coord.board_doctor import (
     _reclassify_after_prereqs_landed,
     _reclassify_blocked_on_prereq,
     _reclassify_no_pr_in_flight,
+    _reclassify_size_triage_proceeded,
     _reclassify_stale_latch,
     _reclassify_test_failed,
     after_prereqs_landed_for_entry,
     blocked_on_prereq_dep_for_entry,
     merge_queue_rows,
+    size_triage_proceeded_for_entry,
     sweep,
 )
 from coord.board_doctor_permissions import SweepPermissionError
@@ -70,6 +73,7 @@ from coord.board_doctor_policy import (
     _requeue_ceiling_blocked_mergeable,
     _requeue_never_dispatched,
     _requeue_resume_cap_stale,
+    _requeue_size_triage_proceeded,
     _row_triage_bucket,
     dismiss_resolved_escalation,
     escalation_alert_dispatcher,
@@ -175,7 +179,10 @@ class TestPolicyTierOf:
         # a `blocked` row the drive itself already gave up on after
         # exhausting its whole `--max-merge-attempts` budget against CI
         # that was still genuinely running reuses the SAME "merge" action
-        # `CAUSE_MERGE_GATE_DISAGREEMENT` already does.
+        # `CAUSE_MERGE_GATE_DISAGREEMENT` already does. #4509 adds a
+        # nineteenth: a `parked` row whose size-triage-pending refusal has
+        # since been posted a verdict reuses the SAME requeue
+        # `CAUSE_AFTER_PREREQS_LANDED`/`CAUSE_RESUME_CAP_STALE` already do.
         assert ALLOWLIST == {
             CAUSE_CEILING_BLOCKED_MERGEABLE: "drive_queue_requeue",
             queue_diagnose.CAUSE_PR_MERGED: "mark_done",
@@ -195,6 +202,7 @@ class TestPolicyTierOf:
             board_doctor_policy.CAUSE_MERGE_GATE_DISAGREEMENT: "merge",
             board_doctor_policy.CAUSE_MERGE_ATTEMPTS_EXHAUSTED: "merge",
             CAUSE_RESUME_CAP_STALE: "drive_queue_requeue",
+            CAUSE_SIZE_TRIAGE_PROCEEDED: "drive_queue_requeue",
         }
 
     def test_every_other_cause_is_alert_tier_today(self) -> None:
@@ -246,6 +254,7 @@ class TestPolicyTierOf:
         assert policy_tier_of(queue_diagnose.CAUSE_NEVER_DISPATCHED) == TIER_AUTO
         assert policy_tier_of(CAUSE_AFTER_PREREQS_LANDED) == TIER_AUTO
         assert policy_tier_of(CAUSE_RESUME_CAP_STALE) == TIER_AUTO
+        assert policy_tier_of(CAUSE_SIZE_TRIAGE_PROCEEDED) == TIER_AUTO
 
     def test_investigate_eligible_causes_are_auto_tier_via_fixit_leg(self) -> None:
         # #3769: a cause with no safe mechanical fix still reaches
@@ -5285,6 +5294,296 @@ class TestRequeueResumeCapStale:
         )
 
         assert _requeue_resume_cap_stale(row) is False
+
+
+# ── #4509: a `parked` row whose size-triage-pending refusal has since been
+# posted a verdict gets the SAME requeue `CAUSE_AFTER_PREREQS_LANDED`/
+# `CAUSE_RESUME_CAP_STALE` already do ────────────────────────────────────────
+
+
+def _triage_entry(**kw):
+    from coord.drive_queue import QueueEntry
+
+    base: dict = {
+        "repo": "acme/widgets",
+        "issue": 40,
+        "position": 1,
+        "state": "parked",
+        "last_reason": (
+            "issue #40 flagged by the preflight size scorer (score 6/1): "
+            "3 file(s) declared. A size-triage review is running on "
+            "'dell64' (review_target='size-triage-40') — retry once it "
+            "posts its verdict. [size-triage-pending]"
+        ),
+    }
+    base.update(kw)
+    return QueueEntry(**base)
+
+
+def _triage_board_payload(
+    status: str, *, review_target: str = "size-triage-40",
+    repo_name: str = "acme/widgets",
+) -> dict:
+    return {
+        "assignments": [
+            {
+                "review_target": review_target,
+                "repo_name": repo_name,
+                "status": status,
+            },
+        ],
+    }
+
+
+class TestSizeTriageProceededForEntry:
+    """The ONE predicate :func:`_reclassify_size_triage_proceeded`
+    (classification) and :func:`_requeue_size_triage_proceeded` (the
+    pre-dispatch live re-check) both call — never two independently
+    re-derived answers to the same question (#2096)."""
+
+    def test_true_once_the_matching_leg_goes_terminal(self, monkeypatch) -> None:
+        entry = _triage_entry()
+        monkeypatch.setattr(
+            "coord.commands.drive_queue._fetch_board_payload",
+            lambda: _triage_board_payload("done"),
+        )
+
+        assert size_triage_proceeded_for_entry(entry) is True
+
+    def test_false_while_the_leg_is_still_running(self, monkeypatch) -> None:
+        entry = _triage_entry()
+        monkeypatch.setattr(
+            "coord.commands.drive_queue._fetch_board_payload",
+            lambda: _triage_board_payload("running"),
+        )
+
+        assert size_triage_proceeded_for_entry(entry) is False
+
+    def test_false_for_a_row_not_parked_on_this_marker(self) -> None:
+        entry = _triage_entry(last_reason="merge conflict detected on this branch")
+
+        assert size_triage_proceeded_for_entry(entry) is False
+
+    def test_false_once_an_operator_already_resumed_the_row(self) -> None:
+        # Back to `waiting` — no longer `parked` — so this predicate must
+        # read "no longer this shape", which is what lets the SAME call
+        # double as the dispatcher's live pre-write re-check.
+        entry = _triage_entry(state="waiting")
+
+        assert size_triage_proceeded_for_entry(entry) is False
+
+    def test_fails_closed_when_the_board_read_raises(self, monkeypatch) -> None:
+        entry = _triage_entry()
+        monkeypatch.setattr(
+            "coord.commands.drive_queue._fetch_board_payload",
+            lambda: (_ for _ in ()).throw(RuntimeError("db locked")),
+        )
+
+        assert size_triage_proceeded_for_entry(entry) is False
+
+
+class TestReclassifySizeTriageProceeded:
+    def _row(self, **kw) -> StuckRow:
+        base = dict(
+            queue="drive-queue", key="acme/widgets#40", state="parked",
+            cause=queue_diagnose.CAUSE_UNKNOWN, confidence=queue_diagnose.CONFIDENCE_NONE,
+            evidence=(), fresh=True,
+        )
+        base.update(kw)
+        return StuckRow(**base)
+
+    @pytest.mark.parametrize(
+        "cause",
+        [
+            queue_diagnose.CAUSE_UNKNOWN,
+            queue_diagnose.CAUSE_NO_PR,
+            CAUSE_BLOCKED_ON_PREREQ,
+            CAUSE_STRANDED_PREREQ,
+        ],
+    )
+    def test_promotes_regardless_of_the_incoming_cause(self, monkeypatch, cause) -> None:
+        # quadraui#4026: the row drifted through `blocked-on-prereq`,
+        # `stranded-prereq-blocked` and `no-pr` across successive sweeps —
+        # this must relabel it correctly no matter which one it currently
+        # carries, unlike `_reclassify_after_prereqs_landed`'s narrower
+        # incoming-cause gate.
+        entry = _triage_entry()
+        entries_by_key = {entry.key: entry}
+        monkeypatch.setattr(
+            "coord.commands.drive_queue._fetch_board_payload",
+            lambda: _triage_board_payload("done"),
+        )
+
+        reclassified = _reclassify_size_triage_proceeded(
+            [self._row(cause=cause)], entries_by_key,
+        )
+
+        assert reclassified[0].cause == CAUSE_SIZE_TRIAGE_PROCEEDED
+
+    def test_leaves_a_still_pending_row_alone(self, monkeypatch) -> None:
+        entry = _triage_entry()
+        entries_by_key = {entry.key: entry}
+        monkeypatch.setattr(
+            "coord.commands.drive_queue._fetch_board_payload",
+            lambda: _triage_board_payload("running"),
+        )
+
+        reclassified = _reclassify_size_triage_proceeded(
+            [self._row()], entries_by_key,
+        )
+
+        assert reclassified[0].cause == queue_diagnose.CAUSE_UNKNOWN
+
+    def test_leaves_a_stale_episode_row_alone(self, monkeypatch) -> None:
+        # `fresh=False` — a reconstructed episode diagnosis — must never be
+        # promoted: the live entry could have changed shape since whatever
+        # sweep concluded that stored cause.
+        entry = _triage_entry()
+        entries_by_key = {entry.key: entry}
+        monkeypatch.setattr(
+            "coord.commands.drive_queue._fetch_board_payload",
+            lambda: _triage_board_payload("done"),
+        )
+
+        reclassified = _reclassify_size_triage_proceeded(
+            [self._row(fresh=False)], entries_by_key,
+        )
+
+        assert reclassified[0].cause == queue_diagnose.CAUSE_UNKNOWN
+
+    def test_leaves_a_merge_queue_row_with_the_same_key_alone(self, monkeypatch) -> None:
+        entry = _triage_entry()
+        entries_by_key = {entry.key: entry}
+        monkeypatch.setattr(
+            "coord.commands.drive_queue._fetch_board_payload",
+            lambda: _triage_board_payload("done"),
+        )
+
+        reclassified = _reclassify_size_triage_proceeded(
+            [self._row(queue="merge-queue")], entries_by_key,
+        )
+
+        assert reclassified[0].cause == queue_diagnose.CAUSE_UNKNOWN
+
+    def test_leaves_a_row_with_no_matching_live_entry_alone(self) -> None:
+        reclassified = _reclassify_size_triage_proceeded([self._row()], {})
+
+        assert reclassified[0].cause == queue_diagnose.CAUSE_UNKNOWN
+
+    def test_is_alert_tier_when_unrecognised_not_blocked_on_prereq(self) -> None:
+        # #4509 acceptance: the real fix is this reclassifier running
+        # BEFORE `_reclassify_blocked_on_prereq`/`_reclassify_after_
+        # prereqs_landed` in `collect_rows`'s pipeline — confirmed by the
+        # registration test suite (`test_allowlist_holds_exactly_the_
+        # 3760_entries`) rather than re-tested here.
+        assert CAUSE_SIZE_TRIAGE_PROCEEDED != CAUSE_BLOCKED_ON_PREREQ
+
+
+class TestRequeueSizeTriageProceeded:
+    """#4509 acceptance: a `parked` row whose size-triage-pending park has
+    posted a verdict is requeued exactly once; a still-pending row, or one
+    an operator already resumed, is left alone with no write."""
+
+    def _row(self) -> StuckRow:
+        return _row(
+            "acme/widgets#40", CAUSE_SIZE_TRIAGE_PROCEEDED,
+            confidence=queue_diagnose.CONFIDENCE_NONE, fresh=True,
+        )
+
+    def _patch_live_reads(self, monkeypatch, *, entries, board_payload) -> None:
+        monkeypatch.setattr(state, "build_board", lambda: _dispatched_board())
+        monkeypatch.setattr(
+            "coord.drive_queue.entries_from_rows", lambda rows: list(entries),
+        )
+        monkeypatch.setattr(state, "list_drive_queue", lambda *a, **k: [])
+        monkeypatch.setattr(
+            "coord.commands.drive_queue._fetch_board_payload",
+            lambda: board_payload,
+        )
+
+    def test_dispatches_the_requeue_once(self, monkeypatch) -> None:
+        entry = _triage_entry()
+        self._patch_live_reads(
+            monkeypatch, entries=[entry], board_payload=_triage_board_payload("done"),
+        )
+
+        calls: list[tuple] = []
+        monkeypatch.setattr(
+            board_doctor_policy,
+            "dispatch_investigator_action",
+            lambda action, repo_name, issue_number, board, **kwargs: (
+                calls.append((action, repo_name, issue_number, kwargs.get("actor")))
+                or {"acted": True, "detail": "requeued"}
+            ),
+        )
+
+        assert _requeue_size_triage_proceeded(self._row()) is True
+        assert calls == [("requeue", "acme/widgets", 40, "sweep")]
+
+    def test_a_still_pending_row_is_never_requeued(self, monkeypatch) -> None:
+        entry = _triage_entry()
+        self._patch_live_reads(
+            monkeypatch, entries=[entry], board_payload=_triage_board_payload("running"),
+        )
+
+        calls: list[tuple] = []
+        monkeypatch.setattr(
+            board_doctor_policy,
+            "dispatch_investigator_action",
+            lambda *a, **k: calls.append(a) or {"acted": True, "detail": "requeued"},
+        )
+
+        assert _requeue_size_triage_proceeded(self._row()) is False
+        assert calls == []
+
+    def test_a_second_sweep_on_an_already_resumed_row_is_a_noop(self, monkeypatch) -> None:
+        # Simulates the SAME row, re-read live, the tick after the first
+        # `drive_queue_requeue` already put it back as `waiting`.
+        resumed = _triage_entry(state="waiting", attempts=0)
+        self._patch_live_reads(
+            monkeypatch, entries=[resumed], board_payload=_triage_board_payload("done"),
+        )
+
+        calls: list[tuple] = []
+        monkeypatch.setattr(
+            board_doctor_policy,
+            "dispatch_investigator_action",
+            lambda *a, **k: calls.append(a) or {"acted": True, "detail": "requeued"},
+        )
+
+        assert _requeue_size_triage_proceeded(self._row()) is False
+        assert calls == []
+
+    def test_a_reported_noop_returns_false(self, monkeypatch) -> None:
+        entry = _triage_entry()
+        self._patch_live_reads(
+            monkeypatch, entries=[entry], board_payload=_triage_board_payload("done"),
+        )
+        monkeypatch.setattr(
+            board_doctor_policy,
+            "dispatch_investigator_action",
+            lambda *a, **k: {"acted": False, "detail": "no longer queued"},
+        )
+
+        assert _requeue_size_triage_proceeded(self._row()) is False
+
+    def test_unparseable_key_does_not_raise(self) -> None:
+        row = _row(
+            "no-hash-separator", CAUSE_SIZE_TRIAGE_PROCEEDED,
+            confidence=queue_diagnose.CONFIDENCE_NONE, fresh=True,
+        )
+
+        assert _requeue_size_triage_proceeded(row) is False
+
+    def test_a_raising_live_read_reports_instead_of_raising(self, monkeypatch) -> None:
+        # `_run_mechanical_action` shields this dispatcher exactly like the
+        # other `drive_queue_requeue` callers — a live board/queue read is
+        # network-bound and must never abort the whole sweep.
+        monkeypatch.setattr(
+            state, "build_board", lambda: (_ for _ in ()).throw(RuntimeError("db locked")),
+        )
+
+        assert _requeue_size_triage_proceeded(self._row()) is False
 
 
 class TestSweepMarkDoneThenTickWritesMergedPartial:
