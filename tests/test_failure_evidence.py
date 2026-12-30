@@ -29,6 +29,7 @@ from coord.failure_evidence import (
     FailureEvidence,
     FailureSignals,
     extract_failure_evidence,
+    extract_rendered_evidence_block,
     failure_signature,
     format_evidence_block,
     is_bare_test_output,
@@ -491,6 +492,55 @@ def test_render_persisted_test_output_never_duplicates_an_already_present_block(
 
     assert persisted == context
     assert persisted.count("--- extracted failure evidence") == 1
+
+
+# ── #4473 fan-out: pulling a rendered block back out verbatim ───────────────
+
+
+def test_extract_rendered_evidence_block_finds_an_embedded_block() -> None:
+    evidence = extract_failure_evidence(
+        "FAILED STAGES (stage order, first is likely root): "
+        "9-backend-loc-ratchet\n"
+        "quadraui-binding-core/src 16165 16003 16003 OVER\n"
+    )
+    block = format_evidence_block(evidence)
+    persisted = render_persisted_test_output(evidence.to_dict(), "exit=1")
+
+    found = extract_rendered_evidence_block(persisted)
+
+    assert found == block
+
+
+def test_extract_rendered_evidence_block_is_none_without_one() -> None:
+    assert extract_rendered_evidence_block("plain log text, no block here") is None
+    assert extract_rendered_evidence_block("") is None
+
+
+def test_rendered_block_re_extraction_loses_the_stage_name() -> None:
+    """Guards the exact #4473 fan-out defect: re-running
+    `extract_failure_evidence` over an ALREADY-RENDERED block — rather than
+    pulling the block back out verbatim — loses the stage name, because
+    `format_evidence_block`'s own lowercase "failed stages (order, first
+    likely root): ..." summary line never matches
+    `_FAILED_STAGES_LINE_RE`'s raw-log wording. (The LOC-ratchet row itself
+    still turns up in `errors` on re-extraction, since it is both a
+    collected error line AND carried verbatim into the rendered block's
+    own body — but the STAGE name this issue is about does not survive.)
+    """
+    evidence = extract_failure_evidence(
+        "FAILED STAGES (stage order, first is likely root): "
+        "9-backend-loc-ratchet\n"
+        "quadraui-binding-core/src 16165 16003 16003 OVER\n"
+    )
+    assert evidence.failed_stages == ("9-backend-loc-ratchet",)
+    persisted = render_persisted_test_output(evidence.to_dict(), "exit=1")
+
+    re_extracted = extract_failure_evidence(persisted)
+    assert re_extracted.failed_stages == ()  # the defect this helper sidesteps
+
+    verbatim = extract_rendered_evidence_block(persisted)
+    assert verbatim is not None
+    assert "9-backend-loc-ratchet" in verbatim
 
 
 # ── #4473: recognizing a bare, uninformative reason ────────────────────────

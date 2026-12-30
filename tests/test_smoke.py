@@ -7258,6 +7258,61 @@ def test_finalize_smoke_fanout_writes_per_leg_failure_evidence_to_parent_test_ou
     assert "[[smoke-fanout:" in reason
 
 
+def test_finalize_smoke_fanout_keeps_an_already_rendered_leg_block_verbatim(
+    coord_db, tmp_path, monkeypatch,
+) -> None:
+    """#4473: a leg's own `test_output` can already be a RENDERED
+    `format_evidence_block` (what `coord.notify._record_smoke_verdict` /
+    `_record_standalone_smoke_leg_verdict` persist via
+    `render_persisted_test_output`), not a raw log. Re-running
+    `extract_failure_evidence` on that rendered text — rather than pulling
+    the block back out verbatim — silently produces an EMPTY record for a
+    pure ratchet failure (no error lines to fall back on), collapsing the
+    fix briefing to a bare `capability set [...] failed` placeholder.
+    """
+    from coord.confirm_test import write_test_output_file  # noqa: PLC0415
+    from coord.failure_evidence import (  # noqa: PLC0415
+        extract_failure_evidence,
+        render_persisted_test_output,
+    )
+    from coord.smoke import _encode_fanout_manifest  # noqa: PLC0415
+    from coord.state import record_test_verdict  # noqa: PLC0415
+
+    coord_state_dir = tmp_path / "coord-state"
+    monkeypatch.setattr("coord.state.COORD_DIR", coord_state_dir)
+
+    _seed_fanout_parent()
+    _seed_leg(leg_id="leg-a", state="failed", reason="headless smoke")
+
+    evidence = extract_failure_evidence(
+        "FAILED STAGES (stage order, first is likely root): "
+        "9-backend-loc-ratchet\n"
+        "quadraui-binding-core/src 16165 16003 16003 OVER\n"
+    )
+    # Exactly what `render_persisted_test_output` writes to the leg's own
+    # `test_output` file — a rendered block spliced ahead of the bare
+    # log-tail context, not the raw log itself.
+    write_test_output_file(
+        "leg-a", render_persisted_test_output(evidence.to_dict(), "exit=1"),
+    )
+
+    manifest = _encode_fanout_manifest([("leg-a", ("gtk",), None)])
+    record_test_verdict(
+        assignment_id="w-fanout", test_state="running",
+        test_reason=(
+            f"{manifest}\n"
+            "Test stage running across 1 capability-partition leg(s) (#3182): "
+            "[gtk]."
+        ),
+    )
+
+    finalize_smoke_fanout("w-fanout")
+
+    stored = (coord_state_dir / "test_output" / "w-fanout.txt").read_text()
+    assert "9-backend-loc-ratchet" in stored
+    assert "capability set [gtk] failed — headless smoke" not in stored
+
+
 def test_finalize_smoke_fanout_bounds_the_echoed_command_label(
     coord_db, tmp_path, monkeypatch,
 ) -> None:

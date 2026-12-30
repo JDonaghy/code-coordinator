@@ -668,6 +668,165 @@ class TestFix:
         assert "No diagnosis is available" in captured["briefing"]
         assert "headless smoke: exit=1" not in captured["briefing"]
 
+    def test_fanout_leg_rendered_evidence_reaches_fix_briefing(
+        self, config_file: Path, coord_dir: Path
+    ) -> None:
+        """#4473 fan-out: a capability-partition leg's own rendered failure
+        evidence must survive `finalize_smoke_fanout`'s composition and
+        reach the `coord fix` briefing — the real stage name and error
+        line, not just a bare `capability set [...] failed` placeholder.
+
+        `_record_smoke_verdict` persists the leg's structured evidence
+        (`render_persisted_test_output`) to the leg's OWN `test_output`
+        file the moment its `SMOKE: fail` verdict lands.
+        `_write_fanout_failure_evidence` then has to fold that ALREADY-
+        RENDERED block into the PARENT's `test_output` without mangling it
+        — re-running `extract_failure_evidence` on rendered text (rather
+        than the raw log it came from) used to silently produce an empty
+        record instead.
+        """
+        from coord.failure_evidence import extract_failure_evidence
+        from coord.models import Assignment as _A
+        from coord.notify import EVENT_COMPLETION, Transition, post_transition
+        from coord.smoke import _encode_fanout_manifest
+        from coord.smoke_tags import smoke_leg_issue_title
+        from coord.state import (
+            _record_dispatched_assignment_local,
+            load_assignment_test_state,
+            record_test_verdict,
+        )
+
+        work = _done_assignment()
+        state_mod.save_board(_make_board(work))
+
+        leg_a_id, leg_b_id = "smoke-fanout-a", "smoke-fanout-b"
+        _record_dispatched_assignment_local(
+            assignment=_A(
+                assignment_id=leg_a_id, machine_name="laptop", repo_name="api",
+                issue_number=42,
+                issue_title=smoke_leg_issue_title("[smoke] Add feature X", ("gtk",)),
+                type="smoke", status="running",
+                review_of_assignment_id="abc-123", branch="issue-42-feature-x",
+            ),
+            repo_github="acme/api",
+        )
+        _record_dispatched_assignment_local(
+            assignment=_A(
+                assignment_id=leg_b_id, machine_name="server", repo_name="api",
+                issue_number=42,
+                issue_title=smoke_leg_issue_title(
+                    "[smoke] Add feature X", ("windows",)
+                ),
+                type="smoke", status="done",
+                review_of_assignment_id="abc-123", branch="issue-42-feature-x",
+            ),
+            repo_github="acme/api",
+        )
+        # leg-b already reported in; only leg-a's completion still has to land.
+        record_test_verdict(assignment_id=leg_b_id, test_state="passed", test_reason="ok")
+
+        # Deliberately NOT naming a per-leg command in the manifest — a
+        # command label would land in `_write_fanout_failure_evidence`'s
+        # own header regardless of whether evidence extraction worked,
+        # masking the exact defect this test guards (the extracted BODY,
+        # not the header, silently going empty).
+        manifest = _encode_fanout_manifest([
+            (leg_a_id, ("gtk",), None),
+            (leg_b_id, ("windows",), None),
+        ])
+        record_test_verdict(
+            assignment_id="abc-123", test_state="running",
+            test_reason=(
+                f"{manifest}\n"
+                "Test stage running across 2 capability-partition leg(s) "
+                "(#3182): [gtk]; [windows]."
+            ),
+        )
+
+        # leg-a's own log as it looks on the WORKER machine, before any
+        # truncation — the quadraui#3637 shape: a tripped LOC ratchet whose
+        # stage name/row never shows up as an "error" line
+        # (`_collect_error_blocks` doesn't collect `_LOC_RATCHET_ROW_RE`
+        # rows), so the rendered block's own BODY is just the empty-errors
+        # placeholder and its diagnosis lives entirely in the "failed
+        # stages"/"signals" summary lines — exactly the text
+        # `extract_failure_evidence` mis-parses when re-run over its own
+        # rendered output (lowercase wording the raw-log regexes never
+        # match).
+        full_log = (
+            "FAILED STAGES (stage order, first is likely root): "
+            "9-backend-loc-ratchet\n"
+            "quadraui-binding-core/src 16165 16003 16003 OVER\n"
+        )
+        # The log tail `coord.notify` re-parses off the transcript — the
+        # same bare shape the incident this issue fixes reported: no
+        # stage name, no error line, just the marker.
+        log_path = coord_dir / "leg-a.log"
+        log_path.write_text(
+            "# agent=laptop repo=api issue=#42 plain-runner (#3673), "
+            "timeout=600s\nSMOKE: fail exit=1\n",
+            encoding="utf-8",
+        )
+
+        transition = Transition(
+            assignment_id=leg_a_id, machine_name="laptop", repo_name="api",
+            issue_number=42, event=EVENT_COMPLETION, exit_code=1,
+        )
+        record = {
+            "repo_github": "acme/api",
+            "type": "smoke",
+            "review_of_assignment_id": "abc-123",
+            "issue_title": smoke_leg_issue_title("[smoke] Add feature X", ("gtk",)),
+        }
+        entry = {
+            "started_at": 1000.0,
+            "finished_at": 1010.0,
+            "branch": "issue-42-feature-x",
+            "log_path": str(log_path),
+            # The plain-runner's own structured evidence, extracted on the
+            # WORKER machine from the FULL pre-truncation log and carried
+            # here on the agent's `/status` wire (#4092/#4473).
+            "failure_evidence": extract_failure_evidence(full_log).to_dict(),
+        }
+
+        with (
+            patch("coord.notify.post_completion"),
+            patch("coord.notify.mark_notified"),
+            patch("coord.notify._capture_cost"),
+            patch("coord.notify._capture_smoke_tests"),
+            patch("coord.notify._capture_completion_summary"),
+            patch("coord.notify._capture_claude_session_id"),
+        ):
+            post_transition(transition, record, entry)
+
+        assert load_assignment_test_state("abc-123") == "failed"
+
+        # The parent's own test_output — what `coord fix` reads — must
+        # carry the real stage name, not just a bare "capability set [...]
+        # failed" placeholder or the leg's own bare "headless smoke"
+        # `test_reason`.
+        stored = (coord_dir / "test_output" / "abc-123.txt").read_text()
+        assert "9-backend-loc-ratchet" in stored
+        assert "capability set [gtk] failed — headless smoke" not in stored
+
+        captured = {}
+
+        def fake_dispatch(proposal, config, **kwargs):
+            captured["briefing"] = proposal.briefing
+            return {"id": "fix-fanout"}
+
+        with patch("coord.dispatch.dispatch", side_effect=fake_dispatch), \
+             patch("coord.github_ops.post_issue_comment"), \
+             patch("coord.progress.parse_smoke_verdict_from_agent", return_value=None):
+            result = CliRunner().invoke(
+                main,
+                ["fix", "abc-123", "--config", str(config_file)],
+            )
+
+        assert result.exit_code == 0, result.output
+        assert "fix-fanout" in result.output
+        assert "9-backend-loc-ratchet" in captured["briefing"]
+
     def test_headless_smoke_environmental_failure_clears_test_state(
         self, config_file: Path, coord_dir: Path
     ) -> None:

@@ -1206,6 +1206,7 @@ def _write_fanout_failure_evidence(
     from coord.confirm_test import write_test_output_file  # noqa: PLC0415
     from coord.failure_evidence import (  # noqa: PLC0415
         extract_failure_evidence,
+        extract_rendered_evidence_block,
         format_evidence_block,
     )
 
@@ -1217,7 +1218,20 @@ def _write_fanout_failure_evidence(
         if command:
             header += f" (ran `{_bounded_command_label(command)}`)"
         leg_output = _leg_test_output(leg_id) or ""
-        block = format_evidence_block(extract_failure_evidence(leg_output)) if leg_output else ""
+        # #4473: `coord.notify._record_standalone_smoke_leg_verdict` (and
+        # `_record_smoke_verdict`'s identical branch) already persist a
+        # RENDERED `format_evidence_block` into the leg's own stored
+        # output via `render_persisted_test_output`. Re-running
+        # `extract_failure_evidence` on that rendered text — rather than
+        # the raw log it came from — mis-parses it into an empty record
+        # (see `extract_rendered_evidence_block`'s docstring), so prefer
+        # pulling the block back out verbatim and only fall back to
+        # fresh extraction when the leg's output carries no rendered
+        # block of its own (an older leg, or one that failed before this
+        # persistence existed).
+        block = extract_rendered_evidence_block(leg_output) if leg_output else None
+        if block is None:
+            block = format_evidence_block(extract_failure_evidence(leg_output)) if leg_output else ""
         # #4166: the extractor keeps compiler/test lines and drops
         # everything else, including the agent's own pre-existing-failure
         # note (`coord.base_failure_cache`) — the one line that tells a fix
