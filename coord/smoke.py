@@ -6296,6 +6296,7 @@ def dispatch_pending_smoke(
 
     from coord.state import (
         get_issue_test_mode,
+        load_assignment_test_anchors,
         load_assignment_test_reason,
         load_assignment_test_state,
         load_notified,
@@ -6353,39 +6354,48 @@ def dispatch_pending_smoke(
         # indefinitely, starving the whole Test-stage backlog with no
         # smoke, no review, and no CI-fix round ever dispatched (#3657).
         try:
-            # #3343: refresh `test_state` from the authoritative single-row store
-            # right before evaluating it below. `completed` is `board`'s
-            # in-memory copy — a snapshot taken once, at the start of whatever
-            # tick called this function — and this loop can run for a while (the
-            # `_test_verdict_is_stale` check a few lines down does live `gh`
-            # round trips per row, and dispatching a leg for an EARLIER row in
-            # this same loop can itself take seconds). A verdict recorded on
-            # THIS row by a smoke leg that finishes while this scan is still
-            # running is invisible to the stale snapshot, so the checks below
-            # would read "no verdict yet" and dispatch a redundant leg — the
-            # #3343 incident: 3 wasted smoke legs on one issue, the last
-            # dispatched 4s after the branch had already merged on the strength
-            # of an earlier leg's verdict. `None` (row unknown, or a remote read
-            # failed) is left as-is — never worse than what this loop already
-            # tolerated before #3343, and `_dispatch_smoke_single_leg`'s own
-            # pre-write re-check is the belt-and-braces backstop if a race still
-            # slips past this one.
+            # #3343/#4505: refresh `test_state`, `test_reason`, and the
+            # #1479 freshness anchors (`test_head_sha`/`test_base_sha`/
+            # `test_patch_id`) from the authoritative single-row store right
+            # before evaluating any of them below. `completed` is `board`'s
+            # in-memory copy — a snapshot taken once, at the start of
+            # whatever tick called this function — and this loop can run for
+            # a while (`_test_verdict_is_stale` does live `gh` round trips
+            # per row, and dispatching a leg for an EARLIER row in this same
+            # loop can itself take seconds). A verdict that lands on THIS row
+            # while the scan is still running is invisible to the stale
+            # snapshot otherwise.
+            #
+            # All four fields are refreshed together because they are
+            # written together: a terminal `passed`/`skipped` verdict always
+            # stamps its anchors in the SAME write as `test_state`/
+            # `test_reason` (`_record_test_verdict_local`). Refreshing only
+            # `test_state`/`test_reason` (pre-#4505) left the anchors on the
+            # stale snapshot — so a fresh pass read back correctly as
+            # "passed" but then got checked for #1479 staleness against the
+            # PREVIOUS leg's SHAs, which `evaluate_smoke_verdict` below reads
+            # as stale against the branch's now-advanced live head. That
+            # cleared the fresh pass and dispatched a redundant leg on the
+            # same, already-tested head — the quadraui#4003 three-leg
+            # incident. `None` (row unknown, or a remote read failed) is
+            # left as-is for each field independently, never worse than what
+            # this loop already tolerated before #3343.
             if completed.assignment_id is not None:
                 fresh_test_state = load_assignment_test_state(completed.assignment_id)
                 if fresh_test_state is not None:
                     completed.test_state = fresh_test_state
-                # #4505: `test_reason` carries the #1479 staleness story (and,
-                # implicitly, which SHAs a "passed"/"skipped" verdict is
-                # anchored to) — refreshed here alongside `test_state` so the
-                # belt-and-braces re-check right before the #3309 clear below
-                # is comparing against THIS tick's own starting snapshot, not
-                # whatever `test_reason` `board` happened to carry from
-                # whenever it was originally loaded (which could differ for
-                # reasons that have nothing to do with a race during this
-                # row's own processing).
                 fresh_test_reason = load_assignment_test_reason(completed.assignment_id)
                 if fresh_test_reason is not None:
                     completed.test_reason = fresh_test_reason
+                fresh_head_sha, fresh_base_sha, fresh_patch_id = (
+                    load_assignment_test_anchors(completed.assignment_id)
+                )
+                if fresh_head_sha is not None:
+                    completed.test_head_sha = fresh_head_sha
+                if fresh_base_sha is not None:
+                    completed.test_base_sha = fresh_base_sha
+                if fresh_patch_id is not None:
+                    completed.test_patch_id = fresh_patch_id
 
             # #4505: a row a LATER work-like row has superseded on the same
             # branch (#1819) is never a dispatch target — `_dispatch_smoke_
@@ -6500,43 +6510,29 @@ def dispatch_pending_smoke(
                 # for the ENTIRE duration of the new run: `_dispatch_smoke_single_
                 # leg`'s own #1819 guard (never stamp "running" over a terminal
                 # verdict) would refuse to record the new leg as in-flight, so
-                # every subsequent tick still saw "passed" and kept re-dispatching
-                # (re-triggering the live #1479 SHA lookup on every one), AND —
-                # far worse — when the new leg completed,
-                # `coord.notify._record_smoke_verdict` would read the still-
-                # "passed" `current_state`, wrongly conclude the worker
-                # self-recorded it via `coord test` (#2217/#2464's branch), and
-                # never inspect the new worker's actual `SMOKE:` verdict at all —
-                # silently laundering a stale pass into a fresh-anchored one with
-                # no real observation behind it (worse than the deadlock #3309
-                # set out to fix). Clearing it here makes the row read "running"
-                # (or unset) until the new leg's own verdict lands, exactly like
-                # every other re-dispatch path.
+                # every subsequent tick still saw "passed" and kept re-dispatching,
+                # AND — far worse — when the new leg completed,
+                # `coord.notify._record_smoke_verdict` would wrongly conclude the
+                # worker self-recorded it via `coord test` (#2217/#2464's branch)
+                # and never inspect the new worker's actual `SMOKE:` verdict at
+                # all. Clearing it here makes the row read "running" (or unset)
+                # until the new leg's own verdict lands, exactly like every other
+                # re-dispatch path.
                 if completed.assignment_id is not None:
                     from coord.state import record_test_verdict  # noqa: PLC0415
 
                     # #4505: `_test_verdict_is_stale` just above did a live
-                    # `gh` round trip (potentially the slowest step in this
-                    # whole loop) — re-read the authoritative `test_state`
+                    # `gh` round trip — re-read the authoritative `test_state`
                     # AND `test_reason` ONE MORE TIME, right before this
                     # destructive clear, the same #3343 belt-and-braces
-                    # discipline `_dispatch_smoke_single_leg`'s own
-                    # "running" stamp already applies. `test_reason` matters
-                    # here too, not just `test_state`: the realistic race is
-                    # a FRESH leg landing a NEW `"passed"` (same state, new
-                    # anchors/reason) while the probe for the OLD `"passed"`
-                    # is still in flight — comparing `test_state` alone
-                    # would miss that and clear the fresh verdict anyway. A
-                    # completion landing on THIS exact row while the probe
-                    # was in flight (a still-in-flight leg this scan read as
-                    # "running" moments ago finally reporting in, or a
-                    # human's `coord test`) would otherwise have its fresh
-                    # verdict silently destroyed by a clear computed from
-                    # the now-stale snapshot — reproducing the exact "a
-                    # later write stamps over the passed state" shape #4505
-                    # reported. Defer to the next tick instead of clearing a
-                    # verdict this read never actually confirmed is still
-                    # the one `_test_verdict_is_stale` judged.
+                    # discipline `_dispatch_smoke_single_leg`'s "running" stamp
+                    # already applies. Both fields matter: a FRESH leg landing
+                    # a NEW `"passed"` (same state, new reason/anchors) while
+                    # the probe for the OLD `"passed"` is still in flight would
+                    # otherwise have its fresh verdict silently destroyed by a
+                    # clear computed from the now-stale snapshot. Defer to the
+                    # next tick instead of clearing a verdict this read never
+                    # actually confirmed is still the one judged stale.
                     _authoritative_before_clear = load_assignment_test_state(
                         completed.assignment_id
                     )

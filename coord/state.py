@@ -6988,6 +6988,71 @@ def load_assignment_test_reason(assignment_id: str) -> str | None:
     return row["test_reason"] if hasattr(row, "keys") else row[0]
 
 
+def load_assignment_test_anchors(
+    assignment_id: str,
+) -> tuple[str | None, str | None, str | None]:
+    """#4505: the #1479 freshness anchors — ``test_head_sha``,
+    ``test_base_sha``, ``test_patch_id`` — for one assignment.
+
+    ``coord.smoke.dispatch_pending_smoke`` refreshes a row's ``test_state``
+    and ``test_reason`` from this same single-row store right before handing
+    it to ``_test_verdict_is_stale`` (the #3343/#4505 race guard: a verdict
+    that lands on this row while the tick's own scan is still running must
+    not be judged against a snapshot taken before it existed). A terminal
+    ``passed``/``skipped`` verdict always stamps these three anchors
+    alongside ``test_state``/``test_reason`` in the same write
+    (``_record_test_verdict_local``) — refreshing only the first two and
+    leaving these three on the tick's stale board snapshot meant a FRESH
+    verdict got checked for #1479 staleness against the PREVIOUS leg's SHAs,
+    which `coord.merge_queue.evaluate_smoke_verdict` then read as stale
+    against the branch's now-advanced live head, clearing the fresh pass and
+    dispatching a redundant leg on the same, already-tested head (the
+    quadraui#4003 three-leg incident).
+
+    Same daemon-first, local-fallback routing as
+    :func:`load_assignment_test_reason`. Returns ``(None, None, None)`` when
+    the row is absent, every column is NULL, or a remote read failed — every
+    one of those means "nothing to refresh", and callers must treat it that
+    way (skip the overwrite, keep whatever anchor they already had), the
+    same per-field discipline ``dispatch_pending_smoke`` already applies to
+    ``test_state``/``test_reason``.
+    """
+    if not assignment_id:
+        return (None, None, None)
+    svc = _board_service()
+    if svc is not None:
+        try:
+            from coord.client import fetch_assignment  # noqa: PLC0415
+
+            row = fetch_assignment(svc, assignment_id)
+            if row is not None:
+                return (
+                    row.get("test_head_sha"),
+                    row.get("test_base_sha"),
+                    row.get("test_patch_id"),
+                )
+            # 404: pre-#1336 daemon (no detail route) — its /board wire is
+            # unbounded anyway, so the caller's in-memory value IS current.
+            return (None, None, None)
+        except Exception:  # noqa: BLE001 — degraded fallback, never blocking
+            return (None, None, None)
+    try:
+        conn = get_connection()
+        row = sql.execute(
+            conn,
+            "SELECT test_head_sha, test_base_sha, test_patch_id "
+            "FROM assignments WHERE assignment_id=?",
+            (assignment_id,),
+        ).fetchone()
+    except Exception:  # noqa: BLE001
+        return (None, None, None)
+    if row is None:
+        return (None, None, None)
+    if hasattr(row, "keys"):
+        return (row["test_head_sha"], row["test_base_sha"], row["test_patch_id"])
+    return (row[0], row[1], row[2])
+
+
 def load_assignment_exit_code(assignment_id: str) -> int | None:
     """#3705: the recorded process ``exit_code`` for one assignment.
 
