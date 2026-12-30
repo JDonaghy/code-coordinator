@@ -459,6 +459,76 @@ def format_evidence_block(evidence: FailureEvidence) -> str:
     return "\n".join(lines)
 
 
+def render_persisted_test_output(
+    raw_evidence: Mapping[str, object] | None, context: str
+) -> str:
+    """#4473: the text to persist to a leg's ``test_output`` store —
+    structured evidence first (when the daemon has it), the raw log tail
+    that preceded the ``SMOKE:`` marker second.
+
+    *raw_evidence* is a plain-runner leg's own ``FailureEvidence.to_dict()``
+    (`coord.agent.PlainRunnerVerdict.failure_evidence`, exposed on the
+    agent's ``/status`` wire and reachable here as
+    ``entry.get("failure_evidence")`` in `coord.notify`), extracted from the
+    FULL pre-truncation log on the WORKER machine. *context* is whatever
+    :func:`coord.progress._extract_smoke_verdict_from_text` captured as the
+    text preceding the marker — itself truncated a SECOND time
+    (`coord.revalidate._tail`, 4000 chars) independently of
+    `coord.agent._tail_text`'s own 8000-char splice, which can drop the
+    evidence block entirely when the kept tail is long (#4473: this is
+    exactly how a tripped ratchet buried in the omitted middle of a
+    multi-stage log reached a fix briefing as nothing but
+    ``"headless smoke: exit=1"``).
+
+    Rendering *raw_evidence* here, on the daemon side, at verdict-recording
+    time — rather than trusting it survived two independent re-truncations
+    of the log text — means the diagnosis reaches `test_output` even when
+    *context* itself did not carry it. Returns *context* unchanged when
+    *raw_evidence* is empty/absent, or when its rendered block is already
+    present in *context* verbatim (the common case: a short log needs no
+    splicing at all, so duplicating it here would just double the text a
+    fix worker has to read).
+    """
+    evidence = FailureEvidence.from_dict(raw_evidence) if raw_evidence else FailureEvidence()
+    block = format_evidence_block(evidence)
+    if not block or block in context:
+        return context
+    separator = "\n\n" if context.strip() else ""
+    return f"{block}{separator}{context}"
+
+
+#: #4473: text short/uninformative enough that handing it to a fix worker
+#: as "test output" is actively misleading — a bare exit-code reason, not a
+#: diagnosis. Matched against the WHOLE (stripped) string, so a real
+#: evidence block or CI story that happens to mention "headless smoke"
+#: somewhere mid-text is never caught by this.
+_BARE_SMOKE_REASON_RE = re.compile(
+    r"^headless smoke"
+    r"(?:\s*:\s*exit=-?\d+)?"
+    r"(?:\s+reported\s+SMOKE:\s*(?:fail(?:ed|ure)?|pass(?:ed)?))?"
+    r"\.?$",
+    re.IGNORECASE,
+)
+
+
+def is_bare_test_output(text: str | None) -> bool:
+    """#4473: True when *text* is empty, whitespace-only, or matches the
+    bare ``"headless smoke[: exit=N]"`` exit-code shape — i.e. a caller
+    about to hand *text* to a fix worker as "test output" would actually
+    be handing over a placeholder.
+
+    Deliberately does NOT also flag "merely short" text: a genuine Test-
+    stage failure reason can be a one-liner too (a plain assertion message,
+    a one-sentence CI/acceptance/UAT write-up) and must never be treated as
+    uninformative just because it is brief — only the SPECIFIC placeholder
+    shape coordinator code itself emits is ever caught here.
+    """
+    stripped = (text or "").strip()
+    if not stripped:
+        return True
+    return bool(_BARE_SMOKE_REASON_RE.match(stripped))
+
+
 # ── Failure fingerprinting ───────────────────────────────────────────────
 
 #: How many extracted error lines feed the fingerprint. Enough to separate

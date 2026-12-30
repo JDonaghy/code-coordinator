@@ -941,6 +941,64 @@ def _fix_from_review(
     sys.exit(1)
 
 
+def _fetch_failing_smoke_leg_log_tail(cfg: Config, board, work_assignment_id: str) -> str | None:
+    """#4473 last resort: when nothing already on the board (the persisted
+    ``test_output`` file, the ``smoke_test_reason``/``test_reason`` mirror)
+    carries a real diagnosis for *work_assignment_id*'s failed Test stage,
+    fetch the failing Test-stage leg's own log tail straight off its agent —
+    the same source `coord log <aid> --machine <m>` already reads.
+
+    Walks the board for this work row's Test-stage child row(s) (``type ==
+    "smoke"``, ``review_of_assignment_id == work_assignment_id`` — the same
+    relationship `coord.smoke._find_leg_for_partition` matches, covering
+    both the single-leg and capability-fan-out shapes) and reads each
+    row whose own ``test_state`` is ``"failed"`` via
+    :func:`coord.progress.parse_smoke_verdict_from_agent`.
+
+    Returns ``None`` when no such leg can be found, none of them recorded a
+    failure, or every fetch attempt itself failed (agent unreachable, log
+    rotated away) — the caller falls back to an explicit "evidence missing"
+    sentence rather than silently keeping a bare exit-code string.
+    """
+    from coord.progress import parse_smoke_verdict_from_agent  # noqa: PLC0415
+
+    legs = [
+        a
+        for a in list(board.active) + list(board.completed)
+        if a.type == "smoke"
+        and a.review_of_assignment_id == work_assignment_id
+        and a.test_state == "failed"
+    ]
+    sections: list[str] = []
+    for leg in legs:
+        machine = next((m for m in cfg.machines if m.name == leg.machine_name), None)
+        if machine is None or not leg.assignment_id:
+            continue
+        try:
+            verdict = parse_smoke_verdict_from_agent(machine.host, leg.assignment_id)
+        except Exception:  # noqa: BLE001 — best-effort, never block the briefing
+            continue
+        if verdict is not None and verdict.context.strip():
+            sections.append(
+                f"Test-stage leg {leg.assignment_id} log tail "
+                f"(fetched live from {machine.name}, #4473):\n{verdict.context.strip()}"
+            )
+    return "\n\n".join(sections) or None
+
+
+#: #4473: what the briefing says in place of a bare exit-code string when
+#: NOTHING — the persisted evidence, the test-output file, nor a live fetch
+#: of the failing leg's own log — produced a real diagnosis. Says so
+#: explicitly rather than quoting the placeholder as if it were evidence.
+_NO_EVIDENCE_TEST_OUTPUT = (
+    "No diagnosis is available for this Test-stage failure (#4473): the "
+    "recorded reason is a bare exit-code string, no `test_output` file was "
+    "persisted, and a live fetch of the failing leg's own log did not "
+    "produce one either. Check `coord log <test-stage-assignment-id> "
+    "--machine <machine>` by hand before guessing at the cause."
+)
+
+
 @click.command(
     help=(
         "Dispatch a headless same-branch fix worker.\n\n"
@@ -1276,6 +1334,22 @@ def fix(
             or assignment.test_reason
             or ""
         )
+
+    # #4473: `test_failed` is exactly the Test-stage door — the two
+    # branches directly above are the only ones that can ever assign it
+    # (`conflict_only`/`ci_story`/the acceptance-and-UAT branches all
+    # require `not test_failed`, see their own guards above), and the only
+    # one whose evidence can be the bare `"headless smoke: exit=N"` string
+    # this issue is about (CI/acceptance/UAT/conflict evidence is
+    # coordinator- or human-authored prose, never that shape). Try a live
+    # fetch of the failing leg's own log before ever handing a fix worker a
+    # placeholder disguised as "test output".
+    if test_failed:
+        from coord.failure_evidence import is_bare_test_output  # noqa: PLC0415
+
+        if is_bare_test_output(test_output):
+            fetched = _fetch_failing_smoke_leg_log_tail(cfg, board, assignment_id)
+            test_output = fetched or _NO_EVIDENCE_TEST_OUTPUT
 
     # #3360: classify the failure BEFORE deciding whether to escalate the
     # model — see coord/failure_classifier.py for the "compliance vs

@@ -3874,7 +3874,23 @@ def smoke_marker_verdict_write(
     if verdict.kind == "fail":
         # #3949 — see `_record_smoke_verdict`'s identical branch for the
         # full rationale.
-        write_test_output_file(parent_id, verdict.context)
+        #
+        # #4473: persist the plain-runner's own structured evidence
+        # (`entry["failure_evidence"]`, extracted on the WORKER machine from
+        # the full pre-truncation log and carried here on the agent's
+        # `/status` wire) ahead of `verdict.context` — the log tail this
+        # function re-parsed off the log a SECOND time, independently
+        # truncated, which can drop the evidence block entirely for a long
+        # multi-stage run. Doing this on the daemon side, at verdict-
+        # recording time, means the diagnosis is in `test_output` from the
+        # moment this verdict is recorded rather than depending on a later
+        # reader reaching back into the worker machine's own log.
+        from coord.failure_evidence import render_persisted_test_output  # noqa: PLC0415
+
+        persisted_output = render_persisted_test_output(
+            entry.get("failure_evidence"), verdict.context,
+        )
+        write_test_output_file(parent_id, persisted_output)
         setup_reason = _setup_failure_reason(verdict.context)
         headline = setup_reason or (
             f"headless smoke: {verdict.reason}"
@@ -4271,7 +4287,15 @@ def _record_standalone_smoke_leg_verdict(transition: Transition, entry: dict) ->
         return
 
     if verdict is not None and verdict.kind == "fail":
-        write_test_output_file(assignment_id, verdict.context)
+        # #4473: same daemon-side evidence-first persistence as
+        # `smoke_marker_verdict_write`'s identical branch — see its comment
+        # for the full rationale.
+        from coord.failure_evidence import render_persisted_test_output  # noqa: PLC0415
+
+        persisted_output = render_persisted_test_output(
+            entry.get("failure_evidence"), verdict.context,
+        )
+        write_test_output_file(assignment_id, persisted_output)
         # #3949: see `_setup_failure_reason`'s docstring — same precedence
         # as `_record_smoke_verdict`'s identical branch.
         setup_reason = _setup_failure_reason(verdict.context)
