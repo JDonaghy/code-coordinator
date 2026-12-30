@@ -104,6 +104,7 @@ from coord.board_doctor import (
     open_pr_stall_rows,
     predicted_after_target_drop_reason,
     relatedness_candidate_issues_for_repo,
+    rescope_clear_evidence,
     run_already_done_verify_sweep,
     run_base_sync_fix_ceiling_sweep,
     run_conflict_fix_ceiling_pending_sweep,
@@ -113,7 +114,10 @@ from coord.board_doctor import (
     run_pending_refile_close_sweep,
     run_refile_sweep,
     run_relatedness_cluster_sweep,
+    run_rescope_clear_sweep,
     run_sweep,
+    ACTION_RESCOPE_REQUEUED,
+    RescopeClearEvidence,
     smoke_no_verdict_rows,
     stranded_prereq_dep,
     stranded_prereq_guard,
@@ -158,6 +162,7 @@ from coord.smoke import (
     TEST_STATE_BLOCKED,
     mute_smoke_tally,
 )
+from tests.conftest import block_log_records
 
 
 def _row(key: str, cause: str, queue: str = "drive-queue", *, fresh: bool = False) -> StuckRow:
@@ -15510,6 +15515,432 @@ class TestRunSweepDuplicateIntegration:
         )
 
         assert seen_excludes == [frozenset({("acme/widgets", 65)})]
+
+
+# ── #4507: clear a premise-refusal park that predates its re-scope ─────────
+
+
+class TestEpisodeStuckRowDropsLiveWaitingOrRunning:
+    """#4507: `_episode_stuck_row` must not rebuild `CAUSE_PREMISE_REFUSAL`
+    (or any other settled episode) from a stale stored diagnosis once the
+    live drive-queue row has moved to `STATE_WAITING`/`STATE_RUNNING` --
+    the two states a `clear-refusal` + `remove`+`add` cycle actually
+    produces. `STATE_DONE`/`STATE_MERGED_PARTIAL` were already covered."""
+
+    @staticmethod
+    def _episode(key: str) -> dict:
+        return {
+            "key": key,
+            "state": STATE_PARKED,
+            "diagnosed_cause": queue_diagnose.CAUSE_PREMISE_REFUSAL,
+            "diagnosis_confidence": queue_diagnose.CONFIDENCE_HIGH,
+            "diagnosis_evidence": ("last_reason: premise-refusal park",),
+            "resolved": False,
+            "diagnoses": 1,
+        }
+
+    def test_a_waiting_live_row_suppresses_the_stale_episode(self) -> None:
+        key = "quadraui#3997"
+        entries_by_key = {key: QueueEntry(repo="quadraui", issue=3997, state=STATE_WAITING)}
+        assert _episode_stuck_row(self._episode(key), entries_by_key=entries_by_key) is None
+
+    def test_a_running_live_row_suppresses_the_stale_episode(self) -> None:
+        key = "quadraui#3997"
+        entries_by_key = {key: QueueEntry(repo="quadraui", issue=3997, state=STATE_RUNNING)}
+        assert _episode_stuck_row(self._episode(key), entries_by_key=entries_by_key) is None
+
+    def test_a_still_parked_live_row_still_rebuilds_the_episode(self) -> None:
+        """A row genuinely still parked (not yet cleared) keeps getting its
+        stored cause rebuilt -- this guard must only suppress the two
+        LIVE states a clear actually produces, never the parked state
+        itself."""
+        key = "quadraui#3997"
+        entries_by_key = {key: QueueEntry(repo="quadraui", issue=3997, state=STATE_PARKED)}
+        row = _episode_stuck_row(self._episode(key), entries_by_key=entries_by_key)
+        assert row is not None
+        assert row.cause == queue_diagnose.CAUSE_PREMISE_REFUSAL
+
+    def test_no_live_entries_map_still_rebuilds_the_episode(self) -> None:
+        """`entries_by_key=None` (the default) skips this check entirely --
+        a caller with no live rows on hand never crashes."""
+        row = _episode_stuck_row(self._episode("quadraui#3997"))
+        assert row is not None
+
+
+class TestRescopeClearEvidence:
+    """#4507: `rescope_clear_evidence` -- the timestamp comparison between
+    a #3164/#3931 refusal's own `finished_at` and the issue's GitHub
+    `updatedAt`."""
+
+    @staticmethod
+    def _config() -> Config:
+        return Config(repos=[Repo(name="quadraui", github="JDonaghy/quadraui")], machines=[])
+
+    @staticmethod
+    def _board(*, status: str = "refused_premise", finished_at: float = 1000.0) -> Board:
+        return Board(completed=[
+            Assignment(
+                machine_name="m1", repo_name="quadraui", issue_number=3997,
+                issue_title="x", status=status, type="work",
+                assignment_id="a-3997", finished_at=finished_at, dispatched_at=900.0,
+            ),
+        ])
+
+    def test_a_refusal_older_than_the_issue_edit_reads_stale(self, monkeypatch) -> None:
+        monkeypatch.setattr(
+            "coord.github_ops.get_issue",
+            lambda *a, **k: {"updatedAt": "2026-07-02T18:28:00Z"},
+        )
+        evidence = rescope_clear_evidence(
+            "quadraui", 3997, config=self._config(),
+            board=self._board(finished_at=1000.0),
+        )
+        assert evidence.stale is True
+        assert evidence.assignment_id == "a-3997"
+        assert "re-scope" in evidence.reason
+
+    def test_a_refusal_that_still_postdates_the_edit_is_not_stale(self, monkeypatch) -> None:
+        # The issue's own `updatedAt` resolves to an epoch time BEFORE the
+        # refusal's own `finished_at` (1000.0) -- the refusal still
+        # describes the issue as it stands.
+        monkeypatch.setattr(
+            "coord.github_ops.get_issue",
+            lambda *a, **k: {"updatedAt": "1970-01-01T00:00:00Z"},
+        )
+        evidence = rescope_clear_evidence(
+            "quadraui", 3997, config=self._config(), board=self._board(finished_at=1000.0),
+        )
+        assert evidence.stale is False
+        assert "postdates" in evidence.detail
+
+    def test_no_refusal_assignment_is_not_stale(self, monkeypatch) -> None:
+        evidence = rescope_clear_evidence(
+            "quadraui", 3997, config=self._config(), board=Board(),
+        )
+        assert evidence.stale is False
+
+    def test_a_non_refusal_status_is_not_stale(self, monkeypatch) -> None:
+        evidence = rescope_clear_evidence(
+            "quadraui", 3997, config=self._config(),
+            board=self._board(status="done"),
+        )
+        assert evidence.stale is False
+
+    def test_an_unreadable_issue_edit_time_is_not_stale(self, monkeypatch) -> None:
+        monkeypatch.setattr("coord.github_ops.get_issue", lambda *a, **k: {})
+        evidence = rescope_clear_evidence(
+            "quadraui", 3997, config=self._config(), board=self._board(),
+        )
+        assert evidence.stale is False
+
+    def test_a_github_read_failure_is_not_stale(self, monkeypatch) -> None:
+        def _raise(*a, **k):
+            raise RuntimeError("gh unreachable")
+
+        monkeypatch.setattr("coord.github_ops.get_issue", _raise)
+        evidence = rescope_clear_evidence(
+            "quadraui", 3997, config=self._config(), board=self._board(),
+        )
+        assert evidence.stale is False
+
+
+class TestRunRescopeClearSweep:
+    """#4507's own acceptance bullet, at the sweep level: a replay of
+    quadraui#3997's state (refusal at T0, issue edited at T1 > T0, row
+    parked) clears the refusal and requeues, with no alert produced."""
+
+    @staticmethod
+    def _config() -> Config:
+        return Config(repos=[Repo(name="quadraui", github="JDonaghy/quadraui")], machines=[])
+
+    @staticmethod
+    def _row() -> StuckRow:
+        return _row("quadraui#3997", queue_diagnose.CAUSE_PREMISE_REFUSAL)
+
+    def test_a_stale_refusal_is_cleared_and_requeued(self) -> None:
+        cleared: list[tuple] = []
+        requeued: list[tuple] = []
+        recorded: list[dict] = []
+
+        results = run_rescope_clear_sweep(
+            [self._row()], config=self._config(), dry_run=False,
+            evidence_fetcher=lambda repo, issue: RescopeClearEvidence(
+                True, "quadraui#3997: stale", assignment_id="a-3997",
+                reason="refusal at T0 predates edit at T1",
+            ),
+            clearer=lambda assignment_id, reason: cleared.append((assignment_id, reason)),
+            requeuer=lambda repo, issue: (
+                requeued.append((repo, issue)) or {"requeued": True}
+            ),
+            record=lambda entry: recorded.append(entry),
+        )
+
+        assert results == [{
+            "repo": "quadraui", "issue": 3997, "action": "requeued",
+            "detail": "quadraui#3997: stale",
+        }]
+        assert cleared == [("a-3997", "refusal at T0 predates edit at T1")]
+        assert requeued == [("quadraui", 3997)]
+        assert len(recorded) == 1
+        assert recorded[0]["action"] == ACTION_RESCOPE_REQUEUED
+        assert recorded[0]["cause"] == queue_diagnose.CAUSE_PREMISE_REFUSAL
+        assert recorded[0]["key"] == "quadraui#3997"
+        assert recorded[0]["tier"] == TIER_AUTO
+
+    def test_a_confirmed_requeue_closes_the_block_log_episode(self, tmp_path) -> None:
+        """#4507 requirement 2: closing the `block_log` episode here is
+        what keeps a LATER read of that log (`coord drive-queue block-log`)
+        from showing this stall as open forever -- exercised through the
+        REAL default `block_log_record` (this module's own autouse
+        `_isolated_block_log` fixture points `COORD_BLOCK_LOG` at this
+        same `tmp_path`), not an injected fake."""
+        results = run_rescope_clear_sweep(
+            [self._row()], config=self._config(), dry_run=False,
+            evidence_fetcher=lambda repo, issue: RescopeClearEvidence(
+                True, "quadraui#3997: stale", assignment_id="a-3997", reason="r",
+            ),
+            clearer=lambda assignment_id, reason: None,
+            requeuer=lambda repo, issue: {"requeued": True},
+            record=lambda entry: None,
+        )
+
+        assert results[0]["action"] == "requeued"
+        [event] = block_log_records(tmp_path / "block-log.jsonl")
+        assert event["event"] == "resolve"
+        assert event["key"] == "quadraui#3997"
+        assert event["resolution"] == "rescope_cleared"
+        assert event["human_acted"] is False
+        assert event["source"] == "sweep"
+        assert "rescope-cleared" in event["true_cause"]
+
+    def test_a_block_log_failure_never_undoes_the_requeue(self) -> None:
+        def _raising_block_log_record(events):
+            raise RuntimeError("disk full")
+
+        results = run_rescope_clear_sweep(
+            [self._row()], config=self._config(), dry_run=False,
+            evidence_fetcher=lambda repo, issue: RescopeClearEvidence(
+                True, "quadraui#3997: stale", assignment_id="a-3997", reason="r",
+            ),
+            clearer=lambda assignment_id, reason: None,
+            requeuer=lambda repo, issue: {"requeued": True},
+            record=lambda entry: None,
+            block_log_record=_raising_block_log_record,
+        )
+
+        assert results == [{
+            "repo": "quadraui", "issue": 3997, "action": "requeued",
+            "detail": "quadraui#3997: stale",
+        }]
+
+    def test_a_non_stale_refusal_is_never_acted_on(self) -> None:
+        requeue_calls: list[tuple] = []
+
+        results = run_rescope_clear_sweep(
+            [self._row()], config=self._config(), dry_run=False,
+            evidence_fetcher=lambda repo, issue: RescopeClearEvidence(False, "not stale"),
+            requeuer=lambda repo, issue: requeue_calls.append((repo, issue)) or {"requeued": True},
+        )
+
+        assert results == []
+        assert requeue_calls == []
+
+    def test_an_excluded_key_is_never_acted_on(self) -> None:
+        evidence_calls: list[tuple] = []
+
+        results = run_rescope_clear_sweep(
+            [self._row()], config=self._config(), dry_run=False,
+            exclude={("quadraui", 3997)},
+            evidence_fetcher=lambda repo, issue: evidence_calls.append((repo, issue)) or (
+                RescopeClearEvidence(True, "stale", assignment_id="a", reason="r")
+            ),
+        )
+
+        assert results == []
+        assert evidence_calls == []
+
+    def test_dry_run_reports_would_requeue_and_mutates_nothing(self) -> None:
+        cleared: list[tuple] = []
+        requeued: list[tuple] = []
+
+        results = run_rescope_clear_sweep(
+            [self._row()], config=self._config(), dry_run=True,
+            evidence_fetcher=lambda repo, issue: RescopeClearEvidence(
+                True, "quadraui#3997: stale", assignment_id="a-3997", reason="r",
+            ),
+            clearer=lambda assignment_id, reason: cleared.append((assignment_id, reason)),
+            requeuer=lambda repo, issue: requeued.append((repo, issue)) or {"requeued": True},
+        )
+
+        assert results == [{
+            "repo": "quadraui", "issue": 3997, "action": "would-requeue",
+            "detail": "quadraui#3997: stale",
+        }]
+        assert cleared == []
+        assert requeued == []
+
+    def test_a_clear_failure_never_attempts_the_requeue(self) -> None:
+        requeue_calls: list[tuple] = []
+
+        def _raising_clearer(assignment_id, reason):
+            raise RuntimeError("daemon unreachable")
+
+        results = run_rescope_clear_sweep(
+            [self._row()], config=self._config(), dry_run=False,
+            evidence_fetcher=lambda repo, issue: RescopeClearEvidence(
+                True, "stale", assignment_id="a-3997", reason="r",
+            ),
+            clearer=_raising_clearer,
+            requeuer=lambda repo, issue: requeue_calls.append((repo, issue)) or {"requeued": True},
+        )
+
+        assert results == [{
+            "repo": "quadraui", "issue": 3997, "action": "clear-failed",
+            "detail": "daemon unreachable",
+        }]
+        assert requeue_calls == []
+
+    def test_a_requeue_failure_is_reported_after_a_successful_clear(self) -> None:
+        cleared: list[tuple] = []
+
+        def _raising_requeuer(repo, issue):
+            raise RuntimeError("row vanished mid-requeue")
+
+        results = run_rescope_clear_sweep(
+            [self._row()], config=self._config(), dry_run=False,
+            evidence_fetcher=lambda repo, issue: RescopeClearEvidence(
+                True, "stale", assignment_id="a-3997", reason="r",
+            ),
+            clearer=lambda assignment_id, reason: cleared.append((assignment_id, reason)),
+            requeuer=_raising_requeuer,
+        )
+
+        assert results == [{
+            "repo": "quadraui", "issue": 3997, "action": "requeue-failed",
+            "detail": "row vanished mid-requeue",
+        }]
+        assert cleared == [("a-3997", "r")]
+
+    def test_a_requeue_noop_is_reported_and_never_recorded(self) -> None:
+        recorded: list[dict] = []
+
+        results = run_rescope_clear_sweep(
+            [self._row()], config=self._config(), dry_run=False,
+            evidence_fetcher=lambda repo, issue: RescopeClearEvidence(
+                True, "stale", assignment_id="a-3997", reason="r",
+            ),
+            clearer=lambda assignment_id, reason: None,
+            requeuer=lambda repo, issue: {
+                "requeued": False, "detail": "not in the drive queue",
+            },
+            record=lambda entry: recorded.append(entry),
+        )
+
+        assert results == [{
+            "repo": "quadraui", "issue": 3997, "action": "requeue-noop",
+            "detail": "not in the drive queue",
+        }]
+        assert recorded == []
+
+
+class TestRunSweepRescopeClearIntegration:
+    """#4507: coord.board_doctor.run_sweep withdraws a row THIS round's
+    rescope-clear sweep actually requeued from the ordinary alert path --
+    the row produces no alert, matching the #4261/#4482 "withdraw only
+    what this round confirmed" rule exactly."""
+
+    @staticmethod
+    def _config() -> Config:
+        return Config(repos=[Repo(name="quadraui", github="JDonaghy/quadraui")], machines=[])
+
+    def test_a_row_requeued_by_the_rescope_sweep_never_reaches_the_alert_dispatcher(
+        self, monkeypatch,
+    ) -> None:
+        import coord.board_doctor as board_doctor_mod
+
+        row = _row("quadraui#3997", queue_diagnose.CAUSE_PREMISE_REFUSAL)
+        monkeypatch.setattr(
+            board_doctor_mod, "_collect_rows_with_board",
+            lambda **_: ([row], Board()),
+        )
+        alerted: list[StuckRow] = []
+
+        report = board_doctor_mod.run_sweep(
+            config=self._config(),
+            alert_dispatcher=lambda r: alerted.append(r) or True,
+            already_done_verify_sweep=lambda rows, **kw: [],
+            duplicate_verify_sweep=lambda rows, **kw: [],
+            rescope_clear_sweep=lambda rows, **kw: [
+                {"repo": "quadraui", "issue": 3997, "action": "requeued", "detail": "cleared"},
+            ],
+            auto_refile=False, followthrough=False,
+            drop_predicted_after_edges=False, hold_merged_partial_dependents=False,
+            conflict_fix_ceiling_requeue=False, config_drift_autofix_apply=False,
+            base_sync_fix_ceiling_dispatch=False,
+        )
+
+        assert alerted == []
+        assert report.rescope_clear == [
+            {"repo": "quadraui", "issue": 3997, "action": "requeued", "detail": "cleared"},
+        ]
+
+    def test_a_row_the_sweep_leaves_alone_still_alerts(self, monkeypatch) -> None:
+        import coord.board_doctor as board_doctor_mod
+
+        row = _row("quadraui#3998", queue_diagnose.CAUSE_PREMISE_REFUSAL)
+        monkeypatch.setattr(
+            board_doctor_mod, "_collect_rows_with_board",
+            lambda **_: ([row], Board()),
+        )
+        alerted: list[StuckRow] = []
+
+        report = board_doctor_mod.run_sweep(
+            config=self._config(),
+            alert_dispatcher=lambda r: alerted.append(r) or True,
+            already_done_verify_sweep=lambda rows, **kw: [],
+            duplicate_verify_sweep=lambda rows, **kw: [],
+            rescope_clear_sweep=lambda rows, **kw: [],
+            auto_refile=False, followthrough=False,
+            drop_predicted_after_edges=False, hold_merged_partial_dependents=False,
+            conflict_fix_ceiling_requeue=False, config_drift_autofix_apply=False,
+            base_sync_fix_ceiling_dispatch=False,
+        )
+
+        assert [r.key for r in alerted] == ["quadraui#3998"]
+        assert report.rescope_clear == []
+
+    def test_the_already_done_and_duplicate_closed_keys_are_passed_as_exclude(
+        self, monkeypatch,
+    ) -> None:
+        """The rescope-clear sweep must never re-act on a key either
+        premise-refusal sweep already closed THIS round."""
+        import coord.board_doctor as board_doctor_mod
+
+        row = _row("quadraui#3997", queue_diagnose.CAUSE_PREMISE_REFUSAL)
+        monkeypatch.setattr(
+            board_doctor_mod, "_collect_rows_with_board",
+            lambda **_: ([row], Board()),
+        )
+        seen_excludes: list[frozenset] = []
+
+        def _fake_rescope_sweep(rows, *, config, board, dry_run, exclude):
+            seen_excludes.append(exclude)
+            return []
+
+        board_doctor_mod.run_sweep(
+            config=self._config(),
+            already_done_verify_sweep=lambda rows, **kw: [
+                {"repo": "quadraui", "issue": 3997, "action": "closed", "detail": "closed"},
+            ],
+            duplicate_verify_sweep=lambda rows, **kw: [],
+            rescope_clear_sweep=_fake_rescope_sweep,
+            auto_refile=False, followthrough=False,
+            drop_predicted_after_edges=False, hold_merged_partial_dependents=False,
+            conflict_fix_ceiling_requeue=False, config_drift_autofix_apply=False,
+            base_sync_fix_ceiling_dispatch=False,
+        )
+
+        assert seen_excludes == [frozenset({("quadraui", 3997)})]
 
 
 class TestIssueCarriesEpicLabel:

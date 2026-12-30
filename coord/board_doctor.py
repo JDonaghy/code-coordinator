@@ -2687,6 +2687,368 @@ def run_pending_refile_close_sweep(
     return results
 
 
+# ── #4507: clear a premise-refusal park that predates its issue's re-scope ──
+#
+# A #3164 premise refusal is a worker's correct, investigated finding for
+# the ask it was shown at dispatch time — it says nothing about a LATER,
+# different ask on the same issue number. When the issue's own title/body is
+# edited AFTER the refusal (a coordinator's #3339-shaped re-scope), the
+# refusal no longer describes what the row would dispatch against, but
+# nothing mechanical ever told `coord drive`'s pre-dispatch check that: the
+# row stays parked, `_alert_resolution` pages it every sweep forever, and an
+# operator has to notice the re-scope, run `clear-refusal` by hand, then
+# `remove`+`add`. This sweep does that itself, for every candidate whose OWN
+# refusal timestamp is older than the issue's own last edit — never on a
+# refusal that still postdates the issue as it stands.
+ACTION_RESCOPE_REQUEUED = "rescope-requeued"
+
+#: `coord.commands.drive_queue._CLEARABLE_REFUSAL_STATUSES` — the two
+#: terminal work statuses `clear-refusal` (#3339/#3996) accepts. Duplicated
+#: here rather than imported (that name is private to its module) — #2096's
+#: "one question, one answer" still holds for the *meaning* of "a cleared
+#: refusal", which both modules reach via the identical `coord.state.
+#: mark_premise_rechecked` write; only the literal frozenset of status
+#: strings is copied.
+_RESCOPE_CLEARABLE_STATUSES = frozenset({"refused_premise", "needs_decomposition"})
+
+
+def _latest_rescope_clearable_assignment(
+    board: Board, repo_name: str, issue_number: int,
+) -> Assignment | None:
+    """*repo_name*#*issue_number*'s newest :data:`coord.models.
+    WORK_LIKE_TYPES` assignment on *board*, or ``None`` when it has none.
+
+    Mirrors :func:`coord.commands.drive_queue._latest_work_assignment`'s own
+    "latest by ``dispatched_at``, restricted to WORK_LIKE" rule (#2096) —
+    over the SAME typed :class:`Board` this sweep already has on hand
+    (``board.active``/``board.completed``), rather than a second
+    ``BoardFetcher`` round-trip for a value this module already paid to
+    read. The caller checks :attr:`Assignment.status` against
+    :data:`_RESCOPE_CLEARABLE_STATUSES` itself — same "latest work-like row,
+    then inspect its status" shape `clear-refusal` itself uses, so a NEWER
+    non-refusal assignment (should not exist for a still-parked row, but
+    kept honest) is never shadowed by an older refusal.
+    """
+    from coord.models import WORK_LIKE_TYPES  # noqa: PLC0415
+
+    candidates = [
+        a for a in (*board.active, *board.completed)
+        if a.repo_name == repo_name
+        and a.issue_number == issue_number
+        and a.type in WORK_LIKE_TYPES
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda a: a.dispatched_at or 0.0)
+
+
+def _issue_updated_at(repo_name: str, issue_number: int, *, config: Any) -> float | None:
+    """*repo_name*#*issue_number*'s own GitHub ``updatedAt``, epoch seconds,
+    or ``None`` when unreadable (no `gh` answer, or an unparseable
+    timestamp) — never raises, same "unreachable reads as no evidence"
+    posture :func:`_premise_refusal_worker_note` already uses for this same
+    issue.
+    """
+    from coord import github_ops  # noqa: PLC0415
+
+    try:
+        issue = github_ops.get_issue(_github_slug(repo_name, config), issue_number)
+    except Exception:  # noqa: BLE001 — unreachable reads as "no evidence"
+        return None
+    raw = issue.get("updatedAt") if isinstance(issue, dict) else None
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _format_utc_minute(ts: float) -> str:
+    """*ts* (epoch seconds) -> ``"2026-07-02T16:11Z"`` — same format
+    :func:`coord.board_doctor_policy._format_delivered_at` already uses for
+    a human-facing escalation timestamp, reused here for the `clear-refusal`
+    reason text this sweep records."""
+    try:
+        return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    except (OverflowError, OSError, ValueError):
+        return "(unknown time)"
+
+
+@dataclass(frozen=True)
+class RescopeClearEvidence:
+    """One #4507 timestamp comparison for a #3164 premise-refusal park:
+    does the refusal assignment itself predate the issue's own latest edit?
+
+    ``stale=True`` only when BOTH timestamps resolved AND the refusal's own
+    :attr:`~coord.models.Assignment.finished_at` reads strictly earlier than
+    the issue's `updatedAt` — an unresolved assignment, an unreadable
+    GitHub answer, or a refusal that still postdates the issue (never
+    acted on by design: a worker refused the issue exactly as it reads
+    today) all read ``stale=False``. This must never requeue fresh, paid
+    work off a comparison it could not actually make.
+    """
+
+    stale: bool
+    detail: str
+    assignment_id: str | None = None
+    reason: str = ""
+
+
+def rescope_clear_evidence(
+    repo_name: str, issue_number: int, *, config: Any, board: Board,
+) -> RescopeClearEvidence:
+    """#4507: is *repo_name*#*issue_number*'s latest #3164/#3931 refusal
+    older than the issue's own latest edit?
+
+    Reads the refusal's own :attr:`~coord.models.Assignment.finished_at`
+    (set the instant `coord.drive`'s ``_die()`` flips the row to
+    ``refused_premise``/``needs_decomposition`` — see
+    :func:`coord.state.mark_refused_premise_settled`'s own sibling write)
+    against the issue's GitHub ``updatedAt`` (:func:`_issue_updated_at`) —
+    never the issue's recorded title alone (:func:`coord.drive.
+    _refused_policy_staleness` already covers a TITLE rewrite; this is the
+    broader "title OR body" signal #4507 asks for, from the issue's own
+    metadata rather than a branch-name diff).
+    """
+    assignment = _latest_rescope_clearable_assignment(board, repo_name, issue_number)
+    if assignment is None or assignment.status not in _RESCOPE_CLEARABLE_STATUSES:
+        return RescopeClearEvidence(
+            False,
+            f"{repo_name}#{issue_number}: no refused_premise/needs_decomposition "
+            "assignment found on this board",
+        )
+    refused_at = assignment.finished_at
+    if refused_at is None:
+        return RescopeClearEvidence(
+            False,
+            f"{repo_name}#{issue_number}: the refusal assignment carries no "
+            "finished_at — cannot compare against the issue's own edit time",
+        )
+    edited_at = _issue_updated_at(repo_name, issue_number, config=config)
+    if edited_at is None:
+        return RescopeClearEvidence(
+            False,
+            f"{repo_name}#{issue_number}: could not read the issue's own "
+            "updatedAt — cannot confirm a re-scope",
+        )
+    if edited_at <= refused_at:
+        return RescopeClearEvidence(
+            False,
+            f"{repo_name}#{issue_number}: refusal at {_format_utc_minute(refused_at)} "
+            f"still postdates the issue's last edit at {_format_utc_minute(edited_at)} "
+            "— not a re-scope",
+        )
+    reason = (
+        f"#4507 auto-clear: refusal recorded {_format_utc_minute(refused_at)} predates "
+        f"the issue's own last edit at {_format_utc_minute(edited_at)} — treated as a "
+        "#3164 re-scope"
+    )
+    return RescopeClearEvidence(
+        True,
+        f"{repo_name}#{issue_number}: {reason}",
+        assignment_id=assignment.assignment_id,
+        reason=reason,
+    )
+
+
+def _premise_refusal_rescope_candidates(rows: Sequence[StuckRow]) -> list[tuple[str, int]]:
+    """``(repo_name, issue_number)`` for every drive-queue row in *rows*
+    parked by :data:`queue_diagnose.CAUSE_PREMISE_REFUSAL` (#4507) —
+    deduplicated, same shape as :func:`_already_done_premise_candidates`
+    but with no per-repo opt-in: unlike that sweep's "was this actually
+    already done" judgement call, a timestamp comparison between the
+    refusal's own assignment and the issue's own GitHub metadata carries no
+    judgement to opt into — it is either true or it is not, and a false
+    reading already fails closed (``stale=False``) in
+    :func:`rescope_clear_evidence`.
+    """
+    from coord.drive_queue import parse_key as _parse_row_key  # noqa: PLC0415
+
+    seen: set[tuple[str, int]] = set()
+    candidates: list[tuple[str, int]] = []
+    for row in rows:
+        if row.queue != "drive-queue" or row.cause != queue_diagnose.CAUSE_PREMISE_REFUSAL:
+            continue
+        parsed = _parse_row_key(row.key)
+        if parsed is None or parsed in seen:
+            continue
+        seen.add(parsed)
+        candidates.append(parsed)
+    return candidates
+
+
+def run_rescope_clear_sweep(
+    rows: Sequence[StuckRow],
+    *,
+    config: Any,
+    board: Board | None = None,
+    dry_run: bool = False,
+    exclude: Collection[tuple[str, int]] = (),
+    evidence_fetcher: Callable[[str, int], RescopeClearEvidence] | None = None,
+    clearer: Callable[[str, str], None] | None = None,
+    requeuer: Callable[[str, int], Mapping[str, Any]] | None = None,
+    record: Callable[[dict], None] | None = None,
+    block_log_record: Callable[[list[dict]], int] | None = None,
+) -> list[dict]:
+    """#4507: for every :data:`queue_diagnose.CAUSE_PREMISE_REFUSAL`
+    candidate (:func:`_premise_refusal_rescope_candidates`) not in
+    *exclude*, clear a refusal :func:`rescope_clear_evidence` confirms
+    predates the issue's own latest edit — recording the operator-shaped
+    assertion `coord drive-queue clear-refusal` would, then requeuing the
+    row exactly as the `remove`+`add` it would otherwise take by hand.
+
+    *exclude* is ``(repo_name, issue_number)`` pairs this round's
+    already-done/duplicate-citation sweeps (#4261/#4482) already closed —
+    computed by the caller BEFORE this sweep runs, so this never spends a
+    `clear-refusal`+requeue write on an issue that round just closed out
+    from under it.
+
+    *dry_run* is never a hard skip (:func:`rescope_clear_evidence` is
+    read-only) — mirrors :func:`run_already_done_verify_sweep`'s own
+    posture: a dry-run call still runs the comparison and reports
+    ``"would-requeue"`` instead of mutating anything.
+
+    Returns one dict per candidate whose evidence reads stale —
+    ``{"repo", "issue", "action", "detail"}``, *action* one of
+    ``"requeued"``, ``"would-requeue"``, ``"clear-failed"``,
+    ``"requeue-failed"``, ``"requeue-noop"``. Reported onto
+    :attr:`SweepReport.rescope_clear` by :func:`run_sweep`, which withdraws
+    only the ``"requeued"`` keys from the ordinary tier/alert path — the
+    same "withdraw only what this round confirmed" rule every other
+    pre-pass in :func:`run_sweep` follows. A candidate whose evidence never
+    confirms a re-scope is left in the ordinary row walk so the #3164 alert
+    keeps firing exactly as it did before this sweep existed.
+
+    On a CONFIRMED requeue, also appends `coord.block_log.
+    rescope_clear_resolution_event` — closing the episode `block_log`
+    opened when this row first parked, so a LATER read of that log (``coord
+    drive-queue block-log``, #2235's own corpus) sees this stall as
+    resolved rather than open forever. Best-effort, same posture as every
+    other `block_log` write in this codebase (the module's own docstring:
+    "recording must never change a decision") — a failure here is logged,
+    never raised, and never undoes the requeue this round already
+    confirmed.
+
+    *evidence_fetcher*/*clearer*/*requeuer*/*record*/*block_log_record*
+    default to :func:`rescope_clear_evidence`/`coord.state.
+    mark_premise_rechecked`/`coord.board_doctor_permissions.
+    sweep_drive_queue_requeue`/`coord.state.record_board_doctor_decision`/
+    `coord.block_log.record`; all five are injectable so a test never needs
+    a live `gh` call, a real board, a real drive-queue write, or a real
+    block-log append.
+    """
+    fetch_evidence = evidence_fetcher or (
+        lambda repo_name, issue_number: rescope_clear_evidence(
+            repo_name, issue_number, config=config,
+            board=board if board is not None else _build_board_once(),
+        )
+    )
+
+    def _default_clear(assignment_id: str, reason: str) -> None:
+        from coord.state import mark_premise_rechecked  # noqa: PLC0415
+
+        mark_premise_rechecked(assignment_id, reason)
+
+    def _default_requeue(repo_name: str, issue_number: int) -> Mapping[str, Any]:
+        from coord.board_doctor_permissions import sweep_drive_queue_requeue  # noqa: PLC0415
+
+        return sweep_drive_queue_requeue(repo_name, issue_number)
+
+    clear = clearer or _default_clear
+    requeue = requeuer or _default_requeue
+
+    from coord.state import record_board_doctor_decision  # noqa: PLC0415
+
+    do_record = record or record_board_doctor_decision
+
+    def _default_block_log_record(events: list[dict]) -> int:
+        from coord import block_log  # noqa: PLC0415
+
+        return block_log.record(events)
+
+    log_block = block_log_record or _default_block_log_record
+
+    results: list[dict] = []
+    for repo_name, issue_number in _premise_refusal_rescope_candidates(rows):
+        if (repo_name, issue_number) in exclude:
+            continue
+        evidence = fetch_evidence(repo_name, issue_number)
+        if not evidence.stale:
+            continue
+
+        key = f"{repo_name}#{issue_number}"
+        if dry_run:
+            results.append({
+                "repo": repo_name, "issue": issue_number,
+                "action": "would-requeue", "detail": evidence.detail,
+            })
+            continue
+
+        try:
+            clear(evidence.assignment_id or "", evidence.reason)
+        except Exception as exc:  # noqa: BLE001 — recorded, never raised; the row stays for a human
+            results.append({
+                "repo": repo_name, "issue": issue_number,
+                "action": "clear-failed", "detail": str(exc),
+            })
+            continue
+
+        try:
+            requeue_result = requeue(repo_name, issue_number)
+        except Exception as exc:  # noqa: BLE001 — recorded, never raised; the refusal is
+            # already cleared above, so the next sweep's own attempt (or an
+            # operator's `remove`+`add`) picks up right where this one left
+            # off rather than re-asserting a claim that already landed.
+            results.append({
+                "repo": repo_name, "issue": issue_number,
+                "action": "requeue-failed", "detail": str(exc),
+            })
+            continue
+
+        if not requeue_result.get("requeued"):
+            results.append({
+                "repo": repo_name, "issue": issue_number,
+                "action": "requeue-noop",
+                "detail": str(requeue_result.get("detail") or ""),
+            })
+            continue
+
+        do_record({
+            "queue": "drive-queue",
+            "key": key,
+            "cause": queue_diagnose.CAUSE_PREMISE_REFUSAL,
+            "tier": TIER_AUTO,
+            "action": ACTION_RESCOPE_REQUEUED,
+            "count": 0,
+            "escalated": False,
+            "confidence": queue_diagnose.CONFIDENCE_HIGH,
+            "evidence": [evidence.detail],
+            "dry_run": False,
+        })
+        try:
+            from coord.block_log import rescope_clear_resolution_event  # noqa: PLC0415
+            from coord.commands.drive_queue import _local_host_id  # noqa: PLC0415
+
+            log_block([rescope_clear_resolution_event(key, host=_local_host_id())])
+        except Exception:  # noqa: BLE001 — observability only, never undoes the requeue above
+            _log.warning(
+                "board-doctor: rescope-clear block-log append failed for %s", key,
+                exc_info=True,
+            )
+        results.append({
+            "repo": repo_name, "issue": issue_number,
+            "action": "requeued", "detail": evidence.detail,
+        })
+    return results
+
+
+def _build_board_once() -> Board:
+    from coord.state import build_board  # noqa: PLC0415
+
+    return build_board()
+
+
 # ── #4261: verify-and-close an already-done premise refusal ────────────────
 #
 # A #3164 premise refusal is parked terminal — `_alert_resolution` pages it
@@ -3859,6 +4221,13 @@ class SweepReport:
     #: `StuckRow`/cause/convergence counter of its own to thread through
     #: :func:`sweep` — this is the sweep that actually does the confirming.
     pending_upstream_gap_verify: list[dict] = field(default_factory=list)
+    #: #4507: one dict per :data:`queue_diagnose.CAUSE_PREMISE_REFUSAL`
+    #: candidate :func:`run_rescope_clear_sweep` evaluated this round —
+    #: ``{"repo", "issue", "action", "detail"}``. Same "not a tier/
+    #: auto_dispatchers/convergence decision" shape as *already_done_verify*
+    #: above: a stale refusal is cleared and the row requeued outright,
+    #: never handed to the generic tier/alert path.
+    rescope_clear: list[dict] = field(default_factory=list)
 
 
 def merge_queue_rows(
@@ -5217,8 +5586,10 @@ def _episode_stuck_row(
 
     Also returns ``None`` when *entries_by_key* names a LIVE drive-queue
     row for this episode's key whose :attr:`QueueEntry.state` already
-    reads :data:`coord.drive_queue.STATE_DONE` or
-    :data:`coord.drive_queue.STATE_MERGED_PARTIAL`. `block_log`'s stored
+    reads :data:`coord.drive_queue.STATE_DONE`,
+    :data:`coord.drive_queue.STATE_MERGED_PARTIAL`,
+    :data:`coord.drive_queue.STATE_WAITING` or
+    :data:`coord.drive_queue.STATE_RUNNING`. `block_log`'s stored
     diagnosis is a point-in-time snapshot from whenever the episode
     settled, which can predate the row finishing — or merging, partially
     — by any amount: rebuilding a stuck row from it after the live row
@@ -5229,9 +5600,18 @@ def _episode_stuck_row(
     row for the same key in :func:`_collect_rows_with_board`'s
     ``covered_keys`` fold, so `run_followthrough_sweep` would never see it
     either. The live row always wins; the stored episode never overrides
-    it. ``None`` (the default) skips this check entirely — a caller with
-    no live rows on hand never crashes, it just never gets this
-    protection.
+    it.
+
+    #4507: `STATE_WAITING`/`STATE_RUNNING` close the same gap for a
+    terminal `premise-refusal`/`needs-decomposition` park specifically —
+    an operator (or :func:`run_rescope_clear_sweep`) clearing the refusal
+    and running `coord drive-queue remove`+`add` puts the row back at
+    exactly one of those two states, never `STATE_DONE`/`STATE_MERGED_
+    PARTIAL`, so without this the row's stale, settled episode would keep
+    rebuilding `CAUSE_PREMISE_REFUSAL` forever even though the queue
+    itself is dispatching fresh work again. ``None`` (the default) skips
+    this check entirely — a caller with no live rows on hand never
+    crashes, it just never gets this protection.
 
     Leaves :attr:`StuckRow.fresh` at its default ``False`` for every
     other case: the cause/confidence here are whatever `block_log`
@@ -5249,10 +5629,14 @@ def _episode_stuck_row(
         from coord.drive_queue import (  # noqa: PLC0415
             STATE_DONE,
             STATE_MERGED_PARTIAL,
+            STATE_RUNNING,
+            STATE_WAITING,
         )
 
         live_entry = entries_by_key.get(str(key))
-        if live_entry is not None and live_entry.state in (STATE_DONE, STATE_MERGED_PARTIAL):
+        if live_entry is not None and live_entry.state in (
+            STATE_DONE, STATE_MERGED_PARTIAL, STATE_WAITING, STATE_RUNNING,
+        ):
             return None
     return StuckRow(
         queue="drive-queue",
@@ -9928,6 +10312,8 @@ def run_sweep(
         run_already_done_verify_sweep
     ),
     duplicate_verify_sweep: Callable[..., list[dict]] = run_duplicate_verify_sweep,
+    rescope_clear_dispatch: bool = True,
+    rescope_clear_sweep: Callable[..., list[dict]] = run_rescope_clear_sweep,
     discover_relatedness_clusters_sweep: bool | None = None,
     relatedness_cluster_sweep: Callable[..., list[dict]] = run_relatedness_cluster_sweep,
     verify_pending_upstream_gaps: bool = True,
@@ -10168,6 +10554,22 @@ def run_sweep(
     label and queues it (confirmed real) or closes it and releases the
     dependent's `after=` edge (refuted) — the confirmation #3977 left for a
     coordinator to do by hand, done here instead.
+
+    #4507: *rescope_clear_sweep* (default :func:`run_rescope_clear_sweep`)
+    runs right after *duplicate_verify_sweep* above, over the SAME
+    :data:`queue_diagnose.CAUSE_PREMISE_REFUSAL` candidates minus whatever
+    those two passes just closed this round (*exclude=premise_refusal_
+    closed_keys*) — gated by *rescope_clear_dispatch*, a fleet-wide kill
+    switch with no per-repo opt-in (unlike *auto_close_already_done*: this
+    is a timestamp comparison, not a judgement call about already-done
+    work). For every candidate whose refusal predates the issue's own
+    latest edit, it clears the refusal (`coord.state.
+    mark_premise_rechecked`) and requeues the row — never a hard `dry_run`
+    skip, same read-only-comparison posture as *already_done_verify_sweep*.
+    Only the keys it actually confirmed ``action="requeued"`` are withdrawn
+    from the tier/alert path below, via *rescope_cleared_keys* — same
+    "withdraw only what this round confirmed" rule *already_done_closed_
+    keys* above follows.
     """
     board_doctor_cfg = getattr(config, "board_doctor", None)
     if discover_relatedness_clusters_sweep is None:
@@ -10326,6 +10728,39 @@ def run_sweep(
         if outcome.get("action") == "closed"
     )
     premise_refusal_closed_keys = already_done_closed_keys | duplicate_closed_keys
+    # #4507: the timestamp-comparison sibling of *already_done_results*/
+    # *duplicate_results* above — same "run before `sweep()` sees *rows*,
+    # dry_run is read-only not a hard skip" posture, gated by its OWN
+    # fleet-wide switch (*rescope_clear_dispatch*, no per-repo opt-in: see
+    # this function's own docstring for why). *exclude=premise_refusal_
+    # closed_keys* so this never clears+requeues an issue either pass above
+    # just closed this round.
+    rescope_clear_results: list[dict] = []
+    if rescope_clear_dispatch and mechanical_causes is None:
+        try:
+            rescope_clear_results = rescope_clear_sweep(
+                rows, config=config, board=board, dry_run=dry_run,
+                exclude=premise_refusal_closed_keys,
+            )
+        except Exception:  # noqa: BLE001 — advisory, same posture as every
+            # other best-effort pass in this function: a failed attempt
+            # this round never takes the rest of this report down, and the
+            # row stays exactly as `drive_queue_rows` found it for the next
+            # sweep (or an operator) to act on.
+            _log.warning(
+                "board-doctor: rescope clear sweep failed this round",
+                exc_info=True,
+            )
+    # Same "withdraw only what this round confirmed" rule as
+    # *already_done_closed_keys*/*duplicate_closed_keys* above — but this
+    # row is not gone (the issue is not closed, it is requeued), so it is
+    # tracked SEPARATELY from *premise_refusal_closed_keys* even though the
+    # row walk below drops both the same way (see that walk's own comment).
+    rescope_cleared_keys = frozenset(
+        (outcome["repo"], outcome["issue"])
+        for outcome in rescope_clear_results
+        if outcome.get("action") == "requeued"
+    )
     # #4048: run the Apply+Refund+requeue attempt BEFORE `sweep()` sees
     # *rows* at all — never after, unlike *conflict_fix_ceiling_sweep*
     # (which only ever waits on live CI, never mutates a second git
@@ -10395,7 +10830,9 @@ def run_sweep(
             from coord.drive_queue import parse_key as _parse_row_key  # noqa: PLC0415
 
             parsed = _parse_row_key(r.key)
-            if parsed is not None and parsed in premise_refusal_closed_keys:
+            if parsed is not None and (
+                parsed in premise_refusal_closed_keys or parsed in rescope_cleared_keys
+            ):
                 # #4261/#4482: the issue is closed and the drive-queue row
                 # is gone — dropped entirely, same as `CAUSE_MERGED_PARTIAL`/
                 # `CAUSE_BRANCH_MERGED_GUARD` above, never `suppressed=True`
@@ -10405,6 +10842,15 @@ def run_sweep(
                 # duplicate-citation evidence, #4482) — one row can only
                 # ever be closed by one of the two, but the row walk here
                 # does not need to know which.
+                #
+                # #4507: `rescope_cleared_keys` drops the SAME way even
+                # though the issue is not closed — `run_rescope_clear_sweep`
+                # already removed+re-added this exact row this round, so
+                # the `StuckRow` *rows* carries for it here is already
+                # stale (a brand-new, `waiting` queue entry now sits at
+                # this key, with no stuck history of its own yet); nothing
+                # is left here for the alert tier to page on, or for a
+                # later sweep to un-suppress.
                 continue
         other_rows.append(r)
     if mechanical_causes is not None:
@@ -10475,6 +10921,7 @@ def run_sweep(
     report.base_sync_fix_ceiling_dispatch = base_sync_fix_results
     report.already_done_verify = already_done_results
     report.duplicate_verify = duplicate_results
+    report.rescope_clear = rescope_clear_results
     if followthrough and followthrough_rows:
         try:
             report.followthrough = followthrough_sweep(
