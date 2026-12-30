@@ -177,6 +177,12 @@ def _collect_error_blocks(log: str) -> list[tuple[int, str]]:
             or _PYTEST_FAILED_RE.match(line)
             or _PYTEST_E_LINE_RE.match(line)
             or _CARGO_STAGE_MARKER_RE.match(line)
+            # #4473 (review non-blocking): a pure ratchet failure has no
+            # rustc/pytest error block of its own — without this, `errors`
+            # stays empty and a fix briefing names the stage but quotes no
+            # line explaining the bound it crossed.
+            or _LOC_RATCHET_ROW_RE.match(line)
+            or _RATCHET_RE.search(line)
         ):
             blocks.append((offsets[i], line))
             i += 1
@@ -495,6 +501,38 @@ def render_persisted_test_output(
         return context
     separator = "\n\n" if context.strip() else ""
     return f"{block}{separator}{context}"
+
+
+#: The delimiters `format_evidence_block` wraps its output in — matched
+#: here, verbatim, rather than re-deriving the block from scratch.
+_RENDERED_EVIDENCE_BLOCK_RE = re.compile(
+    r"--- extracted failure evidence \(full log, before truncation\) ---\n"
+    r".*?\n"
+    r"--- end extracted failure evidence ---",
+    re.DOTALL,
+)
+
+
+def extract_rendered_evidence_block(text: str) -> str | None:
+    """The already-rendered :func:`format_evidence_block` output embedded
+    verbatim in *text*, when present — `None` otherwise.
+
+    `extract_failure_evidence` is written to scan a RAW log for failure
+    markers (`FAILED STAGES (stage order, first is likely root):`, a ratchet
+    line, a rustc/pytest error block, …). Running it again over text that is
+    already a RENDERED block (`format_evidence_block`'s own
+    "failed stages (order, first likely root): …" / "signals: …" summary
+    lines) mis-parses it: the rendered wording never matches the raw-log
+    regexes, so re-extraction silently returns an empty record (#4473 fan-
+    out composition). Pulling the block back out verbatim instead of
+    re-deriving it sidesteps that mismatch — a caller composing evidence
+    from text that may itself already be a rendered block (e.g.
+    `coord.smoke._write_fanout_failure_evidence` reading a leg's persisted
+    `test_output`) should prefer this over calling `extract_failure_evidence`
+    on it directly.
+    """
+    match = _RENDERED_EVIDENCE_BLOCK_RE.search(text)
+    return match.group(0) if match else None
 
 
 #: #4473: text short/uninformative enough that handing it to a fix worker
