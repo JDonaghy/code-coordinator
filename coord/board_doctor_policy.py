@@ -98,6 +98,22 @@ way, each wired below via :func:`_register_auto_action`:
   all; this cause only ever matters for a row that tick's own walk is no
   longer reaching (e.g. one #3888's `no_progress_rows` had to rescue from
   a budget-exhausted, silently-dropped episode).
+* ``CAUSE_SIZE_TRIAGE_PROCEEDED`` (`coord.board_doctor.
+  _reclassify_size_triage_proceeded`, #4509) — a `parked` row still
+  carrying `coord.dispatch.enforce_preflight_guard`'s size-triage-pending
+  refusal (#3971) whose matching size-triage review leg has since gone
+  terminal. `coord.drive_queue.plan_tick`'s own size-triage branch
+  already resumes a LIVE `parked` row matching this shape on every
+  ordinary tick with no board-doctor involvement at all; this cause only
+  ever matters for a row that tick's own walk is no longer reaching
+  (quadraui#4026: the row drifted through `blocked-on-prereq` ->
+  `stranded-prereq-blocked` -> `no-pr` across three sweeps instead,
+  because nothing in `queue_diagnose`'s rule chain recognised the park's
+  own marker — needing a manual `remove`+`add`). Reuses the SAME
+  `drive_queue_requeue` primitive `CAUSE_AFTER_PREREQS_LANDED`/
+  `CAUSE_RESUME_CAP_STALE` above call, dispatched through the same
+  audited `investigator_requeue` verb for the same in-flight-work-guard
+  reason `CAUSE_AFTER_PREREQS_LANDED`'s own bullet spells out.
 * ``queue_diagnose.CAUSE_MERGE_CONFLICT`` (#3918) — moved OFF the
   investigate tier onto this allow-list: a merge conflict already has a
   known-safe mechanical fix (the ordinary conflict-fix leg), so leaving it
@@ -236,6 +252,7 @@ from coord.board_doctor import (
     CAUSE_MERGE_PENDING_STUCK,
     CAUSE_NEXT_ACTION_UNPERFORMED,
     CAUSE_RESUME_CAP_STALE,
+    CAUSE_SIZE_TRIAGE_PROCEEDED,
     CAUSE_SMOKE_NO_VERDICT,
     CAUSE_SMOKE_TIMEOUT_GREEN,
     CAUSE_STRANDED_PREREQ,
@@ -246,6 +263,7 @@ from coord.board_doctor import (
     TRIAGE_BUCKET_EVIDENCE_PREFIX,
     StuckRow,
     after_prereqs_landed_for_entry,
+    size_triage_proceeded_for_entry,
     stranded_prereq_dep,
     stranded_prereq_guard,
 )
@@ -1935,6 +1953,67 @@ def _requeue_after_prereqs_landed(row: StuckRow) -> bool:
     return _run_mechanical_action("drive_queue_requeue", row, _body)
 
 
+def _requeue_size_triage_proceeded(row: StuckRow) -> bool:
+    """#4509: requeue a `parked` row whose size-triage-pending park
+    (#3971) has already been posted a verdict.
+
+    Same shape as :func:`_requeue_after_prereqs_landed` just above — run
+    through :func:`_run_mechanical_action` (an uncaught exception here
+    must not abort the whole sweep), re-derive the FULL eligibility live
+    via :func:`coord.board_doctor.size_triage_proceeded_for_entry` — the
+    SAME predicate :func:`coord.board_doctor._reclassify_size_triage_
+    proceeded` used to mint this cause in the first place (#2096) — and
+    dispatch through `investigator_requeue` for the same audit-trail and
+    in-flight-work guard reasons that function's docstring spells out.
+
+    The live re-check matters here even more than it does for
+    `_requeue_after_prereqs_landed`: an operator may already have cleared
+    this exact row by hand (`coord drive-queue remove`+`add`, the manual
+    recovery the quadraui#4026 incident needed before this cause
+    existed), or the ordinary tick's own `coord.drive_queue.plan_tick`
+    size-triage branch may have already resumed it — either leaves the
+    row no longer `parked`, which the predicate reads as "no longer this
+    shape" and refuses rather than requeuing a row that does not need it.
+    """
+    def _body() -> bool:
+        parsed = _parse_row_key(row.key)
+        if parsed is None:
+            return False
+        repo_name, issue_number = parsed
+
+        import click  # noqa: PLC0415
+        from coord.drive_queue import entries_from_rows  # noqa: PLC0415
+        from coord.state import build_board, list_drive_queue  # noqa: PLC0415
+
+        board = build_board()
+        entries_by_key = {e.key: e for e in entries_from_rows(list_drive_queue())}
+        entry = entries_by_key.get(row.key)
+        if entry is None or not size_triage_proceeded_for_entry(entry):
+            click.echo(
+                f"warning: board-doctor NOT requeuing {repo_name}#"
+                f"{issue_number} — it no longer matches the "
+                "size-triage-proceeded shape this cause was diagnosed "
+                "from (an operator may have already resumed it, or the "
+                "triage leg's verdict reading changed) — leaving it for "
+                "the alert tier rather than requeuing a row that no "
+                "longer needs it",
+                err=True,
+            )
+            return False
+
+        result = dispatch_investigator_action(
+            "requeue", repo_name, issue_number, board,
+            reason=_SWEEP_REASON, actor="sweep",
+        )
+        if not result["acted"]:
+            return _warn_noop(
+                "drive_queue_requeue", repo_name, issue_number, result["detail"],
+            )
+        return True
+
+    return _run_mechanical_action("drive_queue_requeue", row, _body)
+
+
 def _requeue_resume_cap_stale(row: StuckRow) -> bool:
     """#4310: requeue a `blocked` row stuck behind its own stale
     resume-ceiling note while its `after=` graph now reads entirely
@@ -2014,6 +2093,11 @@ _register_auto_action(
     CAUSE_RESUME_CAP_STALE,
     "drive_queue_requeue",
     _requeue_resume_cap_stale,
+)
+_register_auto_action(
+    CAUSE_SIZE_TRIAGE_PROCEEDED,
+    "drive_queue_requeue",
+    _requeue_size_triage_proceeded,
 )
 _register_auto_action(
     queue_diagnose.CAUSE_PR_MERGED,
