@@ -31,6 +31,8 @@ from coord.failure_evidence import (
     extract_failure_evidence,
     failure_signature,
     format_evidence_block,
+    is_bare_test_output,
+    render_persisted_test_output,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures" / "failure_evidence"
@@ -450,3 +452,80 @@ def test_a_fingerprint_is_short_and_stable_across_calls() -> None:
     first = failure_signature(evidence)
     assert first == failure_signature(evidence)
     assert len(first) == 16
+
+
+# ── #4473: daemon-side persistence (`render_persisted_test_output`) ───────
+
+
+def test_render_persisted_test_output_splices_evidence_ahead_of_context() -> None:
+    """The structured evidence the agent exposed on `/status` (#4092) is
+    rendered first, even when the log-tail `context` re-parsed off the log a
+    second time dropped it entirely — exactly the quadraui#3637 shape."""
+    evidence_dict = extract_failure_evidence(
+        "FAILED STAGES (stage order, first is likely root): "
+        "9-backend-loc-ratchet\nratchet: 16165 lines against a 16003 baseline\n"
+    ).to_dict()
+    context = "exit=1"  # #4473: this is all a second re-truncation left behind
+
+    persisted = render_persisted_test_output(evidence_dict, context)
+
+    assert "9-backend-loc-ratchet" in persisted
+    assert "ratchet" in persisted
+    assert context in persisted
+
+
+def test_render_persisted_test_output_is_a_passthrough_with_no_evidence() -> None:
+    assert render_persisted_test_output(None, "exit=1") == "exit=1"
+    assert render_persisted_test_output({}, "exit=1") == "exit=1"
+
+
+def test_render_persisted_test_output_never_duplicates_an_already_present_block() -> None:
+    """A short log needs no second-truncation rescue at all — `context`
+    already carries the spliced evidence block (`coord.agent._tail_text`
+    put it there itself), so this must not double it."""
+    evidence = extract_failure_evidence("error: boom\nFAILED STAGES (stage order, first is likely root): x\n")
+    block = format_evidence_block(evidence)
+    context = f"some log\n{block}\nSMOKE: fail exit=1"
+
+    persisted = render_persisted_test_output(evidence.to_dict(), context)
+
+    assert persisted == context
+    assert persisted.count("--- extracted failure evidence") == 1
+
+
+# ── #4473: recognizing a bare, uninformative reason ────────────────────────
+
+
+def test_is_bare_test_output_recognizes_the_exact_exit_code_shape() -> None:
+    assert is_bare_test_output("headless smoke: exit=1")
+    assert is_bare_test_output("headless smoke: exit=-1")
+    assert is_bare_test_output("headless smoke reported SMOKE: fail")
+    assert is_bare_test_output("headless smoke reported SMOKE: pass")
+
+
+def test_is_bare_test_output_recognizes_empty_text() -> None:
+    assert is_bare_test_output(None)
+    assert is_bare_test_output("")
+    assert is_bare_test_output("   ")
+
+
+def test_is_bare_test_output_is_false_for_a_short_but_real_reason() -> None:
+    """A genuine one-liner failure reason — not the specific placeholder
+    shape — must never be treated as uninformative just because it's
+    brief."""
+    assert not is_bare_test_output("assert 1 == 2")
+    assert not is_bare_test_output("nope")
+
+
+def test_is_bare_test_output_is_false_for_a_real_diagnosis() -> None:
+    real_evidence = format_evidence_block(
+        extract_failure_evidence(_read("pytest_failure.log"))
+    )
+    assert not is_bare_test_output(real_evidence)
+    # A CI story/triage write-up that merely MENTIONS "headless smoke"
+    # mid-text (not as the WHOLE string) must never be caught by this.
+    assert not is_bare_test_output(
+        "CI run #123 failed.\nheadless smoke worker reported fail earlier "
+        "today, but this is the real CI log with the actual pytest output:\n"
+        + _read("pytest_failure.log")
+    )

@@ -4602,6 +4602,80 @@ class TestSmokeVerdictFailsClosed(TestSmokeCompletionVerdict):
         assert row["test_reason"] == "worker: 5 failed"
 
 
+class TestPersistedPlainRunnerEvidence4473(TestSmokeVerdictFailsClosed):
+    """#4473: the plain-runner's own structured evidence
+    (`coord.agent.PlainRunnerVerdict.failure_evidence`, extracted from the
+    FULL pre-truncation log on the worker machine and exposed on the
+    agent's `/status` wire as `entry["failure_evidence"]`) must reach the
+    `test_output` store even when `verdict.context` — the log tail
+    `coord.notify` re-parsed off the log a SECOND time, independently of
+    the worker's own truncation — carries nothing useful. Daemon-side
+    persistence, so this never depends on a later reader reaching back
+    into the worker machine's own log."""
+
+    #: Deliberately a SHORT log: the text preceding the `SMOKE:` marker is
+    #: just the plain-runner header line, nothing that explains WHY it
+    #: failed — the shape `verdict.context` has when the real diagnosis
+    #: landed in the part of the log that two independent truncations both
+    #: dropped (quadraui#3637).
+    _BARE_LOG = (
+        "# agent=mac repo=api issue=#42 plain-runner (#3673), timeout=600s\n"
+        "SMOKE: fail exit=1\n"
+    )
+
+    def test_structured_evidence_reaches_test_output_despite_bare_context(
+        self, coord_db, tmp_path
+    ) -> None:
+        from coord.failure_evidence import extract_failure_evidence  # noqa: PLC0415
+
+        transition, record, entry = self._setup(
+            "work-4473a", "smoke-4473a", exit_code=1,
+            log=self._BARE_LOG, tmp_path=tmp_path,
+        )
+        entry["failure_evidence"] = extract_failure_evidence(
+            "FAILED STAGES (stage order, first is likely root): "
+            "9-backend-loc-ratchet\n"
+            "quadraui-binding-core/src 16165 16003 16003 OVER\n"
+        ).to_dict()
+
+        self._reap(transition, record, entry)
+
+        row = self._row("work-4473a")
+        assert row["test_state"] == "failed"
+
+        persisted = (
+            tmp_path / "coord-dir" / "test_output" / "work-4473a.txt"
+        ).read_text()
+        assert "9-backend-loc-ratchet" in persisted
+        assert "signals: ratchet" in persisted
+        # The bare context this function re-parsed off the log is still
+        # there too — the structured evidence is spliced AHEAD of it, not
+        # a replacement for it.
+        assert "plain-runner (#3673), timeout=600s" in persisted
+
+    def test_no_failure_evidence_on_entry_leaves_context_unchanged(
+        self, coord_db, tmp_path
+    ) -> None:
+        """No `failure_evidence` key at all on *entry* (a non-plain-runner
+        smoke lane, or a worker predating #4092) — the persisted
+        `test_output` is exactly `verdict.context`, unchanged from before
+        this issue."""
+        transition, record, entry = self._setup(
+            "work-4473b", "smoke-4473b", exit_code=1,
+            log=self._BARE_LOG, tmp_path=tmp_path,
+        )
+        assert "failure_evidence" not in entry
+
+        self._reap(transition, record, entry)
+
+        persisted = (
+            tmp_path / "coord-dir" / "test_output" / "work-4473b.txt"
+        ).read_text()
+        assert persisted.strip() == (
+            "# agent=mac repo=api issue=#42 plain-runner (#3673), timeout=600s"
+        )
+
+
 class TestAbandonedBackgroundSmokeLeg3737(TestSmokeVerdictFailsClosed):
     """#3737: a Test-stage leg that ends its one-shot turn with the smoke
     command still running in the background — no `SMOKE:` marker, because

@@ -145,6 +145,37 @@ def _seed_failed_work(test_reason: str) -> None:
     )
 
 
+def _smoke_leg(**overrides) -> Assignment:
+    defaults = dict(
+        machine_name="laptop",
+        repo_name="api",
+        issue_number=42,
+        issue_title="Add feature X — test",
+        assignment_id="smoke-leg-1",
+        status="done",
+        type="smoke",
+        review_of_assignment_id="work-abc",
+        test_state="failed",
+        dispatched_at=0.0,
+        finished_at=1.0,
+    )
+    defaults.update(overrides)
+    return Assignment(**defaults)
+
+
+def _seed_failed_work_with_bare_reason_and_leg(leg: Assignment | None) -> None:
+    """#4473: a work row whose ONLY recorded evidence is the bare
+    `"headless smoke: exit=1"` shape — no `test_output` file, no
+    `--diagnosis` — exactly the quadraui#3637 shape. *leg* (or `None`) is
+    the Test-stage child row, if any, on the board alongside it."""
+    completed = [
+        _work(test_state="failed", smoke_test="fail", test_reason="headless smoke: exit=1")
+    ]
+    if leg is not None:
+        completed.append(leg)
+    state_mod.save_board(Board(completed=completed))
+
+
 class TestNoVerdictLeavesBriefingUnchanged:
     def test_no_diagnosis_flag_dumps_raw_test_output(
         self, fix_config: Path, coord_dir: Path
@@ -334,3 +365,81 @@ class TestCheapFixModelSelection:
         assert "using cheap fix model" not in result.output
         (proposal, _cfg_arg), _kwargs = dispatch_mock.call_args
         assert proposal.model == "opus"
+
+
+class TestBareEvidenceFallback:
+    """#4473: a bare `"headless smoke: exit=N"` reason — no `test_output`
+    file, no `--diagnosis` — must never reach a fix briefing as if it were
+    the actual diagnosis. Either a live fetch of the failing Test-stage
+    leg's own log produces something real, or the briefing says explicitly
+    that no evidence was found."""
+
+    def test_fetches_the_failing_leg_log_when_the_stored_reason_is_bare(
+        self, fix_config: Path, coord_dir: Path
+    ) -> None:
+        from coord.progress import SmokeVerdict
+
+        _seed_failed_work_with_bare_reason_and_leg(_smoke_leg())
+
+        with patch(
+            "coord.progress.parse_smoke_verdict_from_agent",
+            return_value=SmokeVerdict(
+                kind="fail",
+                reason="exit=1",
+                context=(
+                    "FAILED STAGES (stage order, first is likely root): "
+                    "9-backend-loc-ratchet\nratchet: 16165 lines against a "
+                    "16003 baseline\n"
+                ),
+            ),
+        ) as fetch_mock:
+            result, dispatch_mock = _invoke_fix(fix_config)
+
+        assert result.exit_code == 0, result.output
+        fetch_mock.assert_called_once_with("laptop.tailnet", "smoke-leg-1")
+        (proposal, _cfg_arg), _kwargs = dispatch_mock.call_args
+        assert "9-backend-loc-ratchet" in proposal.briefing
+        assert "16165 lines against a 16003 baseline" in proposal.briefing
+        assert "headless smoke: exit=1" not in proposal.briefing
+        assert "No diagnosis is available" not in proposal.briefing
+
+    def test_says_explicitly_when_no_evidence_can_be_found_anywhere(
+        self, fix_config: Path, coord_dir: Path
+    ) -> None:
+        """No Test-stage leg row at all on the board — the live-fetch door
+        has nothing to fetch — so the briefing must say evidence is
+        missing, never quote the bare exit-code string as if it were the
+        diagnosis."""
+        _seed_failed_work_with_bare_reason_and_leg(None)
+
+        result, dispatch_mock = _invoke_fix(fix_config)
+
+        assert result.exit_code == 0, result.output
+        (proposal, _cfg_arg), _kwargs = dispatch_mock.call_args
+        assert "No diagnosis is available" in proposal.briefing
+        assert proposal.briefing.count("headless smoke: exit=1") == 0
+
+    def test_a_real_evidence_block_in_test_output_is_never_treated_as_bare(
+        self, fix_config: Path, coord_dir: Path
+    ) -> None:
+        """A genuine evidence-bearing `test_output` file — the normal #4092/
+        #4473 happy path — must reach the briefing unchanged, with no live
+        fetch attempted at all."""
+        _seed_failed_work_with_bare_reason_and_leg(_smoke_leg())
+        (coord_dir / "test_output").mkdir(parents=True, exist_ok=True)
+        (coord_dir / "test_output" / "work-abc.txt").write_text(
+            "--- extracted failure evidence (full log, before truncation) ---\n"
+            "failed stages (order, first likely root): 9-backend-loc-ratchet\n"
+            "signals: ratchet\n\n"
+            "ratchet: 16165 lines against a 16003 baseline\n"
+            "--- end extracted failure evidence ---\n"
+        )
+
+        with patch("coord.progress.parse_smoke_verdict_from_agent") as fetch_mock:
+            result, dispatch_mock = _invoke_fix(fix_config)
+
+        assert result.exit_code == 0, result.output
+        fetch_mock.assert_not_called()
+        (proposal, _cfg_arg), _kwargs = dispatch_mock.call_args
+        assert "9-backend-loc-ratchet" in proposal.briefing
+        assert "16165 lines against a 16003 baseline" in proposal.briefing
