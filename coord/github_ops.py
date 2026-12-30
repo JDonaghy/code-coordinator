@@ -910,9 +910,9 @@ def get_issue(repo: str, issue_number: int) -> dict:
     """Fetch a single issue by number.
 
     Returns ``{number, title, body, state, milestone, labels, stateReason,
-    ...}``. ``milestone`` is ``None`` when the issue has none, else
-    ``{"number": ..., "title": ...}`` — used by ``coord milestone order``
-    (#768) to resolve a tracking issue's milestone and validate node
+    updatedAt, ...}``. ``milestone`` is ``None`` when the issue has none,
+    else ``{"number": ..., "title": ...}`` — used by ``coord milestone
+    order`` (#768) to resolve a tracking issue's milestone and validate node
     membership without a second call. ``labels`` is a list of ``{"name":
     ..., ...}`` dicts — #1138's ``enforce_oracle_readiness`` reads issue
     labels (e.g. ``oracle:exempt``) off this same call, so it must be
@@ -922,10 +922,14 @@ def get_issue(repo: str, issue_number: int) -> dict:
     same field ``get_open_issues`` already requests, now also available for
     a single-issue live read (``coord drive-queue add`` forcing a fresh
     read of ONE issue, rather than waiting for the next periodic sync).
+    ``updatedAt`` (#4507) is GitHub's own ISO-8601 last-activity timestamp
+    for the issue (title/body edits, labels, comments all bump it) —
+    `coord.board_doctor`'s #3164 rescope-staleness check reads it back to
+    tell a re-scoped issue apart from a refusal that still describes it.
     """
     return _gh_json(
         "issue", "view", str(issue_number), "--repo", repo,
-        "--json", "number,title,body,state,milestone,labels,stateReason",
+        "--json", "number,title,body,state,milestone,labels,stateReason,updatedAt",
         default={}, caller="github_ops.get_issue")
 
 
