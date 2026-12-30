@@ -15569,8 +15569,11 @@ class TestEpisodeStuckRowDropsLiveWaitingOrRunning:
 
 class TestRescopeClearEvidence:
     """#4507: `rescope_clear_evidence` -- the timestamp comparison between
-    a #3164/#3931 refusal's own `finished_at` and the issue's GitHub
-    `updatedAt`."""
+    a #3164/#3931 refusal's own `finished_at` and the issue's own latest
+    title/body edit (`coord.github_ops.get_issue_edit_timestamps` --
+    GraphQL `lastEditedAt` and `RenamedTitleEvent`, deliberately never
+    REST `updatedAt`: that field also bumps on a comment, which would
+    make the coordinator's own post-refusal comment read as a re-scope)."""
 
     @staticmethod
     def _config() -> Config:
@@ -15586,10 +15589,10 @@ class TestRescopeClearEvidence:
             ),
         ])
 
-    def test_a_refusal_older_than_the_issue_edit_reads_stale(self, monkeypatch) -> None:
+    def test_a_refusal_older_than_the_issue_body_edit_reads_stale(self, monkeypatch) -> None:
         monkeypatch.setattr(
-            "coord.github_ops.get_issue",
-            lambda *a, **k: {"updatedAt": "2026-07-02T18:28:00Z"},
+            "coord.github_ops.get_issue_edit_timestamps",
+            lambda *a, **k: {"bodyEditedAt": "2026-07-02T18:28:00Z", "titleEditedAt": None},
         )
         evidence = rescope_clear_evidence(
             "quadraui", 3997, config=self._config(),
@@ -15599,19 +15602,49 @@ class TestRescopeClearEvidence:
         assert evidence.assignment_id == "a-3997"
         assert "re-scope" in evidence.reason
 
+    def test_a_refusal_older_than_the_issue_title_edit_reads_stale(self, monkeypatch) -> None:
+        monkeypatch.setattr(
+            "coord.github_ops.get_issue_edit_timestamps",
+            lambda *a, **k: {"bodyEditedAt": None, "titleEditedAt": "2026-07-02T18:28:00Z"},
+        )
+        evidence = rescope_clear_evidence(
+            "quadraui", 3997, config=self._config(),
+            board=self._board(finished_at=1000.0),
+        )
+        assert evidence.stale is True
+
     def test_a_refusal_that_still_postdates_the_edit_is_not_stale(self, monkeypatch) -> None:
-        # The issue's own `updatedAt` resolves to an epoch time BEFORE the
+        # The issue's own last edit resolves to an epoch time BEFORE the
         # refusal's own `finished_at` (1000.0) -- the refusal still
         # describes the issue as it stands.
         monkeypatch.setattr(
-            "coord.github_ops.get_issue",
-            lambda *a, **k: {"updatedAt": "1970-01-01T00:00:00Z"},
+            "coord.github_ops.get_issue_edit_timestamps",
+            lambda *a, **k: {
+                "bodyEditedAt": "1970-01-01T00:00:00Z", "titleEditedAt": None,
+            },
         )
         evidence = rescope_clear_evidence(
             "quadraui", 3997, config=self._config(), board=self._board(finished_at=1000.0),
         )
         assert evidence.stale is False
         assert "postdates" in evidence.detail
+
+    def test_a_post_refusal_comment_is_not_an_edit_and_is_not_stale(self, monkeypatch) -> None:
+        # #4507 review: the coordinator's own `post_refused_premise`/
+        # `post_needs_decomposition` comment lands on GitHub strictly
+        # AFTER the refusal (bumping REST `updatedAt`), but is neither a
+        # body edit nor a title rename -- `get_issue_edit_timestamps`
+        # reports no edit at all, so this must read `stale=False`, not
+        # `True`. This is the #4507 review's regression case: a refusal at
+        # T0, a coordinator comment at T1 > T0, no title/body edit.
+        monkeypatch.setattr(
+            "coord.github_ops.get_issue_edit_timestamps",
+            lambda *a, **k: {"bodyEditedAt": None, "titleEditedAt": None},
+        )
+        evidence = rescope_clear_evidence(
+            "quadraui", 3997, config=self._config(), board=self._board(finished_at=1000.0),
+        )
+        assert evidence.stale is False
 
     def test_no_refusal_assignment_is_not_stale(self, monkeypatch) -> None:
         evidence = rescope_clear_evidence(
@@ -15627,7 +15660,10 @@ class TestRescopeClearEvidence:
         assert evidence.stale is False
 
     def test_an_unreadable_issue_edit_time_is_not_stale(self, monkeypatch) -> None:
-        monkeypatch.setattr("coord.github_ops.get_issue", lambda *a, **k: {})
+        monkeypatch.setattr(
+            "coord.github_ops.get_issue_edit_timestamps",
+            lambda *a, **k: {"bodyEditedAt": None, "titleEditedAt": None},
+        )
         evidence = rescope_clear_evidence(
             "quadraui", 3997, config=self._config(), board=self._board(),
         )
@@ -15637,7 +15673,7 @@ class TestRescopeClearEvidence:
         def _raise(*a, **k):
             raise RuntimeError("gh unreachable")
 
-        monkeypatch.setattr("coord.github_ops.get_issue", _raise)
+        monkeypatch.setattr("coord.github_ops.get_issue_edit_timestamps", _raise)
         evidence = rescope_clear_evidence(
             "quadraui", 3997, config=self._config(), board=self._board(),
         )

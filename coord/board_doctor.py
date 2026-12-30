@@ -2742,26 +2742,40 @@ def _latest_rescope_clearable_assignment(
     return max(candidates, key=lambda a: a.dispatched_at or 0.0)
 
 
-def _issue_updated_at(repo_name: str, issue_number: int, *, config: Any) -> float | None:
-    """*repo_name*#*issue_number*'s own GitHub ``updatedAt``, epoch seconds,
-    or ``None`` when unreadable (no `gh` answer, or an unparseable
-    timestamp) — never raises, same "unreachable reads as no evidence"
-    posture :func:`_premise_refusal_worker_note` already uses for this same
-    issue.
+def _issue_edited_at(repo_name: str, issue_number: int, *, config: Any) -> float | None:
+    """*repo_name*#*issue_number*'s own latest title/body edit, epoch
+    seconds, or ``None`` when unreadable (no `gh` answer, neither
+    timestamp present, or an unparseable timestamp) — never raises, same
+    "unreachable reads as no evidence" posture :func:`_premise_refusal_
+    worker_note` already uses for this same issue.
+
+    Deliberately NOT GitHub's ``updatedAt`` (#4507): that field also bumps
+    on a comment or a label, so it reads "edited" on every sweep after the
+    coordinator's own `dispatch.post_refused_premise`/
+    `post_needs_decomposition` comment lands on a genuine refusal — which
+    would requeue it forever. Reads :func:`coord.github_ops.
+    get_issue_edit_timestamps`'s GraphQL ``lastEditedAt`` (body edits) and
+    ``RenamedTitleEvent`` (title edits) instead, and returns the later of
+    the two.
     """
     from coord import github_ops  # noqa: PLC0415
 
     try:
-        issue = github_ops.get_issue(_github_slug(repo_name, config), issue_number)
+        timestamps = github_ops.get_issue_edit_timestamps(
+            _github_slug(repo_name, config), issue_number)
     except Exception:  # noqa: BLE001 — unreachable reads as "no evidence"
         return None
-    raw = issue.get("updatedAt") if isinstance(issue, dict) else None
-    if not raw:
+    if not isinstance(timestamps, dict):
         return None
-    try:
-        return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp()
-    except (TypeError, ValueError):
-        return None
+    resolved: list[float] = []
+    for raw in (timestamps.get("bodyEditedAt"), timestamps.get("titleEditedAt")):
+        if not raw:
+            continue
+        try:
+            resolved.append(datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp())
+        except (TypeError, ValueError):
+            continue
+    return max(resolved) if resolved else None
 
 
 def _format_utc_minute(ts: float) -> str:
@@ -2782,11 +2796,15 @@ class RescopeClearEvidence:
 
     ``stale=True`` only when BOTH timestamps resolved AND the refusal's own
     :attr:`~coord.models.Assignment.finished_at` reads strictly earlier than
-    the issue's `updatedAt` — an unresolved assignment, an unreadable
-    GitHub answer, or a refusal that still postdates the issue (never
-    acted on by design: a worker refused the issue exactly as it reads
-    today) all read ``stale=False``. This must never requeue fresh, paid
-    work off a comparison it could not actually make.
+    the issue's own latest title/body edit (:func:`_issue_edited_at`) — an
+    unresolved assignment, an unreadable GitHub answer, or a refusal that
+    still postdates the issue (never acted on by design: a worker refused
+    the issue exactly as it reads today) all read ``stale=False``. This
+    must never requeue fresh, paid work off a comparison it could not
+    actually make — and, since #4507's review, must never key off GitHub's
+    ``updatedAt``: that field also bumps on a comment or label change
+    (including the coordinator's own post-refusal comment), which would
+    make nearly every refusal read ``stale=True`` on the very next sweep.
     """
 
     stale: bool
@@ -2805,8 +2823,8 @@ def rescope_clear_evidence(
     (set the instant `coord.drive`'s ``_die()`` flips the row to
     ``refused_premise``/``needs_decomposition`` — see
     :func:`coord.state.mark_refused_premise_settled`'s own sibling write)
-    against the issue's GitHub ``updatedAt`` (:func:`_issue_updated_at`) —
-    never the issue's recorded title alone (:func:`coord.drive.
+    against the issue's own latest title/body edit (:func:`_issue_edited_at`)
+    — never the issue's recorded title alone (:func:`coord.drive.
     _refused_policy_staleness` already covers a TITLE rewrite; this is the
     broader "title OR body" signal #4507 asks for, from the issue's own
     metadata rather than a branch-name diff).
@@ -2825,12 +2843,12 @@ def rescope_clear_evidence(
             f"{repo_name}#{issue_number}: the refusal assignment carries no "
             "finished_at — cannot compare against the issue's own edit time",
         )
-    edited_at = _issue_updated_at(repo_name, issue_number, config=config)
+    edited_at = _issue_edited_at(repo_name, issue_number, config=config)
     if edited_at is None:
         return RescopeClearEvidence(
             False,
             f"{repo_name}#{issue_number}: could not read the issue's own "
-            "updatedAt — cannot confirm a re-scope",
+            "last title/body edit time — cannot confirm a re-scope",
         )
     if edited_at <= refused_at:
         return RescopeClearEvidence(
