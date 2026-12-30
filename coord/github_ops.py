@@ -910,9 +910,9 @@ def get_issue(repo: str, issue_number: int) -> dict:
     """Fetch a single issue by number.
 
     Returns ``{number, title, body, state, milestone, labels, stateReason,
-    updatedAt, ...}``. ``milestone`` is ``None`` when the issue has none,
-    else ``{"number": ..., "title": ...}`` — used by ``coord milestone
-    order`` (#768) to resolve a tracking issue's milestone and validate node
+    ...}``. ``milestone`` is ``None`` when the issue has none, else
+    ``{"number": ..., "title": ...}`` — used by ``coord milestone order``
+    (#768) to resolve a tracking issue's milestone and validate node
     membership without a second call. ``labels`` is a list of ``{"name":
     ..., ...}`` dicts — #1138's ``enforce_oracle_readiness`` reads issue
     labels (e.g. ``oracle:exempt``) off this same call, so it must be
@@ -922,15 +922,73 @@ def get_issue(repo: str, issue_number: int) -> dict:
     same field ``get_open_issues`` already requests, now also available for
     a single-issue live read (``coord drive-queue add`` forcing a fresh
     read of ONE issue, rather than waiting for the next periodic sync).
-    ``updatedAt`` (#4507) is GitHub's own ISO-8601 last-activity timestamp
-    for the issue (title/body edits, labels, comments all bump it) —
-    `coord.board_doctor`'s #3164 rescope-staleness check reads it back to
-    tell a re-scoped issue apart from a refusal that still describes it.
     """
     return _gh_json(
         "issue", "view", str(issue_number), "--repo", repo,
-        "--json", "number,title,body,state,milestone,labels,stateReason,updatedAt",
+        "--json", "number,title,body,state,milestone,labels,stateReason",
         default={}, caller="github_ops.get_issue")
+
+
+def get_issue_edit_timestamps(repo: str, issue_number: int) -> dict:
+    """*issue_number*'s own last title/body edit, read via GraphQL rather
+    than REST's ``updatedAt`` (#4507).
+
+    ``updatedAt`` bumps on "title/body edits, labels, comments" alike —
+    including a comment the coordinator itself posts (e.g.
+    ``dispatch.post_refused_premise``/``post_needs_decomposition`` right
+    after a worker's premise refusal). That makes it indistinguishable from
+    an actual re-scope, so `coord.board_doctor`'s #3164 rescope-staleness
+    check needs a narrower signal that a routine comment can never trip.
+
+    Returns ``{"bodyEditedAt": ..., "titleEditedAt": ...}``, each an
+    ISO-8601 string or ``None``:
+
+    - ``bodyEditedAt`` is GraphQL ``Issue.lastEditedAt`` — set only by an
+      edit to the issue body, never by a comment, label, or title rename.
+    - ``titleEditedAt`` is the ``createdAt`` of the issue's most recent
+      ``RenamedTitleEvent`` timeline item, or ``None`` if the title was
+      never renamed.
+
+    Returns ``{"bodyEditedAt": None, "titleEditedAt": None}`` on a bad
+    *repo*, any `gh` failure, or a malformed response — same "unreachable
+    reads as no evidence" posture as :func:`get_issue_parent`.
+    """
+    empty = {"bodyEditedAt": None, "titleEditedAt": None}
+    try:
+        owner, name = repo.split("/", 1)
+    except ValueError:
+        return empty
+    query = (
+        f"query {{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{\n"
+        f"  issue(number: {issue_number}) {{\n"
+        "    lastEditedAt\n"
+        "    timelineItems(last: 1, itemTypes: [RENAMED_TITLE_EVENT]) {\n"
+        "      nodes { ... on RenamedTitleEvent { createdAt } }\n"
+        "    }\n"
+        "  }\n"
+        "} }"
+    )
+    try:
+        data = _gh_json("api", "graphql", "-f", f"query={query}", default={},
+            caller="github_ops.get_issue_edit_timestamps")
+    except RuntimeError:
+        return empty
+    data_field = data.get("data") if isinstance(data, dict) else None
+    repo_data = data_field.get("repository") if isinstance(data_field, dict) else None
+    issue_data = repo_data.get("issue") if isinstance(repo_data, dict) else None
+    if not isinstance(issue_data, dict):
+        return empty
+    timeline = issue_data.get("timelineItems")
+    nodes = timeline.get("nodes") if isinstance(timeline, dict) else None
+    title_edited_at = None
+    if isinstance(nodes, list) and nodes:
+        last_node = nodes[-1]
+        if isinstance(last_node, dict):
+            title_edited_at = last_node.get("createdAt")
+    return {
+        "bodyEditedAt": issue_data.get("lastEditedAt"),
+        "titleEditedAt": title_edited_at,
+    }
 
 
 # ── Sub-issues (#1195) ───────────────────────────────────────────────────────

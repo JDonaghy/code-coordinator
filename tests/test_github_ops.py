@@ -737,6 +737,61 @@ class TestGetIssueParent:
             assert github_ops.get_issue_parent("acme/api", 3102) is None
 
 
+class TestGetIssueEditTimestamps:
+    """:func:`coord.github_ops.get_issue_edit_timestamps` (#4507) — a
+    direct GraphQL ``lastEditedAt``/``RenamedTitleEvent`` read, used in
+    place of REST ``updatedAt`` because that field also bumps on a
+    comment or label change, not just a title/body edit."""
+
+    @staticmethod
+    def _graphql_issue(*, last_edited_at: str | None, title_nodes: list) -> str:
+        return json.dumps({
+            "data": {
+                "repository": {
+                    "issue": {
+                        "lastEditedAt": last_edited_at,
+                        "timelineItems": {"nodes": title_nodes},
+                    },
+                },
+            },
+        })
+
+    def test_returns_body_and_title_edit_timestamps(self) -> None:
+        payload = self._graphql_issue(
+            last_edited_at="2026-07-02T18:28:00Z",
+            title_nodes=[{"createdAt": "2026-07-01T10:00:00Z"}],
+        )
+        with patch("coord.github_ops._gh", return_value=payload):
+            result = github_ops.get_issue_edit_timestamps("acme/api", 3997)
+        assert result == {
+            "bodyEditedAt": "2026-07-02T18:28:00Z",
+            "titleEditedAt": "2026-07-01T10:00:00Z",
+        }
+
+    def test_no_title_rename_reads_none(self) -> None:
+        payload = self._graphql_issue(last_edited_at=None, title_nodes=[])
+        with patch("coord.github_ops._gh", return_value=payload):
+            result = github_ops.get_issue_edit_timestamps("acme/api", 3997)
+        assert result == {"bodyEditedAt": None, "titleEditedAt": None}
+
+    def test_gh_failure_returns_empty(self) -> None:
+        with patch("coord.github_ops._gh", side_effect=RuntimeError("gh boom")):
+            result = github_ops.get_issue_edit_timestamps("acme/api", 3997)
+        assert result == {"bodyEditedAt": None, "titleEditedAt": None}
+
+    def test_malformed_repo_returns_empty(self) -> None:
+        result = github_ops.get_issue_edit_timestamps("not-a-slug", 3997)
+        assert result == {"bodyEditedAt": None, "titleEditedAt": None}
+
+    def test_unresolvable_issue_returns_empty(self) -> None:
+        with patch(
+            "coord.github_ops._gh",
+            return_value=json.dumps({"data": {"repository": {}}}),
+        ):
+            result = github_ops.get_issue_edit_timestamps("acme/api", 3997)
+        assert result == {"bodyEditedAt": None, "titleEditedAt": None}
+
+
 class _FakeCompletedProcess:
     def __init__(self, returncode: int = 0, stderr: str = "") -> None:
         self.returncode = returncode
