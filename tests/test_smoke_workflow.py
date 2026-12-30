@@ -561,9 +561,10 @@ class TestFix:
 
         assert result.exit_code == 0, result.output
         assert "fix-1384" in result.output
-        # test_reason is the only failure story on such a row — it must reach
-        # the fix worker's briefing.
-        assert "headless smoke" in captured["briefing"]
+        # test_reason is a bare "headless smoke" placeholder and no Test-stage
+        # leg exists to fetch a log from, so the briefing must say explicitly
+        # that no diagnosis was found rather than quote the placeholder.
+        assert "No diagnosis is available" in captured["briefing"]
 
     def test_headless_smoke_failure_to_fix_handoff(
         self, config_file: Path, coord_dir: Path
@@ -652,7 +653,8 @@ class TestFix:
             return {"id": "fix-headless"}
 
         with patch("coord.dispatch.dispatch", side_effect=fake_dispatch), \
-             patch("coord.github_ops.post_issue_comment"):
+             patch("coord.github_ops.post_issue_comment"), \
+             patch("coord.progress.parse_smoke_verdict_from_agent", return_value=None):
             result = CliRunner().invoke(
                 main,
                 ["fix", "abc-123", "--config", str(config_file)],
@@ -661,7 +663,10 @@ class TestFix:
         assert result.exit_code == 0, result.output
         assert "fix-headless" in result.output
         assert "issue-42-feature-x" in captured["briefing"]  # same branch
-        assert "headless smoke" in captured["briefing"]  # the failure story
+        # The recorded reason is the bare "headless smoke: exit=1" shape and
+        # no log is retrievable, so the briefing names the missing evidence.
+        assert "No diagnosis is available" in captured["briefing"]
+        assert "headless smoke: exit=1" not in captured["briefing"]
 
     def test_headless_smoke_environmental_failure_clears_test_state(
         self, config_file: Path, coord_dir: Path
