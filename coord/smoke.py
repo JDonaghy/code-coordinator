@@ -6357,29 +6357,17 @@ def dispatch_pending_smoke(
             # #3343/#4505: refresh `test_state`, `test_reason`, and the
             # #1479 freshness anchors (`test_head_sha`/`test_base_sha`/
             # `test_patch_id`) from the authoritative single-row store right
-            # before evaluating any of them below. `completed` is `board`'s
-            # in-memory copy — a snapshot taken once, at the start of
-            # whatever tick called this function — and this loop can run for
-            # a while (`_test_verdict_is_stale` does live `gh` round trips
-            # per row, and dispatching a leg for an EARLIER row in this same
-            # loop can itself take seconds). A verdict that lands on THIS row
-            # while the scan is still running is invisible to the stale
-            # snapshot otherwise.
-            #
-            # All four fields are refreshed together because they are
-            # written together: a terminal `passed`/`skipped` verdict always
-            # stamps its anchors in the SAME write as `test_state`/
-            # `test_reason` (`_record_test_verdict_local`). Refreshing only
-            # `test_state`/`test_reason` (pre-#4505) left the anchors on the
-            # stale snapshot — so a fresh pass read back correctly as
-            # "passed" but then got checked for #1479 staleness against the
-            # PREVIOUS leg's SHAs, which `evaluate_smoke_verdict` below reads
-            # as stale against the branch's now-advanced live head. That
-            # cleared the fresh pass and dispatched a redundant leg on the
-            # same, already-tested head — the quadraui#4003 three-leg
-            # incident. `None` (row unknown, or a remote read failed) is
-            # left as-is for each field independently, never worse than what
-            # this loop already tolerated before #3343.
+            # before evaluating any of them below. `completed` is a snapshot
+            # taken once at the start of this tick, and a verdict landing on
+            # this row mid-scan is invisible to it otherwise. All four
+            # fields are refreshed together because a terminal
+            # `passed`/`skipped` verdict always stamps its anchors in the
+            # SAME write as `test_state`/`test_reason`
+            # (`_record_test_verdict_local`) — refreshing the state without
+            # the anchors lets a fresh pass get checked for #1479 staleness
+            # against the PREVIOUS leg's SHAs. `None` (row unknown, or a
+            # remote read failed) is left as-is per field, never worse than
+            # what this loop already tolerated before #3343.
             if completed.assignment_id is not None:
                 fresh_test_state = load_assignment_test_state(completed.assignment_id)
                 if fresh_test_state is not None:
@@ -6399,21 +6387,14 @@ def dispatch_pending_smoke(
 
             # #4505: a row a LATER work-like row has superseded on the same
             # branch (#1819) is never a dispatch target — `_dispatch_smoke_
-            # legs` already refuses it a few lines into its own call, but
-            # only AFTER this function's own #3309 staleness handling below
-            # has already done a live `gh` round trip and, worse, CLEARED
-            # the superseded row's own (possibly stale, possibly genuinely
-            # terminal) verdict back to `None` "for re-dispatch" — a
-            # dispatch that then never happens, since the real call a few
-            # lines down refuses it too. That silent clear is what let
-            # `dispatch_pending_smoke` re-process the identical superseded
-            # row, with a fresh live SHA probe, on every single tick
-            # forever (the quadraui#4003 incident: row `7fe804a04c5d`, long
-            # superseded by a fix round on the same branch, kept getting
-            # its stale `failed` verdict cleared and re-probed tick after
-            # tick). Checked here, before ANY of that work runs, so a
-            # superseded row is left completely untouched — including its
-            # own recorded verdict, whatever it is.
+            # legs` already refuses it, but only AFTER this function's own
+            # #3309 staleness handling below has done a live `gh` round
+            # trip and CLEARED the superseded row's verdict back to `None`
+            # "for re-dispatch", a dispatch that then never happens. That
+            # silent clear is what let this function re-process the same
+            # superseded row, with a fresh live SHA probe, every tick
+            # forever. Checked here, before any of that work runs, so a
+            # superseded row is left completely untouched.
             from coord.claim import superseding_work_row as _superseding_work_row  # noqa: PLC0415
 
             _superseded_by = _superseding_work_row(board, completed)
@@ -6522,17 +6503,21 @@ def dispatch_pending_smoke(
                     from coord.state import record_test_verdict  # noqa: PLC0415
 
                     # #4505: `_test_verdict_is_stale` just above did a live
-                    # `gh` round trip — re-read the authoritative `test_state`
-                    # AND `test_reason` ONE MORE TIME, right before this
-                    # destructive clear, the same #3343 belt-and-braces
-                    # discipline `_dispatch_smoke_single_leg`'s "running" stamp
-                    # already applies. Both fields matter: a FRESH leg landing
-                    # a NEW `"passed"` (same state, new reason/anchors) while
-                    # the probe for the OLD `"passed"` is still in flight would
-                    # otherwise have its fresh verdict silently destroyed by a
-                    # clear computed from the now-stale snapshot. Defer to the
-                    # next tick instead of clearing a verdict this read never
-                    # actually confirmed is still the one judged stale.
+                    # `gh` round trip — re-read the authoritative
+                    # `test_state`/`test_reason` ONE MORE TIME, right before
+                    # this destructive clear, and defer to the next tick if
+                    # either changed since — otherwise a fresh verdict that
+                    # landed while the probe was in flight gets silently
+                    # destroyed. Compared against `fresh_test_state`/
+                    # `fresh_test_reason` (the RAW values the top-of-loop
+                    # refresh loaded, i.e. what `_test_verdict_is_stale`
+                    # actually evaluated) rather than `completed.test_state`/
+                    # `completed.test_reason`: those two skip the overwrite
+                    # when a field's fresh read is `None`, so they can still
+                    # hold the ORIGINAL stale snapshot value — comparing
+                    # against them would read a genuinely-unchanged `None`
+                    # reason as "changed" forever and never clear a truly
+                    # stale verdict.
                     _authoritative_before_clear = load_assignment_test_state(
                         completed.assignment_id
                     )
@@ -6542,8 +6527,8 @@ def dispatch_pending_smoke(
                     _verdict_changed_during_probe = (
                         _authoritative_before_clear is not None
                         and (
-                            _authoritative_before_clear != completed.test_state
-                            or _reason_before_clear != completed.test_reason
+                            _authoritative_before_clear != fresh_test_state
+                            or _reason_before_clear != fresh_test_reason
                         )
                     )
                     if _verdict_changed_during_probe:
@@ -6555,8 +6540,8 @@ def dispatch_pending_smoke(
                             "(#4505) rather than clearing a verdict that "
                             "may no longer be the one just judged stale.",
                             completed.repo_name, completed.issue_number,
-                            completed.assignment_id, completed.test_state,
-                            _authoritative_before_clear, completed.test_reason,
+                            completed.assignment_id, fresh_test_state,
+                            _authoritative_before_clear, fresh_test_reason,
                             _reason_before_clear,
                         )
                         continue
