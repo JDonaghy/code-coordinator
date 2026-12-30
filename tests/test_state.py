@@ -3236,6 +3236,37 @@ class TestTestVerdictStalenessAnchor:
         assert row["test_patch_id"] == "patch-id-1"
         assert row["test_base_sha"] == "main-sha"
 
+    def test_load_assignment_test_anchors_reads_back_the_stamped_fields(
+        self, coord_db, monkeypatch
+    ) -> None:
+        """#4505: `load_assignment_test_anchors` is the single-row read
+        `coord.smoke.dispatch_pending_smoke` refreshes a row's #1479 anchors
+        from (alongside `test_state`/`test_reason`) right before judging
+        staleness — it must read back exactly what `record_test_verdict`
+        just stamped, and a never-stamped row must read back `(None, None,
+        None)` rather than raising."""
+        from coord.state import load_assignment_test_anchors
+
+        self._seed_assignment(coord_db)
+        self._config(monkeypatch)
+        monkeypatch.setattr(
+            "coord.github_ops.get_branch_sha",
+            lambda repo, branch: {"worker/aid-1": "branch-sha", "main": "main-sha"}[branch],
+        )
+        monkeypatch.setattr(
+            "coord.github_ops.get_branch_patch_id", lambda repo, base, branch: "patch-id-1",
+        )
+
+        assert load_assignment_test_anchors("aid-1") == (None, None, None)
+
+        record_test_verdict(assignment_id="aid-1", test_state="passed")
+
+        assert load_assignment_test_anchors("aid-1") == (
+            "branch-sha", "main-sha", "patch-id-1",
+        )
+        # An unknown assignment id degrades the same way, never raises.
+        assert load_assignment_test_anchors("no-such-row") == (None, None, None)
+
     def test_stamps_anchor_fields_on_skipped_verdict(self, coord_db, monkeypatch) -> None:
         self._seed_assignment(coord_db)
         self._config(monkeypatch)

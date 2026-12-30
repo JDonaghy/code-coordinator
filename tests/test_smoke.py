@@ -6204,16 +6204,28 @@ def test_dispatch_pending_smoke_incident_4505_three_leg_sequence(
     passed against an old head; the branch then genuinely moved (a real
     rebase, not just the base), so leg 1's verdict goes #1479-stale and
     `dispatch_pending_smoke` correctly clears it and dispatches leg 2. Leg 2
-    then passes on the branch's now-CURRENT head. The acceptance bar: once
-    leg 2's pass is recorded, `dispatch_pending_smoke` must NOT dispatch a
-    third, redundant leg against the same (unmoved-since) head — the
-    `[leg1 pass → stale → leg2 pass → leg3 pass (redundant)]` loop the
-    incident reported, broken only by a human's `coord test --passed`."""
+    then passes on the branch's now-CURRENT head.
+
+    The tick that evaluates leg 2's pass is handed the board SNAPSHOT taken
+    while leg 2 was still `running` — not a fresh re-read — because that is
+    the actual incident shape: the tick that loaded the board had no way to
+    see a completion that landed on this exact row after the load. Leg 2's
+    own `passed` and its fresh anchors only exist in the single-row DB store
+    this tick refreshes from, never in the stale snapshot it started with.
+    The acceptance bar: once leg 2's pass is recorded, `dispatch_pending_
+    smoke` must NOT dispatch a third, redundant leg against the same
+    (unmoved-since) head — the `[leg1 pass → stale → leg2 pass → leg3 pass
+    (redundant)]` loop the incident reported, broken only by a human's
+    `coord test --passed`."""
+    from unittest.mock import patch as _patch
+
     import coord.smoke as smoke_mod
     from coord.notify import EVENT_COMPLETION, Transition, _record_smoke_verdict
     from coord.state import (
         _record_dispatched_assignment_local,
+        build_board,
         load_assignment_test_state,
+        mark_notified,
         record_test_verdict,
     )
 
@@ -6223,11 +6235,14 @@ def test_dispatch_pending_smoke_incident_4505_three_leg_sequence(
     # `passed`/`skipped` verdict goes through) does its OWN live `config.
     # load()`/`coord.github_ops` round trip, independent of the `gh_ops`
     # stub `dispatch_pending_smoke` is handed directly — pin both to the
-    # SAME fake SHAs so leg 2's own anchor-stamp lands deterministically,
-    # rather than depending on whether this machine happens to have a
-    # `coordinator.yml` on disk (which would make the anchor silently fall
-    # back to `None` via that function's best-effort `except Exception`).
-    gh = _FakeGh(branch_sha="headafterleg2", base_sha="newbase", patch_id="samepatch")
+    # SAME fake so every anchor stamp and every live probe in this test
+    # agree on "the branch's current head" at the moment each one runs.
+    # `gh.branch_sha`/`gh.patch_id` are both mutated once below, between
+    # leg 1's pass and tick 1, to model a genuine rebase with new content —
+    # the branch head AND the tested diff both change, not merely a content-
+    # identical rebase (#1847's escape hatch spares THAT case on purpose, so
+    # this test must not accidentally reproduce it).
+    gh = _FakeGh(branch_sha="headafterleg1", base_sha="basesha", patch_id="patchleg1")
     monkeypatch.setattr("coord.config.load", lambda *a, **k: gtk_and_server_config)
     monkeypatch.setattr("coord.github_ops.get_branch_sha", gh.get_branch_sha)
     monkeypatch.setattr("coord.github_ops.get_branch_patch_id", gh.get_branch_patch_id)
@@ -6238,17 +6253,31 @@ def test_dispatch_pending_smoke_incident_4505_three_leg_sequence(
         status="done", branch="issue-1-fix",
     )
     _record_dispatched_assignment_local(assignment=parent, repo_github="acme/api")
-    # Leg 1's pass, anchored to the OLD head — genuinely stale once the
-    # branch moves (#3443: the branch head itself must move, not just the
-    # base, or this never counts as stale at all).
+    # `_record_dispatched_assignment_local` stamps `status='running'` (it
+    # models a dispatch in flight) — flip it to `status='done'` the same
+    # way a real work completion does (`coord.notify.post_transition`'s
+    # `EVENT_COMPLETION` handling), so `build_board()` below buckets this
+    # row into `completed` rather than `active`.
+    mark_notified("work-1", EVENT_COMPLETION, branch="issue-1-fix")
+    # Leg 1's pass, anchored to the branch's head AT THAT TIME
+    # ("headafterleg1"/"patchleg1", via the live `gh` stub above).
     record_test_verdict(
         assignment_id="work-1", test_state="passed",
         test_reason="headless smoke, leg 1",
     )
 
+    # The branch is rebased onto a new base with new content — both the
+    # head AND the tested diff move — making leg 1's anchored verdict
+    # genuinely stale (#3443: the branch head itself must move, not just
+    # the base; #1847: a content-identical rebase must not count, so the
+    # patch id has to move too).
+    gh.branch_sha = "headafterleg2"
+    gh.patch_id = "patchleg2"
+
     row = replace(
         parent, test_state="passed", test_reason="headless smoke, leg 1",
-        test_head_sha="headafterleg1", test_base_sha="oldbase",
+        test_head_sha="headafterleg1", test_base_sha="basesha",
+        test_patch_id="patchleg1",
     )
     board = Board(completed=[row])
 
@@ -6265,13 +6294,25 @@ def test_dispatch_pending_smoke_incident_4505_three_leg_sequence(
     monkeypatch.setattr(smoke_mod, "_dispatch_smoke_legs", _stubbed_network)
 
     # Tick 1: leg 1's verdict is stale (the branch moved) — cleared, and
-    # leg 2 is dispatched against the branch's CURRENT head.
+    # leg 2 is dispatched against the branch's CURRENT head
+    # ("headafterleg2"). Leg 2's work row now reads `test_state="running"`
+    # in the DB, with its anchors still at leg 1's OLD values — the running
+    # stamp never touches them.
     dispatched = dispatch_pending_smoke(board, gtk_and_server_config, gh_ops=gh)
     assert len(dispatched) == 1
     leg2 = dispatched[0]
     assert leg2.assignment_id == "smoke-2"
 
-    # Leg 2 completes: `SMOKE: pass`, on the branch's current head.
+    # The race: capture the board snapshot a tick would have loaded RIGHT
+    # NOW — while leg 2 is still `running`, anchors still leg 1's stale
+    # ones — exactly what the production tick had in hand before leg 2's
+    # completion ever landed.
+    board_loaded_while_running = build_board()
+    assert board_loaded_while_running.completed[0].test_state == "running"
+
+    # Leg 2 completes — `SMOKE: pass`, on the branch's current head — AFTER
+    # that snapshot was taken, landing fresh anchors the snapshot above
+    # cannot see.
     _record_dispatched_assignment_local(assignment=leg2, repo_github="acme/api")
     log_path = tmp_path / "smoke-2.log"
     log_path.write_text("SMOKE: pass\n", encoding="utf-8")
@@ -6291,26 +6332,22 @@ def test_dispatch_pending_smoke_incident_4505_three_leg_sequence(
         "test_state='passed'"
     )
 
-    # Tick 2: a FRESH board read (mirroring a real `coord notify`/`coord
-    # serve` tick, which always re-reads the board from the DB rather than
-    # reusing the previous tick's in-memory snapshot) — so leg 2's own
-    # freshly-stamped anchors (`test_head_sha="headafterleg2"`, captured by
-    # `_record_smoke_verdict` at completion time) are what this tick
-    # actually evaluates, not leg 1's stale ones. Nothing on the branch has
-    # moved since leg 2's pass — the #3443 escape hatch (confirmed-
-    # unchanged branch head) must keep this verdict fresh, and no third,
-    # redundant leg may be dispatched.
-    from coord.state import build_board  # noqa: PLC0415
-
-    board2 = build_board()
-    with __import__("unittest.mock", fromlist=["patch"]).patch(
-        "coord.smoke._dispatch_smoke_legs",
-    ) as mock_dispatch_tick2:
-        result_tick2 = dispatch_pending_smoke(board2, gtk_and_server_config, gh_ops=gh)
+    # Tick 2: handed the STALE snapshot taken while leg 2 was still
+    # `running` — the actual incident shape, not a fresh `build_board()`
+    # that would trivially already see leg 2's pass and its fresh anchors.
+    # `dispatch_pending_smoke` must refresh BOTH the verdict and its
+    # anchors from the single-row store before judging staleness, or it
+    # reads leg 2's fresh pass against leg 1's stale anchors and wrongly
+    # clears it.
+    with _patch("coord.smoke._dispatch_smoke_legs") as mock_dispatch_tick2:
+        result_tick2 = dispatch_pending_smoke(
+            board_loaded_while_running, gtk_and_server_config, gh_ops=gh,
+        )
     assert result_tick2 == []
     assert not mock_dispatch_tick2.called, (
         "a THIRD leg must never be dispatched once leg 2's pass is "
-        "recorded against the branch's current (unmoved-since) head"
+        "recorded against the branch's current (unmoved-since) head, even "
+        "when this tick's own board snapshot predates leg 2's completion"
     )
     assert load_assignment_test_state("work-1") == "passed"
 
