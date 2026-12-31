@@ -220,6 +220,15 @@ class SweepWriteNotConfirmedError(RuntimeError):
 #: ``"dispatch_fixit_leg"``'s ordinary fix round, carrying the mechanic's
 #: own notes as evidence. It has no path to ``force_merge`` or
 #: ``override_human_required`` either.
+#: #4512 adds ``"file_coord_bug"``: the coordinator-bug auto-file sweep's
+#: own gate (`coord.board_doctor_autofile.run_autofile_sweep`) in front of
+#: every write it makes — filing or commenting on the code-coordinator
+#: issue it tracks a recurring coordinator-side cause under, linking a
+#: triggering row's own issue back to it, and queuing the new issue. The
+#: queuing step is additionally re-authorized under ``"drive_queue_add"``
+#: by the same `sweep_drive_queue_add` every other cause already calls for
+#: that mechanical write — this name covers the two GitHub writes that
+#: have no other safe-tier entry at all.
 SAFE_TIER_ACTIONS: frozenset[str] = frozenset(
     {
         "merge",
@@ -238,6 +247,7 @@ SAFE_TIER_ACTIONS: frozenset[str] = frozenset(
         "restage",
         "clear_latch",
         "mark_done",
+        "file_coord_bug",
     }
 )
 

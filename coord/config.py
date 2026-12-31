@@ -1879,6 +1879,17 @@ class LivenessAuditorConfig:
 
 
 @dataclass
+class BoardDoctorAutoFileConfig:
+    """#4512: ``board_doctor.auto_file`` — the coordinator-bug auto-file
+    sweep's own fleet-wide tunables. See :class:`BoardDoctorConfig`'s
+    ``auto_file`` field for the full rationale.
+    """
+
+    enabled: bool = True
+    max_per_day: int = 2
+
+
+@dataclass
 class BoardDoctorConfig:
     """#3771: fleet-wide tunables for the board-doctor investigate tier (C1).
 
@@ -2013,6 +2024,17 @@ class BoardDoctorConfig:
     field exactly when the caller does not explicitly pass ``True``/
     ``False``), so flipping it here takes effect on the very next
     scheduled sweep with no daemon restart.
+
+    ``auto_file`` (#4512) is the fleet-wide knob for the coordinator-bug
+    auto-file sweep (``coord.board_doctor_autofile.run_autofile_sweep``):
+    ``board_doctor.auto_file.enabled`` (default ``True``) is the kill
+    switch, mirroring ``discover_relatedness_clusters``'s own "whole sweep,
+    no per-repo override" shape — a recurring coordinator-side cause is
+    never scoped to one downstream repo. ``board_doctor.auto_file.
+    max_per_day`` (default 2) is the cap on how many freshly filed issues
+    one day may also queue; a filing past the cap still happens, it is
+    just left unqueued with a single alert for the day instead of one per
+    over-cap filing.
     """
 
     investigate: bool = True
@@ -2031,6 +2053,7 @@ class BoardDoctorConfig:
     config_drift_autofix: bool = True
     triage: bool = True
     discover_relatedness_clusters: bool = False
+    auto_file: BoardDoctorAutoFileConfig = field(default_factory=BoardDoctorAutoFileConfig)
 
 
 KNOWN_GATE_NAMES = ("test", "review", "uat", "merge")
@@ -4307,6 +4330,28 @@ def _parse_board_doctor(raw: Any) -> BoardDoctorConfig:
                 "board_doctor.discover_relatedness_clusters must be a boolean"
             )
         cfg.discover_relatedness_clusters = discover_relatedness_clusters
+    if "auto_file" in raw:
+        auto_file_raw = raw["auto_file"]
+        if not isinstance(auto_file_raw, dict):
+            raise ConfigError("board_doctor.auto_file must be a mapping")
+        auto_file_cfg = BoardDoctorAutoFileConfig()
+        if "enabled" in auto_file_raw:
+            auto_file_enabled = auto_file_raw["enabled"]
+            if not isinstance(auto_file_enabled, bool):
+                raise ConfigError("board_doctor.auto_file.enabled must be a boolean")
+            auto_file_cfg.enabled = auto_file_enabled
+        if "max_per_day" in auto_file_raw:
+            max_per_day = auto_file_raw["max_per_day"]
+            if (
+                isinstance(max_per_day, bool)
+                or not isinstance(max_per_day, int)
+                or max_per_day < 0
+            ):
+                raise ConfigError(
+                    "board_doctor.auto_file.max_per_day must be a non-negative integer"
+                )
+            auto_file_cfg.max_per_day = max_per_day
+        cfg.auto_file = auto_file_cfg
     return cfg
 
 

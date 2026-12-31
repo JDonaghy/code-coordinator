@@ -126,6 +126,7 @@ __all__ = [
     "UNCLASSIFIED_CATEGORY",
     "agreement_for",
     "block_log_path",
+    "coord_bug_tracked_resolution_event",
     "diagnosis_event",
     "enter_event",
     "episode_bucket",
@@ -294,6 +295,21 @@ _RESCOPE_CLEARED_CAUSE = (
     "rescope-cleared — board-doctor's own #4507 sweep confirmed the "
     "refusal predates the issue's latest edit and cleared + requeued it "
     "automatically"
+)
+#: #4512: like `_RESCOPE_CLEARED_CAUSE`, this is the sweep's own confirmed
+#: action, not a guess — `coord.board_doctor_autofile.run_autofile_sweep`
+#: only reaches this disposition once it has actually filed or commented
+#: on a code-coordinator issue for the row's cause. Unlike every other
+#: resolution above, the ROW ITSELF is not fixed by this — the stall this
+#: closes is "the doctor kept re-alerting the same unexplained cause",
+#: which a tracked issue number genuinely does end; the underlying
+#: coordinator bug is tracked (and, eventually, fixed) on that issue, not
+#: here.
+_COORD_BUG_TRACKED_CAUSE = (
+    "coord-bug-tracked — board-doctor's own auto-file sweep recognised "
+    "this cause as a recurring coordinator-side bug and filed (or linked) "
+    "a code-coordinator issue to track it, instead of re-alerting the "
+    "same unexplained cause forever"
 )
 
 
@@ -715,6 +731,44 @@ def rescope_clear_resolution_event(
         "stated_reason": "",
         "resolution": "rescope_cleared",
         "true_cause": _RESCOPE_CLEARED_CAUSE,
+        "human_acted": False,
+        "release_reason": "",
+        "outcome": "",
+        "host": host,
+        "source": "sweep",
+    }
+
+
+def coord_bug_tracked_resolution_event(
+    key: str,
+    *,
+    coordinator_issue: int,
+    host: str = "",
+    now: float | None = None,
+) -> dict[str, Any]:
+    """The ``resolve`` record for #4512's auto-file sweep tracking *key*'s
+    recurring cause under a code-coordinator issue.
+
+    Mirrors :func:`rescope_clear_resolution_event`'s shape exactly: *key*
+    alone is enough (the sweep that calls this already has the row's own
+    identity, nothing else to read off a pre-mutation entry), and
+    ``human_acted`` is unconditionally ``False`` — the sweep ran
+    unattended, off a confirmed GitHub write, never a guess. Unlike that
+    sibling, *key*'s own queue row is not necessarily gone afterwards: this
+    only closes the STALL episode (the doctor re-alerting an unexplained
+    cause), not the row itself, which may keep running under whatever
+    cause it already had.
+    """
+    stamp = time.time() if now is None else now
+    return {
+        "event": EVENT_RESOLVE,
+        "ts": stamp,
+        "key": key,
+        "state": "",
+        "from_state": STATE_BLOCKED,
+        "stated_reason": "",
+        "resolution": "coord_bug_tracked",
+        "true_cause": f"{_COORD_BUG_TRACKED_CAUSE} (tracked as #{coordinator_issue})",
         "human_acted": False,
         "release_reason": "",
         "outcome": "",
