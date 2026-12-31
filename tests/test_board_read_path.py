@@ -1581,6 +1581,11 @@ def test_gate_snapshot_answers_every_required_gh_ops_method() -> None:
         "create_pr", "merge_pr", "close_issue", "edit_pr_body", "get_pr_body",
         "get_open_children", "get_issue_state",
         "get_compare_files", "get_pr_size",
+        # The mechanical checks_stale branch update: `update_pr_branch` is a
+        # mutation, and `repo_allows_rebase_merge` is read only to pick that
+        # mutation's merge method — both run from the drive-queue / notify
+        # action paths, never from a `/board` build.
+        "update_pr_branch", "repo_allows_rebase_merge",
     }
     # Deliberately NOT cached by `GateSnapshot` — a live-only mergeability
     # probe whose absence already degrades safely to "inconclusive" by
