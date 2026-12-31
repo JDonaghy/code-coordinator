@@ -494,3 +494,4 @@ rather than defining "stalled" again. Off by default. Full rationale:
 | `~/.coord/coord.db` | Local state cache. Survives across sessions; rebuilt from GitHub on `coord resume`. |
 | `~/.coord/logs/<id>.log` | Per-assignment worker log (on the agent machine that ran it). |
 | `~/.coord/worktrees/<id>/` | Per-assignment git worktree (on the agent machine). Cleaned up by `coord-tui` press `c` or `POST /worktree-clean`. |
+base2 change
