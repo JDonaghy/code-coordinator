@@ -4088,6 +4088,39 @@ def is_ci_infra_reason(reason: str | None) -> bool:
     return (reason or "").startswith(CI_INFRA_PREFIX)
 
 
+def base_branch_run_jobs_are_red(jobs: "Iterable[JobRun]") -> bool:
+    """True when at least one of *jobs* carries a genuine failure verdict
+    about the code, for a BASE-branch (push-triggered) workflow run that
+    has no PR and therefore no `CheckRun` list to match jobs against by
+    name the way :func:`_ci_infra_reason` does (#4510).
+
+    GitHub routinely reports a run's own top-level ``conclusion`` as
+    ``"failure"`` even when every job it ran only ever got as far as
+    ``"cancelled"`` (a runner-capacity blip, a later push superseding the
+    run) — neither says anything about whether the code on that branch is
+    broken. This reads the JOBS themselves rather than trusting that
+    aggregate: a job whose own conclusion is ``None`` (still running),
+    ``"success"``, ``"cancelled"``, ``"skipped"`` or ``"neutral"`` is not
+    evidence of a real failure; mirrors `coord.ci_store.is_verdictless_job`'s
+    "cancelled/no-op carries no verdict" reasoning, just applied directly
+    to each job instead of one job matched to one failing `CheckRun`
+    (#2096: one question — "does this carry a verdict about the code" —
+    one answer, regardless of which caller is asking).
+
+    Empty *jobs* reads as ``False`` — "nothing here says this is a real
+    failure" — the same false-negative-safe default `is_verdictless_job`
+    takes toward missing job data. A caller that needs "no job data" to
+    mean "can't tell, so don't relax an existing red verdict" (the #4510
+    baseline-red bypass does) must check for an empty list itself before
+    calling this, the same way every other `list_jobs_for_run` consumer in
+    this module already does.
+    """
+    return any(
+        j.conclusion not in (None, "success", "cancelled", "skipped", "neutral")
+        for j in jobs
+    )
+
+
 def is_ci_rerun_candidate_reason(reason: str | None) -> bool:
     """True when *reason* is a reading this module's OWN bounded in-queue
     retries have already exhausted — a verdictless :func:`is_ci_infra_
