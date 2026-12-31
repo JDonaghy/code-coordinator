@@ -4210,6 +4210,240 @@ def run_followthrough_sweep(
     return dispositions
 
 
+# ── #4513: remove a `merged-partial` row whose own issue is ALREADY
+# closed and whose remainder(s) are too ───────────────────────────────────
+#
+# quadraui#3669: resurfaced `merged-partial` — its remainder had been
+# refiled as #3720 on an earlier sweep and closed days before, and #3669
+# itself was closed too, but board-doctor logged nothing for it.
+# :func:`run_followthrough_sweep`'s own `is_open` gate only ever looks at a
+# row whose issue is STILL open (see :func:`merged_partial_rows`'s
+# docstring) — once the issue closes, by follow-through or by hand, nothing
+# upstream of this sweep ever revisits the row again, so the stale
+# `merged-partial` drive-queue entry (:data:`coord.drive_queue.
+# STATE_MERGED_PARTIAL` never self-clears) just sits there forever.
+
+#: The one action :func:`run_merged_partial_remainder_done_sweep` ever
+#: records. Nothing is written to GitHub — the issue is already closed —
+#: only the stale drive-queue row is cleared, so this is its own action
+#: rather than a reuse of :data:`ACTION_ALREADY_DONE_VERIFIED_CLOSED`
+#: (which always implies a fresh `close_issue` call) or
+#: :data:`board_doctor_followthrough.ACTION_REFILE_SUPERSEDED` (which is
+#: the `branch-merged-guard` refile's own, differently-sourced remainder).
+ACTION_MERGED_PARTIAL_REMAINDER_DONE = "merged-partial-remainder-done"
+
+#: A `## Remainder` heading (any level, case-insensitive) in an issue body
+#: — the hand-written convention this sweep reads when no automated
+#: follow-through disposition named a successor (the exact #3669 shape:
+#: an operator refiled the remainder and closed the original by hand,
+#: with nothing in the decision log to show for it). Captures everything
+#: up to the next heading of any level, or the end of the body.
+_REMAINDER_SECTION_RE = re.compile(
+    r"^#{1,6}[ \t]*remainder\b[^\n]*\n(?P<body>.*?)(?=^#{1,6}[ \t]|\Z)",
+    re.IGNORECASE | re.MULTILINE | re.DOTALL,
+)
+#: An issue reference inside a `## Remainder` section: bare ``#123``
+#: (same repo as the row being swept) or ``repo#123``/``owner/repo#123``
+#: (an explicit other repo) — the same ``N`` / ``REPO#N`` shapes
+#: :func:`coord.drive_queue.parse_key` already accepts for `--after`.
+_REMAINDER_REF_RE = re.compile(r"([A-Za-z][\w./-]*)?#(\d+)\b")
+
+
+def _merged_partial_remainder_refs(
+    key: str,
+    issue_body: str | None,
+    *,
+    decisions: Sequence[Mapping[str, Any]],
+) -> list[tuple[str, int]]:
+    """Every remainder *key*'s `merged-partial` row names (#4513), as
+    ``(repo_name, issue_number)`` pairs, deduplicated and never including
+    *key* itself.
+
+    Two independent sources, either of which is enough to name one:
+
+    1. **The decision log's own record of what follow-through filed** —
+       *key*'s LATEST :data:`CAUSE_MERGED_PARTIAL` entry in *decisions*
+       (oldest-first, same order :func:`coord.state.board_doctor_decisions`
+       returns — "latest entry overall for this key", mirroring
+       :func:`~coord.board_doctor_followthrough.pending_refiles`'s own
+       rule for exactly the same reason: a key can only ever be
+       re-recorded forward in time), when its own ``action`` is
+       :data:`~coord.board_doctor_followthrough.ACTION_FILED` or
+       :data:`~coord.board_doctor_followthrough.ACTION_ALL_LANDED`, read
+       off ITS ``follow_ups`` — never an earlier entry's, which could be a
+       superseded/rejected attempt.
+    2. **A `## Remainder` section an operator wrote by hand** in
+       *issue_body* — the shape nothing automated ever touched.
+    """
+    from coord.drive_queue import parse_key as _parse_row_key  # noqa: PLC0415
+
+    parsed = _parse_row_key(key)
+    repo_name = parsed[0] if parsed is not None else ""
+    refs: list[tuple[str, int]] = []
+    seen: set[tuple[str, int]] = set()
+
+    def _add(ref_repo: str, ref_issue: int) -> None:
+        pair = (ref_repo, ref_issue)
+        if pair in seen or pair == parsed:
+            return
+        seen.add(pair)
+        refs.append(pair)
+
+    latest_entry: Mapping[str, Any] | None = None
+    for entry in decisions:
+        if entry.get("key") == key and entry.get("cause") == CAUSE_MERGED_PARTIAL:
+            latest_entry = entry
+    if latest_entry is not None and latest_entry.get("action") in (
+        board_doctor_followthrough.ACTION_FILED,
+        board_doctor_followthrough.ACTION_ALL_LANDED,
+    ):
+        for number in latest_entry.get("follow_ups") or ():
+            if isinstance(number, int):
+                _add(repo_name, number)
+
+    if issue_body:
+        section = _REMAINDER_SECTION_RE.search(issue_body)
+        if section is not None:
+            for ref in _REMAINDER_REF_RE.finditer(section.group("body")):
+                ref_repo = ref.group(1) or repo_name
+                _add(ref_repo, int(ref.group(2)))
+
+    return refs
+
+
+def run_merged_partial_remainder_done_sweep(
+    rows: Sequence[StuckRow],
+    *,
+    config: Any,
+    dry_run: bool = False,
+    issue_closed: Callable[[str, int], bool] | None = None,
+    issue_body_fetcher: Callable[[str, int], str | None] | None = None,
+    decisions: Sequence[Mapping[str, Any]] | None = None,
+    remover: Callable[[str, int], bool] | None = None,
+    record: Callable[[dict], None] | None = None,
+) -> list[dict]:
+    """#4513: remove a :data:`CAUSE_MERGED_PARTIAL` drive-queue row whose
+    own issue is ALREADY CLOSED and whose remainder(s)
+    (:func:`_merged_partial_remainder_refs`) are ALL closed too.
+
+    Never acts on a row whose issue still reads OPEN (that row is
+    :func:`run_followthrough_sweep`'s to resolve), or on one that names NO
+    remainder at all — a closed `merged-partial` issue with nothing to
+    point at is a different, rarer shape this narrow fix does not cover;
+    it is left exactly where it is for an operator or the ordinary alert
+    tier, same "do not act past what was actually asked" posture
+    :func:`run_already_done_verify_sweep` follows for its own evidence
+    shape.
+
+    *issue_closed*/*issue_body_fetcher*/*decisions*/*remover*/*record* are
+    each injectable so a test never needs a live `gh` call or a real
+    drive-queue write; defaults are :func:`_issue_closed_default`, a live
+    `github_ops.get_issue` body read, :func:`coord.state.
+    board_doctor_decisions`, `coord.state.dequeue_drive_queue`, and
+    :func:`coord.state.record_board_doctor_decision`.
+    """
+    from coord.drive_queue import parse_key as _parse_row_key  # noqa: PLC0415
+    from coord.state import board_doctor_decisions, record_board_doctor_decision  # noqa: PLC0415
+
+    is_closed = issue_closed or _issue_closed_default
+    all_decisions = decisions if decisions is not None else board_doctor_decisions()
+    do_record = record or record_board_doctor_decision
+
+    def _default_body_fetcher(github_repo: str, issue_number: int) -> str | None:
+        from coord import github_ops  # noqa: PLC0415
+
+        issue = github_ops.get_issue(github_repo, issue_number)
+        return issue.get("body") if isinstance(issue, dict) else None
+
+    fetch_body = issue_body_fetcher or _default_body_fetcher
+
+    def _default_remove(repo_name: str, issue_number: int) -> bool:
+        from coord.state import dequeue_drive_queue  # noqa: PLC0415
+
+        # operator=False: this is an automated sweep's own self-heal, not a
+        # human's decision — the stranded-prereq guard reads this record to
+        # tell the two apart.
+        result = dequeue_drive_queue(repo_name, issue_number, operator=False)
+        return bool(result.get("removed"))
+
+    remove = remover or _default_remove
+
+    results: list[dict] = []
+    for row in rows:
+        if row.cause != CAUSE_MERGED_PARTIAL or row.suppressed:
+            continue
+        parsed = _parse_row_key(row.key)
+        if parsed is None:
+            continue
+        repo_name, issue_number = parsed
+        github_repo = _github_slug(repo_name, config)
+        try:
+            if not is_closed(github_repo, issue_number):
+                continue
+        except Exception:  # noqa: BLE001 — a flaky read must not sink this pass
+            continue
+        try:
+            body = fetch_body(github_repo, issue_number)
+        except Exception:  # noqa: BLE001 — best-effort body fetch only
+            body = None
+        remainders = _merged_partial_remainder_refs(
+            row.key, body, decisions=all_decisions,
+        )
+        if not remainders:
+            continue
+        all_remainders_closed = True
+        for ref_repo, ref_issue in remainders:
+            ref_github = _github_slug(ref_repo, config)
+            try:
+                if not is_closed(ref_github, ref_issue):
+                    all_remainders_closed = False
+                    break
+            except Exception:  # noqa: BLE001 — a flaky read must not sink this pass
+                all_remainders_closed = False
+                break
+        if not all_remainders_closed:
+            continue
+
+        remainder_text = ", ".join(f"{r}#{n}" for r, n in remainders)
+        detail = (
+            f"{row.key}: issue closed, remainder(s) {remainder_text} also "
+            "closed — removing the stale merged-partial row"
+        )
+        if dry_run:
+            results.append({
+                "repo": repo_name, "issue": issue_number,
+                "action": "would-remove", "detail": detail,
+            })
+            continue
+        try:
+            removed = remove(repo_name, issue_number)
+        except Exception as exc:  # noqa: BLE001 — recorded, never raised; the row stays for a human
+            results.append({
+                "repo": repo_name, "issue": issue_number,
+                "action": "remove-failed", "detail": str(exc),
+            })
+            continue
+        do_record({
+            "queue": "drive-queue",
+            "key": row.key,
+            "cause": CAUSE_MERGED_PARTIAL,
+            "tier": TIER_AUTO,
+            "action": ACTION_MERGED_PARTIAL_REMAINDER_DONE,
+            "count": 0,
+            "escalated": False,
+            "confidence": queue_diagnose.CONFIDENCE_HIGH,
+            "evidence": [detail],
+            "dry_run": False,
+            "removed": removed,
+        })
+        results.append({
+            "repo": repo_name, "issue": issue_number,
+            "action": ACTION_MERGED_PARTIAL_REMAINDER_DONE,
+            "detail": detail, "removed": removed,
+        })
+    return results
+
+
 def default_tier_of(cause: str) -> str:
     """Default `tier_of`: delegates to the real C2 policy.
 
@@ -4434,6 +4668,15 @@ class SweepReport:
     #: filed (or linked) to a code-coordinator issue outright, never
     #: handed to the generic tier/alert path.
     coord_bug_autofile: list[dict] = field(default_factory=list)
+    #: #4513: one dict per `merged-partial` row
+    #: :func:`run_merged_partial_remainder_done_sweep` removed this round —
+    #: ``{"repo", "issue", "action", "detail", "removed"}``. Same "not a
+    #: tier/auto_dispatchers/convergence decision" shape as
+    #: *already_done_verify* above: the issue is already closed, so there
+    #: is nothing left to close here, only a stale drive-queue row the
+    #: ordinary `merged-partial` follow-through path never revisits once
+    #: its own issue closes.
+    merged_partial_remainder_done: list[dict] = field(default_factory=list)
 
 
 def merge_queue_rows(
@@ -10702,6 +10945,9 @@ def run_sweep(
     ),
     auto_file_coord_bugs: bool = True,
     coord_bug_autofile_sweep: Callable[..., list[dict]] = run_coord_bug_autofile_sweep,
+    merged_partial_remainder_done_sweep: Callable[..., list[dict]] = (
+        run_merged_partial_remainder_done_sweep
+    ),
 ) -> SweepReport:
     """Production entry point: :func:`collect_rows` then :func:`sweep` (#3758).
 
@@ -10980,6 +11226,47 @@ def run_sweep(
         dry_run=dry_run,
     )
     followthrough_rows = [r for r in rows if r.cause == CAUSE_MERGED_PARTIAL]
+    # #4513: a `merged-partial` row whose own issue is ALREADY closed (and
+    # whose remainder is too) is removed outright, BEFORE
+    # *followthrough_sweep* below ever sees it — that sweep's own `is_open`
+    # gate would otherwise just skip it silently every single round
+    # (see `run_followthrough_sweep`'s own docstring), exactly what left
+    # quadraui#3669 sitting stale with nothing logged for it. Gated the
+    # SAME fleet-wide switch as *followthrough_sweep* itself — this is its
+    # cleanup companion, not a separate feature to toggle on its own — and
+    # by *mechanical_causes is None* like every other pre-`sweep()` pass in
+    # this function (the tight-cadence call restricts itself to the named
+    # mechanical causes only).
+    merged_partial_remainder_done_results: list[dict] = []
+    if followthrough and mechanical_causes is None and followthrough_rows:
+        try:
+            merged_partial_remainder_done_results = merged_partial_remainder_done_sweep(
+                followthrough_rows, config=config, dry_run=dry_run,
+            )
+        except Exception:  # noqa: BLE001 — advisory, same posture as every
+            # other best-effort pass in this function: a failed attempt
+            # this round never takes the rest of this report down, and the
+            # row stays exactly as `collect_rows` found it for the next
+            # sweep (or an operator) to act on.
+            _log.warning(
+                "board-doctor: merged-partial remainder-done sweep failed "
+                "this round",
+                exc_info=True,
+            )
+    # Only a key THIS round's attempt actually removed is withdrawn from
+    # *followthrough_rows* below — never a merely-attempted or dry-run
+    # "would-remove" outcome, same "withdraw only what this round
+    # confirmed" rule *already_done_closed_keys* follows further down.
+    merged_partial_remainder_done_keys = frozenset(
+        f"{outcome['repo']}#{outcome['issue']}"
+        for outcome in merged_partial_remainder_done_results
+        if outcome.get("action") == ACTION_MERGED_PARTIAL_REMAINDER_DONE
+    )
+    if merged_partial_remainder_done_keys:
+        followthrough_rows = [
+            r for r in followthrough_rows
+            if r.key not in merged_partial_remainder_done_keys
+        ]
     # A `branch-merged-guard` row is pulled out of *other_rows* ONLY when
     # it is actually going to be refiled this call (the fleet-wide
     # *auto_refile* switch AND the row's own repo opted in via
@@ -11308,6 +11595,7 @@ def run_sweep(
     report.already_done_verify = already_done_results
     report.duplicate_verify = duplicate_results
     report.rescope_clear = rescope_clear_results
+    report.merged_partial_remainder_done = merged_partial_remainder_done_results
     if followthrough and followthrough_rows:
         try:
             report.followthrough = followthrough_sweep(
