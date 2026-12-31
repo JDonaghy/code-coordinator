@@ -600,6 +600,23 @@ def _no_existing_pr_match(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_merged_pr_match(monkeypatch):
+    """Default ``coord.commands.drive_queue._merged_pr_match`` to "no merged
+    PR found" instead of shelling out to real ``gh api .../matching-refs``
+    and ``gh pr list`` calls.
+
+    Same hazard as :func:`_no_existing_pr_match`: a test that mocks
+    ``coord.commands.drive_queue.subprocess.run`` to capture drive launches
+    would otherwise see the `add`-time merged-PR probe's ``gh`` argv land in
+    its captured-launches list. A test exercising the real probe patches it
+    back explicitly (see ``tests/test_drive_queue.py``).
+    """
+    monkeypatch.setattr(
+        "coord.commands.drive_queue._merged_pr_match", lambda *a, **k: None
+    )
+
+
+@pytest.fixture(autouse=True)
 def _interactive_stdin_is_tty(monkeypatch):
     """#2086: ``coord assign --interactive`` now refuses up front when
     stdin is not a TTY (``coord.commands.dispatch._stdin_is_tty()``) — a
