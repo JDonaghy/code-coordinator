@@ -4489,54 +4489,66 @@ def _ci_red_infra_rerun_bypass(
 
 
 #: #4510: cap on automatic `CiStore.rerun_job` calls
-#: :func:`base_workflow_cancelled_only_rerun` spends per BASE-branch
-#: workflow run, reusing `coord.merge_queue.MAX_CI_STUCK_RERUNS` (#4069's
-#: single-job rerun primitive, #4071's own one-shot-then-stop budget) —
-#: the SAME question "how many automatic reruns does a cancelled-only CI
-#: reading get before this stops auto-healing", never a second,
-#: independently-tuned number for the identical action (#2096).
+#: :func:`base_workflow_cancelled_only_rerun` spends per base commit,
+#: reusing `coord.merge_queue.MAX_CI_STUCK_RERUNS` (#4069's single-job
+#: rerun primitive, #4071's own one-shot-then-stop budget) — the SAME
+#: question "how many automatic reruns does a cancelled-only CI reading
+#: get before this stops auto-healing", never a second, independently
+#: tuned number for the identical action (#2096).
 _BASE_WORKFLOW_RERUN_NAMESPACE = "base_workflow_rerun"
 
 
-def _base_workflow_rerun_counter_key(repo_name: str, run_id: str) -> str:
-    return f"{repo_name}::{_BASE_WORKFLOW_RERUN_NAMESPACE}:{run_id}"
+def _base_workflow_rerun_row_key(repo_name: str) -> str:
+    from coord.board_doctor import _BASELINE_RED_ROW_ISSUE  # noqa: PLC0415
+
+    return f"{repo_name}#{_BASELINE_RED_ROW_ISSUE}"
 
 
-def base_workflow_cancelled_only_rerun(repo_name: str, config: Any) -> bool:
+def _base_workflow_rerun_counter_key(row_key: str, base_head_sha: str) -> str:
+    return f"{row_key}::{_BASE_WORKFLOW_RERUN_NAMESPACE}:{base_head_sha}"
+
+
+def base_workflow_cancelled_only_rerun(
+    repo_name: str, config: Any, board: Any, *, dry_run: bool = False,
+) -> bool:
     """quadraui#4026 (#4510): a repo's baseline-red streak is sometimes
     driven by a base-branch workflow run that concluded ``"failure"`` at
     the GitHub Actions top level while every one of ITS OWN jobs only
     ever got as far as ``"cancelled"`` (a runner-capacity blip — two
     macOS jobs losing their runner is not evidence the code is broken).
-    Trusting that aggregate held back an auto action on an unrelated row
-    (``cause=no-pr``, no PR of its own to rerun checks against) for
-    nothing a human needed to fix — rerunning the run settled it.
+
+    The streak itself (:func:`coord.state.baseline_red_streaks`) comes
+    entirely from LOCAL Test-stage verdicts, never from a GitHub Actions
+    reading — so a live GH run is only trustworthy evidence about THIS
+    streak when it is provably about the SAME commit: *board* is walked
+    via :func:`coord.board_doctor.baseline_red_window_base_shas` for the
+    streak's own ``test_base_sha`` set, and the base branch's CURRENT tip
+    must be one of them before any `gh` read even happens. A base that
+    has since moved is evidence about a different commit and changes
+    nothing here. Every distinct workflow's own latest run on the branch
+    is then checked (not just whichever run happens to come back first) —
+    a genuinely red `CI` run must never be masked by a cancelled-only
+    `macOS` run on the identical push.
 
     Called once per repo already in :func:`coord.board_doctor.
     _collect_rows_with_board`'s ``blocked_streaks`` (i.e. the streak has
     already crossed :func:`coord.state.baseline_red_merge_blocked`'s
     limit), BEFORE that sweep folds every row for the repo into the
     collapsed :func:`coord.board_doctor.baseline_red_rows` alert and
-    marks everything else ``suppressed=True``. Returns ``True`` to tell
-    the caller "do not trust the streak this sweep — treat *repo_name* as
-    not reliably baseline-red right now" in exactly two cases: a bounded
-    rerun was just fired for the run's own cancelled/skipped jobs, or
-    this run's own rerun budget is already spent (the next sweep will see
-    either a fresh run or a genuinely exhausted cap, never this same
-    stale reading forever). ``False`` — leave the existing suppression
-    in place, unchanged — in every other case: no CI store configured,
-    no live run found, the run's own jobs are unreadable (empty —
-    "can't tell" must never relax a real suppression on absent evidence,
-    the same false-negative bias :func:`coord.merge_queue.
-    base_branch_run_jobs_are_red` itself documents), or — the #4510
-    sibling case this must get right — at least one job genuinely
-    failed, which still reads as a real red base.
+    marks everything else ``suppressed=True``. Returns ``True`` only when
+    a bounded rerun was just fired for the base's own cancelled jobs —
+    telling the caller "do not trust the streak this sweep". ``False`` in
+    every other case, including a spent rerun budget (audited and logged,
+    but never a silent ``True`` forever — see below) and *dry_run* (no
+    live mutation reaches this classification — see below).
 
     Never raises: any `gh`/config/state read failing degrades to
     ``False``, the same best-effort contract :func:`_ci_red_infra_rerun_
     bypass` already holds for the identical PR-scoped question.
     """
     try:
+        from coord import github_ops  # noqa: PLC0415
+        from coord.board_doctor import baseline_red_window_base_shas  # noqa: PLC0415
         from coord.ci_store import build_ci_store  # noqa: PLC0415
         from coord.merge_queue import (  # noqa: PLC0415
             MAX_CI_STUCK_RERUNS,
@@ -4544,6 +4556,7 @@ def base_workflow_cancelled_only_rerun(repo_name: str, config: Any) -> bool:
         )
         from coord.state import (  # noqa: PLC0415
             board_doctor_row_state,
+            prune_stale_head_sha_counters,
             record_board_doctor_observation,
         )
 
@@ -4551,59 +4564,127 @@ def base_workflow_cancelled_only_rerun(repo_name: str, config: Any) -> bool:
         if repo_cfg is None or not getattr(repo_cfg, "github", None):
             return False
 
+        red_base_shas = baseline_red_window_base_shas(board, repo_name)
+        if not red_base_shas:
+            return False
+
+        default_branch = getattr(repo_cfg, "default_branch", None) or "main"
+        base_head_sha = github_ops.get_branch_sha(repo_cfg.github, default_branch)
+        if not base_head_sha or base_head_sha not in red_base_shas:
+            # Either `gh` could not say, or the base has moved past the
+            # exact commit the streak's own evidence is about — nothing
+            # below speaks to THAT streak either way.
+            return False
+
         ci_cfg = config.ci_store
         ci_store = build_ci_store(
             ci_cfg.type or "github", host=ci_cfg.host, token_env=ci_cfg.token_env,
         )
         list_runs = getattr(ci_store, "list_runs_for_branch", None)
-        if list_runs is None:
+        list_jobs = getattr(ci_store, "list_jobs_for_run", None)
+        rerun_job = getattr(ci_store, "rerun_job", None)
+        if list_runs is None or list_jobs is None or rerun_job is None:
             return False
-        default_branch = getattr(repo_cfg, "default_branch", None) or "main"
-        runs = list_runs(repo_cfg.github, default_branch, event="push", limit=1) or []
+        runs = list_runs(repo_cfg.github, default_branch, event="push", limit=20) or []
         if not runs:
             return False
-        latest = runs[0]
-        if latest.conclusion in (None, "success"):
-            # The live base genuinely isn't failing right now — nothing to
-            # rerun, and the caller's own streak reading is a different
-            # question (a PAST confirmed-red skip) this live read cannot
-            # retroactively undo either way.
+
+        # Every distinct workflow's own newest run, not just whichever run
+        # this list happened to put first — see docstring.
+        latest_by_workflow: dict[str, Any] = {}
+        for run in runs:
+            existing = latest_by_workflow.get(run.name)
+            if existing is None or (run.created_at or 0.0) > (existing.created_at or 0.0):
+                latest_by_workflow[run.name] = run
+
+        cancelled: list[tuple[Any, Any]] = []  # (run, job) pairs
+        for run in latest_by_workflow.values():
+            if run.conclusion in (None, "success"):
+                continue
+            jobs = list_jobs(repo_cfg.github, run.run_id) or []
+            if not jobs:
+                # Unreadable — "can't tell" must never relax a real
+                # suppression on absent evidence, the same false-negative
+                # bias `base_branch_run_jobs_are_red` itself documents.
+                return False
+            if base_branch_run_jobs_are_red(jobs):
+                return False
+            cancelled.extend(
+                (run, job) for job in jobs if job.conclusion == "cancelled" and job.job_id
+            )
+        if not cancelled:
             return False
 
-        list_jobs = getattr(ci_store, "list_jobs_for_run", None)
-        if list_jobs is None:
-            return False
-        jobs = list_jobs(repo_cfg.github, latest.run_id) or []
-        if not jobs:
-            return False
-        if base_branch_run_jobs_are_red(jobs):
-            return False
-
-        cancelled_jobs = [
-            j for j in jobs if j.conclusion in ("cancelled", "skipped") and j.job_id
-        ]
-        if not cancelled_jobs:
-            return False
-
-        counter_key = _base_workflow_rerun_counter_key(repo_name, latest.run_id)
+        row_key = _base_workflow_rerun_row_key(repo_name)
+        # #4292-style pruning: a fresh base commit always starts its own
+        # fresh budget, so the OLD commit's counter never has to linger
+        # once a newer one is live.
+        prune_stale_head_sha_counters(
+            "baseline-red", row_key, _BASE_WORKFLOW_RERUN_NAMESPACE,
+            keep_sha=base_head_sha,
+        )
+        counter_key = _base_workflow_rerun_counter_key(row_key, base_head_sha)
         prior = board_doctor_row_state("baseline-red", counter_key) or None
         attempts_already = int(prior.get("count", 0)) if prior else 0
+
         if attempts_already >= MAX_CI_STUCK_RERUNS:
-            return True
+            # Past the cap: never a silent `True` forever (#4510 review) —
+            # returning `False` here keeps *repo_name* in `blocked_streaks`,
+            # so it gets the SAME collapsed `baseline_red_rows` alert (and
+            # that alert's own backoff/escalation, via `coord.board_doctor.
+            # sweep`'s ordinary ALERT-tier path) any other still-red repo
+            # does. A second, independent escalation on the identical
+            # ``("baseline-red", f"{repo_name}#0")`` row here would only
+            # cross-talk with that alert's own backoff bookkeeping, not add
+            # a new human-facing signal — an audit/log trail of WHY is
+            # enough for an operator reading `coord drive-queue doctor-log`.
+            if not dry_run:
+                from coord.audit import record_audit  # noqa: PLC0415
+
+                record_audit(
+                    tier="operational",
+                    category="board_doctor",
+                    event_type="base_workflow_rerun_cap_reached",
+                    actor="daemon",
+                    summary=(
+                        f"board-doctor base-workflow rerun cap reached "
+                        f"({attempts_already}/{MAX_CI_STUCK_RERUNS}) for "
+                        f"{repo_name}'s {default_branch} at "
+                        f"{base_head_sha[:12]} — still cancelled-only; "
+                        "needs a human look at the runner (#4510)"
+                    ),
+                    repo=repo_name,
+                    issue=None,
+                    details={"base_head_sha": base_head_sha},
+                )
+                import click  # noqa: PLC0415
+
+                click.echo(
+                    "warning: board-doctor base-workflow rerun cap reached "
+                    f"for {repo_name} (base {base_head_sha[:12]}) — "
+                    "leaving the baseline-red streak in place",
+                    err=True,
+                )
+            return False
+
+        if dry_run:
+            # #4510 review: `collect_rows`/`_collect_rows_with_board` is a
+            # pure, read-only walk — `--dry-run` must reach no live
+            # mutation. Everything above this point is a `gh`/board READ;
+            # the rerun itself and its bookkeeping are the only writes,
+            # and they stop here.
+            return False
 
         authorize_sweep_action("ci_rerun")
-        rerun_job = getattr(ci_store, "rerun_job", None)
-        if rerun_job is None:
-            return False
-        fired = False
-        for job in cancelled_jobs:
+        fired_jobs: list[Any] = []
+        for run, job in cancelled:
             try:
-                if rerun_job(repo_cfg.github, latest.run_id, job.job_id):
-                    fired = True
+                if rerun_job(repo_cfg.github, run.run_id, job.job_id):
+                    fired_jobs.append(job)
             except Exception:  # noqa: BLE001 — best-effort; one job's rerun failing
                 # must not stop the others from getting their own attempt.
                 continue
-        if not fired:
+        if not fired_jobs:
             return False
 
         record_board_doctor_observation(
@@ -4612,7 +4693,7 @@ def base_workflow_cancelled_only_rerun(repo_name: str, config: Any) -> bool:
 
         from coord.audit import record_audit  # noqa: PLC0415
 
-        job_names = ", ".join(j.name for j in cancelled_jobs)
+        job_names = ", ".join(j.name for j in fired_jobs)
         record_audit(
             tier="operational",
             category="board_doctor",
@@ -4620,20 +4701,20 @@ def base_workflow_cancelled_only_rerun(repo_name: str, config: Any) -> bool:
             actor="daemon",
             summary=(
                 f"board-doctor requested rerun of {job_names} on "
-                f"{repo_name}'s {default_branch} run {latest.run_id} — "
+                f"{repo_name}'s {default_branch} at {base_head_sha[:12]} — "
                 "cancelled-only, not a real failure (#4510) "
                 f"({attempts_already + 1}/{MAX_CI_STUCK_RERUNS} reruns "
-                "spent for this run)"
+                "spent for this base commit)"
             ),
             repo=repo_name,
             issue=None,
-            details={"run_id": latest.run_id, "jobs": job_names},
+            details={"base_head_sha": base_head_sha, "jobs": job_names},
         )
         import click  # noqa: PLC0415
 
         click.echo(
             f"warning: board-doctor requested rerun of {job_names} on "
-            f"{repo_name}'s {default_branch} run {latest.run_id} — "
+            f"{repo_name}'s {default_branch} at {base_head_sha[:12]} — "
             "cancelled-only, not evidence the base is red (#4510)",
             err=True,
         )

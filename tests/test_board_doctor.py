@@ -3063,15 +3063,28 @@ class TestBaselineRedRows:
 
 class TestBaseWorkflowCancelledOnlyRerun:
     """#4510 (quadraui#4026): a base-branch workflow run whose only
-    non-success jobs are cancelled is not a red base — rerun it instead."""
+    non-success jobs are cancelled is not a red base — rerun it instead.
+
+    Every test ties the live GH read to the SAME commit the streak's own
+    LOCAL evidence is about (#4510 review, blocking finding 1): a
+    *board* carrying a ``baseline_red``-confirmed verdict whose
+    ``test_base_sha`` matches the mocked ``get_branch_sha`` return, unless
+    a test is specifically about that tie-in failing to hold.
+    """
+
+    REPO_GITHUB = "acme/quadraui"
+    BASE_SHA = "a" * 40
 
     @staticmethod
-    def _run(run_id: str = "100", conclusion: str | None = "failure") -> "RunSummary":
+    def _run(
+        run_id: str = "100", conclusion: str | None = "failure", name: str = "macOS",
+        created_at: float = 0.0,
+    ) -> "RunSummary":
         from coord.ci_store import RunSummary
 
         return RunSummary(
-            run_id=run_id, name="macOS", status="completed", conclusion=conclusion,
-            event="push", branch="develop", url="", created_at=0.0,
+            run_id=run_id, name=name, status="completed", conclusion=conclusion,
+            event="push", branch="develop", url="", created_at=created_at,
         )
 
     @staticmethod
@@ -3080,7 +3093,7 @@ class TestBaseWorkflowCancelledOnlyRerun:
 
         return JobRun(name=name, conclusion=conclusion, runner_name="", steps=[], job_id=job_id)
 
-    def _fake_ci(self, *, runs, jobs_by_run, rerun_calls):
+    def _fake_ci(self, *, runs, jobs_by_run, rerun_calls, rerun_ok=True):
         class _FakeCi:
             def list_runs_for_branch(self, repo, branch, *, event=None, limit=20):
                 return runs
@@ -3090,12 +3103,27 @@ class TestBaseWorkflowCancelledOnlyRerun:
 
             def rerun_job(self, repo, run_id, job_id):
                 rerun_calls.append((repo, run_id, job_id))
-                return True
+                return rerun_ok
 
         return _FakeCi()
 
     def _config(self) -> Config:
-        return Config(repos=[Repo(name="quadraui", github="acme/quadraui")], machines=[])
+        return Config(repos=[Repo(name="quadraui", github=self.REPO_GITHUB)], machines=[])
+
+    def _board_with_red_streak(self, *, test_base_sha: str | None) -> Board:
+        return Board(
+            active=[],
+            completed=[
+                Assignment(
+                    machine_name="m1", repo_name="quadraui", issue_number=1,
+                    issue_title="t", type="work", test_state="skipped",
+                    test_confirmation="baseline_red", test_base_sha=test_base_sha,
+                ),
+            ],
+        )
+
+    def _mock_branch_sha(self, monkeypatch, sha: str | None) -> None:
+        monkeypatch.setattr("coord.github_ops.get_branch_sha", lambda *a, **k: sha)
 
     def test_cancelled_only_jobs_trigger_a_bounded_rerun_and_read_as_not_red(
         self, monkeypatch,
@@ -3115,12 +3143,14 @@ class TestBaseWorkflowCancelledOnlyRerun:
                 runs=[run], jobs_by_run={"100": jobs}, rerun_calls=rerun_calls,
             ),
         )
+        self._mock_branch_sha(monkeypatch, self.BASE_SHA)
+        board = self._board_with_red_streak(test_base_sha=self.BASE_SHA)
 
-        result = base_workflow_cancelled_only_rerun("quadraui", self._config())
+        result = base_workflow_cancelled_only_rerun("quadraui", self._config(), board)
 
         assert result is True
         assert rerun_calls == [
-            ("acme/quadraui", "100", "1"), ("acme/quadraui", "100", "2"),
+            (self.REPO_GITHUB, "100", "1"), (self.REPO_GITHUB, "100", "2"),
         ]
 
     def test_a_genuine_failure_job_still_reads_as_red(self, monkeypatch) -> None:
@@ -3139,8 +3169,10 @@ class TestBaseWorkflowCancelledOnlyRerun:
                 runs=[run], jobs_by_run={"100": jobs}, rerun_calls=rerun_calls,
             ),
         )
+        self._mock_branch_sha(monkeypatch, self.BASE_SHA)
+        board = self._board_with_red_streak(test_base_sha=self.BASE_SHA)
 
-        result = base_workflow_cancelled_only_rerun("quadraui", self._config())
+        result = base_workflow_cancelled_only_rerun("quadraui", self._config(), board)
 
         assert result is False
         assert rerun_calls == []
@@ -3156,8 +3188,10 @@ class TestBaseWorkflowCancelledOnlyRerun:
                 runs=[], jobs_by_run={}, rerun_calls=rerun_calls,
             ),
         )
+        self._mock_branch_sha(monkeypatch, self.BASE_SHA)
+        board = self._board_with_red_streak(test_base_sha=self.BASE_SHA)
 
-        result = base_workflow_cancelled_only_rerun("quadraui", self._config())
+        result = base_workflow_cancelled_only_rerun("quadraui", self._config(), board)
 
         assert result is False
         assert rerun_calls == []
@@ -3176,13 +3210,160 @@ class TestBaseWorkflowCancelledOnlyRerun:
                 runs=[run], jobs_by_run={}, rerun_calls=rerun_calls,
             ),
         )
+        self._mock_branch_sha(monkeypatch, self.BASE_SHA)
+        board = self._board_with_red_streak(test_base_sha=self.BASE_SHA)
 
-        result = base_workflow_cancelled_only_rerun("quadraui", self._config())
+        result = base_workflow_cancelled_only_rerun("quadraui", self._config(), board)
 
         assert result is False
         assert rerun_calls == []
 
-    def test_rerun_budget_for_one_run_is_bounded(self, monkeypatch) -> None:
+    def test_no_evidence_tying_the_streak_to_a_commit_leaves_it_untouched(
+        self, monkeypatch,
+    ) -> None:
+        """#4510 review (blocking finding 1): an empty board (no
+        ``test_base_sha`` recorded anywhere) must never read as "any
+        commit matches" — this never even reaches a live `gh` call."""
+        from coord import ci_store as ci_store_mod
+        from coord.board_doctor_policy import base_workflow_cancelled_only_rerun
+
+        rerun_calls: list[tuple[str, str, str]] = []
+        run = self._run()
+        jobs = [self._job("gallery capture (macos)", "cancelled", "2")]
+        list_calls: list[str] = []
+
+        def _fake_build(*a, **k):
+            list_calls.append("called")
+            return self._fake_ci(runs=[run], jobs_by_run={"100": jobs}, rerun_calls=rerun_calls)
+
+        monkeypatch.setattr(ci_store_mod, "build_ci_store", _fake_build)
+        self._mock_branch_sha(monkeypatch, self.BASE_SHA)
+        board = Board(active=[], completed=[])
+
+        result = base_workflow_cancelled_only_rerun("quadraui", self._config(), board)
+
+        assert result is False
+        assert rerun_calls == []
+        assert list_calls == []
+
+    def test_a_base_that_has_moved_past_the_streaks_evidence_is_not_overridden(
+        self, monkeypatch,
+    ) -> None:
+        """#4510 review (blocking finding 1): the streak's own evidence is
+        about an OLDER commit than the base's current tip — a live read of
+        the CURRENT tip says nothing about that streak."""
+        from coord import ci_store as ci_store_mod
+        from coord.board_doctor_policy import base_workflow_cancelled_only_rerun
+
+        rerun_calls: list[tuple[str, str, str]] = []
+        run = self._run()
+        jobs = [self._job("gallery capture (macos)", "cancelled", "2")]
+        list_calls: list[str] = []
+
+        def _fake_build(*a, **k):
+            list_calls.append("called")
+            return self._fake_ci(runs=[run], jobs_by_run={"100": jobs}, rerun_calls=rerun_calls)
+
+        monkeypatch.setattr(ci_store_mod, "build_ci_store", _fake_build)
+        self._mock_branch_sha(monkeypatch, "c" * 40)  # current tip != streak's SHA
+        board = self._board_with_red_streak(test_base_sha=self.BASE_SHA)
+
+        result = base_workflow_cancelled_only_rerun("quadraui", self._config(), board)
+
+        assert result is False
+        assert rerun_calls == []
+        assert list_calls == []
+
+    def test_a_red_run_on_another_workflow_is_never_masked_by_a_cancelled_one(
+        self, monkeypatch,
+    ) -> None:
+        """#4510 review (blocking finding 1): a repo with several
+        workflows per push — a cancelled-only `macOS` run must never hide
+        a genuinely red `CI` run on the identical push."""
+        from coord import ci_store as ci_store_mod
+        from coord.board_doctor_policy import base_workflow_cancelled_only_rerun
+
+        rerun_calls: list[tuple[str, str, str]] = []
+        macos_run = self._run(run_id="100", name="macOS", conclusion="failure", created_at=2.0)
+        ci_run = self._run(run_id="200", name="CI", conclusion="failure", created_at=1.0)
+        jobs_by_run = {
+            "100": [self._job("gallery capture (macos)", "cancelled", "2")],
+            "200": [self._job("test (3.12)", "failure", "3")],
+        }
+        monkeypatch.setattr(
+            ci_store_mod, "build_ci_store",
+            lambda *a, **k: self._fake_ci(
+                runs=[macos_run, ci_run], jobs_by_run=jobs_by_run, rerun_calls=rerun_calls,
+            ),
+        )
+        self._mock_branch_sha(monkeypatch, self.BASE_SHA)
+        board = self._board_with_red_streak(test_base_sha=self.BASE_SHA)
+
+        result = base_workflow_cancelled_only_rerun("quadraui", self._config(), board)
+
+        assert result is False
+        assert rerun_calls == []
+
+    def test_skipped_jobs_are_not_rerun(self, monkeypatch) -> None:
+        """Non-blocking review note: a `skipped` job is normally an
+        intentional ``if:`` guard, so only `cancelled` jobs get a rerun
+        request — `skipped` still reads as not-red in the classifier."""
+        from coord import ci_store as ci_store_mod
+        from coord.board_doctor_policy import base_workflow_cancelled_only_rerun
+
+        rerun_calls: list[tuple[str, str, str]] = []
+        run = self._run()
+        jobs = [
+            self._job("macos (build, test, clippy)", "cancelled", "1"),
+            self._job("gallery capture (macos)", "skipped", "2"),
+        ]
+        monkeypatch.setattr(
+            ci_store_mod, "build_ci_store",
+            lambda *a, **k: self._fake_ci(
+                runs=[run], jobs_by_run={"100": jobs}, rerun_calls=rerun_calls,
+            ),
+        )
+        self._mock_branch_sha(monkeypatch, self.BASE_SHA)
+        board = self._board_with_red_streak(test_base_sha=self.BASE_SHA)
+
+        result = base_workflow_cancelled_only_rerun("quadraui", self._config(), board)
+
+        assert result is True
+        assert rerun_calls == [(self.REPO_GITHUB, "100", "1")]
+
+    def test_dry_run_fires_no_live_mutation(self, monkeypatch) -> None:
+        """#4510 review (blocking finding 2): `--dry-run` must reach no
+        `CiStore.rerun_job` call and leave the streak's suppression
+        unchanged (the caller still folds this repo into the collapsed
+        alert, same as before this classifier ran)."""
+        from coord import ci_store as ci_store_mod
+        from coord.board_doctor_policy import base_workflow_cancelled_only_rerun
+
+        rerun_calls: list[tuple[str, str, str]] = []
+        run = self._run()
+        jobs = [
+            self._job("macos (build, test, clippy)", "cancelled", "1"),
+            self._job("gallery capture (macos)", "cancelled", "2"),
+        ]
+        monkeypatch.setattr(
+            ci_store_mod, "build_ci_store",
+            lambda *a, **k: self._fake_ci(
+                runs=[run], jobs_by_run={"100": jobs}, rerun_calls=rerun_calls,
+            ),
+        )
+        self._mock_branch_sha(monkeypatch, self.BASE_SHA)
+        board = self._board_with_red_streak(test_base_sha=self.BASE_SHA)
+
+        result = base_workflow_cancelled_only_rerun(
+            "quadraui", self._config(), board, dry_run=True,
+        )
+
+        assert result is False
+        assert rerun_calls == []
+
+    def test_rerun_budget_for_one_base_commit_is_bounded_and_escalates_past_cap(
+        self, monkeypatch,
+    ) -> None:
         from coord import ci_store as ci_store_mod
         from coord.board_doctor_policy import base_workflow_cancelled_only_rerun
         from coord.merge_queue import MAX_CI_STUCK_RERUNS
@@ -3196,19 +3377,23 @@ class TestBaseWorkflowCancelledOnlyRerun:
                 runs=[run], jobs_by_run={"100": jobs}, rerun_calls=rerun_calls,
             ),
         )
+        self._mock_branch_sha(monkeypatch, self.BASE_SHA)
         config = self._config()
+        board = self._board_with_red_streak(test_base_sha=self.BASE_SHA)
 
-        # Spend the cap once per the run's own budget...
+        # Spend the cap once per the base commit's own budget...
         for _ in range(MAX_CI_STUCK_RERUNS):
-            assert base_workflow_cancelled_only_rerun("quadraui", config) is True
+            assert base_workflow_cancelled_only_rerun("quadraui", config, board) is True
 
         spent_calls = len(rerun_calls)
         assert spent_calls > 0
 
-        # ...and a sweep past the cap still reports "not reliably red" (so
-        # the caller keeps excluding the repo from this sweep's suppression)
-        # without spending a further live rerun against the SAME run.
-        assert base_workflow_cancelled_only_rerun("quadraui", config) is True
+        # #4510 review (blocking finding 1): past the cap this reports
+        # `False` — never a silent `True` forever — so the ordinary
+        # baseline-red alert path keeps the repo flagged red instead of
+        # this bypass quietly releasing it, while spending no further
+        # live rerun against the SAME base commit.
+        assert base_workflow_cancelled_only_rerun("quadraui", config, board) is False
         assert len(rerun_calls) == spent_calls
 
     def test_suppression_is_withdrawn_for_a_cancelled_only_base_run(
@@ -3237,6 +3422,7 @@ class TestBaseWorkflowCancelledOnlyRerun:
             self._job("macos (build, test, clippy)", "cancelled", "1"),
             self._job("gallery capture (macos)", "cancelled", "2"),
         ]
+        board = self._board_with_red_streak(test_base_sha=self.BASE_SHA)
 
         monkeypatch.setattr(board_doctor_mod, "merge_queue_rows", lambda *a, **k: [])
         monkeypatch.setattr(board_doctor_mod, "merged_partial_rows", lambda *a, **k: [])
@@ -3264,7 +3450,7 @@ class TestBaseWorkflowCancelledOnlyRerun:
         monkeypatch.setattr(
             "coord.state.baseline_red_streaks", lambda: {"quadraui": 5},
         )
-        monkeypatch.setattr("coord.state.build_board", lambda: Board(active=[], completed=[]))
+        monkeypatch.setattr("coord.state.build_board", lambda: board)
         monkeypatch.setattr(
             "coord.state.list_drive_queue", lambda: [e.__dict__ for e in entries],
         )
@@ -3280,14 +3466,99 @@ class TestBaseWorkflowCancelledOnlyRerun:
                 runs=[run], jobs_by_run={"100": jobs}, rerun_calls=rerun_calls,
             ),
         )
+        self._mock_branch_sha(monkeypatch, self.BASE_SHA)
 
-        config = Config(repos=[Repo(name="quadraui", github="acme/quadraui")], machines=[])
+        config = Config(repos=[Repo(name="quadraui", github=self.REPO_GITHUB)], machines=[])
         rows = board_doctor_mod.collect_rows(config=config)
 
         row = next(r for r in rows if r.key == "quadraui#4026")
         assert row.suppressed is False
         assert not any(r.queue == "baseline-red" for r in rows)
         assert rerun_calls
+
+    def test_dry_run_does_not_fire_a_live_mutation_through_collect_rows(
+        self, monkeypatch,
+    ) -> None:
+        """#4510 review (blocking finding 2): `collect_rows`/
+        `_collect_rows_with_board` is documented as a pure, read-only
+        walk — ``dry_run=True`` must reach no `CiStore.rerun_job` call,
+        even though the repo is past `baseline_red_merge_blocked`'s
+        limit."""
+        import coord.board_doctor as board_doctor_mod
+        from coord import ci_store as ci_store_mod
+
+        entries = [QueueEntry(repo="quadraui", issue=4026, state=STATE_BLOCKED)]
+        episodes = [{
+            "key": "quadraui#4026",
+            "state": STATE_BLOCKED,
+            "diagnosed_cause": queue_diagnose.CAUSE_NO_PR,
+            "diagnosis_confidence": queue_diagnose.CONFIDENCE_HIGH,
+            "diagnosis_evidence": (),
+            "resolved": False,
+            "diagnoses": 1,
+        }]
+        rerun_calls: list[tuple[str, str, str]] = []
+        run = self._run()
+        jobs = [
+            self._job("macos (build, test, clippy)", "cancelled", "1"),
+            self._job("gallery capture (macos)", "cancelled", "2"),
+        ]
+        board = self._board_with_red_streak(test_base_sha=self.BASE_SHA)
+
+        monkeypatch.setattr(board_doctor_mod, "merge_queue_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "merged_partial_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "no_progress_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "smoke_no_verdict_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "stranded_prereq_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "branch_merged_guard_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "config_drift_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod.queue_diagnose, "run_pass", lambda *a, **k: [])
+        monkeypatch.setattr("coord.block_log.episodes", lambda *a, **k: episodes)
+        monkeypatch.setattr("coord.block_log.read_events", lambda *a, **k: [])
+        monkeypatch.setattr(
+            "coord.commands.drive_queue._fetch_board_view_with_retry",
+            lambda: (_ for _ in ()).throw(RuntimeError("no board view in this test")),
+        )
+        monkeypatch.setattr("coord.commands.drive_queue._local_host_id", lambda: "host")
+        monkeypatch.setattr("coord.drive.list_drive_sessions", lambda: [])
+        monkeypatch.setattr(
+            "coord.health.aggregate.local_fleet_health_block", lambda *a, **k: {},
+        )
+        monkeypatch.setattr("coord.merge_queue.load_queue", lambda: [])
+        monkeypatch.setattr(
+            "coord.state.baseline_red_merge_blocked", lambda *a, **k: True,
+        )
+        monkeypatch.setattr(
+            "coord.state.baseline_red_streaks", lambda: {"quadraui": 5},
+        )
+        monkeypatch.setattr("coord.state.build_board", lambda: board)
+        monkeypatch.setattr(
+            "coord.state.list_drive_queue", lambda: [e.__dict__ for e in entries],
+        )
+        monkeypatch.setattr("coord.drive_queue.entries_from_rows", lambda rows: entries)
+        monkeypatch.setattr("coord.drive_queue.read_systemd_max_parallel_flags", lambda: {})
+        monkeypatch.setattr(
+            "coord.drive_queue.fix_round_ceiling_blocked_for_issue",
+            lambda repo_name, issue_number: False,
+        )
+        monkeypatch.setattr(
+            ci_store_mod, "build_ci_store",
+            lambda *a, **k: self._fake_ci(
+                runs=[run], jobs_by_run={"100": jobs}, rerun_calls=rerun_calls,
+            ),
+        )
+        self._mock_branch_sha(monkeypatch, self.BASE_SHA)
+
+        config = Config(repos=[Repo(name="quadraui", github=self.REPO_GITHUB)], machines=[])
+        rows = board_doctor_mod.collect_rows(config=config, dry_run=True)
+
+        assert rerun_calls == []
+        row = next(r for r in rows if r.key == "quadraui#4026")
+        # Unchanged from before #4510 existed: `--dry-run` leaves the
+        # repo's existing suppression in place rather than previewing a
+        # live rerun it never actually fires.
+        assert row.suppressed is True
+        assert any(r.queue == "baseline-red" for r in rows)
 
 
 class TestBaselineRedConvergesLikeAnyOtherAlertRow:
