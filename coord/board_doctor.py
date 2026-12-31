@@ -3134,10 +3134,15 @@ def coord_bug_autofile_candidates(
     A decision whose ``key`` does not parse as ``repo#issue`` is dropped —
     a merge-queue row keyed some other way is not a shape this sweep's
     detail-location mapping was built against.
+
+    One incident per ``(repo, issue, cause)`` — the LATEST decision for
+    that combination wins (#4512 review: a stuck row's own `count=37`
+    escalation streak used to add one near-identical incident line per
+    decision in the 24h window, not one per genuinely distinct row).
     """
     from coord.state import board_doctor_decision_ts  # noqa: PLC0415
 
-    out: list[board_doctor_autofile.CoordBugIncident] = []
+    latest: dict[tuple[str, int, str], tuple[float, Mapping[str, Any]]] = {}
     for item in decisions:
         bug_cause = _coord_bug_cause_for_decision(item)
         if bug_cause is None:
@@ -3150,6 +3155,14 @@ def coord_bug_autofile_candidates(
             issue_number = int(issue_str)
         except ValueError:
             continue
+        ts = board_doctor_decision_ts(dict(item)) or 0.0
+        dedup_key = (repo_name, issue_number, bug_cause)
+        prior = latest.get(dedup_key)
+        if prior is None or ts >= prior[0]:
+            latest[dedup_key] = (ts, item)
+
+    out: list[board_doctor_autofile.CoordBugIncident] = []
+    for (repo_name, issue_number, bug_cause), (ts, item) in latest.items():
         out.append(
             board_doctor_autofile.CoordBugIncident(
                 repo=repo_name,
@@ -3161,7 +3174,7 @@ def coord_bug_autofile_candidates(
                     f"cause={item.get('cause')} action={item.get('action')} "
                     f"count={item.get('count')}"
                 ),
-                ts=board_doctor_decision_ts(dict(item)) or 0.0,
+                ts=ts,
                 streak=int(item.get("count") or 0),
             )
         )
