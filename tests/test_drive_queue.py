@@ -92,6 +92,7 @@ from coord.drive_queue import (
     unreachable_wait_remedy_command,
     validate_enqueue,
 )
+from coord.commands.drive_queue import _merged_pr_match as _REAL_MERGED_PR_MATCH
 from coord.branch_model import StackPrereqFacts
 from coord.entry_truth import (
     NEXT_ACTION_ESCALATE,
@@ -1655,6 +1656,14 @@ class TestOrderOnlyAfterCliFlag:
 
 
 class TestClosedOrMergedAddRefusalCli:
+    @pytest.fixture(autouse=True)
+    def _real_merged_pr_match(self, monkeypatch):
+        """Undo conftest's autouse "no merged PR" default so these tests
+        drive the real probe, with only its `gh` leaves mocked."""
+        monkeypatch.setattr(
+            "coord.commands.drive_queue._merged_pr_match", _REAL_MERGED_PR_MATCH
+        )
+
     @pytest.fixture
     def cli(self, tmp_path: Path):
         config_path = _launch_argv_config(tmp_path)
@@ -12276,7 +12285,7 @@ def test_closed_or_merged_add_refusal_folds_a_merged_pr_into_the_closed_message(
 
 
 def test_merged_pr_match_finds_an_already_merged_pr(monkeypatch):
-    from coord.commands.drive_queue import _merged_pr_match
+    _merged_pr_match = _REAL_MERGED_PR_MATCH
 
     monkeypatch.setattr(
         "coord.commands._common._load_config",
@@ -12304,7 +12313,7 @@ def test_merged_pr_match_finds_an_already_merged_pr(monkeypatch):
 
 
 def test_merged_pr_match_is_none_for_a_still_open_pr(monkeypatch):
-    from coord.commands.drive_queue import _merged_pr_match
+    _merged_pr_match = _REAL_MERGED_PR_MATCH
 
     monkeypatch.setattr(
         "coord.commands._common._load_config",
@@ -12329,7 +12338,7 @@ def test_merged_pr_match_is_none_for_a_still_open_pr(monkeypatch):
 
 
 def test_merged_pr_match_fails_open_on_an_unresolvable_repo(monkeypatch):
-    from coord.commands.drive_queue import _merged_pr_match
+    _merged_pr_match = _REAL_MERGED_PR_MATCH
 
     monkeypatch.setattr(
         "coord.commands._common._load_config",
@@ -12340,7 +12349,7 @@ def test_merged_pr_match_fails_open_on_an_unresolvable_repo(monkeypatch):
 
 
 def test_merged_pr_match_fails_open_on_a_gh_error(monkeypatch):
-    from coord.commands.drive_queue import _merged_pr_match
+    _merged_pr_match = _REAL_MERGED_PR_MATCH
 
     monkeypatch.setattr(
         "coord.commands._common._load_config",
