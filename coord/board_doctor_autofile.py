@@ -34,13 +34,18 @@ the SECOND (or later) occurrence of the same symptom.
 coordinator repo's own open, ``auto-filed``-labelled issues for a body
 carrying the SAME fingerprint marker (:func:`fingerprint_marker`). A match
 means a human (or an earlier sweep) already has this cause tracked, so the
-new incidents are appended as a comment instead of a second issue.
+new incidents are appended as a comment instead of a second issue — but
+only the incidents NOT already reported on that issue (every past
+filing/comment decision's own ``evidence`` list of :func:`_incident_key`
+values, read back through *reported_keys*): a row stuck for days gets
+exactly one comment per NEW incident, never one per sweep.
 
 **Cap.** Filing a brand-new issue (no existing marker match) is never
 capped — the daily cap governs only whether a freshly filed issue is also
 queued (``coord drive-queue add``). Once *max_per_day* new issues have been
 queued, a later filing in the same day still creates the issue but skips
-the queue step, and a single alert is sent for the day rather than one per
+the queue step, and a single alert is pushed through the existing phone-
+alert transport for the day (*send_cap_alert*) rather than one per
 over-cap filing.
 """
 
@@ -51,7 +56,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 log = logging.getLogger(__name__)
 
@@ -217,6 +222,31 @@ def parse_fingerprint_marker(body: str) -> str | None:
     ``None`` when it carries none."""
     match = _FINGERPRINT_MARKER_RE.search(body or "")
     return match.group(1) if match else None
+
+
+def _incident_key(inc: CoordBugIncident) -> str:
+    """A stable identity for ONE observed occurrence — *repo*, *issue* and
+    *ts* together — distinct from :func:`fingerprint`, which identifies the
+    recurring BUG rather than a single sighting of it.
+
+    Stored in a filed/commented decision's own ``evidence`` list so a LATER
+    sweep can tell which incidents already made it into an issue body or a
+    comment, and skip them (#4512 review) rather than repeating the same
+    rows on every sweep for as long as a row stays stuck.
+    """
+    return f"{inc.repo}#{inc.issue}@{inc.ts!r}"
+
+
+def _already_reported_keys(records: Sequence[Mapping[str, Any]]) -> set[str]:
+    """Every :func:`_incident_key` already written into *records*'
+    ``evidence`` lists — the union across every past filing/comment
+    decision this fingerprint's coordinator issue has on file."""
+    keys: set[str] = set()
+    for item in records:
+        for key in item.get("evidence") or ():
+            if isinstance(key, str):
+                keys.add(key)
+    return keys
 
 
 # ── grouping ─────────────────────────────────────────────────────────────
@@ -402,6 +432,38 @@ def _default_record(entry: dict) -> None:
     record_board_doctor_decision(entry)
 
 
+def _default_resolve_row_github_repo(repo_name: str) -> str:
+    """Fallback used only when no real resolver is injected: *repo_name*
+    unchanged. A real caller (:func:`coord.board_doctor.run_coord_bug_
+    autofile_sweep`) always injects the live config-backed resolver instead
+    (the row's OWN GitHub slug, not the coordinator repo's), so this is only
+    ever reached from a minimal test double with no config in hand."""
+    return repo_name
+
+
+def _default_reported_keys(coordinator_repo: str, coordinator_issue: int) -> set[str]:
+    from coord import state  # noqa: PLC0415
+
+    records = state.board_doctor_decisions(
+        repo=coordinator_repo,
+        issue=coordinator_issue,
+        actions=(ACTION_FILED_AND_QUEUED, ACTION_FILED_NOT_QUEUED, ACTION_COMMENTED),
+    )
+    return _already_reported_keys(records)
+
+
+def _default_send_cap_alert(title: str, body: str) -> bool:
+    """Push *title*/*body* straight through the existing phone-alert
+    transport (:func:`coord.notify._default_stalled_root_notifier`) — the
+    same direct-to-transport path `coord.notify.ensure_stalled_root_push`
+    already uses for an alert that needs its own delivery, outside the
+    once-ever notifier dedupe. Never raises: "not delivered" reads the same
+    as "notifications disabled" (see that function's own docstring)."""
+    from coord.notify import _default_stalled_root_notifier  # noqa: PLC0415
+
+    return _default_stalled_root_notifier(title, body)
+
+
 def _default_link_incident(
     incident: CoordBugIncident, *, github_repo: str, coordinator_issue: int,
 ) -> None:
@@ -467,6 +529,9 @@ def run_autofile_sweep(
     link_incident: Callable[..., None] | None = None,
     record: Callable[[dict], None] | None = None,
     decisions_since: Callable[[float], list[dict]] | None = None,
+    resolve_row_github_repo: Callable[[str], str] | None = None,
+    reported_keys: Callable[[str, int], set[str]] | None = None,
+    send_cap_alert: Callable[[str, str], bool] | None = None,
 ) -> list[dict[str, Any]]:
     """File or comment on a code-coordinator issue for every eligible,
     triggering fingerprint group in *incidents*, under the daily cap.
@@ -478,7 +543,20 @@ def run_autofile_sweep(
     "coordinator_issue"}``. A group that never triggers (one row, no
     escalation streak past the threshold) or whose cause is not on
     :data:`AUTO_FILE_ALLOWLIST` produces no result at all — it is simply
-    left for the ordinary per-row tiers.
+    left for the ordinary per-row tiers. A group that DOES trigger but
+    whose every incident was already reported on a prior sweep (every
+    :func:`_incident_key` already present in *reported_keys*' answer)
+    also produces no result — nothing new to say, so nothing is said.
+
+    *resolve_row_github_repo* maps a triggering incident's OWN local
+    ``coordinator.yml`` repo name to ITS GitHub slug, for the "tracked as
+    #N" comment :func:`_default_link_incident` posts back on the row's own
+    issue — that comment belongs on the row's repo, never on
+    *coordinator_github_repo* (#4512 review: posting it on the
+    coordinator repo put the comment on an unrelated issue number there).
+    Defaults to the identity function, which is only ever reached from a
+    minimal test double with no config in hand; a real caller always
+    injects the config-backed resolver.
 
     Every write below — creating the coordinator issue, commenting on it,
     linking a triggering row's own issue back to it, and queuing the new
@@ -501,6 +579,9 @@ def run_autofile_sweep(
     _link_incident = link_incident or _default_link_incident
     _record = record or _default_record
     _decisions_since = decisions_since or _default_decisions_since
+    _resolve_row_github_repo = resolve_row_github_repo or _default_resolve_row_github_repo
+    _reported_keys = reported_keys or _default_reported_keys
+    _send_cap_alert = send_cap_alert or _default_send_cap_alert
 
     def _authorize() -> None:
         from coord.board_doctor_permissions import authorize_sweep_action  # noqa: PLC0415
@@ -548,35 +629,53 @@ def run_autofile_sweep(
 
         existing = _find_existing(fp)
         if existing is not None:
+            already_reported = _reported_keys(coordinator_repo, existing)
+            new_incidents = [
+                inc for inc in group if _incident_key(inc) not in already_reported
+            ]
+            if not new_incidents:
+                # Every incident in this fingerprint's group was already
+                # reported on #existing by a prior sweep — nothing new to
+                # say, so nothing is said (#4512 review: a stuck row was
+                # otherwise re-commented on every sweep for as long as it
+                # stayed stuck).
+                continue
+            new_issue_numbers = sorted(_distinct_rows(new_incidents))
             if dry_run:
                 results.append({
                     "cause": cause, "fingerprint": fp,
-                    "issue_numbers": issue_numbers, "action": ACTION_WOULD_COMMENT,
+                    "issue_numbers": new_issue_numbers, "action": ACTION_WOULD_COMMENT,
                     "detail": detail, "coordinator_issue": existing,
                 })
                 continue
             try:
                 _authorize()
                 _post_comment(
-                    coordinator_github_repo, existing, build_comment_body(fp=fp, new_incidents=group),
+                    coordinator_github_repo, existing,
+                    build_comment_body(fp=fp, new_incidents=new_incidents),
                 )
             except Exception as exc:  # noqa: BLE001 — recorded, never raised
                 results.append({
                     "cause": cause, "fingerprint": fp,
-                    "issue_numbers": issue_numbers, "action": ACTION_FILE_FAILED,
+                    "issue_numbers": new_issue_numbers, "action": ACTION_FILE_FAILED,
                     "detail": str(exc), "coordinator_issue": existing,
                 })
                 continue
-            for inc in group:
-                _link_incident(inc, github_repo=coordinator_github_repo, coordinator_issue=existing)
+            for inc in new_incidents:
+                _link_incident(
+                    inc,
+                    github_repo=_resolve_row_github_repo(inc.repo),
+                    coordinator_issue=existing,
+                )
             _record({
                 "queue": "drive-queue",
                 "key": f"{coordinator_repo}#{existing}",
                 "cause": cause, "tier": "alert", "action": ACTION_COMMENTED,
-                "count": len(group), "escalated": True, "dry_run": False,
+                "count": len(new_incidents), "escalated": True, "dry_run": False,
+                "evidence": [_incident_key(inc) for inc in new_incidents],
             })
             results.append({
-                "cause": cause, "fingerprint": fp, "issue_numbers": issue_numbers,
+                "cause": cause, "fingerprint": fp, "issue_numbers": new_issue_numbers,
                 "action": ACTION_COMMENTED, "detail": detail, "coordinator_issue": existing,
             })
             continue
@@ -615,6 +714,19 @@ def run_autofile_sweep(
                     new_issue, exc, exc_info=True,
                 )
         elif not cap_alert_sent_today:
+            try:
+                _send_cap_alert(
+                    "board-doctor: coord-bug cap reached",
+                    f"#{new_issue} ({cause!r}) was filed but not queued — "
+                    f"{max_per_day}/{max_per_day} auto-filed issues already "
+                    f"queued today. Run `coord drive-queue add "
+                    f"{coordinator_repo} {new_issue}` by hand.",
+                )
+            except Exception:  # noqa: BLE001 — the issue is filed regardless
+                log.warning(
+                    "board-doctor auto-file: cap alert delivery failed for #%s",
+                    new_issue, exc_info=True,
+                )
             _record({
                 "queue": "drive-queue",
                 "key": f"{coordinator_repo}#{new_issue}",
@@ -624,12 +736,17 @@ def run_autofile_sweep(
             cap_alert_sent_today = True
 
         for inc in group:
-            _link_incident(inc, github_repo=coordinator_github_repo, coordinator_issue=new_issue)
+            _link_incident(
+                inc,
+                github_repo=_resolve_row_github_repo(inc.repo),
+                coordinator_issue=new_issue,
+            )
         _record({
             "queue": "drive-queue",
             "key": f"{coordinator_repo}#{new_issue}",
             "cause": cause, "tier": "alert", "action": action,
             "count": len(group), "escalated": True, "dry_run": False,
+            "evidence": [_incident_key(inc) for inc in group],
         })
         results.append({
             "cause": cause, "fingerprint": fp, "issue_numbers": issue_numbers,

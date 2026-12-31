@@ -70,6 +70,29 @@ class FakeRecorder:
     def decisions_since(self, _since: float) -> list[dict]:
         return list(self.decisions)
 
+    def reported_keys(self, coordinator_repo: str, coordinator_issue: int) -> set[str]:
+        """Stand-in for :func:`autofile._default_reported_keys` — scans
+        the SAME decisions this fake already records, the way the real
+        default scans ``coord.state.board_doctor_decisions``."""
+        target = f"{coordinator_repo}#{coordinator_issue}"
+        keys: set[str] = set()
+        for entry in self.decisions:
+            if entry.get("key") != target:
+                continue
+            for key in entry.get("evidence") or ():
+                if isinstance(key, str):
+                    keys.add(key)
+        return keys
+
+
+class FakeAlerter:
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, str]] = []
+
+    def send(self, title: str, body: str) -> bool:
+        self.sent.append((title, body))
+        return True
+
 
 def _incident(
     repo: str,
@@ -84,10 +107,13 @@ def _incident(
     )
 
 
-def _harness() -> tuple[FakeGithub, FakeQueue, FakeRecorder, dict]:
+def _harness(
+    *, link_incident=None,
+) -> tuple[FakeGithub, FakeQueue, FakeRecorder, FakeAlerter, dict]:
     gh = FakeGithub()
     queue = FakeQueue()
     rec = FakeRecorder()
+    alerter = FakeAlerter()
     kwargs: dict = dict(
         coordinator_repo="claude-coordinator",
         coordinator_github_repo="JDonaghy/code-coordinator",
@@ -96,11 +122,13 @@ def _harness() -> tuple[FakeGithub, FakeQueue, FakeRecorder, dict]:
         create_issue=gh.create_issue,
         post_comment=gh.post_comment,
         drive_queue_add=queue.add,
-        link_incident=lambda *_a, **_k: None,
+        link_incident=link_incident if link_incident is not None else (lambda *_a, **_k: None),
         record=rec.record,
         decisions_since=rec.decisions_since,
+        reported_keys=rec.reported_keys,
+        send_cap_alert=alerter.send,
     )
-    return gh, queue, rec, kwargs
+    return gh, queue, rec, alerter, kwargs
 
 
 # ── the mechanism's own vocabulary ──────────────────────────────────────
@@ -143,7 +171,7 @@ def test_file_coord_bug_is_a_safe_tier_action() -> None:
 
 
 def test_two_distinct_rows_same_cause_files_one_issue_and_queues_it() -> None:
-    gh, queue, rec, kwargs = _harness()
+    gh, queue, rec, _alerter, kwargs = _harness()
     incidents = [_incident("quadraui", 4003), _incident("quadraui", 4046)]
 
     results = autofile.run_autofile_sweep(incidents, **kwargs)
@@ -163,7 +191,7 @@ def test_two_distinct_rows_same_cause_files_one_issue_and_queues_it() -> None:
 
 
 def test_single_row_below_the_escalation_streak_never_triggers() -> None:
-    _gh, queue, _rec, kwargs = _harness()
+    _gh, queue, _rec, _alerter, kwargs = _harness()
     incidents = [_incident("quadraui", 4003, streak=1)]
 
     results = autofile.run_autofile_sweep(incidents, **kwargs)
@@ -173,7 +201,7 @@ def test_single_row_below_the_escalation_streak_never_triggers() -> None:
 
 
 def test_single_row_past_the_ladders_top_triggers_on_its_own() -> None:
-    gh, _queue, _rec, kwargs = _harness()
+    gh, _queue, _rec, _alerter, kwargs = _harness()
     incidents = [_incident("quadraui", 4003, streak=999)]
 
     results = autofile.run_autofile_sweep(
@@ -189,7 +217,7 @@ def test_single_row_past_the_ladders_top_triggers_on_its_own() -> None:
 
 
 def test_third_row_same_fingerprint_comments_instead_of_filing() -> None:
-    gh, queue, rec, kwargs = _harness()
+    gh, queue, _rec, _alerter, kwargs = _harness()
     first = autofile.run_autofile_sweep(
         [_incident("quadraui", 4003), _incident("quadraui", 4046)], **kwargs
     )
@@ -208,17 +236,68 @@ def test_third_row_same_fingerprint_comments_instead_of_filing() -> None:
     assert len(second) == 1
     assert second[0]["action"] == autofile.ACTION_COMMENTED
     assert second[0]["coordinator_issue"] == coord_issue
+    assert second[0]["issue_numbers"] == [("quadraui", 4090)]
     assert len(gh.issues) == 1  # no second issue filed
+    # Only the NEW incident is reported — #4512 review: 4003/4046 were
+    # already reported by the first sweep and must not repeat.
     assert "quadraui#4090" in gh.comments[coord_issue][0]
+    assert "quadraui#4003" not in gh.comments[coord_issue][0]
+    assert "quadraui#4046" not in gh.comments[coord_issue][0]
     # The comment never re-queues — queuing only ever happens on a fresh file.
     assert queue.added == [("claude-coordinator", coord_issue)]
+
+
+def test_a_group_with_nothing_new_reports_and_writes_nothing() -> None:
+    """Every incident of this fingerprint was already reported — the
+    SAME set of rows recurring on consecutive sweeps must not add another
+    comment (#4512 review)."""
+    gh, queue, rec, _alerter, kwargs = _harness()
+    first = autofile.run_autofile_sweep(
+        [_incident("quadraui", 4003), _incident("quadraui", 4046)], **kwargs
+    )
+    coord_issue = first[0]["coordinator_issue"]
+    comments_before = len(gh.comments.get(coord_issue, []))
+    decisions_before = len(rec.decisions)
+
+    second = autofile.run_autofile_sweep(
+        [_incident("quadraui", 4003), _incident("quadraui", 4046)], **kwargs
+    )
+
+    assert second == []
+    assert len(gh.comments.get(coord_issue, [])) == comments_before
+    assert len(rec.decisions) == decisions_before
+    assert queue.added == [("claude-coordinator", coord_issue)]
+
+
+def test_link_incident_targets_the_rows_own_github_repo() -> None:
+    """#4512 review: the "tracked as #N" comment belongs on the row's OWN
+    repo, never on the coordinator repo the new issue itself lives in."""
+    calls: list[tuple[str, int, int]] = []
+
+    def _link(incident, *, github_repo, coordinator_issue):
+        calls.append((github_repo, incident.issue, coordinator_issue))
+
+    gh, _queue, _rec, _alerter, kwargs = _harness(link_incident=_link)
+    kwargs["resolve_row_github_repo"] = lambda repo_name: f"acme/{repo_name}"
+
+    results = autofile.run_autofile_sweep(
+        [_incident("quadraui", 4003), _incident("quadraui", 4046)], **kwargs
+    )
+
+    coord_issue = results[0]["coordinator_issue"]
+    assert calls == [
+        ("acme/quadraui", 4003, coord_issue),
+        ("acme/quadraui", 4046, coord_issue),
+    ]
+    # Never the coordinator repo's own slug.
+    assert all(repo != "JDonaghy/code-coordinator" for repo, _issue, _ci in calls)
 
 
 # ── acceptance: the daily cap holds; a non-allowlisted cause never files ────
 
 
 def test_daily_cap_files_without_queuing_past_the_limit_and_alerts_once() -> None:
-    gh, queue, rec, kwargs = _harness()
+    gh, queue, rec, alerter, kwargs = _harness()
     incidents = [
         _incident("repoA", 1, detail="loc-a"),
         _incident("repoA", 2, detail="loc-a"),
@@ -237,10 +316,13 @@ def test_daily_cap_files_without_queuing_past_the_limit_and_alerts_once() -> Non
     assert len(queue.added) == 2  # only the first two are queued
     cap_alerts = [d for d in rec.decisions if d["action"] == autofile.ACTION_CAP_ALERT_SENT]
     assert len(cap_alerts) == 1  # alerted once, not once per over-cap filing
+    # #4512 review: "alert once" must actually reach a real alert route,
+    # not just a local decision-log row.
+    assert len(alerter.sent) == 1
 
 
 def test_non_allowlisted_cause_never_files() -> None:
-    gh, queue, _rec, kwargs = _harness()
+    gh, queue, _rec, _alerter, kwargs = _harness()
     incidents = [
         _incident("repo", 1, cause="not-on-the-allowlist"),
         _incident("repo", 2, cause="not-on-the-allowlist"),
@@ -296,7 +378,7 @@ def test_default_wiring_only_ever_calls_coord_github_ops(monkeypatch) -> None:
 
 
 def test_a_failed_authorization_never_files_and_is_recorded(monkeypatch) -> None:
-    gh, queue, _rec, kwargs = _harness()
+    gh, queue, _rec, _alerter, kwargs = _harness()
 
     def _raise(_action: str) -> None:
         raise RuntimeError("not authorized")
@@ -319,7 +401,7 @@ def test_a_failed_authorization_never_files_and_is_recorded(monkeypatch) -> None
 
 
 def test_dry_run_classifies_without_any_write() -> None:
-    gh, queue, rec, kwargs = _harness()
+    gh, queue, rec, _alerter, kwargs = _harness()
 
     results = autofile.run_autofile_sweep(
         [_incident("quadraui", 4003), _incident("quadraui", 4046)],

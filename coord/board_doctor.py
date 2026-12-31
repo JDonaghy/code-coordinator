@@ -3197,6 +3197,12 @@ def run_coord_bug_autofile_sweep(
     *window_hours*. Returns ``[]`` with no read or write at all when this
     config has no :func:`_coordinator_repo_name` match, or when
     ``board_doctor.auto_file.enabled`` is off.
+
+    Wires ``resolve_row_github_repo`` to :func:`_github_slug` against this
+    SAME *config* — a triggering incident's own ``repo`` is the local
+    ``coordinator.yml`` name (e.g. ``quadraui``), and the "tracked as #N"
+    comment :mod:`coord.board_doctor_autofile` posts back on that row's
+    issue needs ITS GitHub slug, never the coordinator repo's own.
     """
     board_doctor_cfg = getattr(config, "board_doctor", None)
     auto_file_cfg = getattr(board_doctor_cfg, "auto_file", None)
@@ -3224,6 +3230,7 @@ def run_coord_bug_autofile_sweep(
         coordinator_github_repo=_github_slug(coordinator_repo, config),
         max_per_day=max_per_day,
         now=moment.timestamp(),
+        resolve_row_github_repo=lambda repo_name: _github_slug(repo_name, config),
     )
 
 
