@@ -7906,6 +7906,63 @@ def existing_pr_relaunch_remedy(
     }
 
 
+@dataclass(frozen=True)
+class MergedPrMatch:
+    """A PR already **merged** on one of *issue*'s conventional branch
+    name(s) (#4513) — the live signal :func:`closed_or_merged_add_refusal`
+    turns into a hard `add` refusal. Resolved by
+    :func:`coord.commands.drive_queue._merged_pr_match`, the one place
+    that owns the `gh pr list` read this module stays pure of — mirrors
+    :class:`ExistingPrMatch`'s own open-PR split exactly.
+    """
+
+    number: int
+    branch: str
+    url: str
+
+
+def closed_or_merged_add_refusal(
+    repo: str,
+    issue: int,
+    *,
+    issue_closed: bool,
+    merged_pr: "MergedPrMatch | None",
+) -> str | None:
+    """#4513: the refusal ``coord drive-queue add`` raises for an issue
+    that is CLOSED, or whose own branch's PR has already MERGED — a
+    re-add minutes after the real PR landed and the issue closed
+    (the quadraui#4023 incident: ``add`` accepted it, leaving a fresh
+    ``waiting`` row with nothing left to drive) would otherwise leave
+    exactly that stray row behind.
+
+    Pure, mirroring :func:`existing_pr_relaunch_remedy`'s own split: the
+    live `gh` reads happen in `coord.commands.drive_queue`; this only
+    turns the two already-resolved facts into refusal text, or ``None``
+    to let the `add` proceed. Sits beside the #2377 "PR exists but checks
+    are not green" refusal (:func:`existing_pr_relaunch_remedy`) — that
+    one guards an OPEN PR a relaunch would clobber; this one guards the
+    issue having nothing left to queue at all.
+
+    Checked CLOSED first: a merged PR on a closed issue is the ordinary
+    shape (the ``type='work'`` merge itself closed it), so *merged_pr*,
+    when also given, is folded into that single message rather than
+    reported as a second, separate reason.
+    """
+    key = entry_key(repo, issue)
+    if issue_closed:
+        detail = (
+            f" (PR #{merged_pr.number} already merged this work)"
+            if merged_pr is not None else ""
+        )
+        return f"refusing to queue {key} — issue is closed{detail}"
+    if merged_pr is not None:
+        return (
+            f"refusing to queue {key} — PR #{merged_pr.number} "
+            f"({merged_pr.branch}) already merged this issue's work"
+        )
+    return None
+
+
 # ── `add`-time preflight (#2339) ─────────────────────────────────────────────
 
 #: Board statuses a queue attempt can never move on its own — every launch

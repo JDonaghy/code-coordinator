@@ -75,6 +75,7 @@ from coord.drive_queue import (
     BoardView,
     ExistingPrMatch,
     IssueFacts,
+    MergedPrMatch,
     ProbeResult,
     QueueEntry,
     QueueError,
@@ -84,6 +85,7 @@ from coord.drive_queue import (
     add_preflight_notice,
     apply_gate_status,
     build_board_view,
+    closed_or_merged_add_refusal,
     conventional_branch_patterns,
     detect_unreachable_waits,
     diagnose_blocked_after,
@@ -517,9 +519,14 @@ def drive_queue_add(
     # from before the reopen for ~50 minutes, because nothing had told that
     # cache a reopen happened (coord-tui#134) — this closes that gap at the
     # one place it matters: the add that is about to make the tick trust
-    # this issue's facts again.
+    # this issue's facts again. #4513's own closed-issue refusal reads its
+    # verdict off this SAME call's return value (when it ran at all) —
+    # see the comment at that refusal for why that keeps it exactly as
+    # cheap as this sync already is, rather than forcing a second
+    # redundant live read for the identical question.
+    live_issue_sync: dict | None = None
     if _cached_facts_may_be_stale_merged_or_closed(repo, issue):
-        _force_live_issue_sync(cfg, repo, issue)
+        live_issue_sync = _force_live_issue_sync(cfg, repo, issue)
     # #4263: `--order-only` names a PROPERTY of this add's own `--after`
     # edges, not a standalone action — with nothing to mark, it is a
     # usage error, the same posture `validate_hold_flags` takes for
@@ -604,6 +611,34 @@ def drive_queue_add(
             f"repeat --scope {HOLD_SCOPE_FLEET}, so its gate is now scope={hold_scope} "
             "(entries-only). Pass --scope fleet again if the fleet-wide stop was still needed."
         )
+
+    # #4513: refuse OUTRIGHT when an issue is already CLOSED, or its own
+    # branch's PR has already MERGED — a re-add minutes after the real PR
+    # landed and the issue closed (quadraui#4023: `coord drive-queue add
+    # quadraui 4023` ran minutes after PR #4042 merged and the issue
+    # closed) must not leave a fresh `waiting` row behind with nothing left
+    # to drive. Gated the SAME two shapes as the #2377 open-PR guard right
+    # below (a true fresh insert, or a requeue over an already-stuck row)
+    # — every OTHER `add` is a routine metadata edit to a row already
+    # healthy on the expected Work -> Test -> Review -> Merge path, where
+    # neither signal can fire. `issue_closed` costs nothing extra: it reads
+    # `live_issue_sync` above rather than spending a second live
+    # `get_issue` round trip for the identical question — so it is only
+    # ever confirmed when the #4365 staleness gate already forced that
+    # read, same "never force a live call the cache gives no reason to"
+    # discipline. `merged_pr` is the one genuinely NEW live read this adds;
+    # fail-open on any error, same posture as `_existing_pr_match` below.
+    if previous is None or previous.state in STUCK_QUEUE_STATES:
+        issue_closed = bool(
+            live_issue_sync
+            and str(live_issue_sync.get("state") or "").lower() == "closed"
+        )
+        merged_match = _merged_pr_match(config_path, repo, issue)
+        closed_or_merged_refusal = closed_or_merged_add_refusal(
+            repo, issue, issue_closed=issue_closed, merged_pr=merged_match,
+        )
+        if closed_or_merged_refusal is not None:
+            raise click.ClickException(closed_or_merged_refusal)
 
     # #2377: refuse OUTRIGHT — never just advise — when an OPEN PR already
     # exists on this entry's conventional branch name(s), but ONLY for the
@@ -1148,8 +1183,10 @@ def _cached_facts_may_be_stale_merged_or_closed(repo: str, issue: int) -> bool:
     return False
 
 
-def _force_live_issue_sync(cfg: Config | None, repo: str, issue: int) -> None:
-    """Live-refresh *repo*#*issue*'s own row in the ``issues`` cache (#4365).
+def _force_live_issue_sync(cfg: Config | None, repo: str, issue: int) -> dict | None:
+    """Live-refresh *repo*#*issue*'s own row in the ``issues`` cache (#4365),
+    returning the raw `github_ops.get_issue` payload this call fetched (or
+    ``None`` on any failure, or when nothing was fetched).
 
     `drive_queue_add` is the one place an operator can state "trust this
     issue's facts again, right now" — a `remove` + `add` requeue is the
@@ -1168,19 +1205,26 @@ def _force_live_issue_sync(cfg: Config | None, repo: str, issue: int) -> None:
     `_existing_pr_match` elsewhere in this module: an unresolvable repo, an
     offline `gh`, or a write failure just leaves the existing (possibly
     stale) cache row in place — never blocks the `add` itself.
+
+    The returned payload (#4513) is what `drive_queue_add`'s own closed-
+    issue refusal reads its verdict off, rather than spending a SECOND live
+    `get_issue` round trip for the identical question right after this one
+    — keeping that refusal exactly as cheap as this sync already is: gated
+    on :func:`_cached_facts_may_be_stale_merged_or_closed`, never forced
+    for an issue that has never merged or closed before.
     """
     repo_cfg = cfg.repo(repo) if cfg is not None else None
     repo_github = str(getattr(repo_cfg, "github", "") or "") if repo_cfg is not None else ""
     if not repo_github:
-        return
+        return None
     try:
         from coord import github_ops  # noqa: PLC0415
 
         data = github_ops.get_issue(repo_github, int(issue))
     except Exception:  # noqa: BLE001 — see docstring
-        return
+        return None
     if not data:
-        return
+        return None
     try:
         from coord import state  # noqa: PLC0415
 
@@ -1206,6 +1250,7 @@ def _force_live_issue_sync(cfg: Config | None, repo: str, issue: int) -> None:
         )
     except Exception:  # noqa: BLE001 — the cache mirror is advisory
         pass
+    return data
 
 
 def _repo_coordinates(config_path: Path, repo: str) -> tuple[str, str] | None:
@@ -1365,6 +1410,55 @@ def _existing_pr_match(
         all_green=all_green,
         missing_gates=missing_gates,
     )
+
+
+def _merged_pr_match(config_path: Path, repo: str, issue: int) -> "MergedPrMatch | None":
+    """#4513: the first already-MERGED PR found on one of *issue*'s own
+    ``issue-{N}-*`` remote branches, or ``None`` — the one place that owns
+    the `gh pr list`/`matching-refs` read `coord.drive_queue.
+    MergedPrMatch` stays pure of, mirroring :func:`_existing_pr_match`'s
+    own split exactly.
+
+    `coord.claim.list_matching_remote_branches` (not
+    `github_ops.find_open_pr_for_branch_patterns`, which only ever finds
+    an OPEN PR and so can never see one that already merged) is the real
+    branch list; each candidate's own PR history is then read via
+    `github_ops.find_latest_pr_for_branch`, which lists every state —
+    OPEN, CLOSED, and MERGED — unlike `find_pr_for_branch`'s open-only
+    read.
+
+    Fail-open at every layer, same posture as `_existing_pr_match`: an
+    unresolvable repo, no GitHub slug, or any `gh` error reads as "no
+    merged PR found" — a false negative only costs a stray queue row a
+    human notices and removes by hand; a false positive would refuse a
+    legitimate `add`.
+    """
+    coordinates = _repo_coordinates(config_path, repo)
+    if coordinates is None:
+        return None
+    repo_github, _base_branch = coordinates
+    if not repo_github:
+        return None
+    try:
+        from coord import claim, github_ops  # noqa: PLC0415
+
+        branches = claim.list_matching_remote_branches(repo_github, issue)
+    except Exception:  # noqa: BLE001 — fail-open, see docstring
+        return None
+    for branch in branches:
+        try:
+            pr = github_ops.find_latest_pr_for_branch(repo_github, branch)
+        except Exception:  # noqa: BLE001 — fail-open, see docstring
+            continue
+        if not pr or str(pr.get("state") or "").upper() != "MERGED":
+            continue
+        number = pr.get("number")
+        if not isinstance(number, int):
+            continue
+        return MergedPrMatch(
+            number=number, branch=branch, url=str(pr.get("url") or ""),
+        )
+    return None
 
 
 def _missing_required_gates(config_path: Path, repo: str, issue: int) -> tuple[str, ...]:

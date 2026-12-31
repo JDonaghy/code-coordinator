@@ -24,6 +24,7 @@ from coord import board_doctor_followthrough as ft
 from coord.board_doctor import (
     ACTION_ALREADY_DONE_VERIFIED_CLOSED,
     ACTION_BRANCH_MERGED_GUARD_FALSE_POSITIVE_REQUEUED,
+    ACTION_MERGED_PARTIAL_REMAINDER_DONE,
     ALERT_SKIPPED,
     CAUSE_BASELINE_RED,
     CAUSE_BRANCH_MERGED_GUARD,
@@ -99,6 +100,7 @@ from coord.board_doctor import (
     merge_queue_rows,
     merged_partial_dependent_holds,
     merged_partial_rows,
+    _merged_partial_remainder_refs,
     next_action_unperformed_rows,
     no_progress_rows,
     open_pr_stall_rows,
@@ -110,6 +112,7 @@ from coord.board_doctor import (
     run_conflict_fix_ceiling_pending_sweep,
     run_duplicate_verify_sweep,
     run_followthrough_sweep,
+    run_merged_partial_remainder_done_sweep,
     run_open_pr_stall_sweep,
     run_pending_refile_close_sweep,
     run_refile_sweep,
@@ -7732,6 +7735,226 @@ class TestMergedPartialRows:
         assert len(matching) == 1
         assert matching[0].cause == CAUSE_MERGED_PARTIAL
         assert not any(r.cause == queue_diagnose.CAUSE_PREMISE_REFUSAL for r in rows)
+
+
+# ── #4513: a `merged-partial` row whose own issue (and remainder) is
+# already closed ────────────────────────────────────────────────────────
+
+
+class TestMergedPartialRemainderRefs:
+    """:func:`_merged_partial_remainder_refs` — the two independent
+    sources :func:`run_merged_partial_remainder_done_sweep` reads a
+    remainder off."""
+
+    def test_reads_the_decision_logs_own_filed_follow_ups(self) -> None:
+        decisions = [
+            {
+                "key": "quadraui#3669", "cause": CAUSE_MERGED_PARTIAL,
+                "action": ft.ACTION_FILED, "follow_ups": [3720],
+            },
+        ]
+        assert _merged_partial_remainder_refs(
+            "quadraui#3669", None, decisions=decisions,
+        ) == [("quadraui", 3720)]
+
+    def test_ignores_a_rejected_entrys_follow_ups(self) -> None:
+        """Only `ACTION_FILED`/`ACTION_ALL_LANDED` is trusted — a plan
+        that was ultimately rejected names no real remainder."""
+        decisions = [
+            {
+                "key": "quadraui#3669", "cause": CAUSE_MERGED_PARTIAL,
+                "action": ft.ACTION_REJECTED, "follow_ups": [3720],
+            },
+        ]
+        assert _merged_partial_remainder_refs(
+            "quadraui#3669", None, decisions=decisions,
+        ) == []
+
+    def test_only_the_latest_entry_for_the_key_counts(self) -> None:
+        """An earlier `ACTION_FILED` superseded by a later entry (for
+        whatever reason) must not win just because it is the one that
+        named a follow-up — the SAME "latest entry overall, not latest
+        filtered by action" rule `pending_refiles` already follows."""
+        decisions = [
+            {
+                "key": "quadraui#3669", "cause": CAUSE_MERGED_PARTIAL,
+                "action": ft.ACTION_FILED, "follow_ups": [3720],
+            },
+            {
+                "key": "quadraui#3669", "cause": CAUSE_MERGED_PARTIAL,
+                "action": ft.ACTION_REJECTED, "follow_ups": [],
+            },
+        ]
+        assert _merged_partial_remainder_refs(
+            "quadraui#3669", None, decisions=decisions,
+        ) == []
+
+    def test_reads_a_hand_written_remainder_section(self) -> None:
+        body = (
+            "Some description.\n\n"
+            "## Remainder\n\n"
+            "Refiled as #3720.\n\n"
+            "## Files\n- coord/x.py\n"
+        )
+        assert _merged_partial_remainder_refs(
+            "quadraui#3669", body, decisions=[],
+        ) == [("quadraui", 3720)]
+
+    def test_a_remainder_section_can_name_a_different_repo(self) -> None:
+        body = "## Remainder\nFiled as other-repo#42 instead.\n"
+        assert _merged_partial_remainder_refs(
+            "quadraui#3669", body, decisions=[],
+        ) == [("other-repo", 42)]
+
+    def test_combines_both_sources_without_duplicates(self) -> None:
+        decisions = [
+            {
+                "key": "quadraui#3669", "cause": CAUSE_MERGED_PARTIAL,
+                "action": ft.ACTION_FILED, "follow_ups": [3720],
+            },
+        ]
+        body = "## Remainder\nAlso see #3720 and #3721.\n"
+        assert _merged_partial_remainder_refs(
+            "quadraui#3669", body, decisions=decisions,
+        ) == [("quadraui", 3720), ("quadraui", 3721)]
+
+    def test_no_body_and_no_decision_log_entry_names_nothing(self) -> None:
+        assert _merged_partial_remainder_refs(
+            "quadraui#3669", None, decisions=[],
+        ) == []
+
+    def test_never_names_the_row_itself(self) -> None:
+        body = "## Remainder\nSee #3669 and #3720.\n"
+        assert _merged_partial_remainder_refs(
+            "quadraui#3669", body, decisions=[],
+        ) == [("quadraui", 3720)]
+
+
+class TestRunMergedPartialRemainderDoneSweep:
+    """:func:`run_merged_partial_remainder_done_sweep` — removes a stale
+    `merged-partial` drive-queue row once its own issue AND its
+    remainder(s) are both closed. Nothing is written to GitHub; only the
+    stale row is dequeued."""
+
+    @staticmethod
+    def _config() -> Config:
+        return Config(repos=[Repo(name="quadraui", github="acme/quadraui")], machines=[])
+
+    @staticmethod
+    def _row() -> StuckRow:
+        return _row("quadraui#3669", CAUSE_MERGED_PARTIAL)
+
+    def test_removes_the_row_once_issue_and_remainder_are_both_closed(self) -> None:
+        removed: list[tuple] = []
+        recorded: list[dict] = []
+        decisions = [
+            {
+                "key": "quadraui#3669", "cause": CAUSE_MERGED_PARTIAL,
+                "action": ft.ACTION_FILED, "follow_ups": [3720],
+            },
+        ]
+
+        results = run_merged_partial_remainder_done_sweep(
+            [self._row()], config=self._config(), dry_run=False,
+            issue_closed=lambda repo, issue: True,
+            issue_body_fetcher=lambda repo, issue: None,
+            decisions=decisions,
+            remover=lambda repo, issue: (removed.append((repo, issue)), True)[1],
+            record=lambda entry: recorded.append(entry),
+        )
+
+        assert results == [{
+            "repo": "quadraui", "issue": 3669,
+            "action": ACTION_MERGED_PARTIAL_REMAINDER_DONE,
+            "detail": (
+                "quadraui#3669: issue closed, remainder(s) quadraui#3720 "
+                "also closed — removing the stale merged-partial row"
+            ),
+            "removed": True,
+        }]
+        assert removed == [("quadraui", 3669)]
+        assert len(recorded) == 1
+        assert recorded[0]["action"] == ACTION_MERGED_PARTIAL_REMAINDER_DONE
+        assert recorded[0]["cause"] == CAUSE_MERGED_PARTIAL
+        assert recorded[0]["key"] == "quadraui#3669"
+        assert recorded[0]["removed"] is True
+
+    def test_a_still_open_issue_is_never_acted_on(self) -> None:
+        decisions = [
+            {
+                "key": "quadraui#3669", "cause": CAUSE_MERGED_PARTIAL,
+                "action": ft.ACTION_FILED, "follow_ups": [3720],
+            },
+        ]
+
+        results = run_merged_partial_remainder_done_sweep(
+            [self._row()], config=self._config(), dry_run=False,
+            issue_closed=lambda repo, issue: issue != 3669,
+            issue_body_fetcher=lambda repo, issue: None,
+            decisions=decisions,
+        )
+
+        assert results == []
+
+    def test_a_closed_issue_with_no_named_remainder_is_never_acted_on(self) -> None:
+        results = run_merged_partial_remainder_done_sweep(
+            [self._row()], config=self._config(), dry_run=False,
+            issue_closed=lambda repo, issue: True,
+            issue_body_fetcher=lambda repo, issue: None,
+            decisions=[],
+        )
+
+        assert results == []
+
+    def test_a_still_open_remainder_is_never_acted_on(self) -> None:
+        decisions = [
+            {
+                "key": "quadraui#3669", "cause": CAUSE_MERGED_PARTIAL,
+                "action": ft.ACTION_FILED, "follow_ups": [3720],
+            },
+        ]
+
+        results = run_merged_partial_remainder_done_sweep(
+            [self._row()], config=self._config(), dry_run=False,
+            issue_closed=lambda repo, issue: issue != 3720,
+            issue_body_fetcher=lambda repo, issue: None,
+            decisions=decisions,
+        )
+
+        assert results == []
+
+    def test_dry_run_reports_would_remove_and_writes_nothing(self) -> None:
+        removed: list[tuple] = []
+        recorded: list[dict] = []
+        decisions = [
+            {
+                "key": "quadraui#3669", "cause": CAUSE_MERGED_PARTIAL,
+                "action": ft.ACTION_FILED, "follow_ups": [3720],
+            },
+        ]
+
+        results = run_merged_partial_remainder_done_sweep(
+            [self._row()], config=self._config(), dry_run=True,
+            issue_closed=lambda repo, issue: True,
+            issue_body_fetcher=lambda repo, issue: None,
+            decisions=decisions,
+            remover=lambda repo, issue: (removed.append((repo, issue)), True)[1],
+            record=lambda entry: recorded.append(entry),
+        )
+
+        assert [r["action"] for r in results] == ["would-remove"]
+        assert removed == []
+        assert recorded == []
+
+    def test_a_non_merged_partial_row_is_skipped(self) -> None:
+        results = run_merged_partial_remainder_done_sweep(
+            [_row("quadraui#3669", queue_diagnose.CAUSE_PREMISE_REFUSAL)],
+            config=self._config(), dry_run=False,
+            issue_closed=lambda repo, issue: True,
+            decisions=[],
+        )
+
+        assert results == []
 
 
 # ── #4430: a `done` row mis-tagged before the #3863 self-heal caught it ────
