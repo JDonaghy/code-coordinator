@@ -484,6 +484,26 @@ def test_candidates_drops_decisions_whose_key_does_not_parse_as_repo_issue() -> 
     assert incidents == []
 
 
+def test_candidates_dedupes_a_streaking_rows_repeat_decisions() -> None:
+    """A row that escalated every sweep for a day (``count=1..37``) must
+    collapse to ONE incident — the latest decision — not one per sweep
+    (#4512 review: a `count=37` streak used to add dozens of near-
+    duplicate lines for the same ``repo#issue``)."""
+    decisions = [
+        {
+            "key": "quadraui#4003", "cause": queue_diagnose.CAUSE_PREMISE_REFUSAL,
+            "action": "converged-noop", "count": n, "queue": "drive-queue",
+            "recorded_at": f"2026-12-30T00:{n:02d}:00+00:00",
+        }
+        for n in range(1, 38)
+    ]
+
+    incidents = coord_bug_autofile_candidates(decisions)
+
+    assert len(incidents) == 1
+    assert incidents[0].streak == 37  # the LATEST decision's own count
+
+
 def test_candidates_builds_one_incident_per_recognised_decision() -> None:
     decisions = [
         _decision(
