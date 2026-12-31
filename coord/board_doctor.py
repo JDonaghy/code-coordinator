@@ -11893,6 +11893,58 @@ def _open_pr_stall_unresolved_work(
     return latest
 
 
+#: The exact literal `AgentServer._load_state` stamps onto `AgentAssignment
+#: .error` (and from there, `coord.notify`'s fallback, onto a board
+#: assignment's own `failure_reason`) when an agent restart force-fails a
+#: `PENDING`/`RUNNING` assignment it finds in its own persisted state on
+#: load — the owning subprocess is provably gone, but the ASSIGNMENT itself
+#: may have been mid-run with a worker already dispatched. #4508: that is a
+#: statement about the agent's own process management, never a verdict
+#: about the work — no worker ever reported a result — so a leg that ended
+#: this way must not count against the #2972/#3454 fix-round ceiling or the
+#: #3847 lifetime fix-it rebudget the same way a plain failed work leg
+#: would.
+AGENT_RESTARTED_SUBPROCESS_LOST = "agent restarted; subprocess lost"
+
+
+def leg_died_of_agent_restart(assignment: Assignment | None) -> bool:
+    """True iff *assignment* ended because the agent that was running it
+    restarted mid-flight and lost the subprocess (#4508) —
+    :data:`AGENT_RESTARTED_SUBPROCESS_LOST` appearing in its own
+    ``failure_reason``. ``False`` for ``None`` (no assignment at all) and
+    for anything that did not finish ``status="failed"`` with that exact
+    reason — including an ordinary work failure, which carries a real
+    verdict about the code this function must never suppress.
+    """
+    if assignment is None or assignment.status != "failed":
+        return False
+    return AGENT_RESTARTED_SUBPROCESS_LOST in (assignment.failure_reason or "")
+
+
+def latest_work_like_assignment_any_status(
+    repo_name: str, issue_number: int, board: Board,
+) -> Assignment | None:
+    """The MOST RECENTLY dispatched `~coord.models.WORK_LIKE_TYPES`
+    assignment for (*repo_name*, *issue_number*), in ANY status (#4508) —
+    the row's own current head position, the same most-recent-by-
+    ``dispatched_at`` rule :func:`_open_pr_stall_unresolved_work` already
+    uses for the narrower ``status == "done"`` question above. ``None``
+    for an issue with no work-like assignment at all.
+    """
+    from coord.models import WORK_LIKE_TYPES  # noqa: PLC0415
+
+    candidates = [
+        a
+        for a in (*board.active, *board.completed)
+        if a.repo_name == repo_name
+        and a.issue_number == issue_number
+        and (a.type or "work") in WORK_LIKE_TYPES
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda a: a.dispatched_at or 0.0)
+
+
 def _open_pr_stall_review_infra_failure(reason: str | None) -> FailureClassification | None:
     """Whether *reason* — a dead review assignment's own ``failure_reason``
     — names an infra failure (disk exhaustion, a runner/worker killed

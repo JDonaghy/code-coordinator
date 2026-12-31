@@ -45,6 +45,8 @@ from coord.board_doctor import (
     _reclassify_test_failed,
     after_prereqs_landed_for_entry,
     blocked_on_prereq_dep_for_entry,
+    latest_work_like_assignment_any_status,
+    leg_died_of_agent_restart,
     merge_queue_rows,
     size_triage_proceeded_for_entry,
     sweep,
@@ -54,8 +56,10 @@ from coord.board_doctor_policy import (
     ALLOWLIST,
     AUTO_DISPATCHERS,
     CAUSE_CI_TRIAGE_MECHANICAL,
+    CEILING_SINGLE_CHECK_FIX_EVENT,
     CONVERGENCE_BYPASS_DISPATCHERS,
     INVESTIGATE_CAUSES,
+    _ceiling_infra_restart_bypass,
     _ci_infra_rerun_counter_key,
     _ci_red_convergence_bypass,
     _ci_red_infra_rerun_bypass,
@@ -75,13 +79,14 @@ from coord.board_doctor_policy import (
     _requeue_resume_cap_stale,
     _requeue_size_triage_proceeded,
     _row_triage_bucket,
+    _single_check_evidence_fix_bypass,
     dismiss_resolved_escalation,
     escalation_alert_dispatcher,
     make_investigate_capacity_check,
     policy_tier_of,
     write_drive_escalation,
 )
-from coord.ci_store import CheckRun, CIFailureDetail
+from coord.ci_store import CheckRun, CIFailureDetail, JobRun
 from coord.config import Config
 from coord.drive_queue import (
     Blocked,
@@ -6305,6 +6310,316 @@ class TestCiRedMechanicalCeilingBypass:
         assert _investigate(row) is False
         escalation = state.get_drive_escalation("acme/widgets", 40)
         assert escalation is not None
+
+
+class TestCeilingInfraRestartBypass:
+    """#4508: a ceiling-blocked row whose CURRENT head leg died because the
+    agent hosting it restarted mid-run must not stay stuck behind that
+    leg — it never produced a worker result, so it is not evidence the
+    work is broken.
+    """
+
+    def _row(self) -> StuckRow:
+        return _row("acme/widgets#40", queue_diagnose.CAUSE_CI_RED)
+
+    def _board_with_latest(self, assignment: Assignment) -> Board:
+        return Board(active=[], completed=[assignment])
+
+    def test_leg_died_of_agent_restart_predicate(self) -> None:
+        restarted = Assignment(
+            machine_name="m1", repo_name="acme/widgets", issue_number=40,
+            issue_title="t", status="failed",
+            failure_reason="agent restarted; subprocess lost",
+        )
+        ordinary_failure = Assignment(
+            machine_name="m1", repo_name="acme/widgets", issue_number=40,
+            issue_title="t", status="failed", failure_reason="tests failed",
+        )
+        assert leg_died_of_agent_restart(restarted) is True
+        assert leg_died_of_agent_restart(ordinary_failure) is False
+        assert leg_died_of_agent_restart(None) is False
+
+    def test_latest_work_like_assignment_any_status_picks_the_newest(self) -> None:
+        older = Assignment(
+            machine_name="m1", repo_name="acme/widgets", issue_number=40,
+            issue_title="t", status="done", type="work", dispatched_at=1.0,
+        )
+        newer = Assignment(
+            machine_name="m1", repo_name="acme/widgets", issue_number=40,
+            issue_title="t", status="failed", type="work", dispatched_at=2.0,
+            failure_reason="agent restarted; subprocess lost",
+        )
+        board = Board(active=[], completed=[older, newer])
+
+        assert latest_work_like_assignment_any_status(
+            "acme/widgets", 40, board,
+        ) is newer
+
+    def test_dispatches_requeue_and_spends_no_rebudget_on_a_restart_kill(
+        self, monkeypatch,
+    ) -> None:
+        restarted = Assignment(
+            machine_name="m1", repo_name="acme/widgets", issue_number=40,
+            issue_title="t", status="failed", type="work",
+            assignment_id="a69b55a00b41",
+            failure_reason="agent restarted; subprocess lost",
+        )
+        monkeypatch.setattr(state, "build_board", lambda: self._board_with_latest(restarted))
+
+        calls: list[tuple] = []
+
+        def fake_dispatch(action, repo_name, issue_number, *args, **kwargs):
+            calls.append((action, repo_name, issue_number))
+            return {"requeued": True, "detail": "requeued"}
+
+        monkeypatch.setattr(board_doctor_policy, "dispatch_sweep_action", fake_dispatch)
+
+        row = self._row()
+        assert _ceiling_infra_restart_bypass(row, "acme/widgets", 40) is True
+        assert calls == [("drive_queue_requeue", "acme/widgets", 40)]
+        # #4508's own point: this must spend neither the #2972 ceiling's
+        # own budget signal nor the #3847 lifetime rebudget.
+        assert state.board_doctor_fixit_rebudget_spent("acme/widgets", 40) is False
+
+    def test_an_ordinary_work_failure_does_not_bypass(self, monkeypatch) -> None:
+        ordinary = Assignment(
+            machine_name="m1", repo_name="acme/widgets", issue_number=40,
+            issue_title="t", status="failed", type="work",
+            failure_reason="tests failed: 2 assertions",
+        )
+        monkeypatch.setattr(state, "build_board", lambda: self._board_with_latest(ordinary))
+
+        def boom(*a, **k):
+            raise AssertionError("must not requeue a row whose latest leg is an ordinary failure")
+
+        monkeypatch.setattr(board_doctor_policy, "dispatch_sweep_action", boom)
+
+        row = self._row()
+        assert _ceiling_infra_restart_bypass(row, "acme/widgets", 40) is False
+
+    def test_investigate_prefers_the_restart_bypass_over_the_rebudget_refusal(
+        self, monkeypatch,
+    ) -> None:
+        monkeypatch.setattr(
+            "coord.drive_queue.fix_round_ceiling_blocked_for_issue",
+            lambda repo_name, issue_number: True,
+        )
+        # Already spent — the ordinary ceiling path would refuse outright.
+        state.record_board_doctor_fixit_rebudget_spent("acme/widgets", 40)
+        restarted = Assignment(
+            machine_name="m1", repo_name="acme/widgets", issue_number=40,
+            issue_title="t", status="failed", type="work",
+            failure_reason="agent restarted; subprocess lost",
+        )
+        monkeypatch.setattr(state, "build_board", lambda: self._board_with_latest(restarted))
+
+        calls: list[tuple] = []
+
+        def fake_dispatch(action, repo_name, issue_number, *args, **kwargs):
+            calls.append((action, repo_name, issue_number))
+            return {"requeued": True, "detail": "requeued"}
+
+        monkeypatch.setattr(board_doctor_policy, "dispatch_sweep_action", fake_dispatch)
+
+        row = self._row()
+        assert _investigate(row) is True
+        assert calls == [("drive_queue_requeue", "acme/widgets", 40)]
+        assert state.list_drive_escalations() == []
+
+
+class _FakeSingleCheckCiStore:
+    """Minimal `coord.ci_store.CiStore`-shaped double for #4508's
+    single-check bypass: `list_checks_for_pr` (what `failing_required_
+    check_names` needs) plus `list_jobs_for_run` (what resolves the one
+    failing check's own job, so `_single_check_raw_job_log` can fetch its
+    RAW log via `coord.github_ops.get_job_log`).
+    """
+
+    def __init__(self, checks: list[CheckRun], jobs: list[JobRun]) -> None:
+        self._checks = checks
+        self._jobs = jobs
+
+    def list_checks_for_pr(self, repo: str, pr_number: int) -> list[CheckRun]:
+        return self._checks
+
+    def list_jobs_for_run(self, repo: str, run_id: str) -> list[JobRun]:
+        return self._jobs
+
+
+class TestCeilingSingleCheckEvidenceFixBypass:
+    """#4508: a ceiling-blocked row whose PR has exactly one failing
+    required check, and whose RAW job log triages deterministically (a
+    ratchet, here), gets ONE targeted fix leg briefed with the extracted
+    failure evidence — replaying quadraui#4025's own shape: the lone
+    failing check is "Backend line-count ratchet", over its bound.
+    """
+
+    _RATCHET_LOG = (
+        "Checking backend line counts...\n"
+        "path                      loc   min   max   verdict\n"
+        "quadraui-binding-core/src 15537 15496 15536 OVER\n"
+        "FAILED: backend line-count ratchet tripped\n"
+    )
+
+    def _row(self) -> StuckRow:
+        return _row("acme/widgets#40", queue_diagnose.CAUSE_CI_RED)
+
+    def _patch_resolution(
+        self, monkeypatch, *, raw_log: str, pr_number: int = 7, branch_sha: str = "sha-ratchet",
+        check_name: str = "Backend line-count ratchet",
+    ) -> _FakeSingleCheckCiStore:
+        repo = Repo(name="acme/widgets", github="acme/widgets", default_branch="main")
+        config = Config(repos=[repo], machines=[])
+        monkeypatch.setattr(common, "resolve_and_load_config", lambda *a, **k: config)
+        monkeypatch.setattr(board_doctor_policy, "_issue_branch", lambda *a, **k: "issue-40-fix")
+        monkeypatch.setattr(state, "build_board", lambda: object())
+
+        import coord.ci_github as ci_github
+        import coord.ci_store as ci_store
+        import coord.github_ops as github_ops
+
+        monkeypatch.setattr(
+            github_ops, "find_pr_for_branch", lambda *a, **k: {"number": pr_number},
+        )
+        monkeypatch.setattr(github_ops, "get_pr_head_sha", lambda *a, **k: branch_sha)
+        monkeypatch.setattr(github_ops, "get_job_log", lambda *a, **k: raw_log)
+
+        check = CheckRun(
+            name=check_name, status="completed", conclusion="failure",
+            url="https://github.com/acme/widgets/actions/runs/999",
+            run_id="999", started_at=None, completed_at=None,
+        )
+        job = JobRun(
+            name=check_name, conclusion="failure", runner_name="runner-1",
+            steps=[], job_id="12345",
+        )
+        fake_store = _FakeSingleCheckCiStore(checks=[check], jobs=[job])
+        monkeypatch.setattr(ci_store, "build_ci_store", lambda *a, **k: fake_store)
+        monkeypatch.setattr(
+            ci_github, "failing_required_check_names",
+            lambda store, repo_github, pr: [check_name],
+        )
+        return fake_store
+
+    def test_dispatches_one_fix_with_check_name_and_numbers_then_requeues(
+        self, monkeypatch,
+    ) -> None:
+        self._patch_resolution(monkeypatch, raw_log=self._RATCHET_LOG)
+
+        requeue_calls: list[tuple] = []
+
+        def fake_dispatch(action, repo_name, issue_number, *args, **kwargs):
+            requeue_calls.append((action, repo_name, issue_number))
+            return {"requeued": True, "detail": "requeued"}
+
+        monkeypatch.setattr(board_doctor_policy, "dispatch_sweep_action", fake_dispatch)
+
+        row = self._row()
+        assert _single_check_evidence_fix_bypass(row, "acme/widgets", 40) is True
+        assert requeue_calls == [("drive_queue_requeue", "acme/widgets", 40)]
+
+        pinned = state.issue_context_block("acme/widgets", 40)
+        assert "Backend line-count ratchet" in pinned
+        assert "15537" in pinned
+        assert "15536" in pinned
+        assert "OVER" in pinned
+
+        audit = state.list_audit_log(
+            event_type=CEILING_SINGLE_CHECK_FIX_EVENT, repo="acme/widgets", issue=40,
+        )
+        entries = audit.get("entries") or ()
+        assert len(entries) == 1
+        assert entries[0]["details"]["sha"] == "sha-ratchet"
+        assert entries[0]["details"]["check"] == "Backend line-count ratchet"
+
+    def test_second_attempt_at_the_same_sha_and_check_is_a_noop(
+        self, monkeypatch,
+    ) -> None:
+        self._patch_resolution(monkeypatch, raw_log=self._RATCHET_LOG)
+        monkeypatch.setattr(
+            board_doctor_policy, "dispatch_sweep_action",
+            lambda *a, **k: {"requeued": True, "detail": "requeued"},
+        )
+
+        row = self._row()
+        assert _single_check_evidence_fix_bypass(row, "acme/widgets", 40) is True
+
+        def boom(*a, **k):
+            raise AssertionError("must not dispatch a second fix for the same (row, check, sha)")
+
+        monkeypatch.setattr(board_doctor_policy, "dispatch_sweep_action", boom)
+
+        assert _single_check_evidence_fix_bypass(row, "acme/widgets", 40) is False
+
+    def test_a_fresh_sha_gets_its_own_attempt(self, monkeypatch) -> None:
+        self._patch_resolution(monkeypatch, raw_log=self._RATCHET_LOG, branch_sha="sha-one")
+        monkeypatch.setattr(
+            board_doctor_policy, "dispatch_sweep_action",
+            lambda *a, **k: {"requeued": True, "detail": "requeued"},
+        )
+        row = self._row()
+        assert _single_check_evidence_fix_bypass(row, "acme/widgets", 40) is True
+
+        self._patch_resolution(monkeypatch, raw_log=self._RATCHET_LOG, branch_sha="sha-two")
+        calls: list[tuple] = []
+        monkeypatch.setattr(
+            board_doctor_policy, "dispatch_sweep_action",
+            lambda action, repo_name, issue_number, *a, **k: (
+                calls.append((action, repo_name, issue_number))
+                or {"requeued": True, "detail": "requeued"}
+            ),
+        )
+        assert _single_check_evidence_fix_bypass(row, "acme/widgets", 40) is True
+        assert calls == [("drive_queue_requeue", "acme/widgets", 40)]
+
+    def test_two_failing_required_checks_is_not_single_check(self, monkeypatch) -> None:
+        self._patch_resolution(monkeypatch, raw_log=self._RATCHET_LOG)
+        import coord.ci_github as ci_github
+
+        monkeypatch.setattr(
+            ci_github, "failing_required_check_names",
+            lambda *a, **k: ["Backend line-count ratchet", "Some other check"],
+        )
+
+        def boom(*a, **k):
+            raise AssertionError("must not dispatch when more than one check is failing")
+
+        monkeypatch.setattr(board_doctor_policy, "dispatch_sweep_action", boom)
+
+        row = self._row()
+        assert _single_check_evidence_fix_bypass(row, "acme/widgets", 40) is False
+
+    def test_non_deterministic_raw_log_does_not_dispatch(self, monkeypatch) -> None:
+        self._patch_resolution(
+            monkeypatch,
+            raw_log="some unrelated informational output with no known failure signal\n",
+        )
+
+        def boom(*a, **k):
+            raise AssertionError("must not dispatch without a deterministic signal")
+
+        monkeypatch.setattr(board_doctor_policy, "dispatch_sweep_action", boom)
+
+        row = self._row()
+        assert _single_check_evidence_fix_bypass(row, "acme/widgets", 40) is False
+
+    def test_investigate_reaches_the_single_check_bypass_past_a_spent_rebudget(
+        self, monkeypatch,
+    ) -> None:
+        monkeypatch.setattr(
+            "coord.drive_queue.fix_round_ceiling_blocked_for_issue",
+            lambda repo_name, issue_number: True,
+        )
+        state.record_board_doctor_fixit_rebudget_spent("acme/widgets", 40)
+        self._patch_resolution(monkeypatch, raw_log=self._RATCHET_LOG)
+        monkeypatch.setattr(
+            board_doctor_policy, "dispatch_sweep_action",
+            lambda *a, **k: {"requeued": True, "detail": "requeued"},
+        )
+
+        row = self._row()
+        assert _investigate(row) is True
+        assert state.list_drive_escalations() == []
 
 
 class _FakeInfraCiStore:
