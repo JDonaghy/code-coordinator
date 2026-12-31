@@ -6848,31 +6848,32 @@ def _reclassify_blocked_on_prereq(
 #: enforce_preflight_guard`'s size-triage-pending refusal
 #: (`coord.decomposition_chat.SIZE_TRIAGE_PENDING_MARKER`,
 #: `coord.drive_queue.is_size_triage_pending_reason`) whose matching
-#: size-triage review leg has since gone terminal — the same "external
-#: verdict posted" shape `coord.drive_queue.plan_tick`'s own size-triage
-#: branch resumes on every ordinary tick (#3971), but for a row that
-#: ordinary tick is not still reaching (quadraui#4026: three successive
-#: board-doctor sweeps reclassified the row `blocked-on-prereq` ->
-#: `stranded-prereq-blocked` -> `no-pr` instead, because nothing in this
-#: module's rule chain recognised the park's own `last_reason` marker, so
-#: it fell through to whatever generic PR/prereq-shaped rule matched a
-#: row with no PR and, in that incident, a now-landed `after=` dependency
-#: — never requeued, needing a manual `remove`+`add`). Always relabels off
-#: *entry*'s own `last_reason`, never off *row*'s already-computed cause
-#: (unlike :data:`_AFTER_PREREQS_LANDED_SAFE_CAUSES`'s incoming-cause
-#: gate) — exactly the drift the quadraui#4026 incident showed: whichever
-#: generic cause this row most recently drifted into must never block the
-#: reclassification back to the one cause that is actually true of it.
+#: size-triage review leg has since gone TERMINAL — not only a `proceed`
+#: verdict; `failed`/`cancelled`/`lost`/a verified `split` all count too,
+#: since every one of those lets the next real `enforce_preflight_guard`
+#: call consume whatever actually happened and decide for itself. The
+#: same "external verdict posted" shape `coord.drive_queue.plan_tick`'s
+#: own size-triage branch resumes on every ordinary tick (#3971) — this
+#: is the backstop for a row that ordinary tick is not still reaching.
+#: Always relabels off *entry*'s own `last_reason`, never off *row*'s
+#: already-computed cause (unlike :data:`_AFTER_PREREQS_LANDED_SAFE_
+#: CAUSES`'s incoming-cause gate): whichever generic cause this row most
+#: recently drifted into must never block the reclassification back to
+#: the one cause that is actually true of it.
 CAUSE_SIZE_TRIAGE_PROCEEDED = "size-triage-proceeded"
 
 
 def size_triage_proceeded_for_entry(entry: Any) -> bool:
     """Has *entry*'s size-triage-pending park (#3971) already been posted a
-    verdict — the ONE predicate both :func:`_reclassify_size_triage_
-    proceeded` (classification) and `coord.board_doctor_policy.
-    _requeue_size_triage_proceeded`'s pre-dispatch live re-check call,
-    rather than two independently-maintained copies of the same question
-    (#2096).
+    verdict — "proceeded" here means the matching triage leg went
+    TERMINAL, not specifically that it said ``proceed``: `failed`/
+    `cancelled`/`lost`/a verified `split` all answer ``True`` too, since
+    each lets the next real `enforce_preflight_guard` call consume
+    whatever actually happened. The ONE predicate both
+    :func:`_reclassify_size_triage_proceeded` (classification) and
+    `coord.board_doctor_policy._requeue_size_triage_proceeded`'s
+    pre-dispatch live re-check call, rather than two independently-
+    maintained copies of the same question (#2096).
 
     Delegates to :func:`coord.commands.drive_queue._fetch_size_triage_
     pending` — the SAME board read `coord.drive_queue.plan_tick`'s own

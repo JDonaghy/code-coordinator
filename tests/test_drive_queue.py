@@ -10063,6 +10063,39 @@ def test_a_parked_triage_pending_entry_resumes_once_the_verdict_posts():
     assert reconcile.updates["attempts"] == 0
 
 
+def test_a_size_triage_pending_park_resumes_on_verdict_even_with_a_blocked_after_prereq():
+    """#4509 regression: reproduces the quadraui#4026 incident's full entry
+    shape through `plan_tick` — a size-triage-pending park chained `after=`
+    a pre-req that is itself `blocked` (the exact shape the board-doctor's
+    generic rules read as `blocked-on-prereq`). `plan_tick`'s own #3971
+    branch still resumes it the moment `size_triage_pending` reads cleared:
+    `_reconcile_parked_after`'s #4380 self-heal declines for ANY size-
+    triage-pending park before that branch is even reached (its own
+    `is_size_triage_pending_reason` guard, independent of `after=` at all),
+    so a blocked (or any other unsatisfied) pre-req can never stop this
+    resume. This is the tick-side half of #4509: the predicate the ordinary
+    tick and the board-doctor backstop share already gives the right answer
+    for this exact state."""
+    dep_key = entry_key(REPO, 4020)
+    entries = [
+        entry(4020, position=0, state=STATE_BLOCKED, attempts=1),
+        entry(
+            4026, position=1, after=(dep_key,), state=STATE_PARKED,
+            attempts=0, last_reason=TRIAGE_PENDING_REFUSAL,
+        ),
+    ]
+    plan = plan_tick(
+        entries, board(), capacity=2,
+        size_triage_pending={entry_key(REPO, 4026): False},
+    )
+    reconcile = next(
+        r for r in plan.reconciles if r.key == entry_key(REPO, 4026)
+    )
+    assert reconcile.outcome == "resumed"
+    assert reconcile.updates["state"] == STATE_WAITING
+    assert reconcile.updates["attempts"] == 0
+
+
 # ── #4004: a Work dispatch refused by the live credential/health probe is
 # RE-EVALUABLE, not permanent (#1844) ────────────────────────────────────────
 #
