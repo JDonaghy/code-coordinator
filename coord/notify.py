@@ -1661,6 +1661,9 @@ def _recent_stale_rebase_dispatch_at(
     has to see every PRIOR attempt `has_prior_conflict_fix` would let a new
     one past, not only the ones that would block it outright.
 
+    Also counts a recorded mechanical branch update for the entry
+    (:func:`coord.merge_queue.last_mechanical_rebase_attempt_at`).
+
     ``None`` when *merge_entry_id* is ``None`` or no such attempt exists.
     """
     from coord.conflict_fix import STALE_REBASE_FIX_TITLE_PREFIX  # noqa: PLC0415
@@ -1679,6 +1682,13 @@ def _recent_stale_rebase_dispatch_at(
             continue
         if latest is None or a.dispatched_at > latest:
             latest = a.dispatched_at
+    # A mechanical branch update leaves no board row; its own attempt
+    # ledger supplies the timestamp instead, so it starts the same window.
+    from coord.merge_queue import last_mechanical_rebase_attempt_at  # noqa: PLC0415
+
+    mechanical = last_mechanical_rebase_attempt_at(merge_entry_id)
+    if mechanical is not None and (latest is None or mechanical > latest):
+        latest = mechanical
     return latest
 
 
@@ -2389,6 +2399,27 @@ def dispatch_stalled_pipeline_action(
         # attempt_mechanical_checks_stale_rebase`'s docstring for why a
         # content-preserving result needs no special handling here to carry
         # the review/Test verdicts forward.
+        # #3859: a sibling holding this repo's merge-gate reservation is
+        # about to merge and move the base; rebasing under it would only
+        # stale this row's fresh CI again. Defer, as the drive-queue tick
+        # does.
+        from coord.drive_queue import entry_key  # noqa: PLC0415
+        from coord.state import get_merge_reservation  # noqa: PLC0415
+
+        try:
+            reservation = get_merge_reservation(entry.repo_name)
+        except Exception:  # noqa: BLE001 — no local reservation table here
+            reservation = None
+        if reservation is not None and reservation.get("holder") != entry_key(
+            entry.repo_name, entry.issue_number,
+        ):
+            return StalledDispatchAction(
+                kind="no_action",
+                detail=(
+                    f"deferring to {entry.repo_name}'s merge-gate reservation "
+                    f"held by {reservation.get('holder')} (#3859)"
+                ),
+            )
         mech = attempt_mechanical_checks_stale_rebase(
             entry, github_ops, actor="notify-stalled-pipeline",
         )
