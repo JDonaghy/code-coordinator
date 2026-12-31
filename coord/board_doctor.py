@@ -64,7 +64,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Mapping, Sequence
 
-from coord import board_doctor_followthrough, queue_diagnose
+from coord import board_doctor_autofile, board_doctor_followthrough, queue_diagnose
 from coord.dao import TERMINAL_STATUSES as _ASSIGNMENT_TERMINAL_STATUSES
 from coord.models import Assignment, Board, coordinator_owned_docs
 
@@ -3067,6 +3067,166 @@ def _build_board_once() -> Board:
     return build_board()
 
 
+# ── #4512: auto-file a code-coordinator issue for a recurring cause ────────
+#
+# `coord.board_doctor_autofile` owns the generic mechanism (fingerprint,
+# dedup, cap, file/comment/queue); this section owns the ONE thing that
+# module deliberately knows nothing about — which already-recorded decision
+# (cause, action) pairs correspond to one of its allowlisted coordinator-side
+# causes. The mapping below is a starting point, not exhaustive: a decision
+# shape this build has not yet learned to recognise simply never becomes a
+# candidate, the same closed-allowlist posture the sweep itself follows.
+
+#: A short, stable "where to look" location per recognised cause — the
+#: issue body's own `## Where to look` section, and the text
+#: :func:`board_doctor_autofile.fingerprint` hashes (never the raw decision,
+#: which carries a per-row key/timestamp that would fragment one recurring
+#: bug into many fingerprints).
+_COORD_BUG_LOCATION: dict[str, str] = {
+    board_doctor_autofile.CAUSE_STALE_VERDICT: (
+        "coord/board_doctor.py: a row reclassified queue_diagnose."
+        "CAUSE_TEST_STALE keeps re-alerting — the Test verdict the board "
+        "holds disagrees with live state and nothing resolves it"
+    ),
+    board_doctor_autofile.CAUSE_PREMISE_REFUSAL_CONVERGED_NOOP: (
+        "coord/board_doctor.py: sweep()'s auto-tier `converged-noop` "
+        "fallback for a queue_diagnose.CAUSE_PREMISE_REFUSAL row — the "
+        "convergence counter keeps exhausting with no dispatcher ever "
+        "clearing it"
+    ),
+    board_doctor_autofile.CAUSE_CEILING_SPENT_BY_INFRA_DEATH: (
+        "coord/board_doctor.py: _reclassify_ceiling_blocked's "
+        "CAUSE_CEILING_BLOCKED_MERGEABLE — live evidence reads completely "
+        "clear but the row already gave up on the #2972 fix-round ceiling"
+    ),
+    board_doctor_autofile.CAUSE_REFUSAL_PREDATES_RESCOPE: (
+        "coord/board_doctor.py: run_rescope_clear_sweep / "
+        "rescope_clear_evidence — the same key keeps being cleared and "
+        "requeued under ACTION_RESCOPE_REQUEUED"
+    ),
+}
+
+
+def _coord_bug_cause_for_decision(item: Mapping[str, Any]) -> str | None:
+    """The :data:`board_doctor_autofile.AUTO_FILE_ALLOWLIST` member *item*
+    (one row from ``coord.state.board_doctor_decisions``) is evidence of,
+    or ``None`` when this build recognises no such mapping for it."""
+    cause = str(item.get("cause") or "")
+    action = str(item.get("action") or "")
+    if cause == queue_diagnose.CAUSE_TEST_STALE:
+        return board_doctor_autofile.CAUSE_STALE_VERDICT
+    if cause == queue_diagnose.CAUSE_PREMISE_REFUSAL and action == "converged-noop":
+        return board_doctor_autofile.CAUSE_PREMISE_REFUSAL_CONVERGED_NOOP
+    if cause == CAUSE_CEILING_BLOCKED_MERGEABLE:
+        return board_doctor_autofile.CAUSE_CEILING_SPENT_BY_INFRA_DEATH
+    if cause == queue_diagnose.CAUSE_PREMISE_REFUSAL and action == ACTION_RESCOPE_REQUEUED:
+        return board_doctor_autofile.CAUSE_REFUSAL_PREDATES_RESCOPE
+    return None
+
+
+def coord_bug_autofile_candidates(
+    decisions: Sequence[Mapping[str, Any]],
+) -> list[board_doctor_autofile.CoordBugIncident]:
+    """*decisions* (``coord.state.board_doctor_decisions``' own shape),
+    filtered down to :class:`~coord.board_doctor_autofile.CoordBugIncident`
+    objects for every row :func:`_coord_bug_cause_for_decision` recognises.
+
+    A decision whose ``key`` does not parse as ``repo#issue`` is dropped —
+    a merge-queue row keyed some other way is not a shape this sweep's
+    detail-location mapping was built against.
+    """
+    from coord.state import board_doctor_decision_ts  # noqa: PLC0415
+
+    out: list[board_doctor_autofile.CoordBugIncident] = []
+    for item in decisions:
+        bug_cause = _coord_bug_cause_for_decision(item)
+        if bug_cause is None:
+            continue
+        key = str(item.get("key") or "")
+        repo_name, sep, issue_str = key.partition("#")
+        if not sep:
+            continue
+        try:
+            issue_number = int(issue_str)
+        except ValueError:
+            continue
+        out.append(
+            board_doctor_autofile.CoordBugIncident(
+                repo=repo_name,
+                issue=issue_number,
+                queue=str(item.get("queue") or "drive-queue"),
+                cause=bug_cause,
+                detail=_COORD_BUG_LOCATION.get(bug_cause, bug_cause),
+                journal_line=(
+                    f"cause={item.get('cause')} action={item.get('action')} "
+                    f"count={item.get('count')}"
+                ),
+                ts=board_doctor_decision_ts(dict(item)) or 0.0,
+                streak=int(item.get("count") or 0),
+            )
+        )
+    return out
+
+
+def _coordinator_repo_name(config: Any) -> str | None:
+    """The local ``coordinator.yml`` repo name whose GitHub slug ends in
+    ``code-coordinator`` — i.e. this very codebase, never a downstream repo
+    the sweep happens to be investigating. ``None`` when no configured
+    repo matches (the auto-file sweep stays disarmed against a config that
+    never declares this repo at all, e.g. a minimal test fixture)."""
+    for repo_cfg in getattr(config, "repos", None) or ():
+        github = str(getattr(repo_cfg, "github", "") or "")
+        if github.rsplit("/", 1)[-1] == "code-coordinator":
+            return repo_cfg.name
+    return None
+
+
+def run_coord_bug_autofile_sweep(
+    *,
+    config: Any,
+    window_hours: float = 24.0,
+    now: datetime | None = None,
+    decisions: Sequence[Mapping[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Production wiring for :func:`board_doctor_autofile.run_autofile_sweep`
+    (#4512): read the recent decision log, map it onto the auto-file
+    module's own cause vocabulary, and dispatch.
+
+    *decisions* is injectable for a test; a real call reads
+    ``coord.state.board_doctor_decisions(since=...)`` over the last
+    *window_hours*. Returns ``[]`` with no read or write at all when this
+    config has no :func:`_coordinator_repo_name` match, or when
+    ``board_doctor.auto_file.enabled`` is off.
+    """
+    board_doctor_cfg = getattr(config, "board_doctor", None)
+    auto_file_cfg = getattr(board_doctor_cfg, "auto_file", None)
+    if auto_file_cfg is not None and not getattr(auto_file_cfg, "enabled", True):
+        return []
+    coordinator_repo = _coordinator_repo_name(config)
+    if coordinator_repo is None:
+        return []
+
+    moment = now or _utcnow()
+    if decisions is None:
+        from coord.state import board_doctor_decisions  # noqa: PLC0415
+
+        since = moment.timestamp() - window_hours * 3600.0
+        decisions = board_doctor_decisions(since=since)
+
+    incidents = coord_bug_autofile_candidates(decisions)
+    if not incidents:
+        return []
+
+    max_per_day = int(getattr(auto_file_cfg, "max_per_day", 2) if auto_file_cfg else 2)
+    return board_doctor_autofile.run_autofile_sweep(
+        incidents,
+        coordinator_repo=coordinator_repo,
+        coordinator_github_repo=_github_slug(coordinator_repo, config),
+        max_per_day=max_per_day,
+        now=moment.timestamp(),
+    )
+
+
 # ── #4261: verify-and-close an already-done premise refusal ────────────────
 #
 # A #3164 premise refusal is parked terminal — `_alert_resolution` pages it
@@ -4246,6 +4406,14 @@ class SweepReport:
     #: above: a stale refusal is cleared and the row requeued outright,
     #: never handed to the generic tier/alert path.
     rescope_clear: list[dict] = field(default_factory=list)
+    #: #4512: one dict per triggering fingerprint group
+    #: :func:`run_coord_bug_autofile_sweep` evaluated this round —
+    #: ``{"cause", "fingerprint", "issue_numbers", "action", "detail",
+    #: "coordinator_issue"}``. Same "not a tier/auto_dispatchers/
+    #: convergence decision" shape as *rescope_clear* above: the cause is
+    #: filed (or linked) to a code-coordinator issue outright, never
+    #: handed to the generic tier/alert path.
+    coord_bug_autofile: list[dict] = field(default_factory=list)
 
 
 def merge_queue_rows(
@@ -10512,6 +10680,8 @@ def run_sweep(
     pending_upstream_gap_verify_sweep: Callable[..., list[dict]] = (
         run_pending_upstream_gap_verify_sweep
     ),
+    auto_file_coord_bugs: bool = True,
+    coord_bug_autofile_sweep: Callable[..., list[dict]] = run_coord_bug_autofile_sweep,
 ) -> SweepReport:
     """Production entry point: :func:`collect_rows` then :func:`sweep` (#3758).
 
@@ -11209,6 +11379,14 @@ def run_sweep(
         except Exception:  # noqa: BLE001 — advisory, see docstring
             _log.warning(
                 "board-doctor: pending upstream-gap verification sweep failed this round",
+                exc_info=True,
+            )
+    if auto_file_coord_bugs and mechanical_causes is None and not dry_run:
+        try:
+            report.coord_bug_autofile = coord_bug_autofile_sweep(config=config)
+        except Exception:  # noqa: BLE001 — advisory, see docstring
+            _log.warning(
+                "board-doctor: coordinator-bug auto-file sweep failed this round",
                 exc_info=True,
             )
     return report

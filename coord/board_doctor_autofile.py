@@ -1,0 +1,639 @@
+"""File (or comment on) a code-coordinator issue for a recurring
+coordinator-side board-doctor cause, and queue it.
+
+This module owns the generic *mechanism* only: fingerprinting a cause plus
+a normalised detail string, searching for an issue that already carries a
+matching fingerprint marker, building the incident-table issue body, and
+applying the daily filing cap. It never decides WHICH causes are eligible
+beyond the closed :data:`AUTO_FILE_ALLOWLIST`, and it never decides WHERE a
+candidate :class:`CoordBugIncident` comes from — that is
+:mod:`coord.board_doctor`'s job, the same "pure core, impure caller"
+division every other sweep in this package already follows
+(:func:`coord.board_doctor.run_rescope_clear_sweep` is the closest sibling
+in shape).
+
+:func:`run_autofile_sweep` is the pure-ish entry point: it takes already-
+collected incidents and a set of injectable callables for every GitHub
+read/write and every local-state read/write, so a test never needs a live
+`gh` call or a real board. Every real write — creating the coordinator
+issue, commenting on it, commenting on a triggering row's own issue,
+queuing the new issue — is gated by
+:func:`coord.board_doctor_permissions.authorize_sweep_action` under the
+``"file_coord_bug"`` name before it runs, the same enforcement boundary
+every other daemon-internal sweep action passes through.
+
+**Grouping.** Incidents are grouped by :func:`fingerprint` (the cause,
+canonicalised, plus a normalised detail string). A group triggers a
+disposition only when it spans two or more distinct rows, or carries a
+single row whose own escalation streak has passed the ladder's top
+(*escalation_streak_threshold*) — a lone, fresh occurrence is left for the
+ordinary per-row alert/investigate tiers to handle; this module exists for
+the SECOND (or later) occurrence of the same symptom.
+
+**Dedup.** Before filing, every triggering group is checked against the
+coordinator repo's own open, ``auto-filed``-labelled issues for a body
+carrying the SAME fingerprint marker (:func:`fingerprint_marker`). A match
+means a human (or an earlier sweep) already has this cause tracked, so the
+new incidents are appended as a comment instead of a second issue.
+
+**Cap.** Filing a brand-new issue (no existing marker match) is never
+capped — the daily cap governs only whether a freshly filed issue is also
+queued (``coord drive-queue add``). Once *max_per_day* new issues have been
+queued, a later filing in the same day still creates the issue but skips
+the queue step, and a single alert is sent for the day rather than one per
+over-cap filing.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import re
+import time
+from dataclasses import dataclass
+from typing import Any, Callable, Sequence
+
+log = logging.getLogger(__name__)
+
+__all__ = [
+    "AUTO_FILE_ALLOWLIST",
+    "AUTO_FILED_LABELS",
+    "ACTION_CAP_ALERT_SENT",
+    "ACTION_COMMENTED",
+    "ACTION_FILED_AND_QUEUED",
+    "ACTION_FILED_NOT_QUEUED",
+    "ACTION_FILE_FAILED",
+    "ACTION_QUEUE_FAILED",
+    "ACTION_SKIPPED_INELIGIBLE",
+    "ACTION_WOULD_COMMENT",
+    "ACTION_WOULD_FILE",
+    "CAUSE_CEILING_SPENT_BY_INFRA_DEATH",
+    "CAUSE_PREMISE_REFUSAL_CONVERGED_NOOP",
+    "CAUSE_REFUSAL_PREDATES_RESCOPE",
+    "CAUSE_STALE_VERDICT",
+    "CoordBugIncident",
+    "DEFAULT_ESCALATION_STREAK_THRESHOLD",
+    "DEFAULT_MAX_PER_DAY",
+    "build_issue_body",
+    "build_issue_title",
+    "canonical_cause",
+    "fingerprint",
+    "fingerprint_marker",
+    "is_eligible_cause",
+    "normalize_detail",
+    "parse_fingerprint_marker",
+    "run_autofile_sweep",
+]
+
+# ── the closed allowlist (#2268 Phase 3) ────────────────────────────────────
+#
+# A cause absent from this set, even after alias resolution, is dropped
+# before it is ever grouped, searched for, or filed — a non-allowlisted
+# symptom is either a plain repo test failure or a genuine prerequisite,
+# neither of which is a coordinator-side bug report.
+
+CAUSE_STALE_VERDICT = "stale-verdict"
+CAUSE_BRIEFING_EVIDENCE_MISSING = "briefing-evidence-missing"
+CAUSE_REFUSAL_PREDATES_RESCOPE = "refusal-predates-rescope"
+CAUSE_CEILING_SPENT_BY_INFRA_DEATH = "ceiling-spent-by-infra-death"
+CAUSE_PREMISE_REFUSAL_CONVERGED_NOOP = "premise-refusal-converged-noop"
+
+AUTO_FILE_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        CAUSE_STALE_VERDICT,
+        CAUSE_BRIEFING_EVIDENCE_MISSING,
+        CAUSE_REFUSAL_PREDATES_RESCOPE,
+        CAUSE_CEILING_SPENT_BY_INFRA_DEATH,
+        CAUSE_PREMISE_REFUSAL_CONVERGED_NOOP,
+    }
+)
+
+#: A second spelling for the same underlying cause as :data:`CAUSE_STALE_
+#: VERDICT` — some call sites recognise it as a Test/board state
+#: disagreement rather than a merge-queue verdict going stale. Both read as
+#: the identical allowlist entry once resolved through
+#: :func:`canonical_cause`.
+_CAUSE_ALIASES: dict[str, str] = {
+    "test-state-desync": CAUSE_STALE_VERDICT,
+}
+
+
+def canonical_cause(cause: str) -> str:
+    """*cause*, resolved through :data:`_CAUSE_ALIASES` to its one
+    allowlist spelling. A cause with no alias resolves to itself."""
+    return _CAUSE_ALIASES.get(cause, cause)
+
+
+def is_eligible_cause(cause: str) -> bool:
+    """Whether *cause* (after alias resolution) is on the closed allowlist
+    this module ever files or comments for."""
+    return canonical_cause(cause) in AUTO_FILE_ALLOWLIST
+
+
+#: GitHub labels every issue this module files carries — ``"coord"`` marks
+#: it as coordinator-tooling work, ``"auto-filed"`` is both a human-facing
+#: signal and the label :func:`_default_search_issues` filters the dedup
+#: search on.
+AUTO_FILED_LABELS: tuple[str, ...] = ("coord", "auto-filed")
+
+DEFAULT_MAX_PER_DAY = 2
+DEFAULT_ESCALATION_STREAK_THRESHOLD = 10
+
+
+@dataclass(frozen=True)
+class CoordBugIncident:
+    """One observed occurrence of an allowlisted coordinator-side cause.
+
+    *cause* and *detail* together make the fingerprint — *detail* is a
+    short, stable symptom location (a module/function name, not a raw log
+    line carrying a SHA or a timestamp that would otherwise fragment one
+    recurring bug into many distinct fingerprints). *journal_line* is kept
+    verbatim, purely for the incident table; it plays no part in grouping.
+    *streak* is the row's own escalation count for this cause, read off
+    whatever counter the caller already maintains — this module only
+    compares it against *escalation_streak_threshold*, it never derives it.
+    """
+
+    repo: str
+    issue: int
+    cause: str
+    detail: str
+    queue: str = "drive-queue"
+    assignment_id: str = ""
+    leg_id: str = ""
+    head_sha: str = ""
+    journal_line: str = ""
+    ts: float = 0.0
+    streak: int = 0
+
+
+# ── fingerprinting ──────────────────────────────────────────────────────────
+
+#: Strips the per-incident noise a detail string may carry (a SHA, an issue
+#: number, a timestamp, a bare number) so two incidents of the SAME
+#: recurring bug — seen at different times, on different rows, against
+#: different commits — still normalise to the same text.
+_FINGERPRINT_NOISE_RE = re.compile(
+    r"\b[0-9a-f]{7,40}\b"  # a git SHA, short or long
+    r"|#\d+"  # an issue/PR number
+    r"|\b\d{4}-\d{2}-\d{2}[T ][\d:.+Zz-]+"  # an ISO timestamp
+    r"|\b\d+\b"  # any other bare integer
+)
+
+
+def normalize_detail(detail: str) -> str:
+    """*detail*, collapsed to whitespace-normalised lowercase with every
+    SHA/issue-number/timestamp/integer token removed — the text
+    :func:`fingerprint` actually hashes."""
+    text = " ".join(str(detail or "").split())
+    text = _FINGERPRINT_NOISE_RE.sub("", text)
+    return " ".join(text.split()).strip().lower()
+
+
+def fingerprint(cause: str, detail: str) -> str:
+    """A stable, short hex identity for *cause* + *detail*.
+
+    Two incidents with the same canonical cause and the same normalised
+    detail always hash to the same fingerprint, regardless of which row
+    they were observed on or when.
+    """
+    canonical = canonical_cause(cause)
+    normalized = normalize_detail(detail)
+    digest = hashlib.sha256(f"{canonical}|{normalized}".encode()).hexdigest()
+    return digest[:12]
+
+
+_FINGERPRINT_MARKER_RE = re.compile(r"<!--\s*coord:auto-bug\s+fp=([0-9a-f]{12})\s*-->")
+
+
+def fingerprint_marker(fp: str) -> str:
+    """The HTML-comment marker embedded in a filed issue's body, the same
+    convention this codebase's own ``coord:event=`` comment markers use."""
+    return f"<!-- coord:auto-bug fp={fp} -->"
+
+
+def parse_fingerprint_marker(body: str) -> str | None:
+    """The fingerprint a body's :func:`fingerprint_marker` carries, or
+    ``None`` when it carries none."""
+    match = _FINGERPRINT_MARKER_RE.search(body or "")
+    return match.group(1) if match else None
+
+
+# ── grouping ─────────────────────────────────────────────────────────────
+
+
+def _distinct_rows(incidents: Sequence[CoordBugIncident]) -> set[tuple[str, int]]:
+    return {(inc.repo, inc.issue) for inc in incidents}
+
+
+def _group_by_fingerprint(
+    incidents: Sequence[CoordBugIncident],
+) -> dict[str, list[CoordBugIncident]]:
+    groups: dict[str, list[CoordBugIncident]] = {}
+    for inc in incidents:
+        if not is_eligible_cause(inc.cause):
+            continue
+        fp = fingerprint(inc.cause, inc.detail)
+        groups.setdefault(fp, []).append(inc)
+    return groups
+
+
+def _group_triggers(
+    group: Sequence[CoordBugIncident], *, escalation_streak_threshold: int
+) -> bool:
+    """Whether *group* (all incidents sharing one fingerprint) has earned a
+    disposition this round: two or more distinct rows, or a lone row whose
+    own ladder has already topped out."""
+    if len(_distinct_rows(group)) >= 2:
+        return True
+    return any(inc.streak > escalation_streak_threshold for inc in group)
+
+
+# ── issue content ────────────────────────────────────────────────────────
+
+
+def build_issue_title(cause: str, fp: str) -> str:
+    canonical = canonical_cause(cause)
+    return f"board-doctor: recurring coordinator-side cause {canonical!r} ({fp})"
+
+
+def _fmt_ts(ts: float) -> str:
+    if not ts:
+        return "-"
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime(float(ts)))
+    except (TypeError, ValueError, OSError):
+        return "-"
+
+
+def _escape_cell(text: str) -> str:
+    return " ".join(str(text or "-").split()).replace("|", "\\|") or "-"
+
+
+def build_issue_body(
+    *,
+    cause: str,
+    fp: str,
+    incidents: Sequence[CoordBugIncident],
+    where_to_look: str = "",
+) -> str:
+    """The incident-table body for a fresh filing of *fp* — a worker
+    reading only this body (no other context) can locate every incident
+    and where to start looking."""
+    canonical = canonical_cause(cause)
+    header = (
+        "| Row | Assignment | Leg | Head SHA | Observed | Journal line |\n"
+        "|---|---|---|---|---|---|\n"
+    )
+    rows = "\n".join(
+        f"| {inc.repo}#{inc.issue} | {_escape_cell(inc.assignment_id)} | "
+        f"{_escape_cell(inc.leg_id)} | {_escape_cell(inc.head_sha)} | "
+        f"{_fmt_ts(inc.ts)} | {_escape_cell(inc.journal_line)} |"
+        for inc in incidents
+    )
+    location = where_to_look or (incidents[0].detail if incidents else "")
+    lines = [
+        fingerprint_marker(fp),
+        "",
+        f"Recurring coordinator-side cause: **{canonical}**",
+        "",
+        "Filed by the board-doctor sweep's auto-file disposition: this "
+        "exact cause recurred across two or more rows (or escalated past "
+        "the ladder's top on one row) within the sweep's own window.",
+        "",
+        "## Incidents",
+        "",
+        header + rows,
+        "",
+        "## Where to look",
+        "",
+        location or "(no location recorded)",
+        "",
+        "## Acceptance",
+        "",
+        f"- The `{canonical}` cause above no longer recurs for the rows "
+        "listed, under the same conditions.",
+        "- A regression test covers the failure mode the incidents show.",
+    ]
+    return "\n".join(lines)
+
+
+def build_comment_body(*, fp: str, new_incidents: Sequence[CoordBugIncident]) -> str:
+    """The comment body appended to an ALREADY-filed issue for *fp* when a
+    further incident of the same fingerprint is observed."""
+    rows = "\n".join(
+        f"| {inc.repo}#{inc.issue} | {_escape_cell(inc.assignment_id)} | "
+        f"{_escape_cell(inc.leg_id)} | {_escape_cell(inc.head_sha)} | "
+        f"{_fmt_ts(inc.ts)} | {_escape_cell(inc.journal_line)} |"
+        for inc in new_incidents
+    )
+    return (
+        f"{fingerprint_marker(fp)}\n\n"
+        "Another incident of this same tracked cause:\n\n"
+        "| Row | Assignment | Leg | Head SHA | Observed | Journal line |\n"
+        "|---|---|---|---|---|---|\n" + rows
+    )
+
+
+# ── dispositions this module reports ────────────────────────────────────
+
+ACTION_FILED_AND_QUEUED = "file-coord-bug-filed-and-queued"
+ACTION_FILED_NOT_QUEUED = "file-coord-bug-filed-not-queued"
+ACTION_COMMENTED = "file-coord-bug-commented"
+ACTION_WOULD_FILE = "would-file-coord-bug"
+ACTION_WOULD_COMMENT = "would-comment-coord-bug"
+ACTION_SKIPPED_INELIGIBLE = "skipped-ineligible-cause"
+ACTION_FILE_FAILED = "file-coord-bug-failed"
+ACTION_QUEUE_FAILED = "file-coord-bug-queue-failed"
+ACTION_CAP_ALERT_SENT = "file-coord-bug-cap-alert-sent"
+
+
+# ── the sweep ────────────────────────────────────────────────────────────
+
+
+def _default_decisions_since(_since: float) -> list[dict]:
+    from coord import state  # noqa: PLC0415
+
+    return state.board_doctor_decisions(
+        since=_since,
+        actions=(ACTION_FILED_AND_QUEUED, ACTION_FILED_NOT_QUEUED, ACTION_CAP_ALERT_SENT),
+    )
+
+
+def _default_search_candidates(coordinator_github_repo: str) -> list[dict]:
+    from coord import github_ops  # noqa: PLC0415
+
+    return github_ops.search_issues(
+        coordinator_github_repo, state="open", label="auto-filed", limit=200,
+    )
+
+
+def _default_get_issue(coordinator_github_repo: str, issue_number: int) -> dict:
+    from coord import github_ops  # noqa: PLC0415
+
+    return github_ops.get_issue(coordinator_github_repo, issue_number)
+
+
+def _default_create_issue(
+    coordinator_github_repo: str, title: str, body: str,
+) -> dict:
+    from coord import github_ops  # noqa: PLC0415
+
+    return github_ops.create_issue(
+        coordinator_github_repo, title, body, labels=list(AUTO_FILED_LABELS),
+    )
+
+
+def _default_post_comment(github_repo: str, issue_number: int, body: str) -> None:
+    from coord import github_ops  # noqa: PLC0415
+
+    github_ops.post_issue_comment(github_repo, issue_number, body)
+
+
+def _default_drive_queue_add(coordinator_repo: str, issue_number: int) -> Any:
+    from coord.board_doctor_permissions import sweep_drive_queue_add  # noqa: PLC0415
+
+    return sweep_drive_queue_add(coordinator_repo, issue_number)
+
+
+def _default_record(entry: dict) -> None:
+    from coord.state import record_board_doctor_decision  # noqa: PLC0415
+
+    record_board_doctor_decision(entry)
+
+
+def _default_link_incident(
+    incident: CoordBugIncident, *, github_repo: str, coordinator_issue: int,
+) -> None:
+    """Best-effort: tell the triggering row's own issue it is tracked, and
+    quiet its own escalation ladder so the ordinary alert path stops
+    re-firing for the SAME cause on the SAME row.
+
+    Never raises — this is observability/quieting riding alongside an
+    already-confirmed filing, never a precondition for it.
+    """
+    try:
+        from coord import github_ops  # noqa: PLC0415
+
+        github_ops.post_issue_comment(
+            github_repo,
+            incident.issue,
+            f"<!-- coord:event=coord_bug_tracked issue={coordinator_issue} -->\n"
+            f"Tracked as #{coordinator_issue} (board-doctor auto-file).",
+        )
+    except Exception:  # noqa: BLE001 — best-effort link, never blocks the filing
+        log.warning(
+            "board-doctor auto-file: could not link %s#%s to #%s",
+            incident.repo, incident.issue, coordinator_issue, exc_info=True,
+        )
+    key = f"{incident.repo}#{incident.issue}"
+    try:
+        from coord import state  # noqa: PLC0415
+
+        state.mark_board_doctor_escalated(incident.queue, key, now=None)
+    except Exception:  # noqa: BLE001 — same best-effort posture
+        log.warning(
+            "board-doctor auto-file: could not quiet escalation for %s",
+            key, exc_info=True,
+        )
+    try:
+        from coord import block_log  # noqa: PLC0415
+
+        block_log.record(
+            [block_log.coord_bug_tracked_resolution_event(
+                key, coordinator_issue=coordinator_issue,
+            )]
+        )
+    except Exception:  # noqa: BLE001 — observability only, see block_log's own contract
+        log.warning(
+            "board-doctor auto-file: block-log append failed for %s", key, exc_info=True,
+        )
+
+
+def run_autofile_sweep(
+    incidents: Sequence[CoordBugIncident],
+    *,
+    coordinator_repo: str,
+    coordinator_github_repo: str,
+    max_per_day: int = DEFAULT_MAX_PER_DAY,
+    escalation_streak_threshold: int = DEFAULT_ESCALATION_STREAK_THRESHOLD,
+    dry_run: bool = False,
+    now: float | None = None,
+    search_candidates: Callable[[str], list[dict]] | None = None,
+    get_issue: Callable[[str, int], dict] | None = None,
+    create_issue: Callable[[str, str, str], dict] | None = None,
+    post_comment: Callable[[str, int, str], None] | None = None,
+    drive_queue_add: Callable[[str, int], Any] | None = None,
+    link_incident: Callable[..., None] | None = None,
+    record: Callable[[dict], None] | None = None,
+    decisions_since: Callable[[float], list[dict]] | None = None,
+) -> list[dict[str, Any]]:
+    """File or comment on a code-coordinator issue for every eligible,
+    triggering fingerprint group in *incidents*, under the daily cap.
+
+    *incidents* is the caller's already-collected candidate list — this
+    function groups, dedups, caps and dispatches; it never decides what
+    counts as an incident. Returns one result dict per triggering group:
+    ``{"cause", "fingerprint", "issue_numbers", "action", "detail",
+    "coordinator_issue"}``. A group that never triggers (one row, no
+    escalation streak past the threshold) or whose cause is not on
+    :data:`AUTO_FILE_ALLOWLIST` produces no result at all — it is simply
+    left for the ordinary per-row tiers.
+
+    Every write below — creating the coordinator issue, commenting on it,
+    linking a triggering row's own issue back to it, and queuing the new
+    issue — is authorized under the ``"file_coord_bug"`` safe-tier action
+    first; an unauthorized sweep context raises
+    :class:`~coord.board_doctor_permissions.SweepPermissionError` before
+    any of them run. *dry_run* skips authorization along with every write,
+    the same "classify, never dispatch" posture every other sweep pass in
+    this package follows — results report ``"would-file"``/``"would-
+    comment"`` instead.
+    """
+    moment = time.time() if now is None else now
+    start_of_day = moment - (moment % 86400)
+
+    _search = search_candidates or _default_search_candidates
+    _get_issue = get_issue or _default_get_issue
+    _create_issue = create_issue or _default_create_issue
+    _post_comment = post_comment or _default_post_comment
+    _drive_queue_add = drive_queue_add or _default_drive_queue_add
+    _link_incident = link_incident or _default_link_incident
+    _record = record or _default_record
+    _decisions_since = decisions_since or _default_decisions_since
+
+    def _authorize() -> None:
+        from coord.board_doctor_permissions import authorize_sweep_action  # noqa: PLC0415
+
+        authorize_sweep_action("file_coord_bug")
+
+    def _find_existing(fp: str) -> int | None:
+        try:
+            candidates = _search(coordinator_github_repo)
+        except Exception:  # noqa: BLE001 — a dedup-search failure is never fatal;
+            # it just means this round may (rarely) double-file rather than
+            # silently skip a real recurrence.
+            log.warning(
+                "board-doctor auto-file: dedup search failed for %s",
+                coordinator_github_repo, exc_info=True,
+            )
+            return None
+        for candidate in candidates:
+            number = candidate.get("number")
+            if not isinstance(number, int):
+                continue
+            try:
+                issue = _get_issue(coordinator_github_repo, number)
+            except Exception:  # noqa: BLE001 — skip, never abort the whole search
+                continue
+            if parse_fingerprint_marker(issue.get("body") or "") == fp:
+                return number
+        return None
+
+    today = _decisions_since(start_of_day)
+    filed_today = sum(
+        1 for item in today if item.get("action") == ACTION_FILED_AND_QUEUED
+    )
+    cap_alert_sent_today = any(
+        item.get("action") == ACTION_CAP_ALERT_SENT for item in today
+    )
+
+    results: list[dict[str, Any]] = []
+    for fp, group in sorted(_group_by_fingerprint(incidents).items()):
+        if not _group_triggers(group, escalation_streak_threshold=escalation_streak_threshold):
+            continue
+        cause = canonical_cause(group[0].cause)
+        issue_numbers = sorted(_distinct_rows(group))
+        detail = group[0].detail
+
+        existing = _find_existing(fp)
+        if existing is not None:
+            if dry_run:
+                results.append({
+                    "cause": cause, "fingerprint": fp,
+                    "issue_numbers": issue_numbers, "action": ACTION_WOULD_COMMENT,
+                    "detail": detail, "coordinator_issue": existing,
+                })
+                continue
+            try:
+                _authorize()
+                _post_comment(
+                    coordinator_github_repo, existing, build_comment_body(fp=fp, new_incidents=group),
+                )
+            except Exception as exc:  # noqa: BLE001 — recorded, never raised
+                results.append({
+                    "cause": cause, "fingerprint": fp,
+                    "issue_numbers": issue_numbers, "action": ACTION_FILE_FAILED,
+                    "detail": str(exc), "coordinator_issue": existing,
+                })
+                continue
+            for inc in group:
+                _link_incident(inc, github_repo=coordinator_github_repo, coordinator_issue=existing)
+            _record({
+                "queue": "drive-queue",
+                "key": f"{coordinator_repo}#{existing}",
+                "cause": cause, "tier": "alert", "action": ACTION_COMMENTED,
+                "count": len(group), "escalated": True, "dry_run": False,
+            })
+            results.append({
+                "cause": cause, "fingerprint": fp, "issue_numbers": issue_numbers,
+                "action": ACTION_COMMENTED, "detail": detail, "coordinator_issue": existing,
+            })
+            continue
+
+        if dry_run:
+            results.append({
+                "cause": cause, "fingerprint": fp, "issue_numbers": issue_numbers,
+                "action": ACTION_WOULD_FILE, "detail": detail, "coordinator_issue": None,
+            })
+            continue
+
+        try:
+            _authorize()
+            created = _create_issue(
+                coordinator_github_repo,
+                build_issue_title(cause, fp),
+                build_issue_body(cause=cause, fp=fp, incidents=group),
+            )
+            new_issue = int(created["number"])
+        except Exception as exc:  # noqa: BLE001 — recorded, never raised
+            results.append({
+                "cause": cause, "fingerprint": fp, "issue_numbers": issue_numbers,
+                "action": ACTION_FILE_FAILED, "detail": str(exc), "coordinator_issue": None,
+            })
+            continue
+
+        action = ACTION_FILED_NOT_QUEUED
+        if filed_today < max_per_day:
+            try:
+                _drive_queue_add(coordinator_repo, new_issue)
+                action = ACTION_FILED_AND_QUEUED
+                filed_today += 1
+            except Exception as exc:  # noqa: BLE001 — the issue is filed regardless
+                log.warning(
+                    "board-doctor auto-file: could not queue #%s: %s",
+                    new_issue, exc, exc_info=True,
+                )
+        elif not cap_alert_sent_today:
+            _record({
+                "queue": "drive-queue",
+                "key": f"{coordinator_repo}#{new_issue}",
+                "cause": cause, "tier": "alert", "action": ACTION_CAP_ALERT_SENT,
+                "count": filed_today, "escalated": True, "dry_run": False,
+            })
+            cap_alert_sent_today = True
+
+        for inc in group:
+            _link_incident(inc, github_repo=coordinator_github_repo, coordinator_issue=new_issue)
+        _record({
+            "queue": "drive-queue",
+            "key": f"{coordinator_repo}#{new_issue}",
+            "cause": cause, "tier": "alert", "action": action,
+            "count": len(group), "escalated": True, "dry_run": False,
+        })
+        results.append({
+            "cause": cause, "fingerprint": fp, "issue_numbers": issue_numbers,
+            "action": action, "detail": detail, "coordinator_issue": new_issue,
+        })
+
+    return results

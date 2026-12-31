@@ -1,0 +1,501 @@
+"""Black-box coverage for #4512's coordinator-bug auto-file sweep.
+
+Every GitHub read/write and local-state read/write
+:func:`~coord.board_doctor_autofile.run_autofile_sweep` performs is
+injectable, so these tests drive the real function end to end against
+simple in-memory fakes rather than mocking internals — the same "pin the
+seam" posture :mod:`tests.test_board_doctor_permissions` already uses for
+its own module.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+
+from coord import board_doctor_autofile as autofile
+from coord import queue_diagnose
+from coord.board_doctor import (
+    ACTION_RESCOPE_REQUEUED,
+    CAUSE_CEILING_BLOCKED_MERGEABLE,
+    _coord_bug_cause_for_decision,
+    _coordinator_repo_name,
+    coord_bug_autofile_candidates,
+    run_coord_bug_autofile_sweep,
+)
+from coord.board_doctor_autofile import CoordBugIncident
+from coord.board_doctor_permissions import SAFE_TIER_ACTIONS
+from coord.config import BoardDoctorConfig, Config, Repo
+
+
+class FakeGithub:
+    """A tiny in-memory stand-in for the coordinator repo's own issues."""
+
+    def __init__(self) -> None:
+        self.issues: dict[int, dict] = {}
+        self.comments: dict[int, list[str]] = {}
+        self._next = 1000
+
+    def search_candidates(self, _repo: str) -> list[dict]:
+        return [{"number": n} for n in self.issues]
+
+    def get_issue(self, _repo: str, number: int) -> dict:
+        return {"number": number, "body": self.issues[number]["body"]}
+
+    def create_issue(self, _repo: str, title: str, body: str) -> dict:
+        self._next += 1
+        number = self._next
+        self.issues[number] = {"title": title, "body": body}
+        return {"number": number, "url": f"https://example.invalid/{number}"}
+
+    def post_comment(self, _repo: str, number: int, body: str) -> None:
+        self.comments.setdefault(number, []).append(body)
+
+
+class FakeQueue:
+    def __init__(self) -> None:
+        self.added: list[tuple[str, int]] = []
+
+    def add(self, repo: str, number: int) -> int:
+        self.added.append((repo, number))
+        return number
+
+
+class FakeRecorder:
+    def __init__(self) -> None:
+        self.decisions: list[dict] = []
+
+    def record(self, entry: dict) -> None:
+        self.decisions.append(entry)
+
+    def decisions_since(self, _since: float) -> list[dict]:
+        return list(self.decisions)
+
+
+def _incident(
+    repo: str,
+    issue: int,
+    *,
+    cause: str = autofile.CAUSE_STALE_VERDICT,
+    detail: str = "coord/board_doctor.py:_issue_updated_at",
+    streak: int = 0,
+) -> CoordBugIncident:
+    return CoordBugIncident(
+        repo=repo, issue=issue, cause=cause, detail=detail, streak=streak,
+    )
+
+
+def _harness() -> tuple[FakeGithub, FakeQueue, FakeRecorder, dict]:
+    gh = FakeGithub()
+    queue = FakeQueue()
+    rec = FakeRecorder()
+    kwargs: dict = dict(
+        coordinator_repo="claude-coordinator",
+        coordinator_github_repo="JDonaghy/code-coordinator",
+        search_candidates=gh.search_candidates,
+        get_issue=gh.get_issue,
+        create_issue=gh.create_issue,
+        post_comment=gh.post_comment,
+        drive_queue_add=queue.add,
+        link_incident=lambda *_a, **_k: None,
+        record=rec.record,
+        decisions_since=rec.decisions_since,
+    )
+    return gh, queue, rec, kwargs
+
+
+# ── the mechanism's own vocabulary ──────────────────────────────────────
+
+
+def test_allowlisted_causes_resolve_canonically() -> None:
+    assert autofile.canonical_cause("test-state-desync") == autofile.CAUSE_STALE_VERDICT
+    for cause in autofile.AUTO_FILE_ALLOWLIST:
+        assert autofile.is_eligible_cause(cause)
+    assert autofile.is_eligible_cause("test-state-desync")
+    assert not autofile.is_eligible_cause("some-unrelated-cause")
+
+
+def test_fingerprint_ignores_per_incident_noise() -> None:
+    a = autofile.fingerprint(
+        autofile.CAUSE_STALE_VERDICT,
+        "coord/board_doctor.py:_issue_updated_at sha abc1234 #42",
+    )
+    b = autofile.fingerprint(
+        autofile.CAUSE_STALE_VERDICT,
+        "coord/board_doctor.py:_issue_updated_at sha 9988776 #99",
+    )
+    assert a == b
+    c = autofile.fingerprint(autofile.CAUSE_STALE_VERDICT, "a wholly different location")
+    assert c != a
+
+
+def test_fingerprint_marker_round_trips() -> None:
+    fp = autofile.fingerprint(autofile.CAUSE_STALE_VERDICT, "x")
+    body = f"intro\n{autofile.fingerprint_marker(fp)}\nmore text"
+    assert autofile.parse_fingerprint_marker(body) == fp
+    assert autofile.parse_fingerprint_marker("no marker here") is None
+
+
+def test_file_coord_bug_is_a_safe_tier_action() -> None:
+    assert "file_coord_bug" in SAFE_TIER_ACTIONS
+
+
+# ── acceptance: two rows, one filing, queued ────────────────────────────
+
+
+def test_two_distinct_rows_same_cause_files_one_issue_and_queues_it() -> None:
+    gh, queue, rec, kwargs = _harness()
+    incidents = [_incident("quadraui", 4003), _incident("quadraui", 4046)]
+
+    results = autofile.run_autofile_sweep(incidents, **kwargs)
+
+    assert len(results) == 1
+    result = results[0]
+    assert result["action"] == autofile.ACTION_FILED_AND_QUEUED
+    assert result["issue_numbers"] == [("quadraui", 4003), ("quadraui", 4046)]
+    coord_issue = result["coordinator_issue"]
+    assert len(gh.issues) == 1
+    body = gh.issues[coord_issue]["body"]
+    assert autofile.fingerprint_marker(result["fingerprint"]) in body
+    assert "quadraui#4003" in body
+    assert "quadraui#4046" in body
+    assert queue.added == [("claude-coordinator", coord_issue)]
+    assert any(d["action"] == autofile.ACTION_FILED_AND_QUEUED for d in rec.decisions)
+
+
+def test_single_row_below_the_escalation_streak_never_triggers() -> None:
+    _gh, queue, _rec, kwargs = _harness()
+    incidents = [_incident("quadraui", 4003, streak=1)]
+
+    results = autofile.run_autofile_sweep(incidents, **kwargs)
+
+    assert results == []
+    assert queue.added == []
+
+
+def test_single_row_past_the_ladders_top_triggers_on_its_own() -> None:
+    gh, _queue, _rec, kwargs = _harness()
+    incidents = [_incident("quadraui", 4003, streak=999)]
+
+    results = autofile.run_autofile_sweep(
+        incidents, escalation_streak_threshold=10, **kwargs
+    )
+
+    assert len(results) == 1
+    assert results[0]["action"] == autofile.ACTION_FILED_AND_QUEUED
+    assert len(gh.issues) == 1
+
+
+# ── acceptance: a third row with the same fingerprint comments, never files ──
+
+
+def test_third_row_same_fingerprint_comments_instead_of_filing() -> None:
+    gh, queue, rec, kwargs = _harness()
+    first = autofile.run_autofile_sweep(
+        [_incident("quadraui", 4003), _incident("quadraui", 4046)], **kwargs
+    )
+    coord_issue = first[0]["coordinator_issue"]
+    assert len(gh.issues) == 1
+
+    second = autofile.run_autofile_sweep(
+        [
+            _incident("quadraui", 4003),
+            _incident("quadraui", 4046),
+            _incident("quadraui", 4090),
+        ],
+        **kwargs,
+    )
+
+    assert len(second) == 1
+    assert second[0]["action"] == autofile.ACTION_COMMENTED
+    assert second[0]["coordinator_issue"] == coord_issue
+    assert len(gh.issues) == 1  # no second issue filed
+    assert "quadraui#4090" in gh.comments[coord_issue][0]
+    # The comment never re-queues — queuing only ever happens on a fresh file.
+    assert queue.added == [("claude-coordinator", coord_issue)]
+
+
+# ── acceptance: the daily cap holds; a non-allowlisted cause never files ────
+
+
+def test_daily_cap_files_without_queuing_past_the_limit_and_alerts_once() -> None:
+    gh, queue, rec, kwargs = _harness()
+    incidents = [
+        _incident("repoA", 1, detail="loc-a"),
+        _incident("repoA", 2, detail="loc-a"),
+        _incident("repoB", 1, detail="loc-b"),
+        _incident("repoB", 2, detail="loc-b"),
+        _incident("repoC", 1, cause=autofile.CAUSE_PREMISE_REFUSAL_CONVERGED_NOOP, detail="loc-c"),
+        _incident("repoC", 2, cause=autofile.CAUSE_PREMISE_REFUSAL_CONVERGED_NOOP, detail="loc-c"),
+    ]
+
+    results = autofile.run_autofile_sweep(incidents, max_per_day=2, **kwargs)
+
+    actions = Counter(r["action"] for r in results)
+    assert actions[autofile.ACTION_FILED_AND_QUEUED] == 2
+    assert actions[autofile.ACTION_FILED_NOT_QUEUED] == 1
+    assert len(gh.issues) == 3  # every group is filed regardless of the cap
+    assert len(queue.added) == 2  # only the first two are queued
+    cap_alerts = [d for d in rec.decisions if d["action"] == autofile.ACTION_CAP_ALERT_SENT]
+    assert len(cap_alerts) == 1  # alerted once, not once per over-cap filing
+
+
+def test_non_allowlisted_cause_never_files() -> None:
+    gh, queue, _rec, kwargs = _harness()
+    incidents = [
+        _incident("repo", 1, cause="not-on-the-allowlist"),
+        _incident("repo", 2, cause="not-on-the-allowlist"),
+    ]
+
+    results = autofile.run_autofile_sweep(incidents, **kwargs)
+
+    assert results == []
+    assert gh.issues == {}
+    assert queue.added == []
+
+
+# ── no `gh` call outside the existing coordinator GitHub seam ───────────────
+
+
+def test_default_wiring_only_ever_calls_coord_github_ops(monkeypatch) -> None:
+    from coord import github_ops
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        github_ops, "search_issues",
+        lambda *a, **k: calls.append("search_issues") or [],
+    )
+    monkeypatch.setattr(
+        github_ops, "create_issue",
+        lambda *a, **k: calls.append("create_issue") or {"number": 4242, "url": "x"},
+    )
+    monkeypatch.setattr(
+        github_ops, "post_issue_comment",
+        lambda *a, **k: calls.append("post_issue_comment"),
+    )
+    monkeypatch.setattr(
+        "coord.board_doctor_permissions.sweep_drive_queue_add",
+        lambda *a, **k: calls.append("sweep_drive_queue_add") or 4242,
+    )
+    monkeypatch.setattr(
+        "coord.state.record_board_doctor_decision",
+        lambda *a, **k: calls.append("record_board_doctor_decision"),
+    )
+
+    results = autofile.run_autofile_sweep(
+        [_incident("quadraui", 1), _incident("quadraui", 2)],
+        coordinator_repo="claude-coordinator",
+        coordinator_github_repo="JDonaghy/code-coordinator",
+        link_incident=lambda *_a, **_k: None,
+        decisions_since=lambda _since: [],
+    )
+
+    assert results[0]["action"] == autofile.ACTION_FILED_AND_QUEUED
+    assert "search_issues" in calls
+    assert "create_issue" in calls
+    assert "sweep_drive_queue_add" in calls
+
+
+def test_a_failed_authorization_never_files_and_is_recorded(monkeypatch) -> None:
+    gh, queue, _rec, kwargs = _harness()
+
+    def _raise(_action: str) -> None:
+        raise RuntimeError("not authorized")
+
+    monkeypatch.setattr(
+        "coord.board_doctor_permissions.authorize_sweep_action", _raise,
+    )
+
+    results = autofile.run_autofile_sweep(
+        [_incident("quadraui", 1), _incident("quadraui", 2)], **kwargs
+    )
+
+    assert len(results) == 1
+    assert results[0]["action"] == autofile.ACTION_FILE_FAILED
+    assert gh.issues == {}
+    assert queue.added == []
+
+
+# ── dry-run never writes ────────────────────────────────────────────────
+
+
+def test_dry_run_classifies_without_any_write() -> None:
+    gh, queue, rec, kwargs = _harness()
+
+    results = autofile.run_autofile_sweep(
+        [_incident("quadraui", 4003), _incident("quadraui", 4046)],
+        dry_run=True,
+        **kwargs,
+    )
+
+    assert len(results) == 1
+    assert results[0]["action"] == autofile.ACTION_WOULD_FILE
+    assert gh.issues == {}
+    assert queue.added == []
+    assert rec.decisions == []
+
+
+# ── issue body shape ─────────────────────────────────────────────────────
+
+
+def test_issue_body_carries_marker_table_and_acceptance() -> None:
+    incidents = [_incident("quadraui", 4003), _incident("quadraui", 4046)]
+    fp = autofile.fingerprint(incidents[0].cause, incidents[0].detail)
+
+    body = autofile.build_issue_body(cause=incidents[0].cause, fp=fp, incidents=incidents)
+
+    assert autofile.fingerprint_marker(fp) in body
+    assert "## Incidents" in body
+    assert "## Where to look" in body
+    assert "## Acceptance" in body
+    assert "quadraui#4003" in body and "quadraui#4046" in body
+
+
+# ── coord.board_doctor's own collector/wiring layer ─────────────────────
+
+
+def _decision(
+    *, key: str, cause: str, action: str, count: int = 1, queue: str = "drive-queue",
+) -> dict:
+    return {
+        "key": key, "cause": cause, "action": action, "count": count,
+        "queue": queue, "recorded_at": "2026-12-30T00:00:00+00:00",
+    }
+
+
+def test_converged_noop_premise_refusal_maps_to_the_allowlisted_cause() -> None:
+    mapped = _coord_bug_cause_for_decision(
+        _decision(
+            key="quadraui#1", cause=queue_diagnose.CAUSE_PREMISE_REFUSAL,
+            action="converged-noop",
+        )
+    )
+    assert mapped == autofile.CAUSE_PREMISE_REFUSAL_CONVERGED_NOOP
+
+
+def test_ceiling_blocked_mergeable_maps_to_infra_death_cause() -> None:
+    mapped = _coord_bug_cause_for_decision(
+        _decision(key="quadraui#1", cause=CAUSE_CEILING_BLOCKED_MERGEABLE, action="alert")
+    )
+    assert mapped == autofile.CAUSE_CEILING_SPENT_BY_INFRA_DEATH
+
+
+def test_rescope_requeued_premise_refusal_maps_to_refusal_predates_rescope() -> None:
+    mapped = _coord_bug_cause_for_decision(
+        _decision(
+            key="quadraui#1", cause=queue_diagnose.CAUSE_PREMISE_REFUSAL,
+            action=ACTION_RESCOPE_REQUEUED,
+        )
+    )
+    assert mapped == autofile.CAUSE_REFUSAL_PREDATES_RESCOPE
+
+
+def test_an_unrecognised_decision_shape_maps_to_nothing() -> None:
+    assert _coord_bug_cause_for_decision(
+        _decision(key="quadraui#1", cause="some-other-cause", action="alert")
+    ) is None
+
+
+def test_candidates_drops_decisions_whose_key_does_not_parse_as_repo_issue() -> None:
+    incidents = coord_bug_autofile_candidates(
+        [_decision(key="not-a-row-key", cause=queue_diagnose.CAUSE_PREMISE_REFUSAL, action="converged-noop")]
+    )
+    assert incidents == []
+
+
+def test_candidates_builds_one_incident_per_recognised_decision() -> None:
+    decisions = [
+        _decision(
+            key="quadraui#4003", cause=queue_diagnose.CAUSE_PREMISE_REFUSAL,
+            action="converged-noop", count=5,
+        ),
+        _decision(key="quadraui#9", cause="unrelated", action="alert"),
+    ]
+    incidents = coord_bug_autofile_candidates(decisions)
+    assert len(incidents) == 1
+    incident = incidents[0]
+    assert incident.repo == "quadraui"
+    assert incident.issue == 4003
+    assert incident.cause == autofile.CAUSE_PREMISE_REFUSAL_CONVERGED_NOOP
+    assert incident.streak == 5
+
+
+def test_coordinator_repo_name_resolves_by_github_slug_suffix() -> None:
+    config = Config(
+        repos=[
+            Repo(name="quadraui", github="acme/quadraui"),
+            Repo(name="claude-coordinator", github="JDonaghy/code-coordinator"),
+        ],
+        machines=[],
+    )
+    assert _coordinator_repo_name(config) == "claude-coordinator"
+
+
+def test_coordinator_repo_name_is_none_when_not_configured() -> None:
+    config = Config(repos=[Repo(name="quadraui", github="acme/quadraui")], machines=[])
+    assert _coordinator_repo_name(config) is None
+
+
+def test_run_coord_bug_autofile_sweep_end_to_end(monkeypatch) -> None:
+    config = Config(
+        repos=[Repo(name="claude-coordinator", github="JDonaghy/code-coordinator")],
+        machines=[],
+        board_doctor=BoardDoctorConfig(),
+    )
+    decisions = [
+        _decision(
+            key="quadraui#4003", cause=queue_diagnose.CAUSE_PREMISE_REFUSAL,
+            action="converged-noop",
+        ),
+        _decision(
+            key="quadraui#4046", cause=queue_diagnose.CAUSE_PREMISE_REFUSAL,
+            action="converged-noop",
+        ),
+    ]
+
+    gh = FakeGithub()
+    queue = FakeQueue()
+    rec = FakeRecorder()
+    monkeypatch.setattr(
+        "coord.board_doctor_autofile._default_search_candidates", gh.search_candidates,
+    )
+    monkeypatch.setattr("coord.board_doctor_autofile._default_get_issue", gh.get_issue)
+    monkeypatch.setattr(
+        "coord.board_doctor_autofile._default_create_issue", gh.create_issue,
+    )
+    monkeypatch.setattr(
+        "coord.board_doctor_autofile._default_post_comment", gh.post_comment,
+    )
+    monkeypatch.setattr(
+        "coord.board_doctor_autofile._default_drive_queue_add", queue.add,
+    )
+    monkeypatch.setattr("coord.board_doctor_autofile._default_record", rec.record)
+    monkeypatch.setattr(
+        "coord.board_doctor_autofile._default_decisions_since", rec.decisions_since,
+    )
+    monkeypatch.setattr(
+        "coord.board_doctor_autofile._default_link_incident", lambda *a, **k: None,
+    )
+
+    results = run_coord_bug_autofile_sweep(config=config, decisions=decisions)
+
+    assert len(results) == 1
+    assert results[0]["action"] == autofile.ACTION_FILED_AND_QUEUED
+    assert len(gh.issues) == 1
+    assert len(queue.added) == 1
+
+
+def test_run_coord_bug_autofile_sweep_disabled_by_config() -> None:
+    config = Config(
+        repos=[Repo(name="claude-coordinator", github="JDonaghy/code-coordinator")],
+        machines=[],
+        board_doctor=BoardDoctorConfig(auto_file=BoardDoctorConfig().auto_file),
+    )
+    config.board_doctor.auto_file.enabled = False
+    decisions = [
+        _decision(
+            key="quadraui#4003", cause=queue_diagnose.CAUSE_PREMISE_REFUSAL,
+            action="converged-noop",
+        ),
+    ]
+
+    assert run_coord_bug_autofile_sweep(config=config, decisions=decisions) == []

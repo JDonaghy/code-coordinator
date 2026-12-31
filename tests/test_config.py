@@ -4433,6 +4433,49 @@ def test_board_doctor_discover_relatedness_clusters_rejects_non_bool() -> None:
         _parse_board_doctor({"discover_relatedness_clusters": "true"})
 
 
+# ── #4512: board_doctor.auto_file ───────────────────────────────────────
+
+
+def test_board_doctor_auto_file_defaults_enabled_with_cap_two() -> None:
+    cfg = _parse_board_doctor(None)
+    assert cfg.auto_file.enabled is True
+    assert cfg.auto_file.max_per_day == 2
+
+
+def test_board_doctor_auto_file_parses_enabled_and_max_per_day() -> None:
+    cfg = _parse_board_doctor({"auto_file": {"enabled": False, "max_per_day": 5}})
+    assert cfg.auto_file.enabled is False
+    assert cfg.auto_file.max_per_day == 5
+
+
+def test_board_doctor_auto_file_rejects_non_mapping() -> None:
+    with pytest.raises(ConfigError, match="board_doctor.auto_file must be a mapping"):
+        _parse_board_doctor({"auto_file": "nope"})
+
+
+def test_board_doctor_auto_file_enabled_rejects_non_bool() -> None:
+    with pytest.raises(
+        ConfigError, match="board_doctor.auto_file.enabled must be a boolean"
+    ):
+        _parse_board_doctor({"auto_file": {"enabled": "true"}})
+
+
+def test_board_doctor_auto_file_max_per_day_rejects_negative() -> None:
+    with pytest.raises(
+        ConfigError,
+        match="board_doctor.auto_file.max_per_day must be a non-negative integer",
+    ):
+        _parse_board_doctor({"auto_file": {"max_per_day": -1}})
+
+
+def test_board_doctor_auto_file_max_per_day_rejects_non_int() -> None:
+    with pytest.raises(
+        ConfigError,
+        match="board_doctor.auto_file.max_per_day must be a non-negative integer",
+    ):
+        _parse_board_doctor({"auto_file": {"max_per_day": True}})
+
+
 def test_repo_board_doctor_mechanic_leg_cap_defaults_to_one() -> None:
     cfg = _parse_board_doctor_repo_config(None, 0)
     assert cfg.mechanic_leg_cap == 1

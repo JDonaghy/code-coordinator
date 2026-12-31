@@ -41,6 +41,7 @@ from coord.block_log import (
     RESCUE_SOURCES,
     UNCLASSIFIED_CATEGORY,
     block_log_path,
+    coord_bug_tracked_resolution_event,
     enter_event,
     episode_bucket,
     episode_category,
@@ -1841,3 +1842,26 @@ def test_log_location_follows_the_env_override_like_the_path_itself(monkeypatch,
     target = tmp_path / "elsewhere.jsonl"
     monkeypatch.setenv("COORD_BLOCK_LOG", str(target))
     assert log_location()["path"] == str(block_log_path()) == str(target)
+
+
+# ── #4512: coord_bug_tracked_resolution_event ───────────────────────────
+
+
+def test_coord_bug_tracked_resolution_event_closes_the_open_episode():
+    enter = enter_event(
+        QueueEntry(repo="quadraui", issue=4003, state=STATE_PARKED),
+        state=STATE_PARKED,
+        reason="premise-refusal",
+    )
+    resolve = coord_bug_tracked_resolution_event("quadraui#4003", coordinator_issue=4512)
+
+    assert resolve["event"] == EVENT_RESOLVE
+    assert resolve["key"] == "quadraui#4003"
+    assert resolve["human_acted"] is False
+    assert resolve["resolution"] == "coord_bug_tracked"
+    assert "#4512" in resolve["true_cause"]
+
+    [episode] = episodes([enter, resolve])
+    assert episode["resolved"] is True
+    assert episode["human_acted"] is False
+    assert "#4512" in episode["true_cause"]
