@@ -1710,13 +1710,17 @@ class TestClosedOrMergedAddRefusalCli:
         rows = entries_from_rows(list_drive_queue())
         assert entry_key(REPO, 4023) not in {e.key for e in rows}
 
-    def test_refuses_an_already_merged_branch_naming_the_pr(
+    def test_an_open_issue_with_an_already_merged_branch_is_not_refused(
         self, cli, coord_db, monkeypatch,
     ):
-        """The issue itself reads OPEN (e.g. a `develop`-merge shape where
-        the PR landed but the linked issue never auto-closed) — the merged
-        PR on the branch is still enough to refuse on its own, and the
-        refusal must name it."""
+        """#4513 review: the issue itself reads OPEN — a merged PR on an
+        old `issue-{N}-*` branch alone must NOT refuse. Without
+        `issue_closed`, this is exactly the shape `coord drive-queue
+        remove` + `add` leaves behind on a reopened issue (the old work
+        branch's PR still reads MERGED), and also an operator re-adding a
+        still-open `merged-partial` issue to drive its own remainder —
+        both legitimate adds that a standalone merged-PR refusal would
+        permanently block."""
         monkeypatch.setattr(
             "coord.claim.list_matching_remote_branches",
             lambda *a, **k: ["issue-4023-fix"],
@@ -1732,12 +1736,58 @@ class TestClosedOrMergedAddRefusalCli:
 
         result = cli("add", REPO, "4023")
 
-        assert result.exit_code != 0
-        assert "4042" in result.output
+        assert result.exit_code == 0, result.output
         from coord.state import list_drive_queue  # noqa: PLC0415
 
         rows = entries_from_rows(list_drive_queue())
-        assert entry_key(REPO, 4023) not in {e.key for e in rows}
+        assert entry_key(REPO, 4023) in {e.key for e in rows}
+
+    def test_a_reopened_issue_requeued_after_remove_succeeds_despite_the_old_merged_pr(
+        self, cli, coord_db, monkeypatch,
+    ):
+        """#4513 review, the exact #4365 requeue remedy: `coord drive-queue
+        remove` then `add` on a reopened issue. After `remove`, `previous`
+        is `None`, so the #4513 guard runs again; the OLD work branch's PR
+        still reads MERGED even though the issue is open (reopened) again.
+        That combination must not permanently refuse the documented
+        remedy."""
+        _insert_assignment_leg(
+            coord_db, assignment_id="a-4513-merged", issue_number=4023,
+            status="merged", assignment_type="work",
+        )
+        monkeypatch.setattr(
+            "coord.github_ops.get_issue",
+            lambda *a, **k: {
+                "number": 4023, "title": "t", "body": "", "state": "OPEN",
+                "milestone": None, "labels": [], "stateReason": "reopened",
+            },
+        )
+        monkeypatch.setattr(
+            "coord.claim.list_matching_remote_branches",
+            lambda *a, **k: ["issue-4023-fix"],
+        )
+        monkeypatch.setattr(
+            "coord.github_ops.find_latest_pr_for_branch",
+            lambda *a, **k: {
+                "number": 4042,
+                "url": "https://github.com/example/quadraui/pull/4042",
+                "state": "MERGED",
+            },
+        )
+
+        first_add = cli("add", REPO, "4023")
+        assert first_add.exit_code == 0, first_add.output
+
+        remove_result = cli("remove", REPO, "4023")
+        assert remove_result.exit_code == 0, remove_result.output
+
+        result = cli("add", REPO, "4023")
+
+        assert result.exit_code == 0, result.output
+        from coord.state import list_drive_queue  # noqa: PLC0415
+
+        rows = entries_from_rows(list_drive_queue())
+        assert entry_key(REPO, 4023) in {e.key for e in rows}
 
 
 # ── compute_leg_counts: per-issue assignment leg counts (#3060) ─────────────
@@ -12248,9 +12298,13 @@ def test_closed_or_merged_add_refusal_refuses_a_closed_issue():
     assert "closed" in reason
 
 
-def test_closed_or_merged_add_refusal_refuses_a_merged_branch_naming_the_pr():
-    """The quadraui#4023 incident: `add` ran minutes after PR #4042 merged
-    and the issue closed — the refusal must name the PR."""
+def test_closed_or_merged_add_refusal_is_none_for_a_merged_branch_on_an_open_issue():
+    """#4513 review: a merged PR alone, on an issue that still reads OPEN,
+    must never refuse — that is exactly the shape left behind by `coord
+    drive-queue remove` + `add` on a reopened issue, and by re-adding a
+    still-open `merged-partial` issue to drive its own remainder. Only
+    `issue_closed` can trigger a refusal; `merged_pr` just names the PR
+    in that message."""
     match = MergedPrMatch(
         number=4042, branch="issue-4023-fix",
         url="https://github.com/example/quadraui/pull/4042",
@@ -12258,9 +12312,7 @@ def test_closed_or_merged_add_refusal_refuses_a_merged_branch_naming_the_pr():
     reason = closed_or_merged_add_refusal(
         "quadraui", 4023, issue_closed=False, merged_pr=match,
     )
-    assert reason is not None
-    assert "quadraui#4023" in reason
-    assert "4042" in reason
+    assert reason is None
 
 
 def test_closed_or_merged_add_refusal_folds_a_merged_pr_into_the_closed_message():

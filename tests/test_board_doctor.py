@@ -25,6 +25,7 @@ from coord.board_doctor import (
     ACTION_ALREADY_DONE_VERIFIED_CLOSED,
     ACTION_BRANCH_MERGED_GUARD_FALSE_POSITIVE_REQUEUED,
     ACTION_MERGED_PARTIAL_REMAINDER_DONE,
+    ACTION_MERGED_PARTIAL_REMAINDER_NOOP,
     ALERT_SKIPPED,
     CAUSE_BASELINE_RED,
     CAUSE_BRANCH_MERGED_GUARD,
@@ -7878,6 +7879,44 @@ class TestRunMergedPartialRemainderDoneSweep:
         assert recorded[0]["cause"] == CAUSE_MERGED_PARTIAL
         assert recorded[0]["key"] == "quadraui#3669"
         assert recorded[0]["removed"] is True
+
+    def test_a_remover_that_confirms_nothing_removed_records_the_noop_action(self) -> None:
+        """#4513 review: `remove()` can run with no exception yet report
+        `removed=False` (the row was already gone, e.g. a concurrent
+        `coord drive-queue remove`) — that must record a DISTINCT action
+        from the confirmed-removed case, never
+        `ACTION_MERGED_PARTIAL_REMAINDER_DONE`, so `run_sweep`'s
+        withdrawal (gated on that exact action) never drops a row that is
+        still there."""
+        recorded: list[dict] = []
+        decisions = [
+            {
+                "key": "quadraui#3669", "cause": CAUSE_MERGED_PARTIAL,
+                "action": ft.ACTION_FILED, "follow_ups": [3720],
+            },
+        ]
+
+        results = run_merged_partial_remainder_done_sweep(
+            [self._row()], config=self._config(), dry_run=False,
+            issue_closed=lambda repo, issue: True,
+            issue_body_fetcher=lambda repo, issue: None,
+            decisions=decisions,
+            remover=lambda repo, issue: False,
+            record=lambda entry: recorded.append(entry),
+        )
+
+        assert results == [{
+            "repo": "quadraui", "issue": 3669,
+            "action": ACTION_MERGED_PARTIAL_REMAINDER_NOOP,
+            "detail": (
+                "quadraui#3669: issue closed, remainder(s) quadraui#3720 "
+                "also closed — removing the stale merged-partial row"
+            ),
+            "removed": False,
+        }]
+        assert len(recorded) == 1
+        assert recorded[0]["action"] == ACTION_MERGED_PARTIAL_REMAINDER_NOOP
+        assert recorded[0]["removed"] is False
 
     def test_a_still_open_issue_is_never_acted_on(self) -> None:
         decisions = [
