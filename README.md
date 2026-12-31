@@ -267,3 +267,4 @@ becomes plain MIT two years after publication.
 ---
 
 Built by [John Donaghy](https://github.com/JDonaghy), and by the agents it coordinates.
+head2 change
