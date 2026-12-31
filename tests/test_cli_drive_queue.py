@@ -5745,7 +5745,8 @@ def test_a_parked_merge_only_race_falls_back_to_an_ordinary_relaunch(
 
 
 def _seed_pending_merge_row(
-    coord_db, issue: int, *, pr_number: int, ci_stale_reruns: int = 0
+    coord_db, issue: int, *, pr_number: int, ci_stale_reruns: int = 0,
+    assignment_type: str = "work",
 ) -> None:
     """A bare `merge_queue` row — no drive-queue counterpart — PENDING, with
     a PR number (required for `ci_revalidation_candidates` to consider it at
@@ -5754,11 +5755,12 @@ def _seed_pending_merge_row(
         "INSERT INTO merge_queue "
         "(assignment_id, repo_name, repo_github, branch, target_branch, "
         " issue_number, issue_title, state, pr_number, enqueued_at, "
-        " ci_stale_reruns) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)",
+        " ci_stale_reruns, assignment_type) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
         (
             f"w{issue}", REPO, "john/claude-coordinator", f"work-{issue}", "main",
             issue, f"issue {issue}", pr_number, time.time(), ci_stale_reruns,
+            assignment_type,
         ),
     )
     coord_db.commit()
@@ -6071,6 +6073,46 @@ def test_auto_revalidate_skips_an_entry_whose_pr_already_merged(
         ]
         == []
     )
+
+
+def test_auto_revalidate_live_merge_check_does_not_trust_a_sealed_path_tracking_issue(
+    cli_no_gates, coord_db, stale_ci_backend, monkeypatch,
+):
+    """Review finding on #4520: the live re-check above must pass
+    `trust_issue_closed=trust_issue_closed_for(entry.assignment_type)` to
+    `work_is_terminal`, not the default `True`. For a sealed-path author
+    entry (`test-author`/`mock-author`), `issue_number` is the milestone's
+    *tracking* issue, which is closed for most of the milestone's life
+    regardless of whether this entry's own branch ever landed (#2639) — the
+    default would read it as terminal and silently skip remediation on every
+    tick."""
+    _seed_pending_merge_row(
+        coord_db, 2534, pr_number=42, assignment_type="test-author",
+    )
+    set_board_meta(coord_db, "board_initialized", "1")
+
+    calls: list[tuple[tuple, bool]] = []
+
+    def _fake_work_is_terminal(*args, trust_issue_closed=True, **_k):
+        calls.append((args, trust_issue_closed))
+        return False
+
+    monkeypatch.setattr(
+        "coord.github_ops.work_is_terminal", _fake_work_is_terminal,
+    )
+
+    result = cli_no_gates("tick")
+    assert result.exit_code == 0, result.output
+
+    # Other `work_is_terminal` call sites in the same tick (e.g. the
+    # `--after` pre-req probe) legitimately keep the default `True` — this
+    # asserts only on the live re-check this issue added, keyed on the
+    # 2534 issue number this test's own row carries.
+    our_calls = [
+        tic for args, tic in calls
+        if args[:2] == ("john/claude-coordinator", 2534)
+    ]
+    assert our_calls == [False], calls
 
 
 # ── #3859: checks_stale sibling-merge race — reservation instead of
