@@ -1768,6 +1768,12 @@ class TestDispatchPerReason:
         stub = MagicMock(return_value=fix_assignment)
         monkeypatch.setattr("coord.conflict_fix.dispatch_conflict_fix", stub)
         monkeypatch.setattr("coord.merge_queue.load_queue", lambda: queued)
+        # #4511: this arm now tries a mechanical branch update FIRST — stub
+        # it unavailable (no live branch head to anchor on) so this test
+        # keeps exercising exactly what it always has, the worker fallback,
+        # deterministically rather than depending on a real `gh` call.
+        import coord.github_ops as github_ops
+        monkeypatch.setattr(github_ops, "get_branch_sha", lambda *a, **kw: None)
 
         action = notify_mod.dispatch_stalled_pipeline_action(detection, work, board, config)
 
@@ -1861,6 +1867,9 @@ class TestDispatchPerReason:
         stub = MagicMock(return_value=fix_assignment)
         monkeypatch.setattr("coord.conflict_fix.dispatch_conflict_fix", stub)
         monkeypatch.setattr("coord.merge_queue.load_queue", lambda: queued)
+        # #4511: see the sibling test above for why this is stubbed.
+        import coord.github_ops as github_ops
+        monkeypatch.setattr(github_ops, "get_branch_sha", lambda *a, **kw: None)
 
         # `prior_fix.dispatched_at` (1000.0) + the 300s settle window + a
         # 1s margin.
@@ -2089,6 +2098,10 @@ class TestDispatchPerReason:
 
         monkeypatch.setattr("coord.conflict_fix.dispatch_conflict_fix", _decline)
         monkeypatch.setattr("coord.merge_queue.load_queue", lambda: queued)
+        # #4511: see test_merge_gate_checks_stale_dispatches_conflict_fix
+        # above for why this is stubbed.
+        import coord.github_ops as github_ops
+        monkeypatch.setattr(github_ops, "get_branch_sha", lambda *a, **kw: None)
 
         action = notify_mod.dispatch_stalled_pipeline_action(
             detection, work, board, config

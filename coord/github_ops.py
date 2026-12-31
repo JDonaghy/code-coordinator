@@ -4334,6 +4334,147 @@ def get_branch_patch_id(repo: str, base: str, branch: str) -> str | None:
     return compute_patch_id(get_compare_diff(repo, base, branch))
 
 
+# ── Mechanical branch update (#4511) ─────────────────────────────────────────
+#
+# The API behind GitHub's "Update branch" button / `gh pr update-branch
+# --rebase` — `gh`'s own CLI implements that flag via the GraphQL
+# `updatePullRequestBranch` mutation (confirmed live against this repo's own
+# GraphQL schema while building this), not the REST `update-branch`
+# endpoint, because only the mutation accepts both `expectedHeadOid` (the
+# optimistic-concurrency guard that makes a concurrent push fail the call
+# instead of silently racing it) and `updateMethod` (`REBASE`/`MERGE`) at
+# once.
+
+# GitHub's GraphQL error message when *expected_head_sha* no longer matches
+# the PR's real head — a concurrent push landed between the caller's read and
+# this call (confirmed live: "head sha didn't match the current head ref.").
+# Checked by substring, like every other `gh` error classification in this
+# module (`_is_transient_error`, `is_confirmed_branch_gone_error`): `gh`
+# folds the GraphQL `errors[].message` straight into its own stderr with no
+# separate machine-readable code attached.
+UPDATE_BRANCH_RACE_MARKER = "didn't match the current head ref"
+
+# GitHub's GraphQL error message for a real rebase/merge conflict it cannot
+# apply mechanically (confirmed live: the backing Ruby exception class name
+# itself, e.g. "PullRequest::RebaseConflictError" — not human prose).
+UPDATE_BRANCH_CONFLICT_MARKER = "ConflictError"
+
+
+class GhBranchUpdateRaceError(GhError):
+    """:func:`update_pr_branch`'s *expected_head_sha* no longer matched the
+    PR's real head (#4511) — a concurrent push landed between the caller's
+    read and this call. GitHub did not apply anything; the caller should
+    leave the row for its own next pass rather than treat this as a
+    conflict (:class:`GhBranchUpdateConflictError`) or retry immediately."""
+
+
+class GhBranchUpdateConflictError(GhError):
+    """:func:`update_pr_branch` could not apply the rebase/merge
+    mechanically (#4511) — a genuine content conflict, not a race. The
+    caller's fallback is the stale-rebase conflict-fix worker."""
+
+
+def update_pr_branch(
+    repo: str, pr_number: int, *, expected_head_sha: str, merge_method: str = "rebase",
+) -> None:
+    """Ask GitHub to update PR *pr_number*'s branch onto its current base
+    (#4511), guarded by *expected_head_sha* so a push that lands between the
+    caller's read and this call makes the request fail instead of silently
+    updating a branch the caller's picture of is already out of date.
+
+    Raises :class:`GhBranchUpdateRaceError` when *expected_head_sha* no
+    longer matches, :class:`GhBranchUpdateConflictError` when the update
+    cannot be applied mechanically, or :class:`GhTransientError`/
+    :class:`RuntimeError` for any other `gh` failure (auth, network, rate
+    limit, a closed/merged PR) — see :mod:`coord.merge_queue`'s
+    ``attempt_mechanical_checks_stale_rebase``, the one caller, for how the
+    three are told apart and acted on.
+
+    Returns ``None`` on success — the mutation's own response field
+    (``pullRequest.headRefOid``) was confirmed LIVE, while building this, to
+    still report the PRE-update SHA even once the branch has genuinely
+    moved, so this does not try to hand the caller a "new head" from it.
+    Callers must re-read the branch themselves (:func:`get_branch_sha`) for
+    the post-update truth — this repo's "derive success from an observation
+    taken AFTER the action" rule (epic #2096): a clean mutation only proves
+    GitHub *accepted* the request, never what the branch now looks like.
+
+    *merge_method* is ``"rebase"`` (default — the same remedy an operator
+    runs by hand, `gh pr update-branch --rebase`) or ``"merge"``, for a repo
+    whose branch protection disallows a rebase-merge entirely (see
+    :func:`repo_allows_rebase_merge`) — asking for ``REBASE`` there would
+    surface as the same conflict wording :data:`UPDATE_BRANCH_CONFLICT_MARKER`
+    matches, misreporting a policy mismatch as unmergeable content.
+    """
+    pr = _gh_json(
+        "api", f"repos/{repo}/pulls/{pr_number}", default={},
+        caller="github_ops.update_pr_branch",
+    )
+    node_id = pr.get("node_id") if isinstance(pr, dict) else None
+    if not node_id:
+        raise RuntimeError(
+            f"repos/{repo}/pulls/{pr_number}: could not resolve the PR's GraphQL node id"
+        )
+    query = (
+        "mutation($id: ID!, $sha: GitObjectID, "
+        "$method: PullRequestBranchUpdateMethod) { "
+        "updatePullRequestBranch(input: { pullRequestId: $id, "
+        "expectedHeadOid: $sha, updateMethod: $method }) { "
+        "pullRequest { headRefOid } } }"
+    )
+    try:
+        _gh(
+            "api", "graphql",
+            "-f", f"query={query}",
+            "-f", f"id={node_id}",
+            "-f", f"sha={expected_head_sha}",
+            "-f", f"method={merge_method.upper()}",
+            caller="github_ops.update_pr_branch",
+        )
+    except RuntimeError as exc:
+        # #2809-style ordering: a confirmed-transient failure is recognized
+        # FIRST (and re-raised as-is, or rewrapped, exactly like
+        # `get_branch_sha`'s own `raise_on_transient` arm) so an auth/
+        # network/rate-limit message that happens to also contain one of the
+        # two markers below is never misclassified as a race or a conflict.
+        if isinstance(exc, GhTransientError) or _is_transient_error(exc):
+            raise (
+                exc if isinstance(exc, GhTransientError) else GhTransientError(str(exc))
+            ) from exc
+        detail = _gh_failure_detail(exc)
+        if UPDATE_BRANCH_RACE_MARKER in detail:
+            raise GhBranchUpdateRaceError(str(exc)) from exc
+        if UPDATE_BRANCH_CONFLICT_MARKER in detail:
+            raise GhBranchUpdateConflictError(str(exc)) from exc
+        raise
+
+
+def repo_allows_rebase_merge(repo: str) -> bool | None:
+    """True when *repo* permits a rebase-merge at all (``allow_rebase_merge``
+    on the repo's own settings), ``False`` when branch protection requires a
+    merge commit and disallows it, or ``None`` when the setting can't be
+    read (repo unreachable, or the field missing from the response).
+
+    #4511: :func:`update_pr_branch`'s *merge_method* must name an update
+    strategy GitHub will actually accept for this repo — asking for
+    ``REBASE`` on a repo that disallows it entirely surfaces as the exact
+    same conflict wording a genuine content conflict does
+    (:data:`UPDATE_BRANCH_CONFLICT_MARKER`), misreporting a policy mismatch
+    as unmergeable content. ``None`` fails toward the common case: the one
+    caller treats it the same as ``True`` (attempt ``"rebase"``, the default
+    every repo without an opinion already gets).
+    """
+    try:
+        data = _gh_json(
+            "api", f"repos/{repo}", default={}, caller="github_ops.repo_allows_rebase_merge",
+        )
+    except RuntimeError:
+        return None
+    if not isinstance(data, dict) or "allow_rebase_merge" not in data:
+        return None
+    return bool(data["allow_rebase_merge"])
+
+
 def create_pr(
     repo: str,
     *,

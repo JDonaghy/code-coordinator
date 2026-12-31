@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from coord.models import Board, IntegrationSurface, TrancheRow
 
 from coord import sql
-from coord.audit import record_audit
+from coord.audit import query_audit_log, record_audit
 # #2704: recognized (not required) — only `coord.github_ops.get_branch_sha`'s
 # opt-in `raise_on_transient=True` path raises this. A `gh_ops` stand-in that
 # doesn't support the kwarg (e.g. `coord.gate_snapshot.GateSnapshot`, whose
@@ -39,7 +39,19 @@ from coord.audit import record_audit
 # #4330: `GhBranchNotFoundError`/`is_confirmed_branch_gone_error` are the
 # CONFIRMED-permanent counterpart — recognized the same opt-in way, via
 # `get_branch_sha`'s independent `raise_on_confirmed_absent` kwarg.
-from coord.github_ops import GhBranchNotFoundError, GhTransientError, is_confirmed_branch_gone_error
+#
+# #4511: `GhBranchUpdateRaceError`/`GhBranchUpdateConflictError` are
+# `attempt_mechanical_checks_stale_rebase`'s own opt-in recognition of
+# `update_pr_branch`'s two typed failures — same reasoning, a `gh_ops`
+# stand-in that doesn't raise either (a stub predating #4511) just produces
+# the generic error outcome below.
+from coord.github_ops import (
+    GhBranchNotFoundError,
+    GhBranchUpdateConflictError,
+    GhBranchUpdateRaceError,
+    GhTransientError,
+    is_confirmed_branch_gone_error,
+)
 from coord.ci_store import (
     CheckRun,
     CiCheckSummary,
@@ -6023,6 +6035,240 @@ def ci_revalidation_candidates(
     return out
 
 
+# ── #4511: mechanical (no-worker) branch update for a checks_stale row ──────
+#
+# `coord.github_ops.update_pr_branch` is the API behind the "Update branch"
+# button / `gh pr update-branch --rebase` — the exact manual remedy an
+# operator ran by hand for quadraui#4046/#3958/#3959/#4002 before this
+# existed. Both existing stale-rebase dispatch sites
+# (`coord.commands.drive_queue._run_auto_revalidate_checks_stale`,
+# `coord.notify`'s `merge_gate_checks_stale` arm) call
+# :func:`attempt_mechanical_checks_stale_rebase` FIRST, and only fall back to
+# the `claude -p` worker (`coord.conflict_fix.dispatch_conflict_fix(...,
+# stale_rebase=True)`) on a confirmed conflict — that worker's own briefing
+# only ever pushes a byte-identical, patch-id-verified rebase anyway, so
+# there is nothing left for it to do that this couldn't already do for free
+# except resolve an actual conflict.
+#
+# Keeping (or voiding) the review/Test verdicts needs no special-case code
+# here at all: #1475/#1479 already compare a branch's content by
+# *patch-id*, not SHA, precisely so a content-preserving rebase — by a
+# human, a conflict-fix worker, or this mechanical path, it makes no
+# difference which — carries an existing approval/verdict forward the next
+# time anything live re-evaluates the entry (`live_anchor_entry`, called by
+# every real gate check). A content-DIFFERENT update is just as transparent:
+# the live patch-id compare on that next read no longer matches, and the
+# existing staleness rules re-block exactly as they would for any other
+# content change. This module writes nothing to the queue DB for either
+# case — `branch_head_sha`/`branch_patch_id` are transient fields,
+# recomputed from GitHub on every real evaluation, never persisted (see
+# `QueuedMerge.branch_head_sha`'s own field comment).
+
+MECHANICAL_REBASE_UPDATED = "updated"
+MECHANICAL_REBASE_DIVERGED = "diverged"
+MECHANICAL_REBASE_CONFLICT = "conflict"
+MECHANICAL_REBASE_RACE = "race"
+MECHANICAL_REBASE_ERROR = "error"
+MECHANICAL_REBASE_UNAVAILABLE = "unavailable"
+
+# #4511: the durable record `mechanical_rebase_attempts` reads back. Written
+# by `attempt_mechanical_checks_stale_rebase` for every outcome EXCEPT
+# `MECHANICAL_REBASE_UNAVAILABLE` (never attempted — no GitHub call was
+# made, so it must not count against the cap). `tier="business"`
+# deliberately, not `"operational"`: unlike this module's other daemon-tick
+# housekeeping audit rows, a cap-enforcement ledger must never silently
+# vanish when an operator has set `audit.level: business` (`record_audit`
+# drops `operational`-tier rows in that mode) or run `coord housekeeping`'s
+# operational-retention sweep — either would quietly reopen the very
+# unlimited-restart loop this ledger exists to bound.
+MECHANICAL_REBASE_EVENT_TYPE = "merge_checks_stale_mechanical_update"
+
+
+@dataclass
+class MechanicalRebaseResult:
+    """The outcome of one :func:`attempt_mechanical_checks_stale_rebase`
+    call (#4511) — one of the ``MECHANICAL_REBASE_*`` constants above, plus
+    whatever SHAs/patch-ids were confirmed, for the caller's own logging and
+    audit detail. ``detail`` carries the raw `gh` failure text for a
+    non-success outcome; ``""`` on success.
+    """
+
+    outcome: str
+    old_branch_head_sha: str | None = None
+    new_branch_head_sha: str | None = None
+    old_patch_id: str | None = None
+    new_patch_id: str | None = None
+    detail: str = ""
+
+
+def mechanical_rebase_attempts(assignment_id: str | None) -> int:
+    """Count of #4511 mechanical update attempts
+    :func:`attempt_mechanical_checks_stale_rebase` has made for
+    *assignment_id*, regardless of outcome — the mechanical-path analogue of
+    :func:`coord.conflict_fix.count_stale_rebase_attempts`.
+
+    A mechanical attempt creates no board assignment, so it cannot be
+    counted the way that function counts conflict-fix dispatches; this reads
+    the durable :data:`MECHANICAL_REBASE_EVENT_TYPE` audit trail
+    :func:`attempt_mechanical_checks_stale_rebase` itself writes instead.
+    Both dispatch sites add this to ``count_stale_rebase_attempts``'s own
+    count under the SAME ``MAX_STALE_REBASE_RACE_ATTEMPTS`` ceiling (#4511's
+    own acceptance: "mechanical updates count toward the stale-rebase
+    attempt cap") — a busy base that keeps outrunning one entry's CI must
+    not be able to restart it, mechanically, without limit, any more than it
+    could via the worker.
+    """
+    if not assignment_id:
+        return 0
+    return len(query_audit_log(
+        event_type=MECHANICAL_REBASE_EVENT_TYPE, assignment_id=assignment_id,
+    )["entries"])
+
+
+def _record_mechanical_rebase_attempt(
+    entry: "QueuedMerge", result: MechanicalRebaseResult, *, actor: str,
+) -> None:
+    record_audit(
+        tier="business", category="merge",
+        event_type=MECHANICAL_REBASE_EVENT_TYPE,
+        actor=actor,
+        summary=(
+            f"mechanical branch update ({result.outcome}): "
+            f"{entry.repo_name} #{entry.issue_number} ({entry.branch})"
+        ),
+        repo=entry.repo_name, issue=entry.issue_number,
+        assignment_id=entry.assignment_id,
+        details={
+            "pr_number": entry.pr_number,
+            "outcome": result.outcome,
+            "old_branch_head_sha": result.old_branch_head_sha,
+            "new_branch_head_sha": result.new_branch_head_sha,
+            "old_patch_id": result.old_patch_id,
+            "new_patch_id": result.new_patch_id,
+        },
+    )
+
+
+def attempt_mechanical_checks_stale_rebase(
+    entry: "QueuedMerge", gh_ops: "GhOps | None", *, actor: str = "drive-queue-tick",
+) -> MechanicalRebaseResult:
+    """Try GitHub's own mechanical branch update for *entry* (#4511) before
+    a caller falls back to the stale-rebase conflict-fix worker.
+
+    Reads *entry*'s branch head LIVE (:func:`live_anchor_entry`) immediately
+    before issuing the update, so the SHA passed as *expected_head_sha* is
+    as fresh as this call can make it — closing the race window as tightly
+    as possible, though not eliminating it: GitHub's own check (not a
+    second read here) is what actually makes a push landing in that window
+    fail the call (:data:`MECHANICAL_REBASE_RACE`) instead of silently
+    racing it.
+
+    On a clean update, re-anchors *entry* LIVE again — never trusting the
+    mutation's own response for the new head (see :func:`coord.github_ops.
+    update_pr_branch`'s docstring: confirmed live to still report the
+    PRE-update SHA) — and compares the patch-id before and after to decide
+    :data:`MECHANICAL_REBASE_UPDATED` (content-identical: the existing
+    review/Test verdicts already cover it) from
+    :data:`MECHANICAL_REBASE_DIVERGED` (content changed, or the patch-id
+    couldn't be confirmed either way: the existing staleness rules decide,
+    unaided). A re-anchor that reports the SAME head as before the update —
+    despite no exception — is treated as :data:`MECHANICAL_REBASE_ERROR`:
+    a clean response only proves GitHub accepted the request, never that
+    anything actually moved (epic #2096).
+
+    Every outcome reached by actually calling GitHub (everything except
+    :data:`MECHANICAL_REBASE_UNAVAILABLE`, which never does) is recorded via
+    :func:`_record_mechanical_rebase_attempt` before returning, so
+    :func:`mechanical_rebase_attempts` sees it regardless of which of this
+    function's callers made the attempt.
+    """
+    if (
+        gh_ops is None
+        or not entry.repo_github
+        or not entry.pr_number
+        or not entry.branch
+        or not entry.target_branch
+    ):
+        return MechanicalRebaseResult(
+            outcome=MECHANICAL_REBASE_UNAVAILABLE,
+            detail="entry is missing repo/PR/branch/target_branch",
+        )
+    update_fn = getattr(gh_ops, "update_pr_branch", None)
+    if update_fn is None:
+        return MechanicalRebaseResult(
+            outcome=MECHANICAL_REBASE_UNAVAILABLE,
+            detail="gh_ops has no update_pr_branch support",
+        )
+
+    live_anchor_entry(entry, gh_ops)
+    old_sha = entry.branch_head_sha
+    old_patch_id = entry.branch_patch_id
+    if not old_sha:
+        return MechanicalRebaseResult(
+            outcome=MECHANICAL_REBASE_UNAVAILABLE,
+            old_patch_id=old_patch_id,
+            detail=str(entry.branch_head_probe_error or "branch head unknown"),
+        )
+
+    merge_method = "rebase"
+    allows_rebase_fn = getattr(gh_ops, "repo_allows_rebase_merge", None)
+    if allows_rebase_fn is not None:
+        try:
+            if allows_rebase_fn(entry.repo_github) is False:
+                merge_method = "merge"
+        except Exception:  # noqa: BLE001 — fail toward the common case (rebase)
+            pass
+
+    try:
+        update_fn(
+            entry.repo_github, entry.pr_number,
+            expected_head_sha=old_sha, merge_method=merge_method,
+        )
+    except Exception as exc:  # noqa: BLE001 — classified below, always recorded
+        if isinstance(exc, GhBranchUpdateRaceError):
+            outcome = MECHANICAL_REBASE_RACE
+        elif isinstance(exc, GhBranchUpdateConflictError):
+            outcome = MECHANICAL_REBASE_CONFLICT
+        else:
+            outcome = MECHANICAL_REBASE_ERROR
+        result = MechanicalRebaseResult(
+            outcome=outcome, old_branch_head_sha=old_sha, old_patch_id=old_patch_id,
+            detail=str(exc),
+        )
+        _record_mechanical_rebase_attempt(entry, result, actor=actor)
+        return result
+
+    live_anchor_entry(entry, gh_ops)
+    new_sha = entry.branch_head_sha
+    new_patch_id = entry.branch_patch_id
+    if not new_sha or new_sha == old_sha:
+        result = MechanicalRebaseResult(
+            outcome=MECHANICAL_REBASE_ERROR,
+            old_branch_head_sha=old_sha, new_branch_head_sha=new_sha,
+            old_patch_id=old_patch_id, new_patch_id=new_patch_id,
+            detail="update reported success but the branch head did not change",
+        )
+        _record_mechanical_rebase_attempt(entry, result, actor=actor)
+        return result
+
+    outcome = (
+        MECHANICAL_REBASE_UPDATED
+        if (
+            old_patch_id is not None
+            and new_patch_id is not None
+            and old_patch_id == new_patch_id
+        )
+        else MECHANICAL_REBASE_DIVERGED
+    )
+    result = MechanicalRebaseResult(
+        outcome=outcome,
+        old_branch_head_sha=old_sha, new_branch_head_sha=new_sha,
+        old_patch_id=old_patch_id, new_patch_id=new_patch_id,
+    )
+    _record_mechanical_rebase_attempt(entry, result, actor=actor)
+    return result
+
+
 # Stored error strings that only reflect the gate state *at the moment a
 # merge attempt ran* (`process()`) — nothing clears them when the approval or
 # verdict they're waiting on lands outside of a merge attempt (a normal
@@ -6763,6 +7009,37 @@ class GhOps(Protocol):
         #2164, same clearing sweep — enumerates ``tests/acceptance/ms-*/``
         to find the manifest that maps a given issue. Optional on stub
         ``GhOps`` implementations.
+        """
+        ...
+
+    def update_pr_branch(
+        self, repo: str, pr_number: int, *, expected_head_sha: str, merge_method: str = "rebase",
+    ) -> None:
+        """Ask GitHub to rebase/merge PR *pr_number*'s branch onto its
+        current base, guarded by *expected_head_sha* (#4511).
+
+        Used by :func:`attempt_mechanical_checks_stale_rebase` as the
+        no-worker remedy for a ``checks_stale`` entry, tried before falling
+        back to the stale-rebase conflict-fix worker. Optional on stub
+        ``GhOps`` implementations, same contract as
+        :meth:`branch_has_merge_commit`: callers detect support via
+        ``getattr(gh_ops, "update_pr_branch", None)`` and treat a missing
+        method as :data:`MECHANICAL_REBASE_UNAVAILABLE` — a test stub
+        predating #4511 falls straight back to the worker, unchanged from
+        before this existed.
+        """
+        ...
+
+    def repo_allows_rebase_merge(self, repo: str) -> bool | None:
+        """True when *repo* permits a rebase-merge, ``False`` when its
+        branch protection requires a merge commit instead, ``None`` when
+        unknown (#4511).
+
+        Used by :func:`attempt_mechanical_checks_stale_rebase` to pick
+        :meth:`update_pr_branch`'s *merge_method*. Optional on stub ``GhOps``
+        implementations, same contract as :meth:`update_pr_branch`: a
+        missing method is treated as ``None`` (attempt ``"rebase"``, the
+        default every repo without an opinion already gets).
         """
         ...
 
