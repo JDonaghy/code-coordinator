@@ -4681,6 +4681,56 @@ def host_env_baseline_red_host(board: Board, repo_name: str) -> str | None:
     return red_host if other_pass_hosts_any else None
 
 
+def baseline_red_window_base_shas(board: Board, repo_name: str) -> frozenset[str]:
+    """The ``test_base_sha`` values actually behind *repo_name*'s CURRENT
+    baseline-red streak (#4510) — the same consecutive window
+    :func:`host_env_baseline_red_host` reconstructs (see its own
+    docstring for the exact extend/close rules), narrowed to just the
+    SHAs the window's own ``skipped``/``baseline_red``-confirmed verdicts
+    carry.
+
+    ``coord.state.baseline_red_streaks`` only counts occurrences — it has
+    no SHA of its own — so a caller that wants to check LIVE evidence
+    (e.g. a GitHub Actions run) against the SAME commit the streak is
+    actually about, rather than whatever the base branch's tip happens to
+    be right now, needs this reconstruction
+    (:func:`coord.board_doctor_policy.base_workflow_cancelled_only_rerun`
+    is the one caller). Returns an empty set when nothing in the window
+    recorded a ``test_base_sha`` at all — callers must treat that as
+    "cannot tie this to a commit", never as "any commit matches".
+    """
+    from coord.state import is_genuine_test_pass  # noqa: PLC0415
+
+    assignments = [a for a in (*board.active, *board.completed) if a.repo_name == repo_name]
+    # #3182: exclude a fan-out parent whose own child `type="smoke"` legs
+    # already self-recorded this round's verdict — same exclusion
+    # `host_env_baseline_red_host` applies, for the same reason: counting
+    # the parent's folded aggregate on top of each leg's own would double
+    # up a single round.
+    fanned_out_parents = {
+        a.review_of_assignment_id
+        for a in assignments
+        if a.type == "smoke" and a.test_state is not None and a.review_of_assignment_id
+    }
+    verdicts = [
+        a for a in assignments
+        if a.test_state is not None and a.assignment_id not in fanned_out_parents
+    ]
+    verdicts.sort(key=lambda a: a.finished_at or a.dispatched_at or 0.0, reverse=True)
+
+    red_base_shas: set[str] = set()
+    for a in verdicts:
+        if a.test_state == "skipped" and a.test_confirmation == "baseline_red":
+            if a.test_base_sha:
+                red_base_shas.add(a.test_base_sha)
+            continue
+        if is_genuine_test_pass(a.test_state, a.test_confirmation):
+            break
+        # Neither extends nor closes the window — skip over it, same as
+        # `host_env_baseline_red_host`'s identical branch.
+    return frozenset(red_base_shas)
+
+
 #: Synthetic queue for the one-row-per-root alert a repo idling entirely
 #: behind one or more blocked/parked roots gets — distinct from the root's
 #: own ordinary ``queue="drive-queue"`` row so the two keep separate
@@ -8274,6 +8324,7 @@ def collect_rows(
     work_test_reason_for_smoke_timeout: Mapping[str, str | None] | None = None,
     pr_ci_green_for_smoke_timeout: Mapping[str, bool] | None = None,
     resolve_smoke_timeout_green_evidence: bool = False,
+    dry_run: bool = False,
 ) -> list[StuckRow]:
     """The impure production walk over both queues (#3758). Thin wrapper
     over :func:`_collect_rows_with_board` for every caller that only wants
@@ -8296,6 +8347,12 @@ def collect_rows(
     *pr_ci_green_for_smoke_timeout*/*resolve_smoke_timeout_green_evidence*
     (#4301) are the identical shape for :func:`_reclassify_smoke_timeout_
     green` — see :func:`_resolve_smoke_timeout_green_evidence`.
+
+    *dry_run* (#4510) forwards to :func:`coord.board_doctor_policy.
+    base_workflow_cancelled_only_rerun`, the one live-mutating step this
+    otherwise read-only walk takes — every other classification here is a
+    board/`gh`-read, never a write, so this is the only knob the walk
+    itself needs to stay a true no-op under ``--dry-run``.
     """
     rows, _board = _collect_rows_with_board(
         config=config,
@@ -8309,6 +8366,7 @@ def collect_rows(
         work_test_reason_for_smoke_timeout=work_test_reason_for_smoke_timeout,
         pr_ci_green_for_smoke_timeout=pr_ci_green_for_smoke_timeout,
         resolve_smoke_timeout_green_evidence=resolve_smoke_timeout_green_evidence,
+        dry_run=dry_run,
     )
     return rows
 
@@ -8326,6 +8384,7 @@ def _collect_rows_with_board(
     work_test_reason_for_smoke_timeout: Mapping[str, str | None] | None = None,
     pr_ci_green_for_smoke_timeout: Mapping[str, bool] | None = None,
     resolve_smoke_timeout_green_evidence: bool = False,
+    dry_run: bool = False,
 ) -> tuple[list[StuckRow], Board]:
     """The impure production walk over both queues (#3758).
 
@@ -8747,20 +8806,13 @@ def _collect_rows_with_board(
         if baseline_red_merge_blocked(repo_name)
     }
     if blocked_streaks:
-        # #4510 (quadraui#4026): before trusting the streak enough to
-        # suppress every OTHER row for these repos, give each one a live
-        # chance to prove the streak's underlying evidence is stale right
-        # now — a base-branch workflow run that concluded "failure" at
-        # GitHub's own top level while every one of its jobs only got as
-        # far as "cancelled" (a runner-capacity blip) is not a red base.
-        # `base_workflow_cancelled_only_rerun` fires a bounded rerun for
-        # exactly that shape and reports back `True` so this repo is
-        # dropped from `blocked_streaks` for THIS sweep — nothing gets
-        # `action="suppressed-baseline-red"`, and no collapsed
-        # `baseline_red_rows` alert is minted for it either, below. A
-        # genuinely red run (any job that actually failed), no CI store,
-        # or an unreadable run all return `False` and change nothing —
-        # same suppression as before #4510 existed.
+        # #4510 (quadraui#4026): a cancelled-only base-branch workflow run
+        # is not a red base — see `base_workflow_cancelled_only_rerun`'s
+        # own docstring for the full rule (tied to the streak's own
+        # evidence, every workflow checked, bounded+escalating rerun
+        # budget). `True` drops the repo from `blocked_streaks` for THIS
+        # sweep; *dry_run* forwards unchanged, since firing the rerun is
+        # this otherwise read-only walk's one live mutation.
         from coord.board_doctor_policy import (  # noqa: PLC0415
             base_workflow_cancelled_only_rerun,
         )
@@ -8768,7 +8820,9 @@ def _collect_rows_with_board(
         blocked_streaks = {
             repo_name: streak
             for repo_name, streak in blocked_streaks.items()
-            if not base_workflow_cancelled_only_rerun(repo_name, config)
+            if not base_workflow_cancelled_only_rerun(
+                repo_name, config, board, dry_run=dry_run,
+            )
         }
     if blocked_streaks:
         # A red base poisons every row for that repo in both queues — they
@@ -10730,6 +10784,10 @@ def run_sweep(
         # #4301: same gate, same reused board walk — see
         # `_resolve_smoke_timeout_green_evidence`.
         resolve_smoke_timeout_green_evidence=mechanical_causes is None,
+        # #4510: this call's own `dry_run` — the walk's one live mutation
+        # (a bounded base-workflow rerun) must never fire under
+        # `--dry-run`.
+        dry_run=dry_run,
     )
     followthrough_rows = [r for r in rows if r.cause == CAUSE_MERGED_PARTIAL]
     # A `branch-merged-guard` row is pulled out of *other_rows* ONLY when
@@ -11244,6 +11302,7 @@ def run_test_failure_edge_sweep(
         config=config,
         trigger="board-doctor-test-failure-edge",
         resolve_test_failure_evidence=True,
+        dry_run=dry_run,
     )
     edge_rows = [
         row
