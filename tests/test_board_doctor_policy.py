@@ -5471,12 +5471,92 @@ class TestReclassifySizeTriageProceeded:
         assert reclassified[0].cause == queue_diagnose.CAUSE_UNKNOWN
 
     def test_is_alert_tier_when_unrecognised_not_blocked_on_prereq(self) -> None:
-        # #4509 acceptance: the real fix is this reclassifier running
-        # BEFORE `_reclassify_blocked_on_prereq`/`_reclassify_after_
-        # prereqs_landed` in `collect_rows`'s pipeline — confirmed by the
-        # registration test suite (`test_allowlist_holds_exactly_the_
-        # 3760_entries`) rather than re-tested here.
         assert CAUSE_SIZE_TRIAGE_PROCEEDED != CAUSE_BLOCKED_ON_PREREQ
+
+    def test_collect_rows_never_lands_blocked_on_prereq_for_this_shape(
+        self, monkeypatch,
+    ) -> None:
+        """#4509 acceptance, end-to-end through
+        :func:`coord.board_doctor.collect_rows`'s real pipeline order
+        (quadraui#4026's shape): a `parked` size-triage-pending row whose
+        `after=` names a dep that is itself `blocked` — exactly the shape
+        `_reclassify_blocked_on_prereq`/`_reclassify_after_prereqs_landed`
+        would otherwise compete to claim once `queue_diagnose.run_pass`
+        hands either of them `CAUSE_NO_PR` (no PR exists yet — the row was
+        refused pre-dispatch) — still lands on `size-triage-proceeded`,
+        never `blocked-on-prereq`, because :func:`_reclassify_size_triage_
+        proceeded` runs first and relabels off *entry.last_reason* alone,
+        before either of those two ever gets a turn."""
+        import coord.board_doctor as board_doctor_mod
+        from coord.drive_queue import STATE_BLOCKED, QueueEntry
+
+        dep_entry = QueueEntry(
+            repo="acme/widgets", issue=39, position=0, state=STATE_BLOCKED,
+        )
+        entry = _triage_entry(after=("acme/widgets#39",))
+        entries = [dep_entry, entry]
+
+        monkeypatch.setattr(
+            board_doctor_mod.queue_diagnose, "run_pass",
+            lambda *a, **k: [
+                queue_diagnose.Diagnosis(
+                    key=entry.key,
+                    state=entry.state,
+                    stated_reason=entry.last_reason,
+                    cause=queue_diagnose.CAUSE_NO_PR,
+                    confidence=queue_diagnose.CONFIDENCE_HIGH,
+                    evidence=("no PR exists for this issue yet",),
+                )
+            ],
+        )
+        monkeypatch.setattr(board_doctor_mod, "merge_queue_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "merged_partial_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "no_progress_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "smoke_no_verdict_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "stranded_prereq_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "branch_merged_guard_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "host_unreachable_rows", lambda *a, **k: [])
+        monkeypatch.setattr(
+            board_doctor_mod, "_refresh_ceiling_blocked_settled_rows",
+            lambda *a, **k: ([], []),
+        )
+        monkeypatch.setattr("coord.block_log.episodes", lambda *a, **k: [])
+        monkeypatch.setattr("coord.block_log.read_events", lambda *a, **k: [])
+        monkeypatch.setattr(
+            "coord.commands.drive_queue._fetch_board_view_with_retry",
+            lambda: (_ for _ in ()).throw(RuntimeError("no board view in this test")),
+        )
+        monkeypatch.setattr(
+            "coord.commands.drive_queue._fetch_board_payload",
+            lambda: _triage_board_payload("done"),
+        )
+        monkeypatch.setattr("coord.commands.drive_queue._local_host_id", lambda: "host")
+        monkeypatch.setattr("coord.drive.list_drive_sessions", lambda: [])
+        monkeypatch.setattr(
+            "coord.health.aggregate.local_fleet_health_block", lambda *a, **k: {},
+        )
+        monkeypatch.setattr("coord.merge_queue.load_queue", lambda: [])
+        monkeypatch.setattr("coord.state.baseline_red_merge_blocked", lambda *a, **k: False)
+        monkeypatch.setattr("coord.state.baseline_red_streaks", lambda: {})
+        monkeypatch.setattr("coord.state.build_board", lambda: Board())
+        monkeypatch.setattr(
+            "coord.state.list_drive_queue", lambda: [e.__dict__ for e in entries],
+        )
+        monkeypatch.setattr(
+            "coord.drive_queue.entries_from_rows", lambda rows: entries,
+        )
+        monkeypatch.setattr(
+            "coord.drive_queue.read_systemd_max_parallel_flags", lambda: {},
+        )
+
+        config = Config(
+            repos=[Repo(name="acme/widgets", github="acme/widgets")], machines=[],
+        )
+        rows = board_doctor_mod.collect_rows(config=config)
+
+        [row] = [r for r in rows if r.key == entry.key]
+        assert row.cause == CAUSE_SIZE_TRIAGE_PROCEEDED
+        assert row.cause != CAUSE_BLOCKED_ON_PREREQ
 
 
 class TestRequeueSizeTriageProceeded:
