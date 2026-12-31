@@ -3088,12 +3088,6 @@ _COORD_BUG_LOCATION: dict[str, str] = {
         "CAUSE_TEST_STALE keeps re-alerting — the Test verdict the board "
         "holds disagrees with live state and nothing resolves it"
     ),
-    board_doctor_autofile.CAUSE_PREMISE_REFUSAL_CONVERGED_NOOP: (
-        "coord/board_doctor.py: sweep()'s auto-tier `converged-noop` "
-        "fallback for a queue_diagnose.CAUSE_PREMISE_REFUSAL row — the "
-        "convergence counter keeps exhausting with no dispatcher ever "
-        "clearing it"
-    ),
     board_doctor_autofile.CAUSE_CEILING_SPENT_BY_INFRA_DEATH: (
         "coord/board_doctor.py: _reclassify_ceiling_blocked's "
         "CAUSE_CEILING_BLOCKED_MERGEABLE — live evidence reads completely "
@@ -3110,13 +3104,30 @@ _COORD_BUG_LOCATION: dict[str, str] = {
 def _coord_bug_cause_for_decision(item: Mapping[str, Any]) -> str | None:
     """The :data:`board_doctor_autofile.AUTO_FILE_ALLOWLIST` member *item*
     (one row from ``coord.state.board_doctor_decisions``) is evidence of,
-    or ``None`` when this build recognises no such mapping for it."""
+    or ``None`` when this build recognises no such mapping for it.
+
+    A plain ``(queue_diagnose.CAUSE_PREMISE_REFUSAL, action="converged-noop")``
+    decision is deliberately NOT mapped to a coordinator bug:
+    :func:`coord.board_doctor_policy.policy_tier_of` always routes this
+    cause to :data:`TIER_ALERT` (it is a terminal, human-decided park —
+    see that policy's own docstring), so ``sweep``'s `"converged-noop"`
+    for it only ever means "already escalated, the exponential backoff
+    window has not elapsed yet" — the ordinary quiescent state between
+    the alert tier's own re-alerts, not a dispatcher that silently gave
+    up. Every row on this terminal cause reaches this state on every
+    sweep it stays unresolved, so mapping it here would auto-file a
+    "recurring coordinator bug" for the expected, by-design wait on a
+    human to rescope/close the issue (see ``_alert_resolution`` above for
+    the human-facing remedy, which already fires on its own schedule).
+    Only :data:`ACTION_RESCOPE_REQUEUED` — the #4507 rescope-clear sweep
+    actually touching the SAME key more than once — is evidence of an
+    actual coordinator-side defect (:data:`board_doctor_autofile.
+    CAUSE_REFUSAL_PREDATES_RESCOPE` below).
+    """
     cause = str(item.get("cause") or "")
     action = str(item.get("action") or "")
     if cause == queue_diagnose.CAUSE_TEST_STALE:
         return board_doctor_autofile.CAUSE_STALE_VERDICT
-    if cause == queue_diagnose.CAUSE_PREMISE_REFUSAL and action == "converged-noop":
-        return board_doctor_autofile.CAUSE_PREMISE_REFUSAL_CONVERGED_NOOP
     if cause == CAUSE_CEILING_BLOCKED_MERGEABLE:
         return board_doctor_autofile.CAUSE_CEILING_SPENT_BY_INFRA_DEATH
     if cause == queue_diagnose.CAUSE_PREMISE_REFUSAL and action == ACTION_RESCOPE_REQUEUED:

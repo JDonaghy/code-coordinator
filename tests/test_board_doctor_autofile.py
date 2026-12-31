@@ -303,8 +303,8 @@ def test_daily_cap_files_without_queuing_past_the_limit_and_alerts_once() -> Non
         _incident("repoA", 2, detail="loc-a"),
         _incident("repoB", 1, detail="loc-b"),
         _incident("repoB", 2, detail="loc-b"),
-        _incident("repoC", 1, cause=autofile.CAUSE_PREMISE_REFUSAL_CONVERGED_NOOP, detail="loc-c"),
-        _incident("repoC", 2, cause=autofile.CAUSE_PREMISE_REFUSAL_CONVERGED_NOOP, detail="loc-c"),
+        _incident("repoC", 1, cause=autofile.CAUSE_REFUSAL_PREDATES_RESCOPE, detail="loc-c"),
+        _incident("repoC", 2, cause=autofile.CAUSE_REFUSAL_PREDATES_RESCOPE, detail="loc-c"),
     ]
 
     results = autofile.run_autofile_sweep(incidents, max_per_day=2, **kwargs)
@@ -444,14 +444,21 @@ def _decision(
     }
 
 
-def test_converged_noop_premise_refusal_maps_to_the_allowlisted_cause() -> None:
+def test_converged_noop_premise_refusal_is_not_a_coordinator_bug() -> None:
+    """#4527: a `CAUSE_PREMISE_REFUSAL` row's `"converged-noop"` decision is
+    the ordinary alert-tier backoff quiescence (already escalated, re-alert
+    not due yet) — `policy_tier_of` never routes this cause to the auto
+    tier, so this is never evidence of a dispatcher silently giving up.
+    Must map to nothing, however long the row's own streak runs, or the
+    doctor auto-files a false "recurring coordinator bug" for a terminal
+    park that is working exactly as designed."""
     mapped = _coord_bug_cause_for_decision(
         _decision(
             key="quadraui#1", cause=queue_diagnose.CAUSE_PREMISE_REFUSAL,
             action="converged-noop",
         )
     )
-    assert mapped == autofile.CAUSE_PREMISE_REFUSAL_CONVERGED_NOOP
+    assert mapped is None
 
 
 def test_ceiling_blocked_mergeable_maps_to_infra_death_cause() -> None:
@@ -479,7 +486,7 @@ def test_an_unrecognised_decision_shape_maps_to_nothing() -> None:
 
 def test_candidates_drops_decisions_whose_key_does_not_parse_as_repo_issue() -> None:
     incidents = coord_bug_autofile_candidates(
-        [_decision(key="not-a-row-key", cause=queue_diagnose.CAUSE_PREMISE_REFUSAL, action="converged-noop")]
+        [_decision(key="not-a-row-key", cause=queue_diagnose.CAUSE_TEST_STALE, action="alert")]
     )
     assert incidents == []
 
@@ -491,8 +498,8 @@ def test_candidates_dedupes_a_streaking_rows_repeat_decisions() -> None:
     duplicate lines for the same ``repo#issue``)."""
     decisions = [
         {
-            "key": "quadraui#4003", "cause": queue_diagnose.CAUSE_PREMISE_REFUSAL,
-            "action": "converged-noop", "count": n, "queue": "drive-queue",
+            "key": "quadraui#4003", "cause": queue_diagnose.CAUSE_TEST_STALE,
+            "action": "alert", "count": n, "queue": "drive-queue",
             "recorded_at": f"2026-12-30T00:{n:02d}:00+00:00",
         }
         for n in range(1, 38)
@@ -507,8 +514,8 @@ def test_candidates_dedupes_a_streaking_rows_repeat_decisions() -> None:
 def test_candidates_builds_one_incident_per_recognised_decision() -> None:
     decisions = [
         _decision(
-            key="quadraui#4003", cause=queue_diagnose.CAUSE_PREMISE_REFUSAL,
-            action="converged-noop", count=5,
+            key="quadraui#4003", cause=queue_diagnose.CAUSE_TEST_STALE,
+            action="alert", count=5,
         ),
         _decision(key="quadraui#9", cause="unrelated", action="alert"),
     ]
@@ -517,8 +524,25 @@ def test_candidates_builds_one_incident_per_recognised_decision() -> None:
     incident = incidents[0]
     assert incident.repo == "quadraui"
     assert incident.issue == 4003
-    assert incident.cause == autofile.CAUSE_PREMISE_REFUSAL_CONVERGED_NOOP
+    assert incident.cause == autofile.CAUSE_STALE_VERDICT
     assert incident.streak == 5
+
+
+def test_candidates_never_builds_an_incident_for_a_premise_refusal_backoff_streak() -> None:
+    """#4527 regression: even a long `CAUSE_PREMISE_REFUSAL`/``"converged-
+    noop"`` streak (a terminal park re-alerting on its own exponential
+    backoff, not a dispatcher failure) must never become a coordinator-bug
+    candidate, however many consecutive sweeps observe it."""
+    decisions = [
+        {
+            "key": "quadraui#3997", "cause": queue_diagnose.CAUSE_PREMISE_REFUSAL,
+            "action": "converged-noop", "count": n, "queue": "drive-queue",
+            "recorded_at": f"2026-12-30T00:{n:02d}:00+00:00",
+        }
+        for n in range(1, 13)
+    ]
+
+    assert coord_bug_autofile_candidates(decisions) == []
 
 
 def test_coordinator_repo_name_resolves_by_github_slug_suffix() -> None:
@@ -546,11 +570,11 @@ def test_run_coord_bug_autofile_sweep_end_to_end(monkeypatch) -> None:
     decisions = [
         _decision(
             key="quadraui#4003", cause=queue_diagnose.CAUSE_PREMISE_REFUSAL,
-            action="converged-noop",
+            action=ACTION_RESCOPE_REQUEUED,
         ),
         _decision(
             key="quadraui#4046", cause=queue_diagnose.CAUSE_PREMISE_REFUSAL,
-            action="converged-noop",
+            action=ACTION_RESCOPE_REQUEUED,
         ),
     ]
 
@@ -596,7 +620,7 @@ def test_run_coord_bug_autofile_sweep_disabled_by_config() -> None:
     decisions = [
         _decision(
             key="quadraui#4003", cause=queue_diagnose.CAUSE_PREMISE_REFUSAL,
-            action="converged-noop",
+            action=ACTION_RESCOPE_REQUEUED,
         ),
     ]
 
