@@ -132,7 +132,11 @@ from coord.drive_queue import (
     validate_apply_gate,
     validate_enqueue,
 )
-from coord.models import coordinator_doc_overlap, coordinator_owned_docs
+from coord.models import (
+    coordinator_doc_overlap,
+    coordinator_owned_docs,
+    trust_issue_closed_for,
+)
 from coord.overlap_predict import (
     AUDIT_CATEGORY,
     EVENT_PREDICTED,
@@ -9921,8 +9925,21 @@ def _run_auto_revalidate_checks_stale(config_path: Path | None) -> None:
         # passes above, which only look at entries NO LONGER in
         # *candidates* — this one still is, since that snapshot predates
         # the merge.
+        #
+        # `trust_issue_closed_for(entry.assignment_type)` rather than the
+        # default `trust_issue_closed=True`: for a sealed-path author entry
+        # (test-author/mock-author), `issue_number` is the milestone's
+        # tracking issue, which stays closed for most of the milestone's
+        # life regardless of whether THIS entry's own branch ever landed
+        # (#2639) — trusting it here would silently skip remediation for
+        # that row on every tick. Every other `work_is_terminal` call site
+        # (`may_dispatch_rework`, `merge_queue` Gate 3,
+        # `auto_loop._work_is_terminal`) already passes this.
         if _gh_ops.work_is_terminal(
-            entry.repo_github, entry.issue_number, entry.branch,
+            entry.repo_github,
+            entry.issue_number,
+            entry.branch,
+            trust_issue_closed=trust_issue_closed_for(entry.assignment_type),
         ):
             try:
                 dismiss_drive_escalation(entry.repo_name, entry.issue_number)
