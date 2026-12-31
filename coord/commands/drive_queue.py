@@ -612,28 +612,40 @@ def drive_queue_add(
             "(entries-only). Pass --scope fleet again if the fleet-wide stop was still needed."
         )
 
-    # #4513: refuse OUTRIGHT when an issue is already CLOSED, or its own
-    # branch's PR has already MERGED — a re-add minutes after the real PR
-    # landed and the issue closed (quadraui#4023: `coord drive-queue add
-    # quadraui 4023` ran minutes after PR #4042 merged and the issue
-    # closed) must not leave a fresh `waiting` row behind with nothing left
-    # to drive. Gated the SAME two shapes as the #2377 open-PR guard right
-    # below (a true fresh insert, or a requeue over an already-stuck row)
-    # — every OTHER `add` is a routine metadata edit to a row already
-    # healthy on the expected Work -> Test -> Review -> Merge path, where
-    # neither signal can fire. `issue_closed` costs nothing extra: it reads
-    # `live_issue_sync` above rather than spending a second live
-    # `get_issue` round trip for the identical question — so it is only
-    # ever confirmed when the #4365 staleness gate already forced that
-    # read, same "never force a live call the cache gives no reason to"
-    # discipline. `merged_pr` is the one genuinely NEW live read this adds;
-    # fail-open on any error, same posture as `_existing_pr_match` below.
+    # #4513: refuse OUTRIGHT when an issue is already CLOSED — a re-add
+    # minutes after the real PR landed and the issue closed (quadraui#4023:
+    # `coord drive-queue add quadraui 4023` ran minutes after PR #4042
+    # merged and the issue closed) must not leave a fresh `waiting` row
+    # behind with nothing left to drive. Gated the SAME two shapes as the
+    # #2377 open-PR guard right below (a true fresh insert, or a requeue
+    # over an already-stuck row) — every OTHER `add` is a routine metadata
+    # edit to a row already healthy on the expected Work -> Test -> Review
+    # -> Merge path, where the signal can't fire. `issue_closed` costs
+    # nothing extra: it reads `live_issue_sync` above rather than spending
+    # a second live `get_issue` round trip for the identical question — so
+    # it is only ever confirmed when the #4365 staleness gate already
+    # forced that read, same "never force a live call the cache gives no
+    # reason to" discipline.
+    #
+    # #4513 review: this clause must NEVER fire off a merged PR alone when
+    # the issue itself reads OPEN. `coord drive-queue remove` + `add` is
+    # the documented remedy for a reopened issue (the comment above
+    # `live_issue_sync`'s own assignment) — right after `remove`, `previous`
+    # is `None`, so this guard runs, and the OLD work branch's PR still
+    # reads MERGED even though the issue is now open again. The same shape
+    # covers an operator re-adding a still-open `merged-partial` issue to
+    # drive its own documented remainder on the SAME issue (a merged PR on
+    # an open issue is exactly what both legitimate cases look like). Only
+    # `issue_closed` can trigger a refusal; `merged_pr` is resolved — and
+    # the one genuinely NEW live read this adds, fail-open on any error,
+    # same posture as `_existing_pr_match` below — purely to NAME the PR
+    # in that message, never to refuse on its own.
     if previous is None or previous.state in STUCK_QUEUE_STATES:
         issue_closed = bool(
             live_issue_sync
             and str(live_issue_sync.get("state") or "").lower() == "closed"
         )
-        merged_match = _merged_pr_match(config_path, repo, issue)
+        merged_match = _merged_pr_match(config_path, repo, issue) if issue_closed else None
         closed_or_merged_refusal = closed_or_merged_add_refusal(
             repo, issue, issue_closed=issue_closed, merged_pr=merged_match,
         )

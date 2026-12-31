@@ -4223,14 +4223,23 @@ def run_followthrough_sweep(
 # `merged-partial` drive-queue entry (:data:`coord.drive_queue.
 # STATE_MERGED_PARTIAL` never self-clears) just sits there forever.
 
-#: The one action :func:`run_merged_partial_remainder_done_sweep` ever
-#: records. Nothing is written to GitHub — the issue is already closed —
-#: only the stale drive-queue row is cleared, so this is its own action
-#: rather than a reuse of :data:`ACTION_ALREADY_DONE_VERIFIED_CLOSED`
-#: (which always implies a fresh `close_issue` call) or
-#: :data:`board_doctor_followthrough.ACTION_REFILE_SUPERSEDED` (which is
-#: the `branch-merged-guard` refile's own, differently-sourced remainder).
+#: The one action :func:`run_merged_partial_remainder_done_sweep` records
+#: when `remove()` actually confirmed the row gone. Nothing is written to
+#: GitHub — the issue is already closed — only the stale drive-queue row
+#: is cleared, so this is its own action rather than a reuse of
+#: :data:`ACTION_ALREADY_DONE_VERIFIED_CLOSED` (which always implies a
+#: fresh `close_issue` call) or :data:`board_doctor_followthrough.
+#: ACTION_REFILE_SUPERSEDED` (which is the `branch-merged-guard` refile's
+#: own, differently-sourced remainder).
 ACTION_MERGED_PARTIAL_REMAINDER_DONE = "merged-partial-remainder-done"
+
+#: Recorded instead of :data:`ACTION_MERGED_PARTIAL_REMAINDER_DONE` when
+#: `remove()` ran with no exception but reported `removed=False` (#4513
+#: review) — the row was already gone by the time this call reached it
+#: (e.g. a concurrent `coord drive-queue remove`), so nothing this round
+#: actually did should read as a confirmed success, and the row must not
+#: be withdrawn from `followthrough_rows` on the strength of it.
+ACTION_MERGED_PARTIAL_REMAINDER_NOOP = "merged-partial-remainder-noop"
 
 #: A `## Remainder` heading (any level, case-insensitive) in an issue body
 #: — the hand-written convention this sweep reads when no automated
@@ -4423,12 +4432,22 @@ def run_merged_partial_remainder_done_sweep(
                 "action": "remove-failed", "detail": str(exc),
             })
             continue
+        # #4513 review: `remove()` returning without raising is NOT the
+        # same as it having actually removed the row — only `removed is
+        # True` is a confirmed success; a distinct action records the
+        # no-op so the decision log never claims a clearance this call
+        # never achieved, and `run_sweep`'s withdrawal (which also gates
+        # on this exact action) never drops a row that is still there.
+        action = (
+            ACTION_MERGED_PARTIAL_REMAINDER_DONE if removed
+            else ACTION_MERGED_PARTIAL_REMAINDER_NOOP
+        )
         do_record({
             "queue": "drive-queue",
             "key": row.key,
             "cause": CAUSE_MERGED_PARTIAL,
             "tier": TIER_AUTO,
-            "action": ACTION_MERGED_PARTIAL_REMAINDER_DONE,
+            "action": action,
             "count": 0,
             "escalated": False,
             "confidence": queue_diagnose.CONFIDENCE_HIGH,
@@ -4438,7 +4457,7 @@ def run_merged_partial_remainder_done_sweep(
         })
         results.append({
             "repo": repo_name, "issue": issue_number,
-            "action": ACTION_MERGED_PARTIAL_REMAINDER_DONE,
+            "action": action,
             "detail": detail, "removed": removed,
         })
     return results
