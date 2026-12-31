@@ -8747,6 +8747,30 @@ def _collect_rows_with_board(
         if baseline_red_merge_blocked(repo_name)
     }
     if blocked_streaks:
+        # #4510 (quadraui#4026): before trusting the streak enough to
+        # suppress every OTHER row for these repos, give each one a live
+        # chance to prove the streak's underlying evidence is stale right
+        # now — a base-branch workflow run that concluded "failure" at
+        # GitHub's own top level while every one of its jobs only got as
+        # far as "cancelled" (a runner-capacity blip) is not a red base.
+        # `base_workflow_cancelled_only_rerun` fires a bounded rerun for
+        # exactly that shape and reports back `True` so this repo is
+        # dropped from `blocked_streaks` for THIS sweep — nothing gets
+        # `action="suppressed-baseline-red"`, and no collapsed
+        # `baseline_red_rows` alert is minted for it either, below. A
+        # genuinely red run (any job that actually failed), no CI store,
+        # or an unreadable run all return `False` and change nothing —
+        # same suppression as before #4510 existed.
+        from coord.board_doctor_policy import (  # noqa: PLC0415
+            base_workflow_cancelled_only_rerun,
+        )
+
+        blocked_streaks = {
+            repo_name: streak
+            for repo_name, streak in blocked_streaks.items()
+            if not base_workflow_cancelled_only_rerun(repo_name, config)
+        }
+    if blocked_streaks:
         # A red base poisons every row for that repo in both queues — they
         # are not individually stuck, so this withdraws them from this
         # sweep's OWN tier/dispatch decision (no C3 auto-action, no second

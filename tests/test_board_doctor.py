@@ -3061,6 +3061,235 @@ class TestBaselineRedRows:
         assert int(issue_text) == 0
 
 
+class TestBaseWorkflowCancelledOnlyRerun:
+    """#4510 (quadraui#4026): a base-branch workflow run whose only
+    non-success jobs are cancelled is not a red base — rerun it instead."""
+
+    @staticmethod
+    def _run(run_id: str = "100", conclusion: str | None = "failure") -> "RunSummary":
+        from coord.ci_store import RunSummary
+
+        return RunSummary(
+            run_id=run_id, name="macOS", status="completed", conclusion=conclusion,
+            event="push", branch="develop", url="", created_at=0.0,
+        )
+
+    @staticmethod
+    def _job(name: str, conclusion: str | None, job_id: str) -> "JobRun":
+        from coord.ci_store import JobRun
+
+        return JobRun(name=name, conclusion=conclusion, runner_name="", steps=[], job_id=job_id)
+
+    def _fake_ci(self, *, runs, jobs_by_run, rerun_calls):
+        class _FakeCi:
+            def list_runs_for_branch(self, repo, branch, *, event=None, limit=20):
+                return runs
+
+            def list_jobs_for_run(self, repo, run_id):
+                return jobs_by_run.get(run_id, [])
+
+            def rerun_job(self, repo, run_id, job_id):
+                rerun_calls.append((repo, run_id, job_id))
+                return True
+
+        return _FakeCi()
+
+    def _config(self) -> Config:
+        return Config(repos=[Repo(name="quadraui", github="acme/quadraui")], machines=[])
+
+    def test_cancelled_only_jobs_trigger_a_bounded_rerun_and_read_as_not_red(
+        self, monkeypatch,
+    ) -> None:
+        from coord import ci_store as ci_store_mod
+        from coord.board_doctor_policy import base_workflow_cancelled_only_rerun
+
+        rerun_calls: list[tuple[str, str, str]] = []
+        run = self._run()
+        jobs = [
+            self._job("macos (build, test, clippy)", "cancelled", "1"),
+            self._job("gallery capture (macos)", "cancelled", "2"),
+        ]
+        monkeypatch.setattr(
+            ci_store_mod, "build_ci_store",
+            lambda *a, **k: self._fake_ci(
+                runs=[run], jobs_by_run={"100": jobs}, rerun_calls=rerun_calls,
+            ),
+        )
+
+        result = base_workflow_cancelled_only_rerun("quadraui", self._config())
+
+        assert result is True
+        assert rerun_calls == [
+            ("acme/quadraui", "100", "1"), ("acme/quadraui", "100", "2"),
+        ]
+
+    def test_a_genuine_failure_job_still_reads_as_red(self, monkeypatch) -> None:
+        from coord import ci_store as ci_store_mod
+        from coord.board_doctor_policy import base_workflow_cancelled_only_rerun
+
+        rerun_calls: list[tuple[str, str, str]] = []
+        run = self._run()
+        jobs = [
+            self._job("macos (build, test, clippy)", "failure", "1"),
+            self._job("gallery capture (macos)", "cancelled", "2"),
+        ]
+        monkeypatch.setattr(
+            ci_store_mod, "build_ci_store",
+            lambda *a, **k: self._fake_ci(
+                runs=[run], jobs_by_run={"100": jobs}, rerun_calls=rerun_calls,
+            ),
+        )
+
+        result = base_workflow_cancelled_only_rerun("quadraui", self._config())
+
+        assert result is False
+        assert rerun_calls == []
+
+    def test_no_live_runs_found_leaves_the_streak_untouched(self, monkeypatch) -> None:
+        from coord import ci_store as ci_store_mod
+        from coord.board_doctor_policy import base_workflow_cancelled_only_rerun
+
+        rerun_calls: list[tuple[str, str, str]] = []
+        monkeypatch.setattr(
+            ci_store_mod, "build_ci_store",
+            lambda *a, **k: self._fake_ci(
+                runs=[], jobs_by_run={}, rerun_calls=rerun_calls,
+            ),
+        )
+
+        result = base_workflow_cancelled_only_rerun("quadraui", self._config())
+
+        assert result is False
+        assert rerun_calls == []
+
+    def test_a_currently_green_run_is_not_treated_as_a_rerun_candidate(
+        self, monkeypatch,
+    ) -> None:
+        from coord import ci_store as ci_store_mod
+        from coord.board_doctor_policy import base_workflow_cancelled_only_rerun
+
+        rerun_calls: list[tuple[str, str, str]] = []
+        run = self._run(conclusion="success")
+        monkeypatch.setattr(
+            ci_store_mod, "build_ci_store",
+            lambda *a, **k: self._fake_ci(
+                runs=[run], jobs_by_run={}, rerun_calls=rerun_calls,
+            ),
+        )
+
+        result = base_workflow_cancelled_only_rerun("quadraui", self._config())
+
+        assert result is False
+        assert rerun_calls == []
+
+    def test_rerun_budget_for_one_run_is_bounded(self, monkeypatch) -> None:
+        from coord import ci_store as ci_store_mod
+        from coord.board_doctor_policy import base_workflow_cancelled_only_rerun
+        from coord.merge_queue import MAX_CI_STUCK_RERUNS
+
+        rerun_calls: list[tuple[str, str, str]] = []
+        run = self._run()
+        jobs = [self._job("gallery capture (macos)", "cancelled", "2")]
+        monkeypatch.setattr(
+            ci_store_mod, "build_ci_store",
+            lambda *a, **k: self._fake_ci(
+                runs=[run], jobs_by_run={"100": jobs}, rerun_calls=rerun_calls,
+            ),
+        )
+        config = self._config()
+
+        # Spend the cap once per the run's own budget...
+        for _ in range(MAX_CI_STUCK_RERUNS):
+            assert base_workflow_cancelled_only_rerun("quadraui", config) is True
+
+        spent_calls = len(rerun_calls)
+        assert spent_calls > 0
+
+        # ...and a sweep past the cap still reports "not reliably red" (so
+        # the caller keeps excluding the repo from this sweep's suppression)
+        # without spending a further live rerun against the SAME run.
+        assert base_workflow_cancelled_only_rerun("quadraui", config) is True
+        assert len(rerun_calls) == spent_calls
+
+    def test_suppression_is_withdrawn_for_a_cancelled_only_base_run(
+        self, monkeypatch,
+    ) -> None:
+        """End-to-end (#4510 acceptance): a drive-queue row for a repo whose
+        streak is past the limit is NOT folded into
+        ``action="suppressed-baseline-red"`` when the repo's live base run
+        is cancelled-only — the exact quadraui#4026 shape."""
+        import coord.board_doctor as board_doctor_mod
+        from coord import ci_store as ci_store_mod
+
+        entries = [QueueEntry(repo="quadraui", issue=4026, state=STATE_BLOCKED)]
+        episodes = [{
+            "key": "quadraui#4026",
+            "state": STATE_BLOCKED,
+            "diagnosed_cause": queue_diagnose.CAUSE_NO_PR,
+            "diagnosis_confidence": queue_diagnose.CONFIDENCE_HIGH,
+            "diagnosis_evidence": (),
+            "resolved": False,
+            "diagnoses": 1,
+        }]
+        rerun_calls: list[tuple[str, str, str]] = []
+        run = self._run()
+        jobs = [
+            self._job("macos (build, test, clippy)", "cancelled", "1"),
+            self._job("gallery capture (macos)", "cancelled", "2"),
+        ]
+
+        monkeypatch.setattr(board_doctor_mod, "merge_queue_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "merged_partial_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "no_progress_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "smoke_no_verdict_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "stranded_prereq_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "branch_merged_guard_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "config_drift_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod.queue_diagnose, "run_pass", lambda *a, **k: [])
+        monkeypatch.setattr("coord.block_log.episodes", lambda *a, **k: episodes)
+        monkeypatch.setattr("coord.block_log.read_events", lambda *a, **k: [])
+        monkeypatch.setattr(
+            "coord.commands.drive_queue._fetch_board_view_with_retry",
+            lambda: (_ for _ in ()).throw(RuntimeError("no board view in this test")),
+        )
+        monkeypatch.setattr("coord.commands.drive_queue._local_host_id", lambda: "host")
+        monkeypatch.setattr("coord.drive.list_drive_sessions", lambda: [])
+        monkeypatch.setattr(
+            "coord.health.aggregate.local_fleet_health_block", lambda *a, **k: {},
+        )
+        monkeypatch.setattr("coord.merge_queue.load_queue", lambda: [])
+        monkeypatch.setattr(
+            "coord.state.baseline_red_merge_blocked", lambda *a, **k: True,
+        )
+        monkeypatch.setattr(
+            "coord.state.baseline_red_streaks", lambda: {"quadraui": 5},
+        )
+        monkeypatch.setattr("coord.state.build_board", lambda: Board(active=[], completed=[]))
+        monkeypatch.setattr(
+            "coord.state.list_drive_queue", lambda: [e.__dict__ for e in entries],
+        )
+        monkeypatch.setattr("coord.drive_queue.entries_from_rows", lambda rows: entries)
+        monkeypatch.setattr("coord.drive_queue.read_systemd_max_parallel_flags", lambda: {})
+        monkeypatch.setattr(
+            "coord.drive_queue.fix_round_ceiling_blocked_for_issue",
+            lambda repo_name, issue_number: False,
+        )
+        monkeypatch.setattr(
+            ci_store_mod, "build_ci_store",
+            lambda *a, **k: self._fake_ci(
+                runs=[run], jobs_by_run={"100": jobs}, rerun_calls=rerun_calls,
+            ),
+        )
+
+        config = Config(repos=[Repo(name="quadraui", github="acme/quadraui")], machines=[])
+        rows = board_doctor_mod.collect_rows(config=config)
+
+        row = next(r for r in rows if r.key == "quadraui#4026")
+        assert row.suppressed is False
+        assert not any(r.queue == "baseline-red" for r in rows)
+        assert rerun_calls
+
+
 class TestBaselineRedConvergesLikeAnyOtherAlertRow:
     """#3761 acceptance (a)+(d): one alert, never a second for the same cause."""
 
@@ -7606,6 +7835,14 @@ class TestCollectRowsResolvesTestFailureEvidenceForRealCaller:
         monkeypatch.setattr("coord.state.baseline_red_merge_blocked", lambda *a, **k: True)
         monkeypatch.setattr(
             "coord.state.baseline_red_streaks", lambda: {"acme/widgets": 5},
+        )
+        # #4510: this test is about the per-row subtraction, not the live
+        # base-workflow-run bypass — keep it off (and avoid a real `gh`
+        # call) so this test's own streak reading is trusted unconditionally,
+        # exactly like it was before #4510 existed.
+        monkeypatch.setattr(
+            "coord.board_doctor_policy.base_workflow_cancelled_only_rerun",
+            lambda *a, **k: False,
         )
         monkeypatch.setattr("coord.state.build_board", lambda: board)
         monkeypatch.setattr(
