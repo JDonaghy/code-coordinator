@@ -73,7 +73,6 @@ __all__ = [
     "ACTION_WOULD_COMMENT",
     "ACTION_WOULD_FILE",
     "CAUSE_CEILING_SPENT_BY_INFRA_DEATH",
-    "CAUSE_PREMISE_REFUSAL_CONVERGED_NOOP",
     "CAUSE_REFUSAL_PREDATES_RESCOPE",
     "CAUSE_STALE_VERDICT",
     "CoordBugIncident",
@@ -101,7 +100,6 @@ CAUSE_STALE_VERDICT = "stale-verdict"
 CAUSE_BRIEFING_EVIDENCE_MISSING = "briefing-evidence-missing"
 CAUSE_REFUSAL_PREDATES_RESCOPE = "refusal-predates-rescope"
 CAUSE_CEILING_SPENT_BY_INFRA_DEATH = "ceiling-spent-by-infra-death"
-CAUSE_PREMISE_REFUSAL_CONVERGED_NOOP = "premise-refusal-converged-noop"
 
 AUTO_FILE_ALLOWLIST: frozenset[str] = frozenset(
     {
@@ -109,7 +107,6 @@ AUTO_FILE_ALLOWLIST: frozenset[str] = frozenset(
         CAUSE_BRIEFING_EVIDENCE_MISSING,
         CAUSE_REFUSAL_PREDATES_RESCOPE,
         CAUSE_CEILING_SPENT_BY_INFRA_DEATH,
-        CAUSE_PREMISE_REFUSAL_CONVERGED_NOOP,
     }
 )
 
