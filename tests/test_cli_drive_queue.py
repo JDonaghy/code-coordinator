@@ -5801,6 +5801,7 @@ def stale_ci_backend(monkeypatch):
     """
     import coord.ci_store as ci_store_module
     import coord.github_ops as github_ops
+    from coord.github_ops import GhBranchUpdateConflictError
 
     rerun_calls: list[tuple[str, int]] = []
     monkeypatch.setattr(
@@ -5813,6 +5814,24 @@ def stale_ci_backend(monkeypatch):
     )
     monkeypatch.setattr(github_ops, "get_pr_commit_messages", lambda repo, n: [])
     monkeypatch.setattr(github_ops, "check_pr_mergeable", lambda repo, n: None)
+
+    # #4511: every test below predates the mechanical branch-update step —
+    # none of them stub `update_pr_branch`, and a REAL `gh` call is not
+    # allowed from a test process. Only the handful of tests that also give
+    # `get_branch_sha` a real-looking SHA (the #3859 stale-race suite) ever
+    # reach the mechanical attempt at all — for every other test here,
+    # `get_branch_sha` stays unstubbed (returns `None`, see
+    # `attempt_mechanical_checks_stale_rebase`'s own `MECHANICAL_REBASE_
+    # UNAVAILABLE` guard), so this is a no-op for them. Raising a confirmed
+    # CONFLICT (rather than leaving `update_pr_branch` to hit the sandboxed
+    # subprocess block and read as a generic, non-fall-through ERROR) keeps
+    # every one of these pre-#4511 tests exercising exactly what they always
+    # exercised: the stale-rebase WORKER's dispatch/reservation behaviour,
+    # unaffected by the mechanical remedy #4511 tries first.
+    def _confirmed_conflict(*_args, **_kwargs):
+        raise GhBranchUpdateConflictError("PullRequest::RebaseConflictError")
+
+    monkeypatch.setattr(github_ops, "update_pr_branch", _confirmed_conflict)
     return rerun_calls
 
 
@@ -5978,6 +5997,157 @@ def test_auto_revalidate_dismisses_a_prior_decline_escalation_once_dispatch_succ
     assert "dispatched a stale-rebase conflict-fix" in result.output
 
     assert state._get_drive_escalation_local(REPO, 2534) is None
+
+
+# ── #4511: the mechanical branch-update attempt tried BEFORE either of the
+# two tests above's worker fallback ─────────────────────────────────────────
+
+
+def test_auto_revalidate_mechanical_update_lands_without_a_worker(
+    cli_no_gates, coord_db, stale_ci_backend, monkeypatch,
+):
+    """#4511 acceptance: a content-identical mechanical update clears the
+    row with no `claude -p` leg at all — `dispatch_conflict_fix` is never
+    even called."""
+    import coord.github_ops as github_ops
+
+    _seed_pending_merge_row(coord_db, 2534, pr_number=42)
+    set_board_meta(coord_db, "board_initialized", "1")
+    shas = {"branch": "old-sha"}
+    monkeypatch.setattr(
+        github_ops, "get_branch_sha", lambda repo, branch, **_kw: shas["branch"]
+    )
+    monkeypatch.setattr(
+        github_ops, "get_branch_patch_id", lambda repo, base, branch: "same-patch"
+    )
+
+    def _apply_update(*_args, **_kwargs):
+        shas["branch"] = "new-sha"
+
+    monkeypatch.setattr(github_ops, "update_pr_branch", _apply_update)
+
+    dispatch_stub = MagicMock()
+    monkeypatch.setattr("coord.conflict_fix.dispatch_conflict_fix", dispatch_stub)
+
+    result = cli_no_gates("tick")
+    assert result.exit_code == 0, result.output
+    assert "GitHub updated the branch mechanically" in result.output
+    dispatch_stub.assert_not_called()
+
+    from coord.audit import query_audit_log
+
+    entries = query_audit_log(event_type="merge_checks_stale_mechanical_update")["entries"]
+    assert len(entries) == 1
+    assert entries[0]["details"]["outcome"] == "updated"
+    assert query_audit_log(event_type="merge_checks_stale_auto_rebase_dispatched")[
+        "entries"
+    ] == []
+
+
+def test_auto_revalidate_mechanical_race_is_left_for_the_next_tick(
+    cli_no_gates, coord_db, stale_ci_backend, monkeypatch,
+):
+    """A concurrent push racing the mechanical update's `expected_head_sha`
+    overwrites nothing and dispatches no worker — this tick just leaves it
+    for the next one."""
+    import coord.github_ops as github_ops
+    from coord.github_ops import GhBranchUpdateRaceError
+
+    _seed_pending_merge_row(coord_db, 2534, pr_number=42)
+    set_board_meta(coord_db, "board_initialized", "1")
+    monkeypatch.setattr(github_ops, "get_branch_sha", lambda repo, branch, **_kw: "old-sha")
+
+    def _raise_race(*_args, **_kwargs):
+        raise GhBranchUpdateRaceError("head sha didn't match the current head ref.")
+
+    monkeypatch.setattr(github_ops, "update_pr_branch", _raise_race)
+
+    dispatch_stub = MagicMock()
+    monkeypatch.setattr("coord.conflict_fix.dispatch_conflict_fix", dispatch_stub)
+
+    result = cli_no_gates("tick")
+    assert result.exit_code == 0, result.output
+    assert "mechanical branch update race" in result.output
+    dispatch_stub.assert_not_called()
+    assert state._get_drive_escalation_local(REPO, 2534) is None
+
+
+def test_auto_revalidate_mechanical_conflict_falls_back_to_the_worker(
+    cli_no_gates, coord_db, stale_ci_backend, monkeypatch,
+):
+    """A genuine conflict GitHub cannot apply mechanically still falls back
+    to the stale-rebase worker, exactly like before #4511."""
+    import coord.github_ops as github_ops
+    from coord.github_ops import GhBranchUpdateConflictError
+
+    _seed_pending_merge_row(coord_db, 2534, pr_number=42)
+    set_board_meta(coord_db, "board_initialized", "1")
+    monkeypatch.setattr(github_ops, "get_branch_sha", lambda repo, branch, **_kw: "old-sha")
+
+    def _raise_conflict(*_args, **_kwargs):
+        raise GhBranchUpdateConflictError("PullRequest::RebaseConflictError")
+
+    monkeypatch.setattr(github_ops, "update_pr_branch", _raise_conflict)
+
+    fix_assignment = Assignment(
+        machine_name="dellserver", repo_name=REPO, issue_number=2534,
+        issue_title="[stale-rebase-fix] issue 2534", assignment_id="cf-4511",
+        status="pending", type="conflict-fix",
+    )
+    stub = MagicMock(return_value=fix_assignment)
+    monkeypatch.setattr("coord.conflict_fix.dispatch_conflict_fix", stub)
+
+    result = cli_no_gates("tick")
+    assert result.exit_code == 0, result.output
+    assert "dispatched a stale-rebase conflict-fix" in result.output
+    stub.assert_called_once()
+
+
+def test_auto_revalidate_mechanical_attempts_count_toward_the_retry_cap(
+    cli_no_gates, coord_db, stale_ci_backend, monkeypatch,
+):
+    """#4511 acceptance: mechanical updates count toward the SAME cap a
+    worker's own failed attempts do — enough losing mechanical races must
+    escalate exactly like enough losing worker attempts already do, even
+    though a mechanical attempt creates no board assignment to count."""
+    from coord.conflict_fix import MAX_STALE_REBASE_RACE_ATTEMPTS
+    from coord.github_ops import GhBranchUpdateRaceError
+    from coord.merge_queue import mechanical_rebase_attempts
+
+    import coord.github_ops as github_ops
+
+    _seed_pending_merge_row(coord_db, 2534, pr_number=42)
+    set_board_meta(coord_db, "board_initialized", "1")
+    monkeypatch.setattr(github_ops, "get_branch_sha", lambda repo, branch, **_kw: "old-sha")
+
+    def _raise_race(*_args, **_kwargs):
+        raise GhBranchUpdateRaceError("head sha didn't match the current head ref.")
+
+    monkeypatch.setattr(github_ops, "update_pr_branch", _raise_race)
+    dispatch_stub = MagicMock()
+    monkeypatch.setattr("coord.conflict_fix.dispatch_conflict_fix", dispatch_stub)
+
+    for _ in range(MAX_STALE_REBASE_RACE_ATTEMPTS):
+        result = cli_no_gates("tick")
+        assert result.exit_code == 0, result.output
+
+    assert mechanical_rebase_attempts("w2534") == MAX_STALE_REBASE_RACE_ATTEMPTS
+    dispatch_stub.assert_not_called()
+
+    # The cap-th tick's own escalation already fired inside the loop above
+    # (every race is left for "the next tick" until the cap trips); one
+    # more tick must now escalate immediately, WITHOUT even attempting the
+    # mechanical update again.
+    update_calls: list = []
+    monkeypatch.setattr(
+        github_ops, "update_pr_branch",
+        lambda *a, **kw: update_calls.append((a, kw)),
+    )
+    result = cli_no_gates("tick")
+    assert result.exit_code == 0, result.output
+    assert "needs a human" in result.output
+    assert update_calls == []
+    dispatch_stub.assert_not_called()
 
 
 def test_auto_revalidate_escalates_once_a_prior_stale_rebase_attempt_failed(

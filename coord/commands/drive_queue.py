@@ -10065,13 +10065,23 @@ def _run_auto_revalidate_checks_stale(config_path: Path | None) -> None:
         # cadence). Applies unconditionally — not only on repos that opted
         # into the `stale_race` reservation tier below — since the
         # reservation orders dispatches, it does not cap them.
-        race_attempts = count_stale_rebase_attempts(board, entry.assignment_id)
+        # #4511: a mechanical update creates no board assignment, so it
+        # cannot be counted the way `count_stale_rebase_attempts` counts
+        # conflict-fix dispatches — `_mq.mechanical_rebase_attempts` reads
+        # its own durable audit trail instead. Summed into the SAME cap: a
+        # busy base that keeps outrunning this entry's CI must not be able
+        # to restart it, mechanically, without limit, any more than it
+        # could via the worker.
+        race_attempts = count_stale_rebase_attempts(
+            board, entry.assignment_id
+        ) + _mq.mechanical_rebase_attempts(entry.assignment_id)
         if race_attempts >= MAX_STALE_REBASE_RACE_ATTEMPTS:
             reason = (
                 f"{label} is checks_stale and has lost {race_attempts} "
-                "stale-rebase races against sibling merges in this repo in "
-                "a row — a fresh rebase keeps being invalidated before it "
-                "can land; needs a human to break the cycle"
+                "stale-rebase races (mechanical or worker-dispatched) "
+                "against sibling merges in this repo in a row — a fresh "
+                "rebase keeps being invalidated before it can land; needs "
+                "a human to break the cycle"
             )
             click.echo(f"auto-revalidate: {reason}")
             record_audit(
@@ -10089,6 +10099,49 @@ def _run_auto_revalidate_checks_stale(config_path: Path | None) -> None:
             _record_checks_stale_escalation(entry, reason=reason)
             release_merge_reservation(entry.repo_name, row_key)
             continue
+
+        # #4511: before falling back to a `claude -p` stale-rebase WORKER,
+        # try the mechanical remedy the operator was doing by hand in the
+        # issue's own reference cases — ask GitHub itself to rebase (or,
+        # for a repo whose branch protection requires one, merge) the PR
+        # branch onto its current base. No worker, no local checkout, no
+        # paid leg: one API round trip plus the read-back that confirms it
+        # actually moved. Tried ahead of the #3859 reservation below too —
+        # a mechanical update is a single, near-instant call, so there is
+        # nothing for the reservation to order it against.
+        mech = _mq.attempt_mechanical_checks_stale_rebase(entry, _gh_ops)
+        if mech.outcome in (_mq.MECHANICAL_REBASE_UPDATED, _mq.MECHANICAL_REBASE_DIVERGED):
+            click.echo(
+                f"auto-revalidate: {label} is checks_stale — GitHub updated "
+                f"the branch mechanically ({mech.old_branch_head_sha} -> "
+                f"{mech.new_branch_head_sha}, #4511); "
+                + (
+                    "content-identical — the review/Test verdicts carry "
+                    "forward, auto_drain merges on the next green CI"
+                    if mech.outcome == _mq.MECHANICAL_REBASE_UPDATED
+                    else "content changed by the update itself — the "
+                    "existing staleness rules decide what still covers it"
+                )
+            )
+            try:
+                dismiss_drive_escalation(entry.repo_name, entry.issue_number)
+            except Exception:  # noqa: BLE001 — best-effort, see docstring
+                pass
+            release_merge_reservation(entry.repo_name, row_key)
+            continue
+        if mech.outcome in (_mq.MECHANICAL_REBASE_RACE, _mq.MECHANICAL_REBASE_ERROR):
+            click.echo(
+                f"auto-revalidate: {label} is checks_stale — mechanical "
+                f"branch update {mech.outcome} (#4511): {mech.detail}; "
+                "leaving it for the next tick rather than overwriting "
+                "anything or spending a worker on it"
+            )
+            continue
+        # mech.outcome is MECHANICAL_REBASE_CONFLICT (GitHub confirmed a
+        # real conflict) or MECHANICAL_REBASE_UNAVAILABLE (this `gh_ops`
+        # predates #4511, or the entry is missing data the mechanical path
+        # needs) — fall through to the existing worker-dispatch path below,
+        # unchanged from before #4511.
 
         # #3859: on by default for every repo (`_stale_race_tier_enabled`'s
         # fleet switch + per-repo switch, both defaulting True — a repo
