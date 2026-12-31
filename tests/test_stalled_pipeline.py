@@ -1783,6 +1783,128 @@ class TestDispatchPerReason:
         _, call_kwargs = stub.call_args
         assert call_kwargs["stale_rebase"] is True
 
+    def _mechanical_scenario(self, config: Config, monkeypatch, *, update):
+        """A `merge_gate_checks_stale` row with a PR, so the arm reaches the
+        mechanical branch update; *update* stands in for
+        `github_ops.update_pr_branch`."""
+        import coord.github_ops as github_ops
+
+        config.pipeline.auto_dispatch_stalled = True
+        board = _board(
+            _work("work-1", test_state="passed"),
+            _review("work-1", aid="review-1", review_verdict="approve"),
+        )
+        queued = [QueuedMerge(
+            assignment_id="work-1", repo_name="vimcode", repo_github="acme/vimcode",
+            branch="issue-951-fix", target_branch="develop", issue_number=951,
+            issue_title="t", state=PENDING, pr_number=42,
+            error=f"{CI_STALE_PREFIX} checks predate the current base",
+        )]
+        detection, work = notify_mod.detect_stalled_pipeline(
+            config, board=board, merge_queue_items=queued
+        )[0]
+        shas = {"issue-951-fix": "old-sha", "develop": "base-sha"}
+        monkeypatch.setattr(
+            github_ops, "get_branch_sha", lambda repo, branch, **_kw: shas[branch],
+        )
+        monkeypatch.setattr(
+            github_ops, "get_branch_patch_id", lambda repo, base, branch: "same-patch",
+        )
+        monkeypatch.setattr(github_ops, "repo_allows_rebase_merge", lambda repo: True)
+        monkeypatch.setattr(
+            github_ops, "update_pr_branch", lambda *a, **kw: update(shas),
+        )
+        monkeypatch.setattr("coord.merge_queue.load_queue", lambda: queued)
+        monkeypatch.setattr("coord.merge_queue.MECHANICAL_REBASE_READBACK_DELAYS", (0.0,))
+        stub = MagicMock()
+        monkeypatch.setattr("coord.conflict_fix.dispatch_conflict_fix", stub)
+        return detection, work, board, stub
+
+    def test_merge_gate_checks_stale_mechanical_update_needs_no_worker(
+        self, config: Config, monkeypatch
+    ) -> None:
+        def _move(shas):
+            shas["issue-951-fix"] = "new-sha"
+
+        detection, work, board, stub = self._mechanical_scenario(
+            config, monkeypatch, update=_move,
+        )
+        action = notify_mod.dispatch_stalled_pipeline_action(detection, work, board, config)
+
+        assert action.kind == "mechanical_rebase_updated"
+        assert "new-sha" in action.detail
+        stub.assert_not_called()
+
+    def test_merge_gate_checks_stale_mechanical_race_takes_no_action(
+        self, config: Config, monkeypatch
+    ) -> None:
+        from coord.github_ops import GhBranchUpdateRaceError
+
+        def _race(shas):
+            raise GhBranchUpdateRaceError("head sha didn't match the current head ref.")
+
+        detection, work, board, stub = self._mechanical_scenario(
+            config, monkeypatch, update=_race,
+        )
+        action = notify_mod.dispatch_stalled_pipeline_action(detection, work, board, config)
+
+        assert action.kind == "no_action"
+        assert "race" in action.detail
+        stub.assert_not_called()
+
+    def test_merge_gate_checks_stale_mechanical_attempts_hit_the_cap(
+        self, config: Config, monkeypatch
+    ) -> None:
+        from coord.conflict_fix import MAX_STALE_REBASE_RACE_ATTEMPTS
+        from coord.merge_queue import (
+            MECHANICAL_REBASE_RACE,
+            MechanicalRebaseResult,
+            _record_mechanical_rebase_attempt,
+        )
+
+        calls: list = []
+        detection, work, board, stub = self._mechanical_scenario(
+            config, monkeypatch, update=calls.append,
+        )
+        entry = QueuedMerge(
+            assignment_id="work-1", repo_name="vimcode", repo_github="acme/vimcode",
+            branch="issue-951-fix", target_branch="develop", issue_number=951,
+            issue_title="t", state=PENDING, pr_number=42,
+        )
+        for _ in range(MAX_STALE_REBASE_RACE_ATTEMPTS):
+            _record_mechanical_rebase_attempt(
+                entry, MechanicalRebaseResult(outcome=MECHANICAL_REBASE_RACE), actor="t",
+            )
+        # Outside the settle window, so only the cap can stop it.
+        import time as _time
+        now = _time.time() + 3600.0
+
+        action = notify_mod.dispatch_stalled_pipeline_action(
+            detection, work, board, config, now=now,
+        )
+
+        assert action.kind == "skipped_human_required"
+        assert calls == []
+        stub.assert_not_called()
+
+    def test_merge_gate_checks_stale_mechanical_defers_to_a_sibling_reservation(
+        self, config: Config, monkeypatch
+    ) -> None:
+        from coord.state import reserve_merge_slot
+
+        calls: list = []
+        detection, work, board, stub = self._mechanical_scenario(
+            config, monkeypatch, update=calls.append,
+        )
+        reserve_merge_slot("vimcode", "vimcode#999", 3600)
+
+        action = notify_mod.dispatch_stalled_pipeline_action(detection, work, board, config)
+
+        assert action.kind == "no_action"
+        assert "reservation" in action.detail
+        assert calls == []
+        stub.assert_not_called()
+
     def test_merge_gate_checks_stale_debounced_after_a_recent_stale_rebase(
         self, config: Config, monkeypatch
     ) -> None:

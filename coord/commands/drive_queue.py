@@ -9782,6 +9782,7 @@ def _run_auto_revalidate_checks_stale(config_path: Path | None) -> None:
         )
         from coord.github_ops import GhTransientError  # noqa: PLC0415
         from coord.network import fetch_status  # noqa: PLC0415
+        from coord.notify import STALE_REBASE_DEBOUNCE_SECONDS  # noqa: PLC0415
         from coord.state import (  # noqa: PLC0415
             dismiss_drive_escalation,
             get_merge_reservation,
@@ -10100,49 +10101,6 @@ def _run_auto_revalidate_checks_stale(config_path: Path | None) -> None:
             release_merge_reservation(entry.repo_name, row_key)
             continue
 
-        # #4511: before falling back to a `claude -p` stale-rebase WORKER,
-        # try the mechanical remedy the operator was doing by hand in the
-        # issue's own reference cases — ask GitHub itself to rebase (or,
-        # for a repo whose branch protection requires one, merge) the PR
-        # branch onto its current base. No worker, no local checkout, no
-        # paid leg: one API round trip plus the read-back that confirms it
-        # actually moved. Tried ahead of the #3859 reservation below too —
-        # a mechanical update is a single, near-instant call, so there is
-        # nothing for the reservation to order it against.
-        mech = _mq.attempt_mechanical_checks_stale_rebase(entry, _gh_ops)
-        if mech.outcome in (_mq.MECHANICAL_REBASE_UPDATED, _mq.MECHANICAL_REBASE_DIVERGED):
-            click.echo(
-                f"auto-revalidate: {label} is checks_stale — GitHub updated "
-                f"the branch mechanically ({mech.old_branch_head_sha} -> "
-                f"{mech.new_branch_head_sha}, #4511); "
-                + (
-                    "content-identical — the review/Test verdicts carry "
-                    "forward, auto_drain merges on the next green CI"
-                    if mech.outcome == _mq.MECHANICAL_REBASE_UPDATED
-                    else "content changed by the update itself — the "
-                    "existing staleness rules decide what still covers it"
-                )
-            )
-            try:
-                dismiss_drive_escalation(entry.repo_name, entry.issue_number)
-            except Exception:  # noqa: BLE001 — best-effort, see docstring
-                pass
-            release_merge_reservation(entry.repo_name, row_key)
-            continue
-        if mech.outcome in (_mq.MECHANICAL_REBASE_RACE, _mq.MECHANICAL_REBASE_ERROR):
-            click.echo(
-                f"auto-revalidate: {label} is checks_stale — mechanical "
-                f"branch update {mech.outcome} (#4511): {mech.detail}; "
-                "leaving it for the next tick rather than overwriting "
-                "anything or spending a worker on it"
-            )
-            continue
-        # mech.outcome is MECHANICAL_REBASE_CONFLICT (GitHub confirmed a
-        # real conflict) or MECHANICAL_REBASE_UNAVAILABLE (this `gh_ops`
-        # predates #4511, or the entry is missing data the mechanical path
-        # needs) — fall through to the existing worker-dispatch path below,
-        # unchanged from before #4511.
-
         # #3859: on by default for every repo (`_stale_race_tier_enabled`'s
         # fleet switch + per-repo switch, both defaulting True — a repo
         # opts out explicitly rather than opting in). When on, this repo's
@@ -10181,6 +10139,61 @@ def _run_auto_revalidate_checks_stale(config_path: Path | None) -> None:
                     "reservation to a concurrent tick; will retry next round"
                 )
                 continue
+
+        # #4511: before falling back to a `claude -p` stale-rebase WORKER,
+        # ask GitHub itself to rebase (or, for a repo that disallows a
+        # rebase-merge, merge) the PR branch onto its current base — no
+        # worker, no checkout, one API call plus a read-back confirming it
+        # moved. Tried only after the #3859 reservation above is held: the
+        # reservation orders sibling MERGES against this rebase, so a
+        # sibling cannot land, move the base, and stale this row's fresh CI
+        # before it merges. On success the reservation stays held, exactly
+        # as for a dispatched worker — `_finalize_merged_entry` releases it
+        # when this row merges on green CI, and the release pass above does
+        # once the row stops being a candidate any other way.
+        last_mech = _mq.last_mechanical_rebase_attempt_at(entry.assignment_id)
+        if (
+            last_mech is not None
+            and time.time() - last_mech < STALE_REBASE_DEBOUNCE_SECONDS
+        ):
+            click.echo(
+                f"auto-revalidate: {label} is checks_stale — last mechanical "
+                f"branch update was {time.time() - last_mech:.0f}s ago, inside "
+                f"the {STALE_REBASE_DEBOUNCE_SECONDS:.0f}s settle window "
+                "(#3536); waiting for the base to settle"
+            )
+            continue
+        mech = _mq.attempt_mechanical_checks_stale_rebase(entry, _gh_ops)
+        if mech.outcome in (_mq.MECHANICAL_REBASE_UPDATED, _mq.MECHANICAL_REBASE_DIVERGED):
+            click.echo(
+                f"auto-revalidate: {label} is checks_stale — GitHub updated "
+                f"the branch mechanically ({mech.old_branch_head_sha} -> "
+                f"{mech.new_branch_head_sha}, #4511); "
+                + (
+                    "content-identical — the review/Test verdicts carry "
+                    "forward, auto_drain merges on the next green CI"
+                    if mech.outcome == _mq.MECHANICAL_REBASE_UPDATED
+                    else "content changed by the update itself — the "
+                    "existing staleness rules decide what still covers it"
+                )
+            )
+            try:
+                dismiss_drive_escalation(entry.repo_name, entry.issue_number)
+            except Exception:  # noqa: BLE001 — best-effort, see docstring
+                pass
+            continue
+        if mech.outcome in (_mq.MECHANICAL_REBASE_RACE, _mq.MECHANICAL_REBASE_ERROR):
+            click.echo(
+                f"auto-revalidate: {label} is checks_stale — mechanical "
+                f"branch update {mech.outcome} (#4511): {mech.detail}; "
+                "leaving it for the next tick rather than overwriting "
+                "anything or spending a worker on it"
+            )
+            continue
+        # mech.outcome is MECHANICAL_REBASE_CONFLICT (GitHub confirmed a
+        # real conflict) or MECHANICAL_REBASE_UNAVAILABLE (this `gh_ops`
+        # cannot update a branch, or the entry lacks the data it needs) —
+        # fall through to the stale-rebase worker below.
 
         pick_out: list = []
         decline_reason_out: list = []
