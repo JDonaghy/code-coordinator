@@ -1635,6 +1635,195 @@ class TestDispatch:
         assert client.calls == []
 
 
+class TestDescribeConflictFixDeclineEarlyReturns:
+    """#4520: `describe_conflict_fix_decline` used to render ONE ambiguous
+    string ("no repo config matches this repo, or dispatch was declined
+    before machine selection ran") for every early return in
+    `dispatch_conflict_fix` that happens BEFORE machine selection ever
+    runs. These assert each early-return path now reports a reason that
+    actually NAMES that path, via the new `decline_reason_out` sink — and
+    that none of them fall back to the old combined string.
+    """
+
+    _AMBIGUOUS_STRING = (
+        "no repo config matches this repo, or dispatch was declined "
+        "before machine selection ran"
+    )
+
+    def test_already_in_flight_names_the_assignment(
+        self, two_machine_config: Config, coord_db,
+    ) -> None:
+        board = Board()
+        board.active.append(Assignment(
+            machine_name="server", repo_name="api", issue_number=1, issue_title="x",
+            assignment_id="prev-fix", status="running",
+            type="conflict-fix", review_of_assignment_id="abc123",
+        ))
+        decline_reason_out: list = []
+        result = dispatch_conflict_fix(
+            _entry(), board, two_machine_config,
+            http_client=_FakeHTTPClient({"id": "would-not-fire"}),
+            decline_reason_out=decline_reason_out,
+        )
+        assert result is None
+        detail = describe_conflict_fix_decline([], decline_reason_out)
+        assert detail == "conflict-fix prev-fix already in flight"
+        assert self._AMBIGUOUS_STRING not in detail
+
+        row = coord_db.execute(
+            "SELECT * FROM audit_log WHERE event_type='conflict_fix_dispatch_declined'"
+        ).fetchone()
+        assert row is not None, (
+            "an already-in-flight decline left no audit trace — the exact "
+            "#986 silent-failure shape this event type exists to close"
+        )
+        assert json.loads(row["details_json"])["reason"] == detail
+
+    def test_retry_cap_reached_names_the_retry_cap(
+        self, two_machine_config: Config, coord_db,
+    ) -> None:
+        board = Board()
+        board.completed.append(Assignment(
+            machine_name="server", repo_name="api", issue_number=1, issue_title="x",
+            assignment_id="prev-fix", status="failed",
+            type="conflict-fix", review_of_assignment_id="abc123",
+        ))
+        decline_reason_out: list = []
+        result = dispatch_conflict_fix(
+            _entry(), board, two_machine_config,
+            http_client=_FakeHTTPClient({"id": "would-not-fire"}),
+            decline_reason_out=decline_reason_out,
+        )
+        assert result is None
+        detail = describe_conflict_fix_decline([], decline_reason_out)
+        assert detail == "retry cap reached (1/1)"
+        assert self._AMBIGUOUS_STRING not in detail
+
+        row = coord_db.execute(
+            "SELECT * FROM audit_log WHERE event_type='conflict_fix_dispatch_declined'"
+        ).fetchone()
+        assert row is not None
+        assert json.loads(row["details_json"])["reason"] == detail
+
+    def test_no_repos_entry_names_the_repo(self, coord_db) -> None:
+        cfg = Config(
+            repos=[],
+            machines=[Machine(name="laptop", host="laptop.tail", repos=["api"])],
+            reviews=ReviewsConfig(enabled=True, auto_dispatch=False),
+        )
+        decline_reason_out: list = []
+        result = dispatch_conflict_fix(
+            _entry(), Board(), cfg,
+            http_client=_FakeHTTPClient({"id": "would-not-fire"}),
+            decline_reason_out=decline_reason_out,
+        )
+        assert result is None
+        detail = describe_conflict_fix_decline([], decline_reason_out)
+        assert detail == "no repos: entry for api"
+        assert self._AMBIGUOUS_STRING not in detail
+
+        row = coord_db.execute(
+            "SELECT * FROM audit_log WHERE event_type='conflict_fix_dispatch_declined'"
+        ).fetchone()
+        assert row is not None
+        assert json.loads(row["details_json"])["reason"] == detail
+
+    def test_semantic_already_in_flight_names_the_assignment(
+        self, two_machine_config: Config, coord_db,
+    ) -> None:
+        board = Board()
+        board.active.append(Assignment(
+            machine_name="server", repo_name="api", issue_number=1, issue_title="x",
+            assignment_id="prev-semantic", status="pending",
+            type="conflict-fix", review_of_assignment_id="abc123",
+        ))
+        decline_reason_out: list = []
+        result = dispatch_conflict_fix(
+            _entry(), board, two_machine_config,
+            http_client=_FakeHTTPClient({"id": "would-not-fire"}),
+            semantic=True,
+            decline_reason_out=decline_reason_out,
+        )
+        assert result is None
+        detail = describe_conflict_fix_decline([], decline_reason_out)
+        assert detail == "conflict-fix prev-semantic already in flight"
+        assert self._AMBIGUOUS_STRING not in detail
+
+    def test_semantic_escalation_already_spent_names_the_retry_cap(
+        self, two_machine_config: Config, coord_db,
+    ) -> None:
+        from coord.conflict_fix import SEMANTIC_FIX_TITLE_PREFIX
+
+        board = Board()
+        board.completed.append(Assignment(
+            machine_name="server", repo_name="api", issue_number=1,
+            issue_title=f"{SEMANTIC_FIX_TITLE_PREFIX} x",
+            assignment_id="prev-semantic", status="failed",
+            type="conflict-fix", review_of_assignment_id="abc123",
+        ))
+        decline_reason_out: list = []
+        result = dispatch_conflict_fix(
+            _entry(), board, two_machine_config,
+            http_client=_FakeHTTPClient({"id": "would-not-fire"}),
+            semantic=True,
+            decline_reason_out=decline_reason_out,
+        )
+        assert result is None
+        detail = describe_conflict_fix_decline([], decline_reason_out)
+        assert detail.startswith("retry cap reached (1/1)")
+        assert self._AMBIGUOUS_STRING not in detail
+
+    def test_rework_guard_decline_names_the_live_reason_not_the_ambiguous_string(
+        self, two_machine_config: Config, coord_db, monkeypatch,
+    ) -> None:
+        """The #4133 rework guard (`may_dispatch_rework`) is a FIFTH early
+        return the same ambiguity bug covered — most commonly triggered by
+        exactly the #4520 shape (the PR already merged or closed). It
+        already carries its own specific, live-derived reason string; this
+        asserts that string reaches the caller through `decline_reason_out`
+        too, rather than being discarded in favour of the generic one.
+        """
+        monkeypatch.setattr(
+            "coord.drive_queue.may_dispatch_rework",
+            lambda *a, **k: (False, "api#1: PR for branch 'issue-1-fix' is "
+                              "already merged or closed — refusing "
+                              "conflict_fix dispatch"),
+        )
+        decline_reason_out: list = []
+        result = dispatch_conflict_fix(
+            _entry(), Board(), two_machine_config,
+            http_client=_FakeHTTPClient({"id": "would-not-fire"}),
+            decline_reason_out=decline_reason_out,
+        )
+        assert result is None
+        detail = describe_conflict_fix_decline([], decline_reason_out)
+        assert "already merged or closed" in detail
+        assert self._AMBIGUOUS_STRING not in detail
+
+    def test_old_callers_with_no_decline_reason_out_keep_the_old_wording(
+        self, two_machine_config: Config, coord_db,
+    ) -> None:
+        """A caller that has not been migrated to pass `decline_reason_out`
+        (every pre-#4520 call site) must see EXACTLY the pre-#4520 fallback
+        — this change is additive, not a behaviour change for callers that
+        don't opt in."""
+        board = Board()
+        board.active.append(Assignment(
+            machine_name="server", repo_name="api", issue_number=1, issue_title="x",
+            assignment_id="prev-fix", status="running",
+            type="conflict-fix", review_of_assignment_id="abc123",
+        ))
+        pick_out: list = []
+        result = dispatch_conflict_fix(
+            _entry(), board, two_machine_config,
+            http_client=_FakeHTTPClient({"id": "would-not-fire"}),
+            machine_pick_out=pick_out,
+        )
+        assert result is None
+        assert pick_out == []
+        assert describe_conflict_fix_decline(pick_out) == self._AMBIGUOUS_STRING
+
+
 class TestAfterStaleRebaseMismatchEscalation:
     """#3444: a `stale-rebase-mismatch` verdict must escalate to the
     ORDINARY conflict-fix path — `dispatch_conflict_fix(...,

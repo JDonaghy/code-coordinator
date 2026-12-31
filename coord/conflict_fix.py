@@ -1706,16 +1706,29 @@ def has_prior_semantic_escalation(board: Board, merge_entry_id: str | None) -> b
 # ── Retry-cap guard ─────────────────────────────────────────────────────────
 
 
+def _active_conflict_fix(board: Board, merge_entry_id: str | None) -> Assignment | None:
+    """The running/pending conflict-fix row for *merge_entry_id*, if any.
+
+    #4520: a sibling to :func:`_has_active_conflict_fix` that also hands
+    back WHICH assignment is in flight, so a caller declining dispatch for
+    this reason can name it (``conflict-fix <aid> already in flight``)
+    instead of only asserting the bare fact.
+    """
+    if merge_entry_id is None:
+        return None
+    for a in list(board.active) + list(board.completed):
+        if (
+            a.type == "conflict-fix"
+            and a.review_of_assignment_id == merge_entry_id
+            and a.status in ("running", "pending")
+        ):
+            return a
+    return None
+
+
 def _has_active_conflict_fix(board: Board, merge_entry_id: str | None) -> bool:
     """True when a conflict-fix for *merge_entry_id* is running or pending."""
-    if merge_entry_id is None:
-        return False
-    return any(
-        a.type == "conflict-fix"
-        and a.review_of_assignment_id == merge_entry_id
-        and a.status in ("running", "pending")
-        for a in list(board.active) + list(board.completed)
-    )
+    return _active_conflict_fix(board, merge_entry_id) is not None
 
 
 def _dispatched_error(assignment: Assignment) -> str | None:
@@ -1910,7 +1923,7 @@ BLOCK_REASON_BASE_UNKNOWN = "base_unknown"
 BLOCK_REASON_ORDINARY_FAILURE = "ordinary_failure"
 
 
-def _classify_prior_conflict_fix(
+def _classify_prior_conflict_fix_detail(
     board: Board,
     merge_entry_id: str | None,
     *,
@@ -1918,14 +1931,15 @@ def _classify_prior_conflict_fix(
     ignore_stale_rebase_attempts: bool = False,
     current_base_sha: str | None = None,
     ignore_assignment_id: str | None = None,
-) -> str | None:
-    """The reason :func:`has_prior_conflict_fix` returns ``True``, or ``None``
-    when nothing blocks (#3859).
+) -> "tuple[str, Assignment] | tuple[None, None]":
+    """The reason :func:`has_prior_conflict_fix` returns ``True``, the
+    specific assignment that triggered it, or ``(None, None)`` when nothing
+    blocks (#3859; the assignment half added by #4520).
 
     Exactly the same walk and the same decision points as
     :func:`has_prior_conflict_fix` — see that function's docstring for the
-    full rationale of each branch — just returning WHY instead of only
-    whether, for accurate escalation wording:
+    full rationale of each branch — just returning WHY (and the triggering
+    row) instead of only whether, for accurate escalation wording:
 
     * :data:`BLOCK_REASON_ACTIVE` — a conflict-fix is running/pending right
       now.
@@ -1939,9 +1953,13 @@ def _classify_prior_conflict_fix(
     * :data:`BLOCK_REASON_ORDINARY_FAILURE` — a non-stale-rebase
       conflict-fix failed or recurred; the base comparison never applies to
       it (it never claimed to be a pure rebase).
+
+    :func:`_classify_prior_conflict_fix` is the pre-#4520 thin wrapper that
+    drops the assignment and keeps returning only the reason — every
+    existing caller of that name is unaffected.
     """
     if merge_entry_id is None:
-        return None
+        return None, None
     for a in list(board.active) + list(board.completed):
         if a.type != "conflict-fix":
             continue
@@ -1967,29 +1985,53 @@ def _classify_prior_conflict_fix(
                 continue
         # Active attempt in flight — prevent duplicate dispatch.
         if a.status in ("running", "pending"):
-            return BLOCK_REASON_ACTIVE
+            return BLOCK_REASON_ACTIVE, a
         # Genuine failure — retry cap consumed, surface to human.
         if a.status in ("failed", "advisory"):
             if not is_stale_rebase_row:
-                return BLOCK_REASON_ORDINARY_FAILURE
+                return BLOCK_REASON_ORDINARY_FAILURE, a
             if current_base_sha is None or _dispatched_base_sha(a) is None:
-                return BLOCK_REASON_BASE_UNKNOWN
-            return BLOCK_REASON_SAME_BASE
+                return BLOCK_REASON_BASE_UNKNOWN, a
+            return BLOCK_REASON_SAME_BASE, a
         if a.status == "done":
             if current_error is not None and _dispatched_error(a) == current_error:
                 # Same failure text recurring after a "successful" fix means
                 # nothing was actually fixed — treat like a genuine failure.
                 if not is_stale_rebase_row:
-                    return BLOCK_REASON_ORDINARY_FAILURE
+                    return BLOCK_REASON_ORDINARY_FAILURE, a
                 if current_base_sha is None or _dispatched_base_sha(a) is None:
-                    return BLOCK_REASON_BASE_UNKNOWN
-                return BLOCK_REASON_SAME_BASE
+                    return BLOCK_REASON_BASE_UNKNOWN, a
+                return BLOCK_REASON_SAME_BASE, a
             # Otherwise: successful rebase, different (or unknown) situation
             # now → cap not consumed; a re-conflict is new.
         # "cancelled" falls through here too — a cancelled attempt did no
         # work, so it is treated the same as an unrelated "done": re-dispatch
         # is allowed.
-    return None
+    return None, None
+
+
+def _classify_prior_conflict_fix(
+    board: Board,
+    merge_entry_id: str | None,
+    *,
+    current_error: str | None = None,
+    ignore_stale_rebase_attempts: bool = False,
+    current_base_sha: str | None = None,
+    ignore_assignment_id: str | None = None,
+) -> str | None:
+    """Pre-#4520 shape of :func:`_classify_prior_conflict_fix_detail`: the
+    reason alone, without the triggering assignment. Every caller that only
+    ever needed the reason (:func:`has_prior_conflict_fix`,
+    ``coord.commands.drive_queue``'s escalation wording) keeps this name.
+    """
+    reason, _assignment = _classify_prior_conflict_fix_detail(
+        board, merge_entry_id,
+        current_error=current_error,
+        ignore_stale_rebase_attempts=ignore_stale_rebase_attempts,
+        current_base_sha=current_base_sha,
+        ignore_assignment_id=ignore_assignment_id,
+    )
+    return reason
 
 
 def count_stale_rebase_attempts(board: Board, merge_entry_id: str | None) -> int:
@@ -2290,11 +2332,46 @@ def _record_conflict_fix_machine_failure(
     )
 
 
+def _record_conflict_fix_early_decline(entry: QueuedMerge, reason: str) -> None:
+    """#4520: the sibling of :func:`_record_conflict_fix_machine_failure`
+    for a decline that happens BEFORE machine selection ever runs (no
+    matching ``repos:`` entry, a conflict-fix already in flight, the retry
+    cap). Before this, those three early-return paths left NO
+    ``conflict_fix_dispatch_declined`` audit row at all — only the
+    post-selection declines did — so an operator grepping the audit trail
+    for this event type saw every post-selection decline but silently
+    nothing for the three that are arguably the more common case (a
+    conflict-fix already in flight is the everyday "nothing to do, it's
+    already running" outcome). Same event type, same best-effort write
+    (``record_audit`` swallows all write failures) as that sibling, just
+    keyed on a plain reason string rather than a
+    :class:`ConflictFixMachinePick`.
+    """
+    from coord.audit import record_audit  # noqa: PLC0415
+
+    record_audit(
+        tier="operational",
+        category="merge",
+        event_type="conflict_fix_dispatch_declined",
+        actor="daemon",
+        summary=(
+            f"conflict-fix not dispatched for "
+            f"{entry.repo_name}#{entry.issue_number}: {reason}"
+        ),
+        repo=entry.repo_name,
+        issue=entry.issue_number,
+        assignment_id=entry.assignment_id,
+        details={"reason": reason},
+    )
+
+
 def describe_conflict_fix_decline(
     machine_pick_out: "list[ConflictFixMachinePick]",
+    decline_reason_out: "list[str] | None" = None,
 ) -> str:
     """Render the caller-facing reason a :func:`dispatch_conflict_fix` call
-    returned ``None`` (#3353 item 4).
+    returned ``None`` (#3353 item 4; #4520 split the pre-selection half out
+    of the one combined string).
 
     ``machine_pick_out`` is the sink list the caller handed to
     ``dispatch_conflict_fix``; this is the ONE answer to "why didn't the
@@ -2306,11 +2383,21 @@ def describe_conflict_fix_decline(
     second copy of this branching would be the #2096 drift the durable
     audit row already had to work around).
 
-    An EMPTY list means selection never ran — ``dispatch_conflict_fix``
-    declined before reaching it (no matching ``repos:`` entry, an
-    already-in-flight or retry-capped conflict-fix, or a sealed-path
-    no-op).
+    *decline_reason_out* (#4520) is the sibling sink for every decline that
+    happens BEFORE machine selection ever runs — no matching ``repos:``
+    entry, a conflict-fix already in flight, the retry cap, or the #4133
+    rework guard refusing (most commonly: the PR already merged or closed).
+    When a caller passes it (and it was filled in), its first entry is
+    THE answer — rendered verbatim, since :func:`dispatch_conflict_fix`
+    already built the precise, caller-facing string at the point it had
+    all the context (the repo name, the in-flight assignment id, …) to do
+    so. A caller that still only passes the old ``machine_pick_out`` sink
+    (pre-#4520 call sites this change does not touch) falls back to the
+    same generic wording as before — accurate as "selection never ran",
+    just not as specific as a caller that opts into the new sink gets.
     """
+    if decline_reason_out:
+        return decline_reason_out[0]
     if not machine_pick_out:
         return (
             "no repo config matches this repo, or dispatch was declined "
@@ -2789,12 +2876,30 @@ def dispatch_conflict_fix(
     base_sync_fix: bool = False,
     status_fetcher: Callable[..., StatusResult] | None = None,
     machine_pick_out: "list[ConflictFixMachinePick] | None" = None,
+    decline_reason_out: "list[str] | None" = None,
 ) -> Assignment | None:
     """Send a ``type="conflict-fix"`` assignment for *entry* to an agent.
 
     Returns the new ``Assignment``, or ``None`` when dispatch couldn't proceed
     (no capable machine, no ``repo_path`` configured, agent unreachable, …).
     The caller is responsible for persisting the board.
+
+    *decline_reason_out* (#4520): an optional caller-supplied list this
+    function appends a single, human-readable reason string to IMMEDIATELY
+    BEFORE any ``None`` return that happened BEFORE machine selection ever
+    ran — the sibling sink to *machine_pick_out* below, which only ever
+    fills in for a decline that happens AFTER selection runs. Before this,
+    every one of those early declines (no matching ``repos:`` entry, a
+    conflict-fix already in flight, the retry cap, the #4133 rework guard)
+    left *machine_pick_out* empty with no way to tell them apart, so
+    :func:`describe_conflict_fix_decline` had to render ONE ambiguous
+    string for all of them ("no repo config matches this repo, or
+    dispatch was declined before machine selection ran") — which actively
+    misled an operator reading it for a repo that very much HAS a
+    ``repos:`` entry, because the real reason was an entirely different
+    one of those four. Left empty (never appended) exactly when
+    *machine_pick_out* would also stay empty: selection ran, in which case
+    *machine_pick_out* carries the reason instead.
 
     *machine_pick_out* (#3353 review): an optional caller-supplied list this
     function appends the internal :class:`ConflictFixMachinePick` to,
@@ -2988,19 +3093,46 @@ def dispatch_conflict_fix(
     )
     if not rework_allowed:
         _record_rework_guard_decline(entry, "conflict_fix", rework_reason)
+        if decline_reason_out is not None:
+            decline_reason_out.append(rework_reason)
         return None
 
     if semantic:
         if has_prior_semantic_escalation(board, entry.assignment_id):
+            reason = (
+                "retry cap reached (1/1) — the one escalated semantic "
+                "attempt for this entry is already spent"
+            )
+            _record_conflict_fix_early_decline(entry, reason)
+            if decline_reason_out is not None:
+                decline_reason_out.append(reason)
             return None
-        if _has_active_conflict_fix(board, entry.assignment_id):
+        active = _active_conflict_fix(board, entry.assignment_id)
+        if active is not None:
+            reason = f"conflict-fix {active.assignment_id} already in flight"
+            _record_conflict_fix_early_decline(entry, reason)
+            if decline_reason_out is not None:
+                decline_reason_out.append(reason)
             return None
-    elif has_prior_conflict_fix(
-        board, entry.assignment_id, current_error=entry.error,
-        ignore_stale_rebase_attempts=after_stale_rebase_mismatch,
-        ignore_assignment_id=after_head_unmoved_fix_assignment_id,
-    ):
-        return None
+    else:
+        block_reason, block_assignment = _classify_prior_conflict_fix_detail(
+            board, entry.assignment_id, current_error=entry.error,
+            ignore_stale_rebase_attempts=after_stale_rebase_mismatch,
+            ignore_assignment_id=after_head_unmoved_fix_assignment_id,
+        )
+        if block_reason is not None:
+            if block_reason == BLOCK_REASON_ACTIVE:
+                aid = (
+                    block_assignment.assignment_id
+                    if block_assignment is not None else "?"
+                )
+                reason = f"conflict-fix {aid} already in flight"
+            else:
+                reason = "retry cap reached (1/1)"
+            _record_conflict_fix_early_decline(entry, reason)
+            if decline_reason_out is not None:
+                decline_reason_out.append(reason)
+            return None
 
     sealed_author = (
         not semantic
@@ -3012,6 +3144,10 @@ def dispatch_conflict_fix(
 
     repo = config.repo(entry.repo_name)
     if repo is None:
+        reason = f"no repos: entry for {entry.repo_name}"
+        _record_conflict_fix_early_decline(entry, reason)
+        if decline_reason_out is not None:
+            decline_reason_out.append(reason)
         return None
 
     pick = select_conflict_fix_machine(

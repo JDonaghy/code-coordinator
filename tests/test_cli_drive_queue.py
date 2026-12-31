@@ -6034,6 +6034,45 @@ def test_auto_revalidate_dismisses_a_stale_escalation_once_the_block_clears(
     assert state._get_drive_escalation_local(REPO, 9999) is None
 
 
+def test_auto_revalidate_skips_an_entry_whose_pr_already_merged(
+    cli_no_gates, coord_db, stale_ci_backend, monkeypatch,
+):
+    """#4520: the `candidates` list this tick computed at the top of the
+    function is a snapshot — it can predate a sibling `coord merge`/a human
+    landing this exact PR by the time the per-entry loop gets to it
+    (quadraui#4084/PR #4088 merged two minutes before a tick still logged
+    it `checks_stale` and dispatched a stale-rebase conflict-fix against
+    it, #4511). A live re-check right before acting on the entry must skip
+    it entirely: no `checks_stale` line, no dispatch, no escalation."""
+    _seed_pending_merge_row(coord_db, 2534, pr_number=42)
+    set_board_meta(coord_db, "board_initialized", "1")
+    # `tests/conftest.py`'s autouse `_non_terminal_work` stubs
+    # `work_is_terminal` to always read `False` (#522: so no unrelated test
+    # accidentally shells out to `gh`) — re-patch it directly to simulate
+    # the merged-PR shape, the same opt-in its own docstring documents.
+    monkeypatch.setattr("coord.github_ops.work_is_terminal", lambda *a, **k: True)
+
+    stub = MagicMock()
+    monkeypatch.setattr("coord.conflict_fix.dispatch_conflict_fix", stub)
+
+    result = cli_no_gates("tick")
+    assert result.exit_code == 0, result.output
+    assert "checks_stale" not in result.output
+    stub.assert_not_called()
+    assert state._get_drive_escalation_local(REPO, 2534) is None
+
+    from coord.audit import query_audit_log
+
+    # Not just "no new escalation" — no attempt was even recorded for it.
+    assert query_audit_log(event_type="merge_checks_stale_parked")["entries"] == []
+    assert (
+        query_audit_log(event_type="merge_checks_stale_auto_rebase_dispatched")[
+            "entries"
+        ]
+        == []
+    )
+
+
 # ── #3859: checks_stale sibling-merge race — reservation instead of
 # escalating straight to `merge_checks_stale_human_required` ───────────────
 #
