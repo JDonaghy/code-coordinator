@@ -909,10 +909,10 @@ def test_add_preflight_survives_an_unreadable_board(cli, seed, monkeypatch):
     assert "queued claude-coordinator#3" in result.output
 
 
-# ── #2377: don't relaunch over an already-fixed PR ──────────────────────────
+# ── #2377/#4554: don't refuse — resume on an already-fixed PR instead ───────
 #
-# The live incident this closes: claude-coordinator#2283's drive-queue entry
-# was `blocked` on the #2363 empty-branch-death signature, and the
+# The live incident #2377 first closed: claude-coordinator#2283's drive-queue
+# entry was `blocked` on the #2363 empty-branch-death signature, and the
 # recommended remedy was a blind `coord drive-queue remove 2283 && coord
 # drive-queue add 2283` — blind to PR #2353 already carrying the correctly
 # re-authored, all-green work. `_existing_pr_match` owns the real `gh pr
@@ -920,12 +920,28 @@ def test_add_preflight_survives_an_unreadable_board(cli, seed, monkeypatch):
 # mock it directly at the one chokepoint `add` calls through, same posture
 # `test_add_preflight_survives_an_unreadable_board` above takes for the board
 # fetch.
+#
+# #4554: `add` used to REFUSE outright for both the green and red shapes
+# here, which dropped the row entirely and left every `--after` dependent
+# waiting on a prerequisite nothing queued any more (quadraui#4102/#4139).
+# `add` now queues the row instead, echoing a resume note describing what
+# the next dispatch will do (fix forward, or straight to merge) rather than
+# refusing — but only once it has confirmed the board actually carries a
+# work-like row for this (repo, issue), the one fact that makes resuming on
+# the matched PR's branch safe (#4554 review). Every test below seeds one
+# via `seed(assignments=[...])` for exactly that reason; the "no board work
+# row" refusal this guards gets its OWN coverage further down.
 
 
-def test_add_refuses_to_relaunch_over_an_already_green_pr(cli, seed, monkeypatch):
+def test_add_accepts_a_requeue_over_an_already_green_pr_and_resumes_toward_merge(
+    cli, seed, monkeypatch
+):
     from coord.drive_queue import ExistingPrMatch
 
-    seed(issues={2283: "open"})
+    seed(
+        issues={2283: "open"},
+        assignments=[{"issue_number": 2283, "status": "done"}],
+    )
     monkeypatch.setattr(
         "coord.commands.drive_queue._existing_pr_match",
         lambda config_path, repo, issue: ExistingPrMatch(
@@ -938,22 +954,27 @@ def test_add_refuses_to_relaunch_over_an_already_green_pr(cli, seed, monkeypatch
 
     result = cli("add", REPO, "2283")
 
-    assert result.exit_code != 0
+    assert result.exit_code == 0, result.output
     assert "2353" in result.output
-    assert f"coord merge --only {REPO}#2283" in result.output
+    assert "coord merge --only" in result.output
     assert "drive-queue remove" not in result.output
-    # Refused BEFORE the write — never queued.
-    assert queued(2283) is None
+    # Queued, never left unowned.
+    assert queued(2283) is not None
 
 
-def test_add_refuses_to_relaunch_over_a_pr_with_red_checks_too(cli, seed, monkeypatch):
-    """#2377's design note: a red/stale-checks PR is not a green light to
-    requeue either — something else may already be mid-fixing it. `add`
-    still refuses (never silently proceeds with the blind relaunch), just
-    with a different pointer than the green case."""
+def test_add_accepts_a_requeue_over_a_pr_with_red_checks_and_resumes_toward_a_fix(
+    cli, seed, monkeypatch
+):
+    """#4554: a red/stale-checks PR no longer refuses the `add` either — the
+    next dispatch resumes on the SAME branch (`state.work_aid` is already
+    set from the leg that produced it) and `decide()` dispatches a fix
+    forward from the red check(s), never a new Work leg."""
     from coord.drive_queue import ExistingPrMatch
 
-    seed(issues={2283: "open"})
+    seed(
+        issues={2283: "open"},
+        assignments=[{"issue_number": 2283, "status": "failed"}],
+    )
     monkeypatch.setattr(
         "coord.commands.drive_queue._existing_pr_match",
         lambda config_path, repo, issue: ExistingPrMatch(
@@ -966,10 +987,11 @@ def test_add_refuses_to_relaunch_over_a_pr_with_red_checks_too(cli, seed, monkey
 
     result = cli("add", REPO, "2283")
 
-    assert result.exit_code != 0
+    assert result.exit_code == 0, result.output
     assert "2353" in result.output
+    assert "fix forward" in result.output
     assert "coord merge --only" not in result.output
-    assert queued(2283) is None
+    assert queued(2283) is not None
 
 
 def test_add_proceeds_normally_when_no_existing_pr_matches(cli, seed, monkeypatch):
@@ -990,6 +1012,40 @@ def test_add_proceeds_normally_when_no_existing_pr_matches(cli, seed, monkeypatc
     assert queued(3) is not None
 
 
+def test_add_refuses_an_existing_pr_with_no_board_work_row(cli, seed, monkeypatch):
+    """#4554 review: `existing_pr_add_resume_note`'s whole "safe to
+    resume" claim rests on the board already carrying a WORK_LIKE row for
+    this (repo, issue) — `decide()` only ever resumes on the existing
+    branch when `state.work_aid` is set, and `project()` takes that
+    straight off the board's own assignment rows, never off the PR. A PR
+    can exist on the conventional branch with NO such row at all: one a
+    human authored by hand, one filed under a different issue key, or one
+    created outside the coordinator entirely. Queuing over one of those
+    would dispatch a fresh Work leg and clobber it — exactly the #2377
+    clobber this add must still refuse, the one case `add` no longer gets
+    to skip that refusal for."""
+    from coord.drive_queue import ExistingPrMatch
+
+    seed(issues={2283: "open"})  # no `assignments=` — no board work row
+    monkeypatch.setattr(
+        "coord.commands.drive_queue._existing_pr_match",
+        lambda config_path, repo, issue: ExistingPrMatch(
+            number=2353,
+            branch="test-author-ms-65-slice-2283",
+            url="https://github.com/example/claude-coordinator/pull/2353",
+            all_green=True,
+        ),
+    )
+
+    result = cli("add", REPO, "2283")
+
+    assert result.exit_code != 0
+    assert "refusing to queue claude-coordinator#2283" in result.output
+    assert "2353" in result.output
+    assert "no work/fix leg on record" in result.output
+    assert queued(2283) is None
+
+
 def test_add_on_a_repo_with_no_ci_at_all_does_not_refuse_the_existing_pr(
     cli, seed, monkeypatch
 ):
@@ -1006,7 +1062,10 @@ def test_add_on_a_repo_with_no_ci_at_all_does_not_refuse_the_existing_pr(
     module load time, before any monkeypatching) so the fix at the
     `github_ops`/`GitHubCi` boundary this test actually targets is exercised
     for real, not bypassed."""
-    seed(issues={2283: "open"})
+    seed(
+        issues={2283: "open"},
+        assignments=[{"issue_number": 2283, "status": "done"}],
+    )
     monkeypatch.setattr(
         "coord.commands.drive_queue._existing_pr_match", _REAL_EXISTING_PR_MATCH
     )
@@ -1033,13 +1092,19 @@ def test_add_on_a_repo_with_no_ci_at_all_does_not_refuse_the_existing_pr(
     assert "queued claude-coordinator#2283" in result.output
 
 
-def test_add_on_a_repo_that_declares_ci_still_refuses_on_empty_checks(
+def test_add_on_a_repo_that_declares_ci_resumes_toward_a_fix_on_empty_checks(
     cli, seed, monkeypatch
 ):
     """The sibling case: a repo that DOES declare CI but reports zero checks
-    for the existing PR keeps the pre-#4479 refusal (#1904's `checks_absent`
-    reading — CI was expected and never showed up, not "no CI gate")."""
-    seed(issues={2283: "open"})
+    for the existing PR is #1904's `checks_absent` reading — CI was expected
+    and never showed up, not "no CI gate" — so `_existing_pr_match` still
+    reads `all_green=False` here. #4554: that no longer refuses the `add`
+    either; it queues and resumes toward a fix forward like any other red
+    PR."""
+    seed(
+        issues={2283: "open"},
+        assignments=[{"issue_number": 2283, "status": "failed"}],
+    )
     monkeypatch.setattr(
         "coord.commands.drive_queue._existing_pr_match", _REAL_EXISTING_PR_MATCH
     )
@@ -1062,9 +1127,10 @@ def test_add_on_a_repo_that_declares_ci_still_refuses_on_empty_checks(
 
     result = cli("add", REPO, "2283")
 
-    assert result.exit_code != 0
+    assert result.exit_code == 0, result.output
     assert "2353" in result.output
-    assert queued(2283) is None
+    assert "fix forward" in result.output
+    assert queued(2283) is not None
 
 
 def test_add_metadata_update_on_a_waiting_entry_with_a_matching_pr_is_not_refused(
@@ -1130,16 +1196,19 @@ def test_add_metadata_update_on_a_running_entry_with_a_matching_pr_is_not_refuse
     assert queued(1753)["machine"] == "dellserver"
 
 
-def test_add_still_refuses_a_requeue_over_an_already_blocked_entry_with_a_green_pr(
+def test_add_accepts_a_requeue_over_an_already_blocked_entry_with_a_green_pr(
     cli, seed, monkeypatch
 ):
-    """The one case an in-place `add` IS used for a relaunch-adjacent
+    """#4554: the one case an in-place `add` IS used for a relaunch-adjacent
     purpose — bumping `--max-fix-rounds` on an already-stuck row (#2972) —
-    must still hit the #2377 refusal; only the healthy waiting/running
-    metadata-upsert case (above) is exempted."""
+    used to hit the #2377 refusal; it now queues the row and resumes toward
+    merge instead, the same as a true fresh insert does."""
     from coord.drive_queue import ExistingPrMatch
 
-    seed(issues={1753: "open"})
+    seed(
+        issues={1753: "open"},
+        assignments=[{"issue_number": 1753, "status": "done"}],
+    )
     cli("add", REPO, "1753")
     state._update_drive_queue_entry_local(REPO, 1753, state=STATE_BLOCKED)
 
@@ -1155,9 +1224,10 @@ def test_add_still_refuses_a_requeue_over_an_already_blocked_entry_with_a_green_
 
     result = cli("add", REPO, "1753", "--max-fix-rounds", "3")
 
-    assert result.exit_code != 0
+    assert result.exit_code == 0, result.output
     assert "4242" in result.output
     assert f"coord merge --only {REPO}#1753" in result.output
+    assert queued(1753) is not None
 
 
 def test_add_accepts_a_requeue_over_a_blocked_entry_with_a_green_pr_missing_gates(
@@ -1174,7 +1244,10 @@ def test_add_accepts_a_requeue_over_a_blocked_entry_with_a_green_pr_missing_gate
     still-missing gate(s), never the #2377 refusal exception."""
     from coord.drive_queue import ExistingPrMatch
 
-    seed(issues={1753: "open"})
+    seed(
+        issues={1753: "open"},
+        assignments=[{"issue_number": 1753, "status": "done"}],
+    )
     cli("add", REPO, "1753")
     state._update_drive_queue_entry_local(REPO, 1753, state=STATE_BLOCKED)
 
@@ -1213,7 +1286,10 @@ def test_add_over_a_blocked_entry_writes_an_operator_requeued_block_log_event(
     hand."""
     from coord.drive_queue import ExistingPrMatch
 
-    seed(issues={1753: "open"})
+    seed(
+        issues={1753: "open"},
+        assignments=[{"issue_number": 1753, "status": "done"}],
+    )
     cli("add", REPO, "1753")
     state._update_drive_queue_entry_local(REPO, 1753, state=STATE_BLOCKED)
 
@@ -1248,7 +1324,10 @@ def test_add_resume_note_names_a_single_missing_gate_in_the_singular(
     ``'gate is' if len(...) == 1 else 'gates are'`` branch)."""
     from coord.drive_queue import ExistingPrMatch
 
-    seed(issues={1753: "open"})
+    seed(
+        issues={1753: "open"},
+        assignments=[{"issue_number": 1753, "status": "done"}],
+    )
 
     monkeypatch.setattr(
         "coord.commands.drive_queue._existing_pr_match",
