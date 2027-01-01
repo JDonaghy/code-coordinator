@@ -4792,6 +4792,88 @@ def _base_commit_time(
         return None
 
 
+def _ci_stale_base_move_spared(
+    checks: "list[CheckRun]",
+    gh_ops: "GhOps | None",
+    repo_github: str | None,
+    target_branch: str | None,
+    entry: "QueuedMerge | None",
+) -> bool:
+    """True when a CI result the timestamp check already calls stale is
+    nonetheless spared because the base move it predates is provably
+    unrelated to the branch (#4518) — judged against CI's OWN anchors,
+    never borrowed from the Test verdict's ``spared_reason`` the way
+    :func:`_ci_checks_are_stale` tries first.
+
+    A CI check carries no recorded SHA, only its own ``started_at``, so
+    there is no ``test_base_sha`` to hand :func:`_base_move_spared`
+    directly. This resolves the historical stand-in instead: the oldest
+    passing/failing check's ``started_at`` names the moment CI actually ran,
+    so :func:`coord.github_ops.get_branch_sha_as_of` (duck-typed, like
+    every other optional ``gh_ops`` capability here) resolves what
+    *target_branch* looked like at that moment — the SHA that moment's base
+    move is measured FROM. The current base tip and the branch's own
+    current head (*entry*'s cached ``target_branch_head_sha`` /
+    ``branch_head_sha``, falling back to a live ``get_branch_sha`` lookup
+    when either is unset) complete the same three-argument shape
+    :func:`_base_move_spared` already takes for a recorded test verdict.
+
+    Fails closed to ``False`` (i.e. "not spared, stays stale") whenever any
+    anchor is missing: no *entry*, a check missing ``started_at``, no
+    ``get_branch_sha_as_of`` capability, an unresolvable historical SHA, or
+    an unreadable current SHA. Also ``False`` (deliberately, not a
+    short-circuit "fresh") when the resolved historical SHA already equals
+    the current base tip — that reads as "nothing to spare," and the
+    caller's own equality note right below covers the "base never actually
+    moved" case explicitly so it isn't folded silently into this function's
+    contract.
+    """
+    if entry is None or gh_ops is None or not repo_github or not target_branch:
+        return False
+    started = [c.started_at for c in checks]
+    if not started or any(s is None for s in started):
+        return False
+    oldest_started = min(started)
+    get_sha_as_of = getattr(gh_ops, "get_branch_sha_as_of", None)
+    if get_sha_as_of is None:
+        return False
+    try:
+        historical_base_sha = get_sha_as_of(repo_github, target_branch, oldest_started)
+    except Exception:  # noqa: BLE001 — fail closed: unresolvable anchor stays stale
+        historical_base_sha = None
+    if not historical_base_sha:
+        return False
+    current_base_sha = getattr(entry, "target_branch_head_sha", None)
+    if current_base_sha is None:
+        get_sha = getattr(gh_ops, "get_branch_sha", None)
+        if get_sha is not None:
+            try:
+                current_base_sha = get_sha(repo_github, target_branch)
+            except Exception:  # noqa: BLE001 — fail closed: unreadable tip stays stale
+                current_base_sha = None
+    if not current_base_sha:
+        return False
+    if historical_base_sha == current_base_sha:
+        # The base tip, as of this replay, never actually moved since the
+        # oldest check ran — the timestamp comparison's own clock/ordering
+        # skew (see `coord.ci_store.checks_are_stale`'s docstring), not a
+        # real base move this branch needs re-testing against.
+        return True
+    head_sha = getattr(entry, "branch_head_sha", None)
+    if head_sha is None:
+        get_sha = getattr(gh_ops, "get_branch_sha", None)
+        entry_branch = getattr(entry, "branch", None)
+        if get_sha is not None and entry_branch:
+            try:
+                head_sha = get_sha(repo_github, entry_branch)
+            except Exception:  # noqa: BLE001 — fail closed: unreadable head stays stale
+                head_sha = None
+    spared, _reason = _base_move_spared(
+        gh_ops, repo_github, historical_base_sha, current_base_sha, head_sha,
+    )
+    return spared
+
+
 def _ci_checks_are_stale(
     checks: "list[CheckRun]",
     gh_ops: "GhOps | None",
@@ -4800,6 +4882,7 @@ def _ci_checks_are_stale(
     smoke: "SmokeVerdictStatus | None",
     *,
     fail_closed: bool = True,
+    entry: "QueuedMerge | None" = None,
 ) -> bool:
     """True when *checks* are stale relative to *target_branch*'s current
     base (#1851).
@@ -4835,6 +4918,19 @@ def _ci_checks_are_stale(
     the base move wasn't spared), this falls back to a pure timestamp
     comparison — the only evidence available without an anchor.
 
+    #4518: that ``spared_reason`` borrow only fires when the Test verdict's
+    OWN base move happened to get evaluated (and happened to come back
+    spared) — the common sequencing where CI starts, the base moves, and
+    Test then passes on the NEW base leaves ``smoke.spared_reason`` unset
+    (the base never moved relative to what Test just recorded), even though
+    the exact same #1738/#1778/#1847 reasoning, asked directly about CI's
+    own anchors, would usually still spare it. Once the timestamp comparison
+    below says stale, :func:`_ci_stale_base_move_spared` tries that directly
+    — on *entry*'s own cached SHAs where available, one historical-SHA
+    resolve plus at most two file compares otherwise — before this accepts
+    the timestamp verdict as final. Only reached on the already-stale path,
+    never the common fresh case.
+
     Fails closed (returns ``True``) whenever the base anchor itself can't be
     read — see :func:`_base_commit_time` for the cases. That is the right
     lean for a *gate*: a false "fresh" merges untested code, a false "stale"
@@ -4856,7 +4952,11 @@ def _ci_checks_are_stale(
     base_commit_time = _base_commit_time(gh_ops, repo_github, target_branch)
     if base_commit_time is None:
         return fail_closed
-    return checks_are_stale(checks, base_commit_time)
+    if not checks_are_stale(checks, base_commit_time):
+        return False
+    if _ci_stale_base_move_spared(checks, gh_ops, repo_github, target_branch, entry):
+        return False
+    return True
 
 
 def _stale_stamp(ts: float | None) -> str:
@@ -5039,7 +5139,7 @@ def ci_stale_waiver_message(
     try:
         stale = _ci_checks_are_stale(
             checks, gh_ops, entry.repo_github, entry.target_branch, smoke,
-            fail_closed=False,
+            fail_closed=False, entry=entry,
         )
     except Exception:  # noqa: BLE001 — advisory only, never blocks the merge
         return None
@@ -9249,7 +9349,8 @@ def _entry_gate_status(
                 summary = ", ".join(c.name for c in pending)
                 return PLAN_BLOCKED, f"{CI_PENDING_PREFIX} {summary}"
             if checks and _ci_checks_are_stale(
-                checks, gh_ops, entry.repo_github, entry.target_branch, smoke
+                checks, gh_ops, entry.repo_github, entry.target_branch, smoke,
+                entry=entry,
             ):
                 # #1826: name the anchors, #1479-style. Costs one extra
                 # timestamp read, only for an entry already blocked.
@@ -11965,6 +12066,7 @@ def process(
                                 if _ci_checks_are_stale(
                                     failed, gh_ops, entry.repo_github,
                                     entry.target_branch, _smoke,
+                                    entry=entry,
                                 ):
                                     msg += checks_failed_stale_suffix(
                                         failed, gh_ops, entry.repo_github,
@@ -12010,6 +12112,7 @@ def process(
                         if checks and _ci_checks_are_stale(
                             checks, gh_ops, entry.repo_github,
                             entry.target_branch, _smoke,
+                            entry=entry,
                         ):
                             # #1826: same renderer the live path uses, so a
                             # preview and the merge it previews can never
@@ -12864,7 +12967,7 @@ def process(
                     # way (see `checks_failed_stale_suffix`'s docstring).
                     if _ci_checks_are_stale(
                         failed, gh_ops, entry.repo_github, entry.target_branch,
-                        smoke,
+                        smoke, entry=entry,
                     ):
                         msg += checks_failed_stale_suffix(
                             failed, gh_ops, entry.repo_github, entry.target_branch,
@@ -13136,6 +13239,7 @@ def process(
                 # works: rebase onto the current base and push.
                 if checks and _ci_checks_are_stale(
                     checks, gh_ops, entry.repo_github, entry.target_branch, smoke,
+                    entry=entry,
                 ):
                     # #1826: same renderer the plan/dry-run paths use, so all
                     # three surfaces can never describe this condition
