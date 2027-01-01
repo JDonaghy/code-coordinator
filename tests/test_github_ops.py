@@ -14,6 +14,7 @@ import shutil
 import socket
 import subprocess
 from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qsl
 
 import pytest
 
@@ -4361,11 +4362,27 @@ class TestGetBranchShaAsOf:
         assert sha == "abc123def456"
         args = mock_gh.call_args.args
         assert args[0] == "api"
-        assert args[1] == "repos/acme/api/commits"
-        assert "-f" in args
-        assert "sha=main" in args
-        assert any(a.startswith("until=") for a in args)
-        assert "per_page=1" in args
+        # Must stay a plain GET: any `-f`/`-F` field flips `gh api` to POST,
+        # which 404s against the commits-list endpoint (#4518 review). The
+        # request carries no `-f`/`-F` at all — parameters live in the URL.
+        assert "-f" not in args
+        assert "-F" not in args
+        endpoint = args[1]
+        assert endpoint.startswith("repos/acme/api/commits?")
+        query = endpoint.split("?", 1)[1]
+        params = dict(parse_qsl(query))
+        assert params["sha"] == "main"
+        assert params["per_page"] == "1"
+        assert "until" in params
+
+    def test_url_encodes_a_branch_name_with_special_characters(self) -> None:
+        payload = json.dumps([{"sha": "abc123def456"}])
+        with patch("coord.github_ops._gh", return_value=payload) as mock_gh:
+            github_ops.get_branch_sha_as_of("acme/api", "feature/foo bar", 1700000000.0)
+        endpoint = mock_gh.call_args.args[1]
+        query = endpoint.split("?", 1)[1]
+        params = dict(parse_qsl(query))
+        assert params["sha"] == "feature/foo bar"
 
     def test_returns_none_on_empty_response(self) -> None:
         with patch("coord.github_ops._gh", return_value="[]"):

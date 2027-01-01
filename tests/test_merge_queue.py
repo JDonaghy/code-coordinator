@@ -12622,16 +12622,18 @@ class TestCiStaleBaseMoveSpared:
             checks, gh, "acme/api", "main", None, entry=entry,
         ) is True
 
-    def test_base_tip_unchanged_since_the_oldest_check_is_not_stale(self) -> None:
-        """The historical and current base SHA resolve to the same commit
-        — the timestamp comparison's own clock/ordering skew, not a real
-        base move this branch needs re-testing against."""
+    def test_base_tip_unchanged_since_the_oldest_check_stays_stale(self) -> None:
+        """The timestamp check already calls this stale (it believes the
+        base moved after CI started). The historical-SHA lookup resolving
+        to the same commit as the current tip directly disagrees with
+        that — a gate must fail closed on conflicting evidence rather than
+        pick the permissive reading, so this stays stale."""
         entry = _q("a1")
         gh = self._Gh(historical_sha="samesha", base_sha="samesha")
         checks = self._checks(started_at=500.0)
         assert mq._ci_checks_are_stale(
             checks, gh, "acme/api", "main", None, entry=entry,
-        ) is False
+        ) is True
 
     def test_no_entry_stays_stale(self) -> None:
         """Without an `entry`, there is no branch head to compare against —

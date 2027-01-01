@@ -4821,12 +4821,17 @@ def _ci_stale_base_move_spared(
     Fails closed to ``False`` (i.e. "not spared, stays stale") whenever any
     anchor is missing: no *entry*, a check missing ``started_at``, no
     ``get_branch_sha_as_of`` capability, an unresolvable historical SHA, or
-    an unreadable current SHA. Also ``False`` (deliberately, not a
-    short-circuit "fresh") when the resolved historical SHA already equals
-    the current base tip — that reads as "nothing to spare," and the
-    caller's own equality note right below covers the "base never actually
-    moved" case explicitly so it isn't folded silently into this function's
-    contract.
+    an unreadable current SHA. Also ``False`` when the resolved historical
+    SHA already equals the current base tip: the timestamp check (run
+    first, by the caller) already disagrees with that — it only reaches
+    this function when it calls the oldest check stale, i.e. it believes
+    the base tip landed after CI started. Taking the historical-SHA
+    lookup's equality as "nothing really moved" would pick the permissive
+    reading of two conflicting signals, which a gate must not do (#2096);
+    this disjoint-files escape hatch only fires on a genuine, confirmed
+    base move, never to paper over that disagreement. It is also outside
+    this issue's own scope, whose replay lists "base tip unchanged since
+    the oldest check" legs separately from the 41 it sets out to spare.
     """
     if entry is None or gh_ops is None or not repo_github or not target_branch:
         return False
@@ -4854,11 +4859,11 @@ def _ci_stale_base_move_spared(
     if not current_base_sha:
         return False
     if historical_base_sha == current_base_sha:
-        # The base tip, as of this replay, never actually moved since the
-        # oldest check ran — the timestamp comparison's own clock/ordering
-        # skew (see `coord.ci_store.checks_are_stale`'s docstring), not a
-        # real base move this branch needs re-testing against.
-        return True
+        # The timestamp check already called this stale, i.e. it believes
+        # the base tip moved after CI started; this lookup instead finds
+        # the same tip already in place at that moment. Two anchors
+        # disagree — fail closed rather than pick the permissive reading.
+        return False
     head_sha = getattr(entry, "branch_head_sha", None)
     if head_sha is None:
         get_sha = getattr(gh_ops, "get_branch_sha", None)
