@@ -71,6 +71,7 @@ from coord.drive_queue import (
     effective_max_fix_rounds,
     entries_from_rows,
     entry_key,
+    existing_pr_add_resume_note,
     existing_pr_relaunch_remedy,
     find_cycle,
     is_empty_branch_death_reason,
@@ -12322,6 +12323,67 @@ def test_existing_pr_relaunch_remedy_still_refuses_fix_forward_when_red_with_mis
     assert remedy is not None
     assert "coord merge --only" not in remedy["command_or_action"]
     assert remedy["command_or_action"] == merge_plan_inspect_command("quadraui")
+
+
+# ── #4554: `existing_pr_add_resume_note` — `add` itself never refuses on an
+# existing PR's account; it echoes this note instead of the refusal dict
+# `existing_pr_relaunch_remedy` still produces for its one remaining caller
+# (the escalation-message writer, pinned separately above). Same four
+# shapes, deliberately never raising anything — every assertion here is on
+# the STRING content, proving the row stays queued no matter which shape
+# fires.
+
+
+def test_existing_pr_add_resume_note_is_empty_without_a_match():
+    assert existing_pr_add_resume_note(REPO, 2283, None) == ""
+
+
+def test_existing_pr_add_resume_note_describes_a_fix_forward_when_red():
+    """quadraui#4102: a red PR used to refuse the `add` outright ("fix it
+    forward yourself"). The note now says the NEXT dispatch will do exactly
+    that — never a new Work leg, never a refusal."""
+    match = ExistingPrMatch(
+        number=4125, branch="issue-4102-fix",
+        url="https://github.com/example/quadraui/pull/4125",
+        all_green=False,
+    )
+    note = existing_pr_add_resume_note("quadraui", 4102, match)
+    assert "4125" in note
+    assert "fix forward" in note
+    assert "coord merge --only" not in note
+    assert "never a new Work leg" in note
+
+
+def test_existing_pr_add_resume_note_describes_the_missing_gates_shape():
+    """#3539's own resume note, unchanged in substance now that it is
+    produced by this function instead of being inlined at the call site."""
+    match = ExistingPrMatch(
+        number=1253, branch="issue-1109-fix",
+        url="https://github.com/example/quadraui/pull/1253",
+        all_green=True,
+        missing_gates=("review", "test"),
+    )
+    note = existing_pr_add_resume_note("quadraui", 1109, match)
+    assert "1253" in note
+    assert "review and test" in note
+    assert "gates are not yet recorded" in note
+    assert "coord gates quadraui 1109" in note
+
+
+def test_existing_pr_add_resume_note_describes_a_straight_merge_when_fully_green():
+    """quadraui#4139: a fully green, fully gated PR used to refuse the `add`
+    ("merge it instead"). The note now says the NEXT dispatch merges it
+    directly — never a refusal leaving the issue unowned."""
+    match = ExistingPrMatch(
+        number=4143, branch="issue-4139-fix",
+        url="https://github.com/example/quadraui/pull/4143",
+        all_green=True,
+        missing_gates=(),
+    )
+    note = existing_pr_add_resume_note("quadraui", 4139, match)
+    assert "4143" in note
+    assert "coord merge --only" in note
+    assert "every gate is already clear" in note
 
 
 # ── #4513: `closed_or_merged_add_refusal` — refuse `add` for an issue that
