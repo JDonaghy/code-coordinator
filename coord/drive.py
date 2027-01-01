@@ -577,12 +577,24 @@ def _looks_like_daemon_connection_refused(output: str) -> bool:
 # dispatch and is still (or already) working on it. Blindly retrying one of
 # these risks the exact duplicate-dispatch shape the comment above this one
 # warns about, so a retry against one of these markers MUST confirm against
-# the live board that the dispatch has not already landed before trying
-# again — see `Driver._run_fix_dispatch`/`Driver._fix_already_landed`, the
-# only caller.
+# the live board AND the target agent that the dispatch has not already
+# landed before trying again — see `Driver._run_fix_dispatch`, the only
+# caller of `Driver.fix_already_landed` (default: `_live_fix_already_landed`).
+#: Review round 1 (#4533): the bare substring ``"timeout"`` also matched
+#: output that is NOT an HTTP problem — e.g. ``subprocess.TimeoutExpired``
+#: from an unrelated git call, or the word "timeout" inside an ordinary
+#: briefing-validation message. Each false match costs ~5 minutes of
+#: retries, and given `_live_fix_already_landed`'s own limits, risks a
+#: duplicate dispatch. httpx raises its own timeout exceptions with the
+#: message ``"timed out"`` (confirmed against httpx 0.28), so that phrase
+#: alone already matches every real ``httpx.*Timeout`` — the class-name
+#: substrings below are extra insurance against a caller that renders only
+#: `repr(type(e))` without the message.
 _TRANSIENT_DISPATCH_MARKERS = (
     "timed out",
-    "timeout",
+    "readtimeout",
+    "writetimeout",
+    "pooltimeout",
     "connection reset",
     "remote end closed connection",
     "service unavailable",  # httpx's str(HTTPStatusError) for a 503
@@ -615,25 +627,116 @@ def _looks_like_transient_dispatch_failure(output: str) -> bool:
     return any(marker in lowered for marker in _TRANSIENT_DISPATCH_MARKERS)
 
 
-def _live_fix_already_landed(work_aid: str, since: float) -> bool:
-    """#4533: has a NEW follow-up assignment for *work_aid* appeared on the
-    live board at or after *since* — i.e. did a `coord fix <work_aid>` that
-    THIS client believes timed out actually land anyway?
+def _agent_fix_already_landed(
+    original: Any,
+    since: float,
+    cfg: Any,
+    *,
+    status_fetcher: Callable[..., Any] | None = None,
+) -> bool:
+    """#4533 review round 1: has the TARGET AGENT itself already started a
+    follow-up assignment for *original* at or after *since* — the exact
+    "server accepted, client timed out" case `_live_fix_already_landed`'s
+    board-only check cannot see.
 
-    Read fresh off `coord.board_service.read_board` (never the in-memory
-    `IssueState` a poll started from): the whole point of this check is
-    that this client's own view of whether the dispatch succeeded may be
-    wrong, so trusting anything cached here would defeat it.
+    `coord.commands.plan_followup._dispatch_followup` POSTs `/assign` to
+    the agent and only calls `record_dispatched` (the board write) with
+    the response it gets back. When the POST reaches the agent — which
+    creates and starts the assignment — and the RESPONSE is what times out,
+    the exception fires before `record_dispatched` ever runs: the new
+    assignment then exists only in the agent's own in-memory state, never
+    on the coordinator's board, so a board-only check always returns
+    `False` for precisely this case (claude-coordinator#4511's incident).
+
+    The agent itself still knows, though: its `GET /status`
+    (`AgentServer.list_assignments`) is a synchronous read of that same
+    in-memory state the `/assign` handler just wrote to, independent of
+    whether the POST's response ever reached this client. Matched the same
+    way as the board check: a new assignment (not *original* itself) for
+    the same repo/issue/branch, created at or after *since*, found in
+    either the ``active`` or ``completed`` list (a fast-finishing fix could
+    already be terminal by the time this runs).
+
+    Fails SAFE on every lookup failure — unresolved machine name,
+    unreachable agent, malformed payload — by returning `False`, which just
+    falls back to retrying (the pre-#4533 behaviour, and harmless: if the
+    fix genuinely never landed, retrying is exactly right).
+
+    *status_fetcher* defaults to `coord.network.fetch_status` and exists so
+    a test can substitute a fake `/status` response without a real network
+    call — same injection shape as `coord.network.probe_reachable`'s own
+    *status_fetcher* parameter.
+    """
+    if cfg is None:
+        return False
+    machine = next(
+        (m for m in getattr(cfg, "machines", []) if m.name == original.machine_name),
+        None,
+    )
+    if machine is None:
+        return False
+    from coord.network import fetch_status  # noqa: PLC0415
+
+    fetch = status_fetcher or fetch_status
+    try:
+        result = fetch(machine)
+    except Exception:  # noqa: BLE001 — a failed confirmation read must never crash the retry loop
+        return False
+    if not result.ok or not result.data:
+        return False
+    entries = list(result.data.get("active") or []) + list(result.data.get("completed") or [])
+    for entry in entries:
+        if entry.get("id") == original.assignment_id:
+            continue
+        spec = entry.get("spec") or {}
+        if (
+            spec.get("repo_name") == original.repo_name
+            and spec.get("issue_number") == original.issue_number
+            and spec.get("target_branch") == original.branch
+            and (entry.get("created_at") or 0.0) >= since
+        ):
+            return True
+    return False
+
+
+def _live_fix_already_landed(
+    work_aid: str,
+    since: float,
+    cfg: Any = None,
+    *,
+    status_fetcher: Callable[..., Any] | None = None,
+) -> bool:
+    """#4533: has a NEW follow-up assignment for *work_aid* appeared either
+    on the live board, or on the target agent itself, at or after *since*
+    — i.e. did a `coord fix <work_aid>` that THIS client believes timed
+    out actually land anyway?
+
+    Two independent checks, either of which confirms a landing:
+
+    1. The board (`coord.board_service.read_board`, never the in-memory
+       `IssueState` a poll started from): catches the ordinary case where
+       `record_dispatched` ran and the board already reflects it.
+    2. The target agent's own `/status` (`_agent_fix_already_landed`):
+       catches the case board-only checking cannot — the POST reached the
+       agent and it started the assignment, but the RESPONSE timed out on
+       this client before `record_dispatched` ever ran, so nothing was
+       ever written to the board at all. *cfg* is required for this check
+       (to resolve the target machine); when it's `None` this check is
+       skipped and only the board is consulted.
 
     `Assignment` carries no "follow-up of" link back to the work it
-    continues, so this matches on shape instead: a work-type assignment for
-    the same repo/issue/branch as the original, dispatched at or after
-    *since*, that isn't the original assignment itself. Cheap and fails
-    SAFE — a false positive here only skips a retry that would otherwise be
-    harmless anyway (if the fix genuinely never landed, no new matching
-    assignment exists to find), and a failed board read returns `False`
-    (never crashes the retry loop) so a transport blip during the check
-    falls back to the pre-#4533 behaviour of just retrying.
+    continues (see `_agent_fix_already_landed`'s own docstring for why
+    `review_of_assignment_id` does not apply to this `coord fix` dispatch
+    path), so both checks match on shape instead: a work-type assignment
+    for the same repo/issue/branch as the original, created at or after
+    *since*, that isn't the original assignment itself.
+
+    Cheap and fails SAFE throughout — a false positive here only skips a
+    retry that would otherwise be harmless anyway (if the fix genuinely
+    never landed, no new matching assignment exists to find on either the
+    board or the agent), and any lookup failure returns `False` (never
+    crashes the retry loop) so a transport blip during the check falls
+    back to the pre-#4533 behaviour of just retrying.
     """
     try:
         from coord.board_service import read_board  # noqa: PLC0415
@@ -644,7 +747,7 @@ def _live_fix_already_landed(work_aid: str, since: float) -> bool:
     original = board.find_by_id(work_aid)
     if original is None:
         return False
-    return any(
+    landed_on_board = any(
         a.assignment_id != work_aid
         and a.type == "work"
         and a.repo_name == original.repo_name
@@ -653,6 +756,9 @@ def _live_fix_already_landed(work_aid: str, since: float) -> bool:
         and (a.dispatched_at or 0.0) >= since
         for a in board.active
     )
+    if landed_on_board:
+        return True
+    return _agent_fix_already_landed(original, since, cfg, status_fetcher=status_fetcher)
 
 
 # The exact refusal shapes `coord.review.dispatch_review` (through `coord
@@ -7926,10 +8032,13 @@ class Driver:
     # chain) fresh every call — see ``_reload_config``.
     config_loader: Callable[[str], Any] = _load_config_for_drive
     # #4533: injected so tests can script whether a timed-out `coord fix`
-    # dispatch already landed, without a real board read — same injection
-    # shape as *usage_prober*/*self_head_probe* above. Defaults to the real
-    # check, a live `coord.board_service.read_board` lookup.
-    fix_already_landed: Callable[[str, float], bool] = _live_fix_already_landed
+    # dispatch already landed, without a real board read or agent status
+    # call — same injection shape as *usage_prober*/*self_head_probe*
+    # above. Defaults to the real check, a live `coord.board_service.
+    # read_board` lookup plus (review round 1) a live target-agent
+    # `/status` fallback — see `_live_fix_already_landed`. Called as
+    # ``fix_already_landed(work_aid, since, self.config)``.
+    fix_already_landed: Callable[..., bool] = _live_fix_already_landed
 
     _run_log: Path | None = field(default=None, init=False, repr=False)
     # #2443: this session's own on-disk `coord` HEAD, captured once by
@@ -8188,10 +8297,10 @@ class Driver:
 
     def _run_fix_dispatch(self, action: "Action") -> int:
         """#4533: execute a ``coord fix <work_aid>`` RUN action with a
-        bounded, board-checked in-process retry against a TRANSIENT
-        dispatch failure — an HTTP read timeout, a connection reset, or a
-        5xx — so one daemon hiccup no longer costs this drive its exit (and
-        the repo its running slot) on the very first hit.
+        bounded, board-and-agent-checked in-process retry against a
+        TRANSIENT dispatch failure — an HTTP read timeout, a connection
+        reset, or a 5xx — so one daemon hiccup no longer costs this drive
+        its exit (and the repo its running slot) on the very first hit.
 
         A deterministic refusal (`EXIT_DISPATCH_REFUSED`) or any failure
         whose captured output does NOT look transient
@@ -8199,17 +8308,21 @@ class Driver:
         the first attempt, exactly as before #4533 — only the ambiguous
         HTTP-layer shape is retried.
 
-        Before each retry (never before the first attempt, which has
-        nothing yet to check), this confirms via `self.fix_already_landed`
-        that the previous attempt genuinely did not land — a timeout is
-        ambiguous about whether the daemon actually processed the request,
-        and retrying blind risks dispatching a second fix worker for the
-        same failure. When it finds the dispatch DID land after all, this
-        treats the action as having succeeded (``rc=0``) rather than
-        retrying into a duplicate.
+        After EVERY attempt that looks transient — including the last one,
+        review round 1 — this confirms via `self.fix_already_landed` (board
+        plus live target-agent `/status`, see that function's own
+        docstring) that the attempt genuinely did not land before deciding
+        whether to retry or give up: a timeout is ambiguous about whether
+        the daemon actually processed the request, and either retrying
+        blind or giving up the slot blind risks dispatching a second fix
+        worker for the same failure. When it finds the dispatch DID land
+        after all, this treats the action as having succeeded (``rc=0``)
+        rather than retrying into a duplicate — on any attempt, not just
+        the ones before the last.
 
         Sets `self._transient_dispatch_retry_exhausted` when every attempt
-        is spent and the final one still looks transient — the signal
+        is spent, the final one still looks transient, AND that final
+        attempt's own landed-check came back negative — the signal
         `_loop`'s failure-handling code uses, right after this returns, to
         tag the eventual `DriveError` with
         `TRANSIENT_DISPATCH_RETRY_EXHAUSTED_MARKER` so `coord/drive_queue.
@@ -8226,17 +8339,17 @@ class Driver:
                 return rc
             if not _looks_like_transient_dispatch_failure(self._last_run_output or ""):
                 return rc
+            if work_aid and self.fix_already_landed(work_aid, started_at, self.config):
+                self.warn(
+                    f"coord fix {work_aid} looked like it timed out on this "
+                    "client, but a follow-up assignment already exists "
+                    "(#4533) — it landed; not retrying, to avoid dispatching "
+                    "a second fix worker for the same failure."
+                )
+                return 0
             if attempt >= _TRANSIENT_DISPATCH_MAX_ATTEMPTS:
                 self._transient_dispatch_retry_exhausted = True
                 return rc
-            if work_aid and self.fix_already_landed(work_aid, started_at):
-                self.warn(
-                    f"coord fix {work_aid} looked like it timed out on this "
-                    "client, but a follow-up assignment already exists on "
-                    "the board (#4533) — it landed; not retrying, to avoid "
-                    "dispatching a second fix worker for the same failure."
-                )
-                return 0
             self.warn(
                 f"coord fix {work_aid} hit a transient dispatch failure "
                 f"(attempt {attempt}/{_TRANSIENT_DISPATCH_MAX_ATTEMPTS}, "

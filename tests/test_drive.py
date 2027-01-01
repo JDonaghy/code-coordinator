@@ -28,6 +28,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -84,6 +85,8 @@ from coord.models import (
     NEEDS_DECOMPOSITION_MARKER,
     POLICY_REFUSAL_MARKER,
     PREMISE_REFUSAL_MARKER,
+    Assignment,
+    Board,
     Machine,
     Repo,
 )
@@ -9990,7 +9993,7 @@ def test_fix_dispatch_detects_a_late_landing_and_does_not_redispatch(
     driver = driver_factory([board(status="merged")])
     landed_checks: list[tuple[str, float]] = []
 
-    def fake_landed(work_aid: str, since: float) -> bool:
+    def fake_landed(work_aid: str, since: float, cfg=None) -> bool:
         landed_checks.append((work_aid, since))
         return True  # the server DID create the follow-up assignment
 
@@ -10011,6 +10014,157 @@ def test_fix_dispatch_detects_a_late_landing_and_does_not_redispatch(
     assert rc == 0, "a confirmed late landing must read as success, not a failure"
     assert len(calls) == 1, "the landed follow-up must never be dispatched a second time"
     assert len(landed_checks) == 1 and landed_checks[0][0] == "w1"
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# #4533 review round 1: `test_fix_dispatch_detects_a_late_landing_and_does_
+# not_redispatch` above only proves `_run_fix_dispatch` obeys whatever
+# `fix_already_landed` callback it's given — it never shows the REAL check
+# (`coord.drive._live_fix_already_landed`, the default) can actually return
+# `True` for the shape the incident was about: the POST reached the agent
+# and the agent started the assignment, but the RESPONSE timed out on this
+# client before `record_dispatched` ever wrote anything to the board. A
+# board-only check structurally cannot see that — these drive the real
+# check (never a stub) against a fake target-agent `/status` payload.
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def test_live_fix_already_landed_sees_an_agent_side_landing_the_board_missed(
+    monkeypatch,
+):
+    from coord.drive import _live_fix_already_landed
+    from coord.network import StatusResult
+
+    # The original work assignment is on the board, but NO new work-type
+    # assignment for it is — the exact shape of "the POST's response timed
+    # out before record_dispatched ran", i.e. never written to the board.
+    original = Assignment(
+        machine_name="precision", repo_name=REPO, issue_number=ISSUE,
+        issue_title="x", assignment_id="w1", branch="issue-1392-x",
+        status="done", type="work",
+    )
+    fake_board = Board(active=[], completed=[original])
+    monkeypatch.setattr("coord.board_service.read_board", lambda: fake_board)
+
+    cfg = make_config()  # machines=[Machine(name="precision", host="precision", ...)]
+    fetched_machines: list[str] = []
+
+    def fake_status_fetcher(machine, **kw):
+        fetched_machines.append(machine.name)
+        return StatusResult(
+            data={
+                "active": [
+                    {
+                        "id": "new-fix-assignment",
+                        "created_at": 1000.0,
+                        "spec": {
+                            "repo_name": REPO,
+                            "issue_number": ISSUE,
+                            "target_branch": "issue-1392-x",
+                        },
+                    }
+                ],
+                "completed": [],
+            }
+        )
+
+    landed = _live_fix_already_landed(
+        "w1", 500.0, cfg, status_fetcher=fake_status_fetcher,
+    )
+    assert landed is True
+    assert fetched_machines == ["precision"]
+
+
+def test_live_fix_already_landed_agent_check_is_false_when_nothing_matches(
+    monkeypatch,
+):
+    """Same board shape as above, but the agent's `/status` shows nothing
+    for this repo/issue/branch created after `since` — the real check must
+    stay `False` (never assume a landing that isn't there) so the retry
+    loop still retries."""
+    from coord.drive import _live_fix_already_landed
+    from coord.network import StatusResult
+
+    original = Assignment(
+        machine_name="precision", repo_name=REPO, issue_number=ISSUE,
+        issue_title="x", assignment_id="w1", branch="issue-1392-x",
+        status="done", type="work",
+    )
+    fake_board = Board(active=[], completed=[original])
+    monkeypatch.setattr("coord.board_service.read_board", lambda: fake_board)
+
+    cfg = make_config()
+
+    def fake_status_fetcher(machine, **kw):
+        return StatusResult(data={"active": [], "completed": []})
+
+    landed = _live_fix_already_landed(
+        "w1", 500.0, cfg, status_fetcher=fake_status_fetcher,
+    )
+    assert landed is False
+
+
+def test_fix_dispatch_end_to_end_detects_an_agent_side_late_landing(
+    driver_factory, monkeypatch,
+):
+    """`_run_fix_dispatch` wired to the REAL default `fix_already_landed`
+    (never overridden with a test double) against a board that never got
+    the new assignment written to it, but a target agent `/status` that
+    did — the exact claude-coordinator#4511 incident shape. Must stop
+    retrying and report success without a second dispatch."""
+    from coord.network import StatusResult
+
+    driver = driver_factory([board(status="merged")])
+    # driver.config is `make_config()` via driver_factory's default —
+    # machines=[Machine(name="precision", host="precision", repos=[REPO])],
+    # matching board()'s default machine_name="precision" below.
+    original = Assignment(
+        machine_name="precision", repo_name=REPO, issue_number=ISSUE,
+        issue_title="x", assignment_id="w1", branch="issue-1392-x",
+        status="done", type="work",
+    )
+    monkeypatch.setattr(
+        "coord.board_service.read_board",
+        lambda: Board(active=[], completed=[original]),
+    )
+    monkeypatch.setattr(
+        "coord.network.fetch_status",
+        lambda machine, **kw: StatusResult(
+            data={
+                "active": [
+                    {
+                        "id": "new-fix-assignment",
+                        # Must be >= `since` (a real `time.time()` captured
+                        # right before this runs) — not a small fixture
+                        # constant, unlike the direct-unit-test `since`
+                        # above.
+                        "created_at": time.time() + 5.0,
+                        "spec": {
+                            "repo_name": REPO,
+                            "issue_number": ISSUE,
+                            "target_branch": "issue-1392-x",
+                        },
+                    }
+                ],
+                "completed": [],
+            }
+        ),
+    )
+    calls: list[list[str]] = []
+
+    def always_times_out(argv, **kw):
+        calls.append(list(argv))
+        return subprocess.CompletedProcess(
+            argv, 1, "", "error: dispatch failed: httpx.ReadTimeout: timed out",
+        )
+
+    monkeypatch.setattr("coord.drive.subprocess.run", always_times_out)
+    action = Action(
+        kind=RUN, command=("fix", "w1"), error_message="coord fix w1 failed to dispatch.",
+    )
+    rc = driver._run_fix_dispatch(action)
+    assert rc == 0, "a confirmed agent-side landing must read as success"
+    assert len(calls) == 1, "the landed follow-up must never be dispatched a second time"
 
 
 def test_fix_dispatch_gives_up_after_the_retry_budget_and_tags_the_marker(
@@ -10101,6 +10255,12 @@ def test_looks_like_transient_dispatch_failure_matches_known_signatures():
     # The #2618 clean-refusal shape is a DIFFERENT, unambiguous case — never
     # routed through the board-check retry this function gates.
     assert not looks("httpx.ConnectError: [Errno 111] Connection refused")
+    # Review round 1 (#4533): the bare substring "timeout" used to match
+    # any message that merely mentions the word, with no "timed out"
+    # phrase or httpx timeout class name present — tightened away.
+    assert not looks("ValueError: briefing validation timeout threshold misconfigured")
+    assert looks("httpx.WriteTimeout")
+    assert looks("httpx.PoolTimeout")
 
 
 # ═══════════════════════════════════════════════════════════════════════════
