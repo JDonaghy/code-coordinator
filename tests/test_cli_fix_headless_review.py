@@ -586,9 +586,15 @@ class TestFixFromRedCi:
         work = _work(test_state="passed", smoke_test="pass")
         state_mod.save_board(Board(completed=[work]))
 
-        fake_store = MagicMock()
+        # A real CiStore backend exposes the unfiltered view too; `coord fix`
+        # reads that one, so a failing advisory check is not hidden by the
+        # merge gate's required-contexts narrowing.
+        fake_store = MagicMock(
+            spec=["is_available", "list_checks_for_pr", "list_all_checks_for_pr"]
+        )
         fake_store.is_available = True
-        fake_store.list_checks_for_pr.return_value = [
+        fake_store.list_checks_for_pr.return_value = [_check("build", "success")]
+        fake_store.list_all_checks_for_pr.return_value = [
             _check("build", "success"),
             _check("test (3.12)", "failure"),
         ]
@@ -613,7 +619,8 @@ class TestFixFromRedCi:
         assert captured["target_branch"] == WORK_BRANCH
         assert "test (3.12)" in captured["briefing"]
         assert "CI failure" in captured["briefing"]
-        fake_store.list_checks_for_pr.assert_called_once_with("acme/api", 7)
+        fake_store.list_all_checks_for_pr.assert_called_once_with("acme/api", 7)
+        fake_store.list_checks_for_pr.assert_not_called()
 
     def test_green_ci_still_refuses(
         self, ci_config: Path, coord_dir: Path, monkeypatch
@@ -621,7 +628,7 @@ class TestFixFromRedCi:
         work = _work(test_state="passed", smoke_test="pass")
         state_mod.save_board(Board(completed=[work]))
 
-        fake_store = MagicMock()
+        fake_store = MagicMock(spec=["is_available", "list_checks_for_pr"])
         fake_store.is_available = True
         fake_store.list_checks_for_pr.return_value = [_check("build", "success")]
         monkeypatch.setattr(
@@ -644,7 +651,7 @@ class TestFixFromRedCi:
         work = _work(test_state="passed", smoke_test="pass")
         state_mod.save_board(Board(completed=[work]))
 
-        fake_store = MagicMock()
+        fake_store = MagicMock(spec=["is_available", "list_checks_for_pr"])
         fake_store.is_available = True
         fake_store.list_checks_for_pr.return_value = [_check("build", "success")]
         monkeypatch.setattr(
@@ -665,7 +672,7 @@ class TestFixFromRedCi:
         work = _work(test_state="passed", smoke_test="pass")
         state_mod.save_board(Board(completed=[work]))
 
-        fake_store = MagicMock()
+        fake_store = MagicMock(spec=["is_available", "list_checks_for_pr"])
         fake_store.is_available = True
         fake_store.list_checks_for_pr.return_value = [_check("build", "success")]
         monkeypatch.setattr(
@@ -815,7 +822,7 @@ class TestFixFromConflictingPr:
         work = _work(test_state="passed", smoke_test="pass")
         state_mod.save_board(Board(completed=[work]))
 
-        fake_store = MagicMock()
+        fake_store = MagicMock(spec=["is_available", "list_checks_for_pr"])
         fake_store.is_available = True
         fake_store.list_checks_for_pr.return_value = [_check("build", "success")]
         monkeypatch.setattr(
@@ -866,7 +873,7 @@ class TestFixFromConflictingPr:
         work = _work(test_state="passed", smoke_test="pass")
         state_mod.save_board(Board(completed=[work]))
 
-        fake_store = MagicMock()
+        fake_store = MagicMock(spec=["is_available", "list_checks_for_pr"])
         fake_store.is_available = True
         fake_store.list_checks_for_pr.return_value = [_check("build", "success")]
         monkeypatch.setattr(
@@ -909,7 +916,7 @@ class TestFixFromConflictingPr:
         work = _work(test_state="passed", smoke_test="pass")
         state_mod.save_board(Board(completed=[work]))
 
-        fake_store = MagicMock()
+        fake_store = MagicMock(spec=["is_available", "list_checks_for_pr"])
         fake_store.is_available = True
         fake_store.list_checks_for_pr.return_value = [_check("build", "success")]
         monkeypatch.setattr(
@@ -938,7 +945,7 @@ class TestFixFromConflictingPr:
         work = _work(test_state="passed", smoke_test="pass")
         state_mod.save_board(Board(completed=[work]))
 
-        fake_store = MagicMock()
+        fake_store = MagicMock(spec=["is_available", "list_checks_for_pr"])
         fake_store.is_available = True
         fake_store.list_checks_for_pr.return_value = [_check("build", "success")]
         monkeypatch.setattr(
@@ -967,7 +974,7 @@ class TestFixFromConflictingPr:
         work = _work(test_state="passed", smoke_test="pass")
         state_mod.save_board(Board(completed=[work]))
 
-        fake_store = MagicMock()
+        fake_store = MagicMock(spec=["is_available", "list_checks_for_pr"])
         fake_store.is_available = True
         fake_store.list_checks_for_pr.return_value = [_check("build", "success")]
         monkeypatch.setattr(
