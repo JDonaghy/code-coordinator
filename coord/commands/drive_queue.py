@@ -92,6 +92,7 @@ from coord.drive_queue import (
     effective_max_fix_rounds,
     entries_from_rows,
     entry_key,
+    existing_pr_add_refusal_without_board_work,
     existing_pr_add_resume_note,
     existing_pr_relaunch_remedy,
     find_cycle,
@@ -670,14 +671,18 @@ def drive_queue_add(
     # documents). Both refusals left the issue unowned — no queue row, no
     # sweep able to act on it, every `--after` dependent waiting on a
     # prerequisite nothing queues any more (the quadraui#4102/#4139
-    # incidents). `add` now always queues the row instead: `decide()`
-    # (`coord/drive.py`) only ever dispatches a fresh Work leg when
-    # ``state.work_aid`` is unset, which it is not here (the PR exists
-    # because a real work/fix leg produced it, and `coord drive-queue
-    # remove` never touches that board history — only the queue row), so
-    # the next dispatch resumes on the SAME branch either way: a fix
-    # forward for the red shape, straight to `coord merge --only` for the
-    # fully-green one. `_enqueue_drive_queue_local` is a pure metadata
+    # incidents). `add` now queues the row instead whenever it can confirm
+    # that is safe: `decide()` (`coord/drive.py`) only ever dispatches a
+    # fresh Work leg when ``state.work_aid`` is unset, and `project()`
+    # (`coord/drive_state.py`) takes that straight off the board's own
+    # WORK_LIKE assignment rows for this (repo, issue) — NOT off the PR
+    # itself. A PR can exist with no such row (human-authored, filed under
+    # a different issue key, or created outside the coordinator entirely);
+    # queuing over one of those would start a brand-new Work leg and
+    # clobber it, exactly what #2377 guarded against. So this confirms the
+    # board row is actually there (#4554 review) before trusting the
+    # resume note below — and keeps the old outright refusal for the one
+    # case it is not. `_enqueue_drive_queue_local` is a pure metadata
     # upsert for every OTHER case too — `waiting`/`running` entries that
     # pushed their own (healthy, simply not-yet-green) PR on the expected
     # path through Work -> Test -> Review -> Merge, and routine
@@ -686,13 +691,19 @@ def drive_queue_add(
     existing_pr_resume_note = ""
     if previous is None or previous.state in STUCK_QUEUE_STATES:
         existing_match = _existing_pr_match(config_path, repo, issue)
+        if existing_match is not None:
+            work_aid, _work_status, _work_machine = _latest_work_assignment(repo, issue)
+            if not work_aid:
+                raise click.ClickException(
+                    existing_pr_add_refusal_without_board_work(repo, issue, existing_match)
+                )
         # #3539/#4554: `existing_pr_add_resume_note` tells all of its
-        # shapes apart on its own (no match at all / red / green-but-
-        # missing-gates / fully green) — see its own docstring. Silently
-        # queuing a resume with no echo at all would read identically to a
-        # fresh `add` and hide the exact trap #3539 first reported (an
-        # operator with no way to tell this add is about to drive the SAME
-        # branch, not a new one).
+        # remaining shapes apart on its own (no match at all / red /
+        # green-but-missing-gates / fully green) — see its own docstring.
+        # Silently queuing a resume with no echo at all would read
+        # identically to a fresh `add` and hide the exact trap #3539 first
+        # reported (an operator with no way to tell this add is about to
+        # drive the SAME branch, not a new one).
         existing_pr_resume_note = existing_pr_add_resume_note(
             repo, issue, existing_match
         )

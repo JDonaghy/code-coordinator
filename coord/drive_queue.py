@@ -7940,21 +7940,21 @@ def existing_pr_add_resume_note(
     exists — so an operator watching the CLI output is not left guessing
     whether this just launched a brand-new Work leg over the existing PR.
 
-    Safe because `decide()` (`coord/drive.py`) only ever dispatches a fresh
-    Work leg when ``state.work_aid`` is unset — and it is not, for any of
-    these shapes: the PR already exists precisely because a real work (or
-    fix) leg produced it, and that leg's assignment is still on the board
-    regardless of whether the *drive-queue row* was removed (`coord
-    drive-queue remove` only deletes the queue row, never the board's own
-    assignment history — see `coord.state.dequeue_drive_queue`). So the
-    next dispatch resumes on the SAME branch every time; only where it ends
-    up differs, by shape:
+    Only reached once the CALLER (`coord.commands.drive_queue.
+    drive_queue_add`) has already confirmed the board carries a WORK_LIKE
+    row for *repo*/*issue* — see :func:`existing_pr_add_refusal_without_board_work`
+    right below, raised instead of this note when that confirmation fails.
+    With that confirmed, `decide()` (`coord/drive.py`) only ever dispatches
+    a fresh Work leg when ``state.work_aid`` is unset, which it is not here,
+    so the next dispatch resumes on the SAME branch every time; only where
+    it ends up differs, by shape:
 
     * ``None`` — no PR found; ordinary fresh add, nothing to say.
-    * not `all_green` — CI is red (or still running). `decide()` reads that
-      off the board the same way it reads any other red check on a PR
-      already mid-pipeline, and dispatches a fix forward — never a new Work
-      leg, never a blind relaunch.
+    * not `all_green` — CI is red (or still running). Depending on the
+      latest work/test/review state, the next dispatch may be Test, a
+      `coord fix`, or `coord merge`'s own `_dispatch_ci_fixes` — the red
+      check is fixed forward via the normal Test/Review/Merge path, never
+      through a new Work leg, never through a blind relaunch.
     * `all_green`, `missing_gates` non-empty — #3539's own shape, unchanged:
       CI is green but Test and/or Review were never recorded; the next
       dispatch runs only the missing stage(s).
@@ -7967,9 +7967,10 @@ def existing_pr_add_resume_note(
     if not match.all_green:
         return (
             f"\nresuming on existing PR #{match.number} ({match.branch}) — "
-            "CI is not all green; this add will dispatch a fix forward on "
-            "that branch (never a new Work leg) instead of refusing the "
-            "add and leaving the issue unowned (#4554)."
+            "CI is not all green; this add will resume on that branch and "
+            "fix forward via the normal Test/Review/Merge path (never a "
+            "new Work leg) instead of refusing the add and leaving the "
+            "issue unowned (#4554)."
         )
     if match.missing_gates:
         gates_list = " and ".join(match.missing_gates)
@@ -7987,6 +7988,37 @@ def existing_pr_add_resume_note(
         "queues the row straight onto the Merge stage — the next dispatch "
         f"runs `coord merge --only {entry_key(repo, issue)}` itself — "
         "instead of refusing the add and leaving the issue unowned (#4554)."
+    )
+
+
+def existing_pr_add_refusal_without_board_work(
+    repo: str, issue: int, match: "ExistingPrMatch"
+) -> str:
+    """#4554 review: the refusal ``coord drive-queue add`` raises when
+    *match* names a real open PR but the board carries no WORK_LIKE
+    (``coord.models.WORK_LIKE_TYPES``) row for *repo*/*issue* — the one
+    case :func:`existing_pr_add_resume_note`'s "safe to resume" claim does
+    NOT hold.
+
+    `project()` (`coord/drive_state.py`) takes ``work_aid`` from the
+    board's OWN assignment rows matched on ``repo_name``/``issue_number``,
+    never from the PR itself — a PR can sit on an ``issue-{N}-*`` branch
+    with no matching board row at all: one a human authored by hand, one
+    filed under a different issue key, or one created outside the
+    coordinator entirely. For any of those, `decide()` (`coord/drive.py`)
+    falls into `_dispatch_work_stage` and starts a FRESH Work leg over the
+    existing branch the moment this add queues it — exactly the clobber
+    #2377 guarded against before #4554 removed its blanket refusal. Refuse
+    instead, the same shape #2377 originally refused, until an operator has
+    looked at the PR and decided by hand whether it is safe to resume on.
+    """
+    return (
+        f"refusing to queue {entry_key(repo, issue)} — PR #{match.number} "
+        f"({match.branch}) already exists on that branch, but the board "
+        f"has no work/fix leg on record for {entry_key(repo, issue)}; "
+        "queuing here would start a brand-new Work leg over it instead of "
+        "safely resuming. Inspect the PR by hand, then either queue once a "
+        "work/fix leg for it is on the board, or close/replace the PR first."
     )
 
 

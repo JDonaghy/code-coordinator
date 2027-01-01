@@ -12386,6 +12386,26 @@ def test_existing_pr_add_resume_note_describes_a_straight_merge_when_fully_green
     assert "every gate is already clear" in note
 
 
+# ── #4554 review: `existing_pr_add_resume_note`'s "safe to resume" claim
+# depends on the board actually carrying a WORK_LIKE row for (repo, issue)
+# — the caller (`coord.commands.drive_queue.drive_queue_add`) confirms that
+# BEFORE trusting the note, and raises this refusal instead when it can't.
+
+
+def test_existing_pr_add_refusal_without_board_work_names_the_pr_and_issue():
+    from coord.drive_queue import existing_pr_add_refusal_without_board_work
+
+    match = ExistingPrMatch(
+        number=2353, branch="test-author-ms-65-slice-2283",
+        url="https://github.com/example/claude-coordinator/pull/2353",
+        all_green=True,
+    )
+    refusal = existing_pr_add_refusal_without_board_work(REPO, 2283, match)
+    assert "claude-coordinator#2283" in refusal
+    assert "2353" in refusal
+    assert "no work/fix leg on record" in refusal
+
+
 # ── #4513: `closed_or_merged_add_refusal` — refuse `add` for an issue that
 # is already closed, or whose own branch's PR already merged. Sits beside
 # the #2377 open-PR guard above, but answers a different question: that one
@@ -13462,3 +13482,120 @@ class TestResolvePrereqsStacking:
             stack_candidates={dep_key: _stack_facts(1650, already_stacked=True)},
         )
         assert plan.launch is None
+
+
+# ── #4554 review: decide()-level proof for `add`'s two resume shapes ───────
+#
+# `existing_pr_add_resume_note` predicts what the NEXT dispatch does once
+# `add` queues a row over a matched PR — "fix it forward" for red CI,
+# `coord merge --only` for an all-green, gate-clear PR. Every test above
+# that exercises those predictions only asserts on the CLI's own echoed
+# text (`tests/test_cli_drive_queue.py`) or the note string in isolation
+# — never on `coord.drive.decide` given the board state a re-added row
+# would actually see. These run the real `coord.drive_state.project` ->
+# `coord.drive.decide` pipeline over a payload carrying the prior
+# work/test/review rows, confirming the fact the resume note's whole
+# safety claim rests on: `decide()` resumes on the SAME `work_aid` —
+# never a fresh Work leg — and drives straight toward a fix or a merge.
+
+
+def _drive_decide_config():
+    from coord.config import Config
+    from coord.models import Machine, Repo
+
+    return Config(
+        repos=[
+            Repo(
+                name=REPO,
+                github="john/claude-coordinator",
+                default_branch="main",
+                test_command="pytest -q",
+            )
+        ],
+        machines=[Machine(name="precision", host="precision", repos=[REPO])],
+    )
+
+
+def test_decide_on_a_red_pr_payload_resumes_toward_a_fix_never_a_fresh_work_leg():
+    """The red-CI shape `existing_pr_add_resume_note` describes: the board
+    already carries a `done` work row whose Test stage came back `failed`
+    (the red check(s) the matched PR carried when `add` resumed onto it).
+    `decide()`'s first action on that exact state must move this row
+    toward a fix — never dispatch a brand-new Work leg over the existing
+    branch, which is exactly the #2377/#4554 clobber the board-work-row
+    check in `coord.commands.drive_queue.drive_queue_add` guards against."""
+    from coord.drive import DriveCounters, DriveOptions, decide
+    from coord.drive_state import project
+    from tests.test_drive import FakeVerifier
+
+    payload = {
+        "assignments": [
+            {
+                "repo_name": REPO,
+                "issue_number": 2283,
+                "type": "work",
+                "status": "done",
+                "assignment_id": "w1",
+                "branch": "test-author-ms-65-slice-2283",
+                "test_state": "failed",
+                "test_reason": "3 failed",
+                "dispatched_at": 100.0,
+            },
+        ],
+    }
+    state = project(payload, REPO, 2283, _drive_decide_config())
+    # The resume note's whole "safe to resume" claim rests on this.
+    assert state.work_aid == "w1"
+
+    action = decide(
+        state, DriveOptions(machine="precision"), DriveCounters(),
+        FakeVerifier(), machine="precision",
+    )
+
+    assert not action.is_exit
+    assert action.command and action.command[0] in ("diagnose", "fix")
+
+
+def test_decide_on_a_green_gate_clear_pr_payload_merges_first():
+    """The fully-green shape: Test passed AND Review approved. The resume
+    note claims `add` "queues the row straight onto the Merge stage" and
+    "the next dispatch runs `coord merge --only` itself" — true only if
+    `decide()`'s FIRST action on this exact payload really is a merge
+    dispatch, not a wait or a fresh Work leg."""
+    from coord.drive import DriveCounters, DriveOptions, decide
+    from coord.drive_state import project
+    from tests.test_drive import FakeVerifier
+
+    payload = {
+        "assignments": [
+            {
+                "repo_name": REPO,
+                "issue_number": 1753,
+                "type": "work",
+                "status": "done",
+                "assignment_id": "w1",
+                "branch": "issue-1753-some-fix",
+                "test_state": "passed",
+                "dispatched_at": 100.0,
+            },
+            {
+                "repo_name": REPO,
+                "issue_number": 1753,
+                "type": "review",
+                "status": "done",
+                "assignment_id": "r1",
+                "review_of_assignment_id": "w1",
+                "review_verdict": "approve",
+                "dispatched_at": 150.0,
+            },
+        ],
+    }
+    state = project(payload, REPO, 1753, _drive_decide_config())
+    assert state.work_aid == "w1"
+
+    action = decide(
+        state, DriveOptions(machine="precision"), DriveCounters(),
+        FakeVerifier(), machine="precision",
+    )
+
+    assert action.command == ("merge", "--only", "w1", "--method", "rebase")
