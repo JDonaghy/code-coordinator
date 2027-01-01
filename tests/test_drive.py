@@ -1917,6 +1917,251 @@ def test_failed_work_retries_through_the_cli_then_stops_at_the_cap():
     assert "boom" in second.message
 
 
+_COLLISION_REASON = (
+    "worktree setup failed: cannot create a worktree for branch "
+    "'issue-4511-fix': the conflicting worktree "
+    "'/home/agent/.coord/worktrees/71ec18a4d172' belongs to assignment "
+    "'71ec18a4d172', which is still live (RUNNING/PENDING or an active "
+    "tmux session). Refusing to remove it (#3912) — re-dispatch once that "
+    "assignment finishes."
+)
+
+
+def _holder_assignment(status: str) -> Assignment:
+    return Assignment(
+        machine_name="dell64",
+        repo_name=REPO,
+        issue_number=ISSUE,
+        issue_title="holder",
+        assignment_id="71ec18a4d172",
+        status=status,
+    )
+
+
+def test_worktree_collision_waits_without_spending_budget_while_holder_live(
+    monkeypatch,
+):
+    """A fix/retry leg refused by coord.agent's worktree-collision guard
+    must defer — never spend `work_retries`, never die — while the board
+    still shows the named holder live."""
+    monkeypatch.setattr(
+        "coord.state.build_board",
+        lambda: Board(active=[_holder_assignment("running")]),
+    )
+    counters = DriveCounters()
+    opts = DriveOptions(machine="precision", max_work_retries=1)
+    s = state(
+        work_aid="w1", work_status="failed", work_failure_reason=_COLLISION_REASON,
+    )
+
+    action = step(s, opts, counters=counters)
+
+    assert action.kind == WAIT
+    assert counters.work_retries == 0
+    assert "71ec18a4d172" in action.label
+    assert any("71ec18a4d172" in w for w in action.warnings)
+
+    # And it keeps deferring — never escalates into the retry cap — across
+    # repeated polls while the holder stays live.
+    action2 = step(s, opts, counters=counters)
+    assert action2.kind == WAIT
+    assert counters.work_retries == 0
+
+
+def test_worktree_collision_retries_once_holder_is_terminal_without_spending_budget(
+    monkeypatch,
+):
+    """Once the board shows the named holder has finished, the refused leg
+    auto-retries via a plain `coord retry` — not charged to `work_retries`,
+    and never through `coord fix` again."""
+    monkeypatch.setattr(
+        "coord.state.build_board",
+        lambda: Board(completed=[_holder_assignment("done")]),
+    )
+    counters = DriveCounters()
+    opts = DriveOptions(machine="precision", max_work_retries=1)
+    s = state(
+        work_aid="w1", work_status="failed", work_failure_reason=_COLLISION_REASON,
+    )
+
+    action = step(s, opts, counters=counters)
+
+    assert action.kind == RUN
+    assert action.command == ("retry", "w1")
+    assert counters.work_retries == 0
+
+
+def test_worktree_collision_retries_when_holder_is_gone_from_the_board(
+    monkeypatch,
+):
+    """The holder aid no longer appearing on the board at all (gc'd, or the
+    board read genuinely can't find it) is read the same as terminal — never
+    as a reason to wait forever."""
+    monkeypatch.setattr("coord.state.build_board", lambda: Board())
+    counters = DriveCounters()
+    opts = DriveOptions(machine="precision", max_work_retries=1)
+    s = state(
+        work_aid="w1", work_status="failed", work_failure_reason=_COLLISION_REASON,
+    )
+
+    action = step(s, opts, counters=counters)
+
+    assert action.kind == RUN
+    assert action.command == ("retry", "w1")
+    assert counters.work_retries == 0
+
+
+def test_worktree_setup_failure_naming_no_holder_still_spends_the_retry_cap():
+    """An ordinary `worktree setup failed:` reason that names no holder (a
+    disk-full, a permissions error, anything the collision guard never
+    raised) is NOT a worktree collision — `_decide_worktree_collision` must
+    never even be reached, and this keeps spending `work_retries` through
+    the ordinary (wider, environmental) budget until it caps and the row
+    goes `blocked`, same as before this module started special-casing the
+    collision shape."""
+    counters = DriveCounters()
+    opts = DriveOptions(machine="precision", max_work_retries=1)
+    s = state(
+        work_aid="w1", work_status="failed",
+        work_failure_reason="worktree setup failed: no space left on device",
+    )
+
+    seen_run = False
+    action = None
+    for _ in range(20):
+        action = step(s, opts, counters=counters)
+        if action.is_exit:
+            break
+        assert action.kind in (RUN, WAIT)
+        if action.kind == RUN:
+            seen_run = True
+
+    assert seen_run, "an ordinary setup failure must still retry (and spend the budget)"
+    assert action.is_exit
+    assert action.exit_code == EXIT_TERMINAL_FAILURE
+    assert counters.work_retries > 0
+
+
+def test_worktree_collision_refunds_a_pending_fix_round(monkeypatch):
+    """A `coord fix` dispatch optimistically spends a fix round, then the
+    fix worker itself is refused by a worktree collision before it ever
+    starts — the round it was charged for must be paid back, not left
+    permanently spent on a refusal that cleared on its own."""
+    monkeypatch.setattr(
+        "coord.state.build_board",
+        lambda: Board(active=[_holder_assignment("running")]),
+    )
+    counters = DriveCounters(fix_rounds=1, fix_round_pending_refund=True)
+    opts = DriveOptions(machine="precision", max_work_retries=1)
+    s = state(
+        work_aid="fix-leg", work_status="failed",
+        work_failure_reason=_COLLISION_REASON,
+    )
+
+    action = step(s, opts, counters=counters)
+
+    assert action.kind == WAIT
+    assert counters.fix_rounds == 0
+    assert counters.fix_round_pending_refund is False
+
+
+def test_worktree_collision_does_not_die_until_the_holder_clears(monkeypatch):
+    """End-to-end: a fix leg refused by a worktree collision must NOT go
+    `blocked` (a `coord drive` exit) on repeated polls while the holder is
+    live, and must recover with no operator action once it finishes —
+    never needing a manual `remove`+`add`+`coord fix`."""
+    live_board = Board(active=[_holder_assignment("running")])
+    monkeypatch.setattr("coord.state.build_board", lambda: live_board)
+    counters = DriveCounters(fix_rounds=1, fix_round_pending_refund=True)
+    opts = DriveOptions(machine="precision", max_work_retries=1)
+    s = state(
+        work_aid="fix-leg", work_status="failed",
+        work_failure_reason=_COLLISION_REASON,
+    )
+
+    for _ in range(5):
+        action = step(s, opts, counters=counters)
+        assert action.kind == WAIT, "must defer, never die, while the holder is live"
+        assert counters.work_retries == 0
+
+    # The holder finishes — the very next poll auto-retries with no
+    # operator action, and the fix-round charge stays refunded.
+    monkeypatch.setattr(
+        "coord.state.build_board",
+        lambda: Board(completed=[_holder_assignment("done")]),
+    )
+    final = step(s, opts, counters=counters)
+    assert final.kind == RUN
+    assert final.command == ("retry", "fix-leg")
+    assert counters.work_retries == 0
+    assert counters.fix_rounds == 0
+
+
+def test_worktree_collision_recurring_after_clearance_backs_off_then_dies(
+    monkeypatch,
+):
+    """Incident 2's actual shape: the board calls the holder terminal, the
+    retry this returns mints a NEW assignment id, and that new assignment
+    collides with the exact same holder again — because the AGENT's own
+    liveness read (its `_assignments`/tmux state), not the board, disagreed.
+    Keying the backoff on `waiting_aid:holder` would never see this repeat
+    (a fresh aid every retry); keying it on `holder` alone must climb a
+    backoff curve and eventually escalate instead of minting a new
+    assignment on every single poll forever."""
+    monkeypatch.setattr(
+        "coord.state.build_board",
+        lambda: Board(completed=[_holder_assignment("done")]),
+    )
+    counters = DriveCounters()
+    opts = DriveOptions(machine="precision", max_work_retries=99)
+
+    # Attempt 1: first time this holder is seen as "cleared" — retries
+    # immediately, no backoff, no budget spent. This is the fast, common
+    # path and must not regress.
+    s1 = state(work_aid="w1", work_status="failed", work_failure_reason=_COLLISION_REASON)
+    first = step(s1, opts, counters=counters)
+    assert first.kind == RUN
+    assert first.command == ("retry", "w1")
+    assert counters.work_retries == 0
+
+    # `coord retry w1` minted a NEW assignment ("w2") which collided with
+    # the SAME holder again — a different `waiting_aid`, same `holder`.
+    # This must NOT retry instantly again: it backs off first.
+    s2 = state(work_aid="w2", work_status="failed", work_failure_reason=_COLLISION_REASON)
+    second = step(s2, opts, counters=counters)
+    assert second.kind == WAIT, "a repeat collision with the same holder must back off"
+    assert counters.work_retries == 0
+
+    # Once that backoff has elapsed, the NEXT poll (board/state unchanged —
+    # nothing was dispatched during the wait) falls through to the actual
+    # retry instead of returning the identical WAIT forever.
+    third = step(s2, opts, counters=counters)
+    assert third.kind == RUN
+    assert third.command == ("retry", "w2")
+
+    # Keep recurring with a fresh minted aid each time, forever — this
+    # must eventually die instead of looping without bound.
+    aid = 2
+    last = third
+    for _ in range(10):
+        if last.is_exit:
+            break
+        aid += 1
+        s_next = state(
+            work_aid=f"w{aid}", work_status="failed",
+            work_failure_reason=_COLLISION_REASON,
+        )
+        last = step(s_next, opts, counters=counters)
+        if last.kind == WAIT:
+            # fall through once the backoff this WAIT returned has elapsed
+            last = step(s_next, opts, counters=counters)
+
+    assert last.is_exit, "an unbounded holder-liveness disagreement must terminate"
+    assert last.exit_code == EXIT_TERMINAL_FAILURE
+    assert "71ec18a4d172" in last.message
+    assert counters.work_retries == 0, "never spends the ordinary work-retry budget"
+
+
 def test_usage_limit_kill_waits_instead_of_retrying_or_dying():
     """#1461: a usage-limit kill must WAIT (not retry, not die/escalate) —
     retrying before the reset just burns the same exhausted budget and fails

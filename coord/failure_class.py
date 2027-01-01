@@ -229,6 +229,45 @@ def counts_against_work_budget(classification: FailureClassification) -> bool:
     return classification.is_work
 
 
+# ── worktree collision ──────────────────────────────────────────────────────
+
+# `coord.agent`'s `_git_worktree_add` raises (and `_free_branch_in_worktrees`
+# separately logs) this shape whenever a dispatch collides with a worktree
+# another assignment still holds — e.g. "cannot create a worktree for branch
+# '<branch>': the conflicting worktree '<path>' belongs to assignment
+# '<aid>', which is still live (RUNNING/PENDING or an active tmux session).
+# Refusing to remove it (#3912) — re-dispatch once that assignment
+# finishes." This is the ONE pattern for that question ("is this refusal a
+# worktree collision, and who holds it?") — `coord.drive`'s retry/fix-budget
+# accounting and `coord gates`'s rendered reason both read a row's failure
+# text and must agree on the answer, so both import this rather than keep
+# their own copy (#2096, #4538 review: two independently-tuned regexes had
+# drifted apart and could disagree on the same row).
+#
+# The `(#3670|#3912)` tag is OPTIONAL: it is present on every real refusal
+# text today, but matching without it keeps this a superset of the narrower
+# pattern `coord.drive` used before this was unified, rather than a strict
+# ANDing of the two that could silently stop matching a real refusal whose
+# tag wording drifts later.
+WORKTREE_COLLISION_RE = re.compile(
+    r"assignment ['\"](?P<holder>[^'\"]+)['\"][^.]*?\bstill live\b"
+    r"(?:.*?\((#3670|#3912)\))?",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def worktree_collision_holder(reason: str | None) -> str | None:
+    """The still-live holder assignment id named in *reason*'s
+    worktree-collision refusal text, or ``None`` when *reason* does not
+    carry that signature — including an ordinary test/code failure, a
+    machine fault, a silent-death classification, or any other failure
+    text that names no holder at all."""
+    if not reason:
+        return None
+    match = WORKTREE_COLLISION_RE.search(reason)
+    return match.group("holder") if match else None
+
+
 # Wire-format tokens for a Claude API server error. Anchored on the literal
 # field/type names the CLI and the SDK emit, so a work-failure summary that
 # happens to contain a three-digit number never matches.
