@@ -3372,6 +3372,8 @@ def _worktree_assignment_is_live(
     assignment_id: str,
     assignments: "dict[str, AgentAssignment] | None",
     protect_set: "set[str] | None" = None,
+    *,
+    process_alive: "Callable[[str], bool] | None" = None,
 ) -> bool:
     """True when *assignment_id*'s worktree is still genuinely in use (#3670).
 
@@ -3409,13 +3411,61 @@ def _worktree_assignment_is_live(
     its worktree deleted out from under its live ``pytest`` subprocess
     mid-run (coord#3670) — the Test verdict that produced was then recorded
     as a plain ``failed``, not the infra outage it actually was.
+
+    *process_alive* (#4536) double-checks a ``RUNNING`` status against OS
+    ground truth before trusting it. ``_reap`` only flips ``status`` out of
+    ``RUNNING`` in the lock block right before it pops the assignment's
+    ``Popen`` out of ``self._processes`` (see ``_reap``'s own "updating
+    status" comment) — but if anything between the worker's process exiting
+    and that block raises, ``_reap_guarded`` logs and swallows it and the
+    thread dies there, leaving ``status`` stuck at ``RUNNING`` forever: a
+    stale "active" entry for a holder that is, in fact, gone and will never
+    finish on its own (the claude-coordinator#4511 incident). Passing a
+    callable that asks the OS directly (``proc.poll() is None``) catches
+    exactly that case and lets the genuinely-dead holder fall through to the
+    same force-remove-and-retry path a merely-absent record already takes,
+    rather than refusing a collision that will never clear. ``None`` (the
+    default — every caller without a process table to hand, e.g. the
+    interactive-launcher call site) skips the double-check and trusts the
+    in-memory status alone, exactly as before this parameter existed. Never
+    consulted for ``PENDING`` — a pending assignment has no ``Popen`` yet
+    (it hasn't been spawned), so there is nothing for *process_alive* to
+    confirm and calling it would misread "not started yet" as "already
+    dead".
     """
     a = (assignments or {}).get(assignment_id)
     if a is not None and a.status in (RUNNING, PENDING):
-        return True
+        if a.status != RUNNING or process_alive is None or process_alive(assignment_id):
+            return True
     if protect_set and assignment_id in protect_set:
         return True
     return AgentServer._tmux_session_alive(assignment_id)
+
+
+# #4536: matches the `_GitError` message `_git_worktree_add` raises when
+# `_worktree_assignment_is_live` (#3912) refuses to remove a conflicting
+# worktree — "...the conflicting worktree '<path>' belongs to assignment
+# '<aid>', which is still live (RUNNING/PENDING or an active tmux session).
+# Refusing to remove it (#3912) — re-dispatch once that assignment
+# finishes." Anchored on "belongs to assignment" + "still live" + the
+# "(#3912)" tag together, never a loose word like "live" alone, so a
+# genuine git failure whose own text happens to mention an assignment id
+# is never misread as this specific refusal.
+_WORKTREE_COLLISION_ERROR_RE = re.compile(
+    r"belongs\s+to\s+assignment\s+['\"](?P<holder>[^'\"]+)['\"][^.]*?"
+    r"\bstill\s+live\b.*?\(#3912\)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _worktree_collision_holder_from_error(text: str) -> str | None:
+    """The still-live holder assignment id, if *text* is the #3912 worktree-
+    collision refusal `_git_worktree_add` raises — else ``None`` for any
+    other `_GitError`/`OSError` `assign()` catches (a bad branch name, a
+    full disk, the #1693 base-checkout collision, ...).
+    """
+    m = _WORKTREE_COLLISION_ERROR_RE.search(text)
+    return m.group("holder") if m else None
 
 
 def _free_branch_in_worktrees(
@@ -3425,6 +3475,7 @@ def _free_branch_in_worktrees(
     *,
     log_path: str | None = None,
     assignments: "dict[str, AgentAssignment] | None" = None,
+    process_alive: "Callable[[str], bool] | None" = None,
 ) -> None:
     """Remove any worktree that has *branch_name* checked out, except *exclude_path*.
 
@@ -3447,6 +3498,10 @@ def _free_branch_in_worktrees(
     caller's `worktree add` surfaces the resulting collision exactly like
     any other removal failure below, which is accurate — the branch
     genuinely is still held by a live worker.
+
+    *process_alive* (#4536) is forwarded to :func:`_worktree_assignment_is_live`
+    unchanged — see that function's docstring for why a ``RUNNING`` status
+    alone is not always trustworthy.
 
     Silently tolerates git errors — if the list or removal fails, the
     subsequent ``worktree add`` will still surface a clear error.
@@ -3515,7 +3570,9 @@ def _free_branch_in_worktrees(
         # place it at `<state_dir>/worktrees/<assignment_id>/`), so the
         # basename IS the lookup key.
         wt_assignment_id = Path(wt_path).name
-        if _worktree_assignment_is_live(wt_assignment_id, assignments):
+        if _worktree_assignment_is_live(
+            wt_assignment_id, assignments, process_alive=process_alive
+        ):
             if log_path:
                 _append_log_line(
                     log_path,
@@ -3881,6 +3938,7 @@ def _git_worktree_add(
     default_branch: str | None = None,
     assignments: "dict[str, AgentAssignment] | None" = None,
     assignment_id: str | None = None,
+    process_alive: "Callable[[str], bool] | None" = None,
 ) -> None:
     """Run ``git worktree add <add_args>``, retrying once on a branch collision.
 
@@ -3905,6 +3963,10 @@ def _git_worktree_add(
     falls back to the tmux-session check alone inside
     :func:`_worktree_assignment_is_live` — still strictly safer than no
     check at all.
+
+    *process_alive* (#4536, optional) is forwarded to
+    :func:`_worktree_assignment_is_live` unchanged — see that function's
+    docstring for why a ``RUNNING`` status alone is not always trustworthy.
 
     *assignment_id* (optional) is THIS dispatch's own assignment id — when
     the conflicting worktree's name matches it, the liveness check is
@@ -4089,7 +4151,9 @@ def _git_worktree_add(
     conflicting_assignment_id = Path(conflicting_path).name
     if (
         conflicting_assignment_id != assignment_id
-        and _worktree_assignment_is_live(conflicting_assignment_id, assignments)
+        and _worktree_assignment_is_live(
+            conflicting_assignment_id, assignments, process_alive=process_alive
+        )
     ):
         if log_path:
             _append_log_line(
@@ -4524,6 +4588,20 @@ class AgentAssignment:
     # internally, and finished cleanly (its LAST `result` event carries no
     # `is_error`, so this never fires for it).
     api_error_reason: str | None = None
+    # #4536: set when `assign()`'s worktree setup was refused because a
+    # SIBLING assignment still holds the branch's worktree — the #3670/#3912
+    # collision refusal (`_free_branch_in_worktrees` / `_git_worktree_add`).
+    # Carries the still-live holder's assignment id, so a consumer can read
+    # it directly instead of re-deriving it from `error` text. `None` on
+    # every other outcome, including every OTHER `_GitError`/`OSError` this
+    # same except-clause catches (a bad branch name, a full disk, a base-
+    # checkout collision) — those stay generic "worktree setup failed"
+    # failures with no holder to name. This refusal is temporary (it clears
+    # the moment the holder assignment finishes), unlike a genuine setup
+    # failure, which is why it gets its own field and its own
+    # `coord.failure_class.KIND_WORKTREE_COLLISION` classification rather
+    # than folding into `zero_commit_reason`-style generic setup failures.
+    worktree_collision_reason: str | None = None
     # #1797: set when `_reap`'s belt-and-suspenders `git push` raised an
     # AUTH-SHAPED error (see `_is_auth_push_failure`) — captures the raw
     # error text, e.g. "remote: Invalid username or token. Password
@@ -9923,6 +10001,43 @@ class AgentServer:
                     return current_path
         return None
 
+    def _process_is_alive(self, assignment_id: str) -> bool:
+        """True only when a live ``Popen`` is still tracked for
+        *assignment_id* (#4536).
+
+        Ground truth for whether the OS process `_reap`'s own wait loop is
+        watching has actually exited yet — a check ON the in-memory
+        ``AgentAssignment.status`` flag :func:`_worktree_assignment_is_live`
+        reads first, not a replacement for it. In steady state
+        the two always agree: ``_spawn`` sets ``status = RUNNING`` and
+        registers the ``Popen`` in ``self._processes`` together under the
+        same lock, and ``_reap`` flips ``status`` out of ``RUNNING`` and
+        pops the ``Popen`` together under the same lock too (see its
+        "updating status" comment). They can only disagree when something
+        between the worker's process exiting and that final lock block
+        raises — `_reap_guarded` logs and swallows the exception and the
+        reap thread dies there, leaving ``status`` stuck at ``RUNNING``
+        with no ``Popen`` ever un-registered: a stale "active" entry for a
+        holder that is, in fact, gone and will never finish on its own.
+
+        ``proc.poll()`` is the non-blocking way to ask "has this child
+        already exited" without reaping it out from under `_reap`'s own
+        wait loop (which still owns the eventual ``proc.wait()``/exit-code
+        read) — it only reports a cached exit status once the OS has
+        already recorded one, never blocks, and is safe to call from any
+        thread.  No ``Popen`` registered at all (``None``) is read the same
+        way as an already-exited one: every call site only ever reaches
+        this function when ``status`` claims ``RUNNING``, and ``RUNNING``
+        is set only alongside registering a ``Popen`` under the same lock
+        — so a ``RUNNING`` status with no matching ``Popen`` is itself
+        already the inconsistency this function exists to catch.
+        """
+        with self._lock:
+            proc = self._processes.get(assignment_id)
+        if proc is None:
+            return False
+        return proc.poll() is None
+
     @staticmethod
     def _tmux_session_alive(assignment_id: str) -> bool:
         """Return True when a ``coord-<assignment_id>`` tmux session is
@@ -10237,16 +10352,20 @@ class AgentServer:
             # #3670 review: one shared "is this worktree still live"
             # question (`_worktree_assignment_is_live`), also asked by
             # `_free_branch_in_worktrees` — checks, in cheapest-first
-            # order: the in-memory RUNNING/PENDING status, the
-            # coordinator-supplied `protect_set` (#1295 second-tier guard —
-            # the agent may have restarted and lost its in-memory record
-            # for a worker whose interactive session is still up), and
-            # finally the `coord-<assignment_id>` tmux session probe (#1295
-            # agent-local live-session guard — an operator's pane can
-            # outlive its assignment record; `_tmux_session_alive` failures
-            # collapse to False so the check never raises out of this
-            # loop).
-            if _worktree_assignment_is_live(assignment_id, assignments, protect_set):
+            # order: the in-memory RUNNING/PENDING status (double-checked
+            # against `self._process_is_alive` for #4536's stale-RUNNING
+            # case), the coordinator-supplied `protect_set` (#1295
+            # second-tier guard — the agent may have restarted and lost its
+            # in-memory record for a worker whose interactive session is
+            # still up), and finally the `coord-<assignment_id>` tmux
+            # session probe (#1295 agent-local live-session guard — an
+            # operator's pane can outlive its assignment record;
+            # `_tmux_session_alive` failures collapse to False so the check
+            # never raises out of this loop).
+            if _worktree_assignment_is_live(
+                assignment_id, assignments, protect_set,
+                process_alive=self._process_is_alive,
+            ):
                 kept += 1
                 continue
 
@@ -11151,7 +11270,28 @@ class AgentServer:
             worktree_path = self._setup_worktree(assignment, repo_path)
         except (_GitError, OSError) as e:
             assignment.status = FAILED
-            assignment.error = f"worktree setup failed: {e}"
+            # #4536: give the #3670/#3912 collision refusal its own
+            # classification instead of folding it into the generic
+            # "worktree setup failed" bucket below — that bucket reads as a
+            # permanent environment break (`coord.failure_class.KIND_SETUP`),
+            # but a collision clears on its own the moment the holder
+            # assignment finishes. `worktree_collision_reason` carries the
+            # holder's assignment id in a stable, greppable shape for any
+            # direct consumer; `error`'s own text still embeds the full
+            # original message (unconditionally scanned by
+            # `coord.failure_class.classify_failure` and by `coord gates`'
+            # own `_worktree_collision_holder`), so neither loses
+            # information relative to the other.
+            holder = _worktree_collision_holder_from_error(str(e))
+            if holder is not None:
+                assignment.worktree_collision_reason = (
+                    f"worktree collision: blocked by still-live assignment "
+                    f"{holder!r}, which holds this branch's worktree "
+                    f"(#3670/#3912): {e}"
+                )
+                assignment.error = assignment.worktree_collision_reason
+            else:
+                assignment.error = f"worktree setup failed: {e}"
             assignment.finished_at = time.time()
             with self._lock:
                 self._assignments[assignment.id] = assignment
@@ -11576,13 +11716,16 @@ class AgentServer:
         # #3670: pass a snapshot of `self._assignments` so the eviction can
         # refuse to remove a worktree whose assignment is still RUNNING/
         # PENDING — see `_worktree_assignment_is_live`'s docstring for the
-        # incident this closes.
+        # incident this closes. `process_alive=self._process_is_alive`
+        # (#4536) double-checks a stale RUNNING snapshot entry against OS
+        # ground truth before trusting it.
         with self._lock:
             _live_assignments = dict(self._assignments)
         _free_branch_in_worktrees(
             repo_path, branch_name, str(worktree_path),
             log_path=assignment.log_path,
             assignments=_live_assignments,
+            process_alive=self._process_is_alive,
         )
 
         if origin_has_branch:
@@ -11596,6 +11739,7 @@ class AgentServer:
                 default_branch=default_branch,
                 assignments=_live_assignments,
                 assignment_id=assignment.id,
+                process_alive=self._process_is_alive,
             )
         elif local_has_branch and not has_origin:
             # Local-only repo (no remote) — reuse the local branch as before.
@@ -11606,6 +11750,7 @@ class AgentServer:
                 default_branch=default_branch,
                 assignments=_live_assignments,
                 assignment_id=assignment.id,
+                process_alive=self._process_is_alive,
             )
         else:
             # Fresh branch, OR an untrusted local-only leftover in a repo that
@@ -11632,6 +11777,7 @@ class AgentServer:
                 default_branch=default_branch,
                 assignments=_live_assignments,
                 assignment_id=assignment.id,
+                process_alive=self._process_is_alive,
             )
 
         # #1468: default this worktree's `pull.rebase` to true — see

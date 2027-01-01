@@ -37,6 +37,7 @@ from coord.failure_class import (
     KIND_SILENT,
     KIND_USAGE_LIMIT,
     KIND_WORK,
+    KIND_WORKTREE_COLLISION,
     WORK,
     FailureClassification,
     classify_failure,
@@ -418,6 +419,60 @@ class TestClassifySetup:
         c = classify_failure(failure_reason=reason)
         assert c.failure_class == WORK
         assert c.kind == KIND_WORK
+
+
+# ── #4536: the #3670/#3912 worktree-collision refusal — a SIBLING
+# assignment still holds the branch's worktree — classifies environmental
+# and distinctly from the generic KIND_SETUP bucket, since it clears on its
+# own once the holder finishes rather than staying permanently broken.
+
+
+class TestClassifyWorktreeCollision:
+    _REASON = (
+        "worktree collision: blocked by still-live assignment "
+        "'71ec18a4d172', which holds this branch's worktree (#3670/#3912): "
+        "cannot create a worktree for branch 'issue-4511-foo': the "
+        "conflicting worktree '/state/worktrees/71ec18a4d172' belongs to "
+        "assignment '71ec18a4d172', which is still live (RUNNING/PENDING "
+        "or an active tmux session). Refusing to remove it (#3912) — "
+        "re-dispatch once that assignment finishes."
+    )
+
+    def test_collision_signature_classifies_environmental(self) -> None:
+        c = classify_failure(failure_reason=self._REASON)
+        assert c.failure_class == ENVIRONMENTAL
+        assert c.kind == KIND_WORKTREE_COLLISION
+
+    def test_collision_names_the_holder(self) -> None:
+        c = classify_failure(failure_reason=self._REASON)
+        assert c.holder == "71ec18a4d172"
+
+    def test_collision_reason_says_environmental_and_names_holder(self) -> None:
+        c = classify_failure(failure_reason=self._REASON)
+        assert "environmental" in c.reason
+        assert "71ec18a4d172" in c.reason
+
+    def test_non_collision_reasons_have_no_holder(self) -> None:
+        c = classify_failure(failure_reason="worktree setup failed: boom")
+        assert c.holder is None
+
+    @pytest.mark.parametrize(
+        "reason",
+        [
+            # Mentions "assignment"/"still live" individually, but not the
+            # anchored #4536 prefix — a genuine test asserting worktree
+            # collision/liveness behaviour must never be reclassified away.
+            "test_worktree_assignment_is_live: assignment 'x' still live",
+            "3 tests failed: test_foo, test_bar (exit code 1)",
+        ],
+    )
+    def test_genuine_failures_are_not_misclassified_as_collision(
+        self, reason: str
+    ) -> None:
+        c = classify_failure(failure_reason=reason)
+        assert c.failure_class == WORK
+        assert c.kind == KIND_WORK
+        assert c.holder is None
 
 
 # ── #4402: the host itself ran out of disk — the OS's own ENOSPC/"No space ─

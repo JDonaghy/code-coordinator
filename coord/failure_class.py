@@ -120,6 +120,16 @@ KIND_SETUP = "setup"
 #: `venv creation failed` — both were the SAME disk-full host, surfaced
 #: nowhere as that root cause until now).
 KIND_DISK = "disk"
+#: #4536: `AgentServer.assign`'s worktree setup was refused because a
+#: SIBLING assignment still holds the branch's worktree (the #3670/#3912
+#: collision refusal) — distinct from `KIND_SETUP` because this one is
+#: known-temporary: it clears on its own the instant the holder assignment
+#: reaches a terminal state, whereas a genuine setup failure (a bad branch
+#: name, a corrupt repo) does not. Carries the still-live holder's
+#: assignment id as `FailureClassification.holder` so a caller (the Test
+#: stage's environmental-retry classifier, the drive's fix/retry path) can
+#: name it without re-parsing the reason text itself.
+KIND_WORKTREE_COLLISION = "worktree_collision"
 KIND_WORK = "work"
 
 #: HTTP statuses from the Claude API that mean "the provider, not the work".
@@ -195,6 +205,9 @@ class FailureClassification:
     signal: str | None = None
     api_status: int | None = None
     reset_at_raw: str | None = None
+    #: #4536: the still-live holder's assignment id, set only when
+    #: ``kind == KIND_WORKTREE_COLLISION``. ``None`` for every other kind.
+    holder: str | None = None
 
     @property
     def is_environmental(self) -> bool:
@@ -208,6 +221,10 @@ class FailureClassification:
     def is_usage_limit(self) -> bool:
         return self.kind == KIND_USAGE_LIMIT
 
+    @property
+    def is_worktree_collision(self) -> bool:
+        return self.kind == KIND_WORKTREE_COLLISION
+
     def to_dict(self) -> dict:
         return {
             "failure_class": self.failure_class,
@@ -216,6 +233,7 @@ class FailureClassification:
             "signal": self.signal,
             "api_status": self.api_status,
             "reset_at_raw": self.reset_at_raw,
+            "holder": self.holder,
         }
 
 
@@ -402,6 +420,24 @@ _SETUP_RE = re.compile(
     re.IGNORECASE,
 )
 
+# #4536: the literal prefix `AgentServer.assign`'s except-clause writes to
+# `AgentAssignment.worktree_collision_reason`/`.error` when `_setup_worktree`
+# failed specifically because a SIBLING assignment still holds the branch's
+# worktree (the #3670/#3912 collision refusal) — "worktree collision:
+# blocked by still-live assignment '<holder>', ...". Agent-authored, never
+# worker prose, so — like `_SETUP_RE` above — safe to scan unconditionally.
+# Checked BEFORE `_SETUP_RE` in `classify_failure` (below) so this more
+# specific, temporary refusal is never folded into the generic permanent
+# "setup failed" bucket, even though both can appear in the same string
+# (this prefix is itself a wrapper around the same underlying `_GitError`
+# text `_SETUP_RE`'s own `"worktree setup failed:"` prefix used to wrap
+# unconditionally, pre-#4536).
+_WORKTREE_COLLISION_RE = re.compile(
+    r"worktree\s+collision\s*:\s*blocked\s+by\s+still-live\s+assignment\s+"
+    r"['\"](?P<holder>[^'\"]+)['\"]",
+    re.IGNORECASE,
+)
+
 # #4402: the OS's own disk-exhaustion errno text — `ENOSPC` is the symbolic
 # name libc/Python raise it under, "No space left on device" is `strerror(28)`
 # verbatim (what `OSError.__str__` renders, and what a shell command's own
@@ -430,6 +466,13 @@ def _environmental_setup(text: str) -> str | None:
     """The matched pre-spawn setup-failure signature, if *text* carries one."""
     m = _SETUP_RE.search(text)
     return m.group(1) if m else None
+
+
+def _worktree_collision_holder(text: str) -> str | None:
+    """The still-live holder assignment id, if *text* carries the #4536
+    worktree-collision refusal signature — else ``None``."""
+    m = _WORKTREE_COLLISION_RE.search(text)
+    return m.group("holder") if m else None
 
 
 def _environmental_disk(text: str) -> str | None:
@@ -569,23 +612,31 @@ def classify_failure(
        (always scanned — coordinator-authored summaries) or in ``result_text``
        (scanned **only** when ``is_error`` is truthy — see the module
        docstring).
-    5. An anchored infra-outage signature (#3670: a Test-stage worktree
+    5. An anchored worktree-collision refusal signature (#4536: a SIBLING
+       assignment still holds the branch's worktree, per the #3670/#3912
+       refusal — known-temporary, unlike a genuine setup failure, since it
+       clears on its own once the holder finishes) in ``failure_reason`` /
+       ``terminal_reason`` — same "coordinator-authored, always scanned"
+       treatment as the wire tokens above, via
+       :func:`_worktree_collision_holder`. Checked BEFORE 6 so this more
+       specific refusal is never folded into the generic setup bucket.
+    6. An anchored infra-outage signature (#3670: a Test-stage worktree
        deleted mid-run, a runner killed before it could report, no exit
        status produced; #3949: the Test-stage command's own setup phase —
        e.g. ``pip install -e .[dev]`` — failing before a single test ran)
        in ``failure_reason`` / ``terminal_reason`` — same
        "coordinator-authored, always scanned" treatment as the wire tokens
        above, via :func:`_environmental_infra`.
-    6. An anchored pre-spawn setup-failure signature (#4018: ``AgentServer
+    7. An anchored pre-spawn setup-failure signature (#4018: ``AgentServer
        .assign``'s worktree setup, or ``_pull_then_spawn``'s dependency
        pull, failing before any worker started) in ``failure_reason`` /
-       ``terminal_reason`` — same treatment as 5, via
+       ``terminal_reason`` — same treatment as 6, via
        :func:`_environmental_setup`.
-    7. An anchored disk-exhaustion signature (#4402: the OS's own
+    8. An anchored disk-exhaustion signature (#4402: the OS's own
        ``ENOSPC``/"No space left on device" errno text — a worker's
        worktree/venv/build step dying because the HOST ran out of disk, not
        because the work is broken) in ``failure_reason`` / ``terminal_reason``
-       — same treatment as 5 and 6, via :func:`_environmental_disk`.
+       — same treatment as 6 and 7, via :func:`_environmental_disk`.
 
     Anything that matches none of those is :data:`WORK`, including the case
     where no evidence was supplied at all. ``is_error=True`` on its own is not
@@ -668,6 +719,21 @@ def classify_failure(
                     "not a defect in the work"
                 ),
                 signal=token,
+            )
+
+        collision_holder = _worktree_collision_holder(text)
+        if collision_holder is not None:
+            return FailureClassification(
+                failure_class=ENVIRONMENTAL,
+                kind=KIND_WORKTREE_COLLISION,
+                reason=(
+                    "environmental (worktree collision): blocked by "
+                    f"still-live assignment {collision_holder!r}, which "
+                    "holds this branch's worktree — not a defect in the "
+                    "work; wait for it to finish, then retry (#3670/#3912)"
+                ),
+                signal=f"worktree_collision_holder={collision_holder}",
+                holder=collision_holder,
             )
 
         infra = _environmental_infra(text)
