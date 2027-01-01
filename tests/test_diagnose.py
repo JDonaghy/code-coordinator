@@ -4105,3 +4105,102 @@ def test_diagnose_review_superseded_leg_with_no_guard_points_at_journal(
         and "bulk review dispatch (#3668)" in f
         for f in res.findings
     ), res.findings
+
+
+# ── `coord gates` names a worktree-collision refusal and its holder ────────
+#
+# A Test leg refused because a sibling assignment still holds the branch's
+# worktree carries that refusal text verbatim in `coord.agent`'s own
+# `_GitError` message — quoting the holder assignment id, "still live", and
+# either "(#3670)" or "(#3912)". Once a row's own `test_reason` carries that
+# text, `coord gates` must name the collision and the holder distinctly
+# rather than rendering the generic "smoke test failed" (or an unexplained
+# silent-death) message every other unparsed failure gets.
+
+
+def test_worktree_collision_holder_extracted_from_agent_error_text() -> None:
+    from coord.commands.gates import _worktree_collision_holder
+
+    reason = (
+        "cannot create a worktree for branch 'issue-42-foo': the "
+        "conflicting worktree '/wt/holder-aid' belongs to assignment "
+        "'holder-aid', which is still live (RUNNING/PENDING or an active "
+        "tmux session). Refusing to remove it (#3912) — re-dispatch once "
+        "that assignment finishes."
+    )
+
+    assert _worktree_collision_holder(reason) == "holder-aid"
+
+
+def test_worktree_collision_holder_none_for_silent_death_text() -> None:
+    """The #1605 silent-death classification names no holder at all — it
+    must not be mistaken for a collision just because it, too, is an
+    unexplained Test-stage failure."""
+    from coord.commands.gates import _worktree_collision_holder
+
+    reason = (
+        "environmental (silent #1605 death): the Test-stage worker died "
+        "without recording any reason — no usage-limit, API, network, or "
+        "infra signal, and no terminal output at all"
+    )
+
+    assert _worktree_collision_holder(reason) is None
+
+
+def test_worktree_collision_holder_none_for_ordinary_work_failure() -> None:
+    from coord.commands.gates import _worktree_collision_holder
+
+    assert _worktree_collision_holder("assertion error in test_foo") is None
+    assert _worktree_collision_holder(None) is None
+
+
+def test_gates_cli_names_worktree_collision_holder_not_smoke_failed(
+    valid_config_path, monkeypatch, coord_db,
+) -> None:
+    """Black-box: `coord gates` on a work row whose `test_reason` carries
+    the #3670/#3912 collision text prints the collision and holder
+    distinctly, never the generic "smoke test failed" wording the same row
+    would otherwise get from `coord.merge_queue.evaluate_smoke_verdict`."""
+    from click.testing import CliRunner
+
+    from coord import github_ops
+    from coord.commands.gates import gates as gates_cmd
+    from coord.models import Assignment, Board
+
+    monkeypatch.setattr(github_ops, "get_issue_state", lambda repo, issue: "open")
+    monkeypatch.setattr(github_ops, "find_pr_for_branch", lambda repo, branch: None)
+    monkeypatch.setattr(github_ops, "pr_is_merged", lambda repo, branch: False)
+
+    work = Assignment(
+        machine_name="laptop", repo_name="api", issue_number=42, issue_title="t",
+        assignment_id="w1", type="work", status="done", branch="issue-42-foo",
+        dispatched_at=1.0,
+        test_state="failed",
+        test_reason=(
+            "cannot create a worktree for branch 'issue-42-foo': the "
+            "conflicting worktree '/wt/holder-aid' belongs to assignment "
+            "'holder-aid', which is still live (RUNNING/PENDING or an "
+            "active tmux session). Refusing to remove it (#3912) — "
+            "re-dispatch once that assignment finishes."
+        ),
+        review_state="done", review_verdict="approve",
+    )
+    review = Assignment(
+        machine_name="server", repo_name="api", issue_number=42, issue_title="t",
+        assignment_id="r1", type="review", status="done",
+        review_of_assignment_id="w1", review_verdict="approve", dispatched_at=2.0,
+    )
+    board = Board(active=[], completed=[work, review])
+    monkeypatch.setattr("coord.state.build_board", lambda: board)
+
+    runner = CliRunner()
+    result = runner.invoke(
+        gates_cmd, ["--config", str(valid_config_path), "api", "42"],
+        catch_exceptions=False,
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "worktree collision" in result.output, result.output
+    assert "'holder-aid'" in result.output, result.output
+    assert "smoke test failed" not in result.output, result.output
+    assert "silent" not in result.output.lower(), result.output
