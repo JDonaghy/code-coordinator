@@ -6447,19 +6447,19 @@ def _iter_deny_patterns(settings: dict) -> list[str]:
 
 
 def _default_deny_settings_files() -> list[Path]:
-    """Production default for :func:`find_blocking_deny_rule`'s
-    *settings_files*: the real ``~/.claude/settings.json`` of whoever's
-    machine this process runs on.
+    """Production default for the real ``~/.claude/settings.json`` of
+    whoever's machine this process runs on.
 
     Factored into its own function (rather than inlining ``Path.home()`` in
     the signature) so it is a single monkeypatchable seam: every caller that
     doesn't pass an explicit ``settings_files`` — :func:`check_worktree_writable`,
-    ``AgentServer.assign()``, and ``coord diagnose --orphan-worktrees`` alike —
-    funnels through here. Tests patch this one function (see
-    ``tests/conftest.py``'s ``_no_worktree_writable_deny_scan``) instead of
-    threading an override through every call site, mirroring how
-    ``_no_agent_health_probe`` stubs ``_fetch_agent_advertised_repos`` rather
-    than parameterizing every ``dispatch_review`` call.
+    ``AgentServer.assign()``, ``coord diagnose --orphan-worktrees``, and
+    :func:`worker_plugin_settings_override` (#4531) alike — funnels through
+    here. Tests patch this one function (see ``tests/conftest.py``'s
+    ``_no_worktree_writable_deny_scan``) instead of threading an override
+    through every call site, mirroring how ``_no_agent_health_probe`` stubs
+    ``_fetch_agent_advertised_repos`` rather than parameterizing every
+    ``dispatch_review`` call.
     """
     return [Path.home() / ".claude" / "settings.json"]
 
@@ -6989,6 +6989,69 @@ def worker_disallowed_tools(spec: AssignmentSpec, allowed_tools: str) -> list[st
     return disallowed_tools
 
 
+def _operator_enabled_plugins(settings_files: Iterable[Path] | None = None) -> dict[str, bool]:
+    """Collect every plugin key the operator has enabled, each mapped to
+    ``False``.
+
+    Claude Code's settings layers merge rather than replace: a higher-scope
+    ``enabledPlugins`` object combines with, rather than overwrites, a
+    lower-scope one, so passing an *empty* ``{"enabledPlugins": {}}``
+    override leaves every already-enabled key untouched. Disabling a plugin
+    requires setting its own key to ``False`` explicitly — this reads the
+    same ``~/.claude/settings.json`` :func:`_default_deny_settings_files`
+    already scans for deny rules and returns exactly the keys needed to do
+    that, for :func:`worker_plugin_settings_override` to turn into an
+    override.
+
+    Best-effort, matching :func:`find_blocking_deny_rule`'s treatment of the
+    same file: a missing file, unreadable file, invalid JSON, or a
+    non-object ``enabledPlugins`` value is skipped rather than raised.
+    """
+    if settings_files is None:
+        settings_files = _default_deny_settings_files()
+    disabled: dict[str, bool] = {}
+    for settings_path in settings_files:
+        try:
+            raw = settings_path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        enabled = data.get("enabledPlugins")
+        if not isinstance(enabled, dict):
+            continue
+        for key in enabled:
+            if isinstance(key, str):
+                disabled[key] = False
+    return disabled
+
+
+def worker_plugin_settings_override(spec: AssignmentSpec) -> str | None:
+    """Return the ``--settings`` JSON value that suppresses this leg's
+    Claude Code plugins, or ``None`` when *spec* opts back in.
+
+    **Single source of truth**, called by both :func:`default_worker_command`
+    and :meth:`coord.providers.claude.ClaudeProvider.build_command` (#4531),
+    mirroring :func:`worker_disallowed_tools`'s shared-function pattern.
+
+    ``spec.worker_plugins`` (from ``Repo.worker_plugins``) is the per-repo
+    opt-in: once set, this returns ``None`` and the caller omits ``--settings``
+    entirely, so the operator's plugins load exactly as they did before this
+    field existed. Otherwise this returns an ``enabledPlugins`` override that
+    maps every plugin key found in the operator's own
+    ``~/.claude/settings.json`` (via :func:`_operator_enabled_plugins`) to
+    ``False`` — not an empty object, which a settings-layer *merge* would
+    leave without effect (see that function's docstring).
+    """
+    if spec.worker_plugins:
+        return None
+    return json.dumps({"enabledPlugins": _operator_enabled_plugins()})
+
+
 def default_worker_command(spec: AssignmentSpec, *, binary: str = DEFAULT_WORKER_BINARY) -> list[str]:
     """Build the argv for invoking the worker on this assignment.
 
@@ -7348,13 +7411,18 @@ def default_worker_command(spec: AssignmentSpec, *, binary: str = DEFAULT_WORKER
     # auto-discovery, unlike `--bare` (see the `--setting-sources` comment
     # above for why `--bare` itself was tried and reverted).
     #
-    # `spec.worker_plugins` (from `Repo.worker_plugins`, #4531) is the
-    # per-repo opt-in: `True` only once that repo's dispatching machine(s)
-    # have a memory budget accounting for the extra footprint, in which case
-    # this override is skipped entirely and the operator's plugins load as
-    # they did before this field existed.
-    if not spec.worker_plugins:
-        argv.extend(["--settings", json.dumps({"enabledPlugins": {}})])
+    # `worker_plugin_settings_override` (not an empty `{"enabledPlugins":
+    # {}}`) is required because Claude Code's settings layers MERGE rather
+    # than replace — an empty override would leave every plugin the operator
+    # already enabled in `~/.claude/settings.json` unchanged. See that
+    # function's docstring. It returns `None` once `spec.worker_plugins`
+    # (from `Repo.worker_plugins`, #4531) opts in: that repo's dispatching
+    # machine(s) have a memory budget accounting for the extra footprint, in
+    # which case this override is skipped entirely and the operator's
+    # plugins load as they did before this field existed.
+    settings_override = worker_plugin_settings_override(spec)
+    if settings_override is not None:
+        argv.extend(["--settings", settings_override])
     if spec.model:
         argv.extend(["--model", spec.model])
     if autocompact_tokens:

@@ -4710,7 +4710,7 @@ def _walk_candidates_and_dispatch(
         # suppresses this Test leg's Claude Code plugins (incl. LSP), the
         # same as `coord.dispatch.dispatch`'s identical wiring for Work/Fix/
         # Review legs.
-        if repo is not None and getattr(repo, "worker_plugins", False):
+        if repo is not None and repo.worker_plugins:
             payload["worker_plugins"] = True
 
         url = f"http://{choice.machine.host}:{AGENT_PORT}/assign"
