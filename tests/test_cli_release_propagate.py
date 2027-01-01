@@ -997,6 +997,86 @@ def test_a_release_cordon_alone_is_not_read_as_an_operator_pause(valid_config_pa
     assert release_cmd._paused_machine_busy(config) == []
 
 
+# ──────────────────────────────────────────────────────────────────────────
+# #4555: an unreachable agent is not the same as an idle one — the board's
+# own assignment rows can lag the real #4303 unreachable-streak tracking
+# (or have already, wrongly, reaped a live worker to `lost`), so
+# `assess_quiescence`'s board scan alone cannot be trusted to say a host has
+# no live legs. `_unreachable_machine_busy` feeds the SAME streak tracking
+# `coord.reconcile`'s own reap threshold reads through the `extra_busy` seam.
+# ──────────────────────────────────────────────────────────────────────────
+
+
+def test_an_unreachable_host_is_visible_in_a_dry_run_plan(
+    valid_config_path, state_dir, no_network, monkeypatch
+):
+    """Acceptance (#4555): `coord release propagate --dry-run` against a
+    fleet where one machine has an open #4303 unreachable streak reports
+    that machine as busy and excludes it from the rollable set, even
+    though the board itself shows no live assignment there — the exact
+    macmini incident shape (quadraui#4130): the agent wedged, the board's
+    `running` row for its worker had not yet been (wrongly) reaped to
+    `lost`, and a dry-run plan read the host as idle anyway."""
+    from coord.reconcile import record_machine_unreachable
+
+    record_machine_unreachable("laptop")
+    _stub_verify(monkeypatch, versions={"laptop": ["0.4.110"], "server": ["0.4.110"]},
+                 daemon="server")
+    result = CliRunner().invoke(
+        main,
+        ["release", "propagate", "--config", str(valid_config_path),
+         "--target", "0.4.111", "--dry-run"],
+    )
+    assert result.exit_code == 0, result.output
+    would_roll_lines = "\n".join(
+        l for l in result.output.splitlines() if "would roll" in l
+    )
+    assert "server" in would_roll_lines
+    assert "laptop" not in would_roll_lines
+    assert "machine unreachable" in result.output
+
+
+def test_an_unreachable_non_daemon_host_defers_alone(
+    valid_config_path, state_dir, no_network, monkeypatch
+):
+    """The same shape as the pause seam above, but for an open #4303
+    streak: `laptop` is unreachable, `server` (the daemon) is not —
+    `server` must roll and verify while `laptop`'s lane records a
+    per-host deferral naming the streak, never attempted."""
+    from coord.reconcile import record_machine_unreachable
+
+    record_machine_unreachable("laptop")
+    calls = _stub_lanes(monkeypatch)
+    _stub_verify(monkeypatch, versions={"laptop": ["0.4.110"], "server": ["0.4.110"]},
+                 daemon="server")
+    result = CliRunner().invoke(
+        main,
+        ["release", "propagate", "--config", str(valid_config_path),
+         "--target", "0.4.111"],
+    )
+    assert result.exit_code == 0, result.output
+    assert any(host == "server" for _lane, host in calls)
+    assert not any(host == "laptop" for _lane, host in calls)
+
+    record = _records(state_dir)[0]
+    assert record["status"] == rp.STATUS_VERIFIED
+    laptop_lane = next(l for l in record["lanes"] if l["host"] == "laptop")
+    assert laptop_lane["lane"] == "-"
+    assert laptop_lane["ok"] is None
+    assert "deferred" in laptop_lane["detail"]
+    assert "machine unreachable" in laptop_lane["detail"]
+
+
+def test_a_fully_reachable_fleet_is_unaffected_by_the_unreachable_seam(
+    valid_config_path
+):
+    """A gate must be able to fail AND to pass cleanly: with no #4303
+    streak recorded for any configured machine, `_unreachable_machine_busy`
+    reports nothing."""
+    config = load_config(str(valid_config_path))
+    assert release_cmd._unreachable_machine_busy(config) == []
+
+
 # ── the roll, the final gate, and the rollback on red ────────────────────
 
 

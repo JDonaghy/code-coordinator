@@ -323,6 +323,42 @@ def _update_local_state(
     release_smoke_claim_if_row_is_smoke_leg(assignment_id)
 
 
+def _restore_running_local_state(*, assignment_id: str, branch: str | None) -> None:
+    """#4555: undo a ``lost``/``unknown`` GUESS once the agent's own
+    ``/status`` reports *assignment_id* as still ``active`` — the worker
+    never actually died, so the board's terminal write was wrong and must
+    be reverted, not layered with a second terminal write.
+
+    Unlike :func:`_update_local_state` (every other writer in this module),
+    this clears ``finished_at`` and ``failure_reason`` back to ``NULL``
+    rather than stamping ``finished_at=now`` — the row is not finishing, it
+    is un-finishing. Leaving either set would have the row read as
+    terminal-with-a-timestamp while ``status`` simultaneously says
+    ``running``, which is indistinguishable from a genuine completion that
+    simply forgot to clear its own failure reason.
+
+    ``branch`` is written only when given (never blanks an already-known
+    branch), same convention :func:`_update_local_state` uses.
+    """
+    from coord.state import get_connection  # noqa: PLC0415
+
+    if not assignment_id:
+        return
+    conn = get_connection()
+    fields = ["status=?", "finished_at=NULL", "failure_reason=NULL"]
+    params: list[object] = ["running"]
+    if branch is not None:
+        fields.append("branch=?")
+        params.append(branch)
+    params.append(assignment_id)
+    sql.execute(
+        conn,
+        f"UPDATE assignments SET {', '.join(fields)} WHERE assignment_id=?",
+        tuple(params),
+    )
+    conn.commit()
+
+
 def _record_notification(
     *, assignment_id: str, event: str, branch: str | None, actor: str = "worker",
 ) -> None:

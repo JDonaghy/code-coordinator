@@ -497,6 +497,54 @@ def _paused_machine_busy(config) -> list:
     return busy
 
 
+def _unreachable_machine_busy(config) -> list:
+    """Machines with an open #4303 unreachable streak, as host-pinned
+    `Busy` signals (#4555).
+
+    The macmini incident (quadraui#4130): the agent wedged (swap full,
+    every connection reset) but its worker kept running. The board's
+    `running` row for that worker had not yet crossed
+    `coord.reconcile.HOST_UNREACHABLE_LOST_MINUTES` into `lost`, so it
+    still showed as an ordinary live assignment — except `coord release
+    propagate --dry-run` read that host as having NO live legs and planned
+    `python@macmini — would roll`, because `assess_quiescence`'s board scan
+    only ever looks at *assignment* rows, never at this module's OWN
+    per-machine liveness tracking. A roll on that plan would have restarted
+    the wedged agent and killed the live worker.
+
+    `coord.reconcile.machine_unreachable_minutes` is the single source of
+    truth for "how long has THIS machine's `/status` been failing" — the
+    same function #4303's own reap threshold and `coord.board_doctor`'s
+    host-unreachable classifier already read (#2096: "one question, one
+    answer") — so this fails CLOSED the moment a streak opens, never
+    waiting for it to cross the `lost` threshold: an unreachable host is
+    busy from the first missed poll, not just once the board gives up on
+    it.
+    """
+    from coord import release_propagate as rp  # noqa: PLC0415
+    from coord.reconcile import machine_unreachable_minutes  # noqa: PLC0415
+
+    machines = list(getattr(config, "machines", ()) or ())
+    busy = []
+    for machine in machines:
+        minutes = machine_unreachable_minutes(machine.name)
+        if minutes is None:
+            continue
+        busy.append(
+            rp.Busy(
+                kind="machine unreachable",
+                subject=machine.name,
+                detail=(
+                    f"`/status` has failed continuously for {minutes:.1f} "
+                    "minute(s) (#4303/#4555) — unreachable is not lost; "
+                    "treat it as busy until a live poll says otherwise"
+                ),
+                host=machine.name,
+            )
+        )
+    return busy
+
+
 def _confirmation_running_busy() -> list:
     """A #2464 out-of-band test confirmation in flight, as a `Busy` signal
     (#2596).
@@ -1376,6 +1424,12 @@ def release_propagate(  # noqa: PLR0912, PLR0915 — a pipeline; the decisions a
     # have happened at all). Feed the same seam so it defers like a live
     # assignment instead of getting reaped.
     extra_busy.extend(_confirmation_running_busy())
+    # #4555: nor can the board scan tell "unreachable" apart from "idle" —
+    # a host whose agent has gone dark still shows no live assignment rows
+    # once the board itself has (wrongly) reaped them to `lost`. Feed the
+    # same #4303 unreachable-streak tracking the reap threshold reads, so
+    # an unreachable host defers a roll instead of reading quiescent.
+    extra_busy.extend(_unreachable_machine_busy(config))
     # #2854: `now` opts this run into the between-legs settle window — a
     # drive-queue row that is `running` but has genuinely had no live
     # assignment on its last-known host for at least the settle window rolls
@@ -4000,6 +4054,7 @@ def _drain(
                 _interactive_session_busy(config)
                 + _paused_machine_busy(config)
                 + _confirmation_running_busy()
+                + _unreachable_machine_busy(config)
             )
         else:
             extra_busy_fetch = lambda: []  # noqa: E731

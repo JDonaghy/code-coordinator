@@ -1216,12 +1216,99 @@ def _reconcile_no_agent_record(
     )
 
 
+def _agent_reports_active(status: dict, assignment_id: str) -> bool:
+    """True when *status*'s ``active`` list still names *assignment_id* (#4555).
+
+    Fails closed on a malformed payload (``active`` missing or not a list):
+    returns ``False`` rather than guessing, the same posture
+    :func:`agent_has_no_record` takes for the opposite question.
+    """
+    active = status.get("active") if isinstance(status, dict) else None
+    if not isinstance(active, list):
+        return False
+    return any(isinstance(e, dict) and e.get("id") == assignment_id for e in active)
+
+
+def _resume_blocked_row_for_assignment(a: Assignment, aid: str) -> bool:
+    """#4555: resume a ``blocked`` drive-queue row whose own ``last_reason``
+    cites *aid* by name — the row gave up specifically because this
+    assignment looked terminal, and :func:`_restore_lost_row_to_running`
+    has just proven that reading false.
+
+    Text-keyed on *aid* deliberately, not on any broader "was this row
+    blocked by a host-unreachable guess" inference: this never
+    second-guesses a block for any OTHER cause (a permanent refusal, a
+    genuine fix-round ceiling earned by a DIFFERENT leg), only the one
+    whose own recorded evidence was just corrected.
+    ``coord.drive_queue._reconcile_blocked`` already owns re-examining a
+    ``blocked`` row's merge-gate cause on every tick; it deliberately never
+    revisits a *permanent* block (#3454) because such a block is never
+    wrong about the WORK. This is narrower and additive: the one case a
+    permanent block CAN be wrong about is the WORKER it was told died.
+
+    Returns whether a row was actually resumed (``False`` when there is no
+    queue entry for this issue, it isn't ``blocked``, or its reason never
+    named this assignment).
+    """
+    if a.type not in WORK_LIKE_TYPES or not a.repo_name or not a.issue_number:
+        return False
+    from coord.state import (  # noqa: PLC0415
+        get_drive_queue_entry,
+        update_drive_queue_entry,
+    )
+
+    entry = get_drive_queue_entry(a.repo_name, a.issue_number)
+    if not entry or entry.get("state") != "blocked":
+        return False
+    if aid not in str(entry.get("last_reason") or ""):
+        return False
+    update_drive_queue_entry(
+        a.repo_name,
+        a.issue_number,
+        state="waiting",
+        last_reason=(
+            f"resumed (#4555) — {aid} was corrected back to `running`; the "
+            "prior block's own cited evidence (that assignment going "
+            "terminal) no longer holds"
+        ),
+    )
+    return True
+
+
+def _restore_lost_row_to_running(a: Assignment, aid: str, restore_running_fn) -> dict:
+    """#4555: flip a ``lost`` host-unreachable GUESS back to ``running`` —
+    the agent's own ``/status`` still lists *aid* as active, so the worker
+    never died; only the board's earlier reap of it did.
+
+    Also resumes any ``blocked`` drive-queue row this specific guess
+    blocked (:func:`_resume_blocked_row_for_assignment`) — see this
+    module's #4555 docstring section for why that is safe.
+    """
+    restore_running_fn(assignment_id=aid, branch=a.branch)
+    resumed = _resume_blocked_row_for_assignment(a, aid)
+    return {
+        "assignment_id": aid,
+        "issue_number": a.issue_number,
+        "repo": a.repo_name,
+        "type": a.type,
+        "from_status": a.status,
+        "to_status": "running",
+        "reason": (
+            "corrected a stale host-unreachable `lost` guess (#4555) — the "
+            "agent's own /status still lists this assignment as active; "
+            "the worker never died, only the board's reap of it was wrong"
+        ),
+        "resumed_drive_queue_row": resumed,
+    }
+
+
 def reconcile_late_agent_reports(
     config: Config,
     *,
     board: Board | None = None,
     agent_status_fn=_query_agent,
     update_state_fn=None,
+    restore_running_fn=None,
     now: float | None = None,
 ) -> list[dict]:
     """#2547: let a late-arriving, authoritative agent completion correct a
@@ -1294,7 +1381,34 @@ def reconcile_late_agent_reports(
        a row a human already reset).
 
     Kept passive per this module's #1616 contract, same as its sibling: it
-    writes state through ``update_state_fn`` and dispatches nothing.
+    writes state through ``update_state_fn`` and dispatches nothing — except
+    for the #4555 ``active`` case immediately below, which is a correction,
+    not a dispatch.
+
+    **#4555 — the worker never died; only the board's ``lost`` guess did.**
+    The #4303 correction above only fires once the agent's *completed*
+    history carries a real verdict for the assignment, which requires the
+    worker to have actually exited. The macmini incident
+    (quadraui#4130) was the other shape: the host went unreachable, its
+    `running` row was guessed `lost`, and when the agent answered again its
+    `/status` still listed the assignment **active** — the worker had never
+    stopped. There is no weaker-evidence guess to out-rank here; an agent
+    reporting a live subprocess for this id is the strongest evidence this
+    module ever sees, stronger even than a `completed` entry (which only
+    proves the worker finished at SOME point, not that it is still going).
+    So this corrects straight back to ``running`` (via *restore_running_fn*,
+    never ``update_state_fn`` — the row is not going terminal, it is
+    un-terminalling) and also resumes any ``blocked`` drive-queue row whose
+    own recorded ``last_reason`` cites this exact assignment id (see
+    :func:`_resume_blocked_row_for_assignment`) — the row gave up BECAUSE
+    this assignment looked dead, and that evidence just collapsed.
+
+    Deliberately scoped to the #4303 ``lost`` guess only, never the
+    no-record guess above: `_reconcile_no_agent_record` already performed
+    its OWN positive disproof against the ``active`` list at guess time, so
+    finding the id active again here would describe a different, far
+    stranger race (the agent's state file reappearing with old data) this
+    pass has no evidence to resolve safely.
 
     Returns one dict per corrected assignment (empty when nothing changed).
     """
@@ -1302,6 +1416,11 @@ def reconcile_late_agent_reports(
         from coord.issue_store import _update_local_state  # noqa: PLC0415
 
         update_state_fn = _update_local_state
+
+    if restore_running_fn is None:
+        from coord.issue_store import _restore_running_local_state  # noqa: PLC0415
+
+        restore_running_fn = _restore_running_local_state
 
     if board is None:
         from coord.state import build_board  # noqa: PLC0415
@@ -1356,6 +1475,16 @@ def reconcile_late_agent_reports(
             None,
         )
         if entry is None:
+            # #4555: a `lost` guess is weaker evidence than the agent's own
+            # `active` list (see this function's #4555 docstring section) —
+            # scoped to that ONE guess, never `_NO_AGENT_RECORD_GUESS_MARKER`
+            # rows, which already disproved `active` at guess time.
+            if HOST_UNREACHABLE_REASON_MARKER in reason and _agent_reports_active(
+                status, aid
+            ):
+                corrected.append(
+                    _restore_lost_row_to_running(a, aid, restore_running_fn)
+                )
             continue  # still no record — nothing to correct with yet
 
         terminal = _AGENT_TERMINAL_STATUS.get(effective_agent_status(entry))
