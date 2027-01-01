@@ -7793,8 +7793,12 @@ def is_dispatch_failure_reason(reason: str | None) -> bool:
 # carried the correctly re-authored work, merged into no branch yet but every
 # CI check green. Relaunching would have, at best, wasted work re-authoring
 # what already existed, at worst clobbered it mid-flight. See the two
-# chokepoints both `coord drive-queue add` and the tick's escalation writer
-# (`coord.commands.drive_queue._blocked_escalation_command`) funnel through.
+# chokepoints the tick's escalation writer
+# (`coord.commands.drive_queue._blocked_escalation_command`) funnels
+# through via `existing_pr_relaunch_remedy`, and `coord drive-queue add`
+# itself funnels through via `existing_pr_add_resume_note` (#4554) — `add`
+# stopped refusing on this account; only the escalation message still
+# recommends a human inspect or merge by hand instead of relaunching.
 
 
 def conventional_branch_patterns(issue: int) -> list[str]:
@@ -7846,12 +7850,21 @@ class ExistingPrMatch:
 def existing_pr_relaunch_remedy(
     repo: str, issue: int, match: "ExistingPrMatch | None"
 ) -> dict[str, str] | None:
-    """#2377/#3539: the option (and `drive-queue add` refusal message)
-    *match* recommends INSTEAD OF a blind ``remove && add`` relaunch — or
-    ``None`` when *match* is ``None`` (no PR on the conventional branch
-    name(s), start fresh) OR when *match* is green but still carries
-    unrecorded gates (#3539 — see below): both ``None`` shapes mean "let
-    this `add` proceed", not "nothing was found".
+    """#2377/#3539: the option a HUMAN reading an escalation message
+    should take INSTEAD OF a blind ``remove && add`` relaunch — or ``None``
+    when *match* is ``None`` (no PR on the conventional branch name(s),
+    start fresh) OR when *match* is green but still carries unrecorded
+    gates (#3539 — see below).
+
+    #4554: `coord drive-queue add` itself no longer consults this function
+    for whether to refuse — it never refuses on an existing PR's account
+    any more (see :func:`existing_pr_add_resume_note`, its replacement for
+    that call site). This function's OWN remaining caller is
+    `coord.commands.drive_queue._blocked_escalation_command`, which still
+    wants exactly this "what should a human do instead" framing for a
+    `blocked`/`oscillating` row's escalation text, where refusing (or
+    recommending a merge) IS the right advice to print. Kept and tested
+    unchanged for that caller; do not widen it back into `add`'s own path.
 
     Three shapes:
 
@@ -7905,6 +7918,76 @@ def existing_pr_relaunch_remedy(
             "relaunching a fresh drive over it."
         ),
     }
+
+
+def existing_pr_add_resume_note(
+    repo: str, issue: int, match: "ExistingPrMatch | None"
+) -> str:
+    """#4554: the INFORMATIONAL note ``coord drive-queue add`` echoes for
+    *match* — never a refusal, unlike :func:`existing_pr_relaunch_remedy`
+    right above, which stays exactly as it was for its one remaining
+    caller, `coord.commands.drive_queue._blocked_escalation_command` (an
+    escalation message read by a HUMAN, who is free to just inspect or
+    merge by hand instead of re-adding).
+
+    `add` itself must never refuse and leave the issue unowned: the
+    quadraui#4102 and quadraui#4139 incidents were exactly `add` refusing a
+    re-add — once on a red PR ("fix it forward"), once on a fully green one
+    ("merge it instead") — which dropped the row entirely and left every
+    dependent chained via `--after` waiting on a prerequisite nothing owned
+    any more. `add` now always queues the row; this only describes what the
+    NEXT dispatch will do with it, for the same reason #3539's resume note
+    exists — so an operator watching the CLI output is not left guessing
+    whether this just launched a brand-new Work leg over the existing PR.
+
+    Safe because `decide()` (`coord/drive.py`) only ever dispatches a fresh
+    Work leg when ``state.work_aid`` is unset — and it is not, for any of
+    these shapes: the PR already exists precisely because a real work (or
+    fix) leg produced it, and that leg's assignment is still on the board
+    regardless of whether the *drive-queue row* was removed (`coord
+    drive-queue remove` only deletes the queue row, never the board's own
+    assignment history — see `coord.state.dequeue_drive_queue`). So the
+    next dispatch resumes on the SAME branch every time; only where it ends
+    up differs, by shape:
+
+    * ``None`` — no PR found; ordinary fresh add, nothing to say.
+    * not `all_green` — CI is red (or still running). `decide()` reads that
+      off the board the same way it reads any other red check on a PR
+      already mid-pipeline, and dispatches a fix forward — never a new Work
+      leg, never a blind relaunch.
+    * `all_green`, `missing_gates` non-empty — #3539's own shape, unchanged:
+      CI is green but Test and/or Review were never recorded; the next
+      dispatch runs only the missing stage(s).
+    * `all_green`, no missing gates — every gate already satisfied;
+      `decide()` walks straight to the Merge stage and dispatches `coord
+      merge --only` itself, with no separate operator step required.
+    """
+    if match is None:
+        return ""
+    if not match.all_green:
+        return (
+            f"\nresuming on existing PR #{match.number} ({match.branch}) — "
+            "CI is not all green; this add will dispatch a fix forward on "
+            "that branch (never a new Work leg) instead of refusing the "
+            "add and leaving the issue unowned (#4554)."
+        )
+    if match.missing_gates:
+        gates_list = " and ".join(match.missing_gates)
+        return (
+            f"\nresuming on existing PR #{match.number} ({match.branch}) — "
+            f"CI is green but {gates_list} "
+            f"{'gate is' if len(match.missing_gates) == 1 else 'gates are'} "
+            "not yet recorded; this add will dispatch only the missing "
+            f"stage(s) on that branch, never a new Work leg (coord "
+            f"gates {repo} {issue} shows the live detail)."
+        )
+    return (
+        f"\nresuming on existing PR #{match.number} ({match.branch}) — "
+        "every check is green and every gate is already clear; this add "
+        "queues the row straight onto the Merge stage — the next dispatch "
+        f"runs `coord merge --only {entry_key(repo, issue)}` itself — "
+        "instead of refusing the add and leaving the issue unowned (#4554)."
+    )
 
 
 @dataclass(frozen=True)
