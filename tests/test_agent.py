@@ -2909,6 +2909,62 @@ def test_default_worker_command_opt_in_skips_plugin_suppression() -> None:
     assert "--settings" not in argv
 
 
+def test_operator_enabled_plugins_maps_each_key_to_false(tmp_path: Path) -> None:
+    """Claude Code's settings layers MERGE, so an empty `enabledPlugins`
+    override leaves an already-enabled plugin untouched — the suppression
+    override must instead carry every currently-enabled key mapped to
+    `False` explicitly."""
+    from coord.agent import _operator_enabled_plugins
+
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({
+        "enabledPlugins": {
+            "rust-analyzer-lsp@claude-plugins-official": True,
+            "pyright-lsp@claude-plugins-official": True,
+        },
+    }))
+
+    assert _operator_enabled_plugins(settings_files=[settings]) == {
+        "rust-analyzer-lsp@claude-plugins-official": False,
+        "pyright-lsp@claude-plugins-official": False,
+    }
+
+
+def test_operator_enabled_plugins_tolerates_missing_or_bad_settings_file(tmp_path: Path) -> None:
+    from coord.agent import _operator_enabled_plugins
+
+    missing = tmp_path / "does-not-exist.json"
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("not json{{{")
+
+    assert _operator_enabled_plugins(settings_files=[missing, bad_json]) == {}
+
+
+def test_default_worker_command_disables_each_enabled_plugin_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end: a real `~/.claude/settings.json` shape with
+    `rust-analyzer-lsp` enabled must come out the other end of
+    `default_worker_command` as an explicit `False` for that key, not an
+    empty object a settings-layer merge would ignore."""
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({
+        "enabledPlugins": {"rust-analyzer-lsp@claude-plugins-official": True},
+    }))
+    monkeypatch.setattr(agent, "_default_deny_settings_files", lambda: [settings])
+
+    spec = AssignmentSpec(
+        repo_name="api", repo_path="/tmp/repo", issue_number=1,
+        issue_title="t", briefing="b",
+    )
+    argv = default_worker_command(spec)
+    value = _settings_flag_value(argv)
+    assert value is not None
+    assert json.loads(value) == {
+        "enabledPlugins": {"rust-analyzer-lsp@claude-plugins-official": False},
+    }
+
+
 def test_default_worker_command_embeds_claude_md_for_work_type(tmp_path: Path) -> None:
     """#2462: added a CLAUDE.md embed into --system-prompt for work-shaped
     legs (originally to compensate for `--bare` disabling ambient

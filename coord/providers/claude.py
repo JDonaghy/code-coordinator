@@ -19,7 +19,6 @@ until then the one-way ``claude → agent`` direction is safe because
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -130,6 +129,7 @@ class ClaudeProvider(Provider):
             _workflow_leg_system_prompt_suffix,
             build_deny_prompt,
             worker_disallowed_tools,
+            worker_plugin_settings_override,
         )
         from coord.review import REVIEWER_SYSTEM_PROMPT  # noqa: PLC0415
         from coord.smoke import SMOKE_SYSTEM_PROMPT  # noqa: PLC0415
@@ -331,9 +331,11 @@ class ClaudeProvider(Provider):
         ]
         # #4531: see the matching comment in default_worker_command — the
         # same "don't load the operator's plugins into a headless leg"
-        # override, transcribed here for build-command parity.
-        if not spec.worker_plugins:
-            argv.extend(["--settings", json.dumps({"enabledPlugins": {}})])
+        # override, via the shared `worker_plugin_settings_override` so the
+        # two builders cannot drift on the override's actual contents.
+        settings_override = worker_plugin_settings_override(spec)
+        if settings_override is not None:
+            argv.extend(["--settings", settings_override])
         if effective_model:
             argv.extend(["--model", effective_model])
         if autocompact_tokens:
