@@ -296,6 +296,17 @@ def _cfg(path: Path):
     return load_config(path)
 
 
+def _fake_ci_store() -> MagicMock:
+    """A ``CiStore`` double exposing only ``is_available``/
+    ``list_checks_for_pr`` — the shape of a backend that predates
+    ``list_all_checks_for_pr`` (#4530). Restricting ``spec`` (rather than a
+    bare ``MagicMock()``) matters here: ``_read_ci``'s
+    ``getattr(store, "list_all_checks_for_pr", None)`` must see a real
+    ``None``, not an auto-vivified, unconfigured ``Mock`` that would shadow
+    the narrowed view these tests configure."""
+    return MagicMock(spec=["is_available", "list_checks_for_pr"])
+
+
 class TestCiReadReasons:
     """``_read_ci`` must name the short-circuit it took. Every one of these
     returned a bare ``None`` before #2091, which the caller rendered as "no
@@ -321,7 +332,7 @@ class TestCiReadReasons:
     def test_no_pr_resolvable(self, ci_config: Path, monkeypatch) -> None:
         from coord.commands.plan_followup import _read_ci
 
-        fake_store = MagicMock()
+        fake_store = _fake_ci_store()
         fake_store.is_available = True
         monkeypatch.setattr("coord.ci_store.build_ci_store", lambda _t, **_kw: fake_store)
         monkeypatch.setattr("coord.github_ops.find_pr_for_branch", lambda *_a: None)
@@ -338,7 +349,7 @@ class TestCiReadReasons:
         fallback. Ask GitHub which PR has this branch as its head instead."""
         from coord.commands.plan_followup import _read_ci
 
-        fake_store = MagicMock()
+        fake_store = _fake_ci_store()
         fake_store.is_available = True
         fake_store.list_checks_for_pr.return_value = [
             _check("e2e smoke (playwright)", "failure")
@@ -357,7 +368,7 @@ class TestCiReadReasons:
     def test_read_raises(self, ci_config: Path, monkeypatch) -> None:
         from coord.commands.plan_followup import _read_ci
 
-        fake_store = MagicMock()
+        fake_store = _fake_ci_store()
         fake_store.is_available = True
         fake_store.list_checks_for_pr.side_effect = RuntimeError("gh exploded")
         monkeypatch.setattr("coord.ci_store.build_ci_store", lambda _t, **_kw: fake_store)
@@ -369,7 +380,7 @@ class TestCiReadReasons:
     def test_no_checks_at_all(self, ci_config: Path, monkeypatch) -> None:
         from coord.commands.plan_followup import _read_ci
 
-        fake_store = MagicMock()
+        fake_store = _fake_ci_store()
         fake_store.is_available = True
         fake_store.list_checks_for_pr.return_value = []
         monkeypatch.setattr("coord.ci_store.build_ci_store", lambda _t, **_kw: fake_store)
@@ -385,7 +396,7 @@ class TestCiReadReasons:
         which the Test gate went green. Pending is not a verdict."""
         from coord.commands.plan_followup import _read_ci
 
-        fake_store = MagicMock()
+        fake_store = _fake_ci_store()
         fake_store.is_available = True
         fake_store.list_checks_for_pr.return_value = [
             _check("e2e smoke (playwright)", None, status="in_progress")
@@ -401,15 +412,103 @@ class TestCiReadReasons:
     ) -> None:
         from coord.commands.plan_followup import _read_ci
 
-        fake_store = MagicMock()
+        fake_store = _fake_ci_store()
         fake_store.is_available = True
         fake_store.list_checks_for_pr.return_value = [_check("build", "success")]
         monkeypatch.setattr("coord.ci_store.build_ci_store", lambda _t, **_kw: fake_store)
+        monkeypatch.setattr(
+            "coord.github_ops.get_pr_head_sha", lambda *_a, **_kw: "deadbeef1234"
+        )
 
         read = _read_ci(_cfg(ci_config), _work())
         assert read.was_read
         assert not read.is_red
         assert read.pr_number == 7
+        # #4530: the evidence behind "nothing red" travels with the read, so
+        # a caller's refusal note can name it rather than asserting a bare
+        # conclusion.
+        assert read.checks_read == 1
+        assert read.head_sha == "deadbeef1234"
+
+
+class TestReadCiDoesNotMissAnAdvisoryOnlyFailure:
+    """#4530 regression: vimcode#2341 / PR #2344. A completed, FAILED check
+    (``Test (macOS native, AppKit)``) sat on the PR for over an hour while
+    ``coord fix`` reported live CI "reported no failing completed check" —
+    read as a green-CI finding when CI was genuinely red.
+
+    Root cause: ``_read_ci`` read ``CiStore.list_checks_for_pr``, which
+    narrows to GitHub branch protection's REQUIRED contexts
+    (``coord.ci_github.GitHubCi.list_checks_for_pr``, #2388/#2446) — a
+    narrowing that exists so the merge gate doesn't block on a merely
+    advisory check. The macOS job wasn't in the required list, so the
+    narrowed view GitHub itself still reports via `gh pr checks` (9 checks:
+    8 completed-success, 1 completed-failure) came back missing exactly the
+    one that failed. This call site isn't the merge gate; it's "is there
+    evidence this branch needs a fix", and a failing advisory check is
+    exactly that evidence."""
+
+    _ALL_NINE = [
+        _check("Test (macOS native, AppKit)", "failure"),
+        _check("Smoke GTK", "success"),
+        _check("Smoke TUI", "success"),
+        _check("Test (Linux x86_64)", "success"),
+        _check("Test (Linux aarch64)", "success"),
+        _check("Build (Windows x86_64)", "success"),
+        _check("Build (Windows arm64)", "success"),
+        _check("Comment-history lint", "success"),
+        _check("Tier-2 spec validation", "success"),
+    ]
+
+    def test_unfiltered_red_check_is_found_even_when_the_narrowed_view_hides_it(
+        self, ci_config: Path, monkeypatch
+    ) -> None:
+        from coord.commands.plan_followup import _read_ci
+
+        fake_store = MagicMock(
+            spec=["is_available", "list_checks_for_pr", "list_all_checks_for_pr"]
+        )
+        fake_store.is_available = True
+        # The narrowed, required-contexts view GitHub's branch protection
+        # actually requires — the macOS job isn't in it, so this is all
+        # green, exactly like the incident's refusal saw.
+        fake_store.list_checks_for_pr.return_value = [
+            c for c in self._ALL_NINE if c.name != "Test (macOS native, AppKit)"
+        ]
+        # The unfiltered view `gh pr checks` reports for the whole PR —
+        # required AND advisory — which DOES carry the failure.
+        fake_store.list_all_checks_for_pr.return_value = self._ALL_NINE
+        monkeypatch.setattr("coord.ci_store.build_ci_store", lambda _t, **_kw: fake_store)
+
+        read = _read_ci(_cfg(ci_config), _work())
+
+        assert read.is_red
+        assert "Test (macOS native, AppKit)" in read.story
+        fake_store.list_all_checks_for_pr.assert_called_once_with("acme/api", 7)
+        # The narrowed view must never even be consulted here — it is a
+        # DIFFERENT, merge-gate-specific question.
+        fake_store.list_checks_for_pr.assert_not_called()
+
+    def test_falls_back_to_the_narrowed_view_when_unfiltered_is_unavailable(
+        self, ci_config: Path, monkeypatch
+    ) -> None:
+        """A ``CiStore`` stand-in that predates ``list_all_checks_for_pr``
+        (a test double, or a backend that hasn't grown it yet) must still
+        work — same optional/duck-typed fallback ``coord.merge_queue``
+        already uses for its own ``ci_summary_all``."""
+        from coord.commands.plan_followup import _read_ci
+
+        fake_store = _fake_ci_store()
+        fake_store.is_available = True
+        fake_store.list_checks_for_pr.return_value = [
+            _check("Test (macOS native, AppKit)", "failure")
+        ]
+        monkeypatch.setattr("coord.ci_store.build_ci_store", lambda _t, **_kw: fake_store)
+
+        read = _read_ci(_cfg(ci_config), _work())
+
+        assert read.is_red
+        assert "Test (macOS native, AppKit)" in read.story
 
 
 class TestFixSurfacesWhyCiWasNotRead:
@@ -433,17 +532,24 @@ class TestFixSurfacesWhyCiWasNotRead:
         self, ci_config: Path, coord_dir: Path, monkeypatch
     ) -> None:
         state_mod.save_board(Board(completed=[_work(test_state="passed", smoke_test="pass")]))
-        fake_store = MagicMock()
+        fake_store = _fake_ci_store()
         fake_store.is_available = True
         fake_store.list_checks_for_pr.return_value = [_check("build", "success")]
         monkeypatch.setattr("coord.ci_store.build_ci_store", lambda _t, **_kw: fake_store)
+        monkeypatch.setattr(
+            "coord.github_ops.get_pr_head_sha", lambda *_a, **_kw: "deadbeef1234"
+        )
 
         result = CliRunner().invoke(
             main, ["fix", "work-abc", "--config", str(ci_config)]
         )
 
         assert result.exit_code != 0
-        assert "was read and reported no failing completed check" in result.output
+        # #4530: the note names the evidence (head commit, check count), not
+        # just the conclusion — an operator can spot a wrong-SHA or
+        # truncated read at a glance instead of taking it on faith.
+        assert "was read (1 check) and reported no failing completed check" in result.output
+        assert "head deadbeef1234" in result.output
         assert "live CI was NOT read" not in result.output
 
 
@@ -463,7 +569,7 @@ class TestStoredPassedVsLiveRedIsAConflict:
         one candidate to check, not as the diagnosis."""
         state_mod.save_board(Board(completed=[_work(test_state="passed", smoke_test="pass")]))
 
-        fake_store = MagicMock()
+        fake_store = _fake_ci_store()
         fake_store.is_available = True
         fake_store.list_checks_for_pr.return_value = [
             _check("e2e smoke (playwright)", "failure")
