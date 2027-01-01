@@ -23,7 +23,6 @@ from __future__ import annotations
 import time
 
 import httpx
-import pytest
 
 from coord.config import Config
 from coord.models import Assignment, Board, Machine, Repo
