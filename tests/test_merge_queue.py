@@ -16494,36 +16494,46 @@ class TestStaleSmokeVerdictReporting:
             test_patch_id="patch-1",
         )
 
-    def test_fresh_baseline_red_skip_still_passes_below_the_streak_limit(self) -> None:
-        """Guard against over-blocking: a repo with no chronic streak must
-        still merge on a fresh, unmoved baseline-red skip."""
+    def test_fresh_baseline_red_skip_is_inconclusive_below_the_streak_limit(self) -> None:
+        """#4532: below the streak limit, a fresh baseline-red skip is no
+        longer an unconditional pass (the #3378/#3386 behaviour this
+        replaces) — it is INCONCLUSIVE. A baseline-red classification
+        proves this Test machine's own merge-base is red, nothing about
+        the branch; claude-coordinator#4511/#4523 is two genuine
+        branch-owned failures on the same SHA, followed by a baseline-red
+        leg whose `"skipped"` verdict read as an unqualified pass and let
+        Review dispatch on a branch that was still broken."""
         board = self._board(completed=[self._baseline_red_skip()])
         entry = _q("w1", target="main")
 
         verdict = mq.evaluate_smoke_verdict(entry, board)
 
-        assert verdict.ok is True
-        assert verdict.kind == mq.SMOKE_OK
+        assert verdict.ok is False
+        assert verdict.kind == mq.SMOKE_BASELINE_RED_INCONCLUSIVE
+        assert verdict.message is not None
+        assert "INCONCLUSIVE" in verdict.message
 
-    def test_baseline_red_skip_is_not_stale_when_base_moves_alone(self) -> None:
+    def test_baseline_red_skip_stays_inconclusive_when_base_moves_alone(self) -> None:
         """Unlike `passed`, a `baseline_red` skip is not re-checked against
         a moved BASE — that check exists to catch a measurement going
         stale, whereas "the base is red" is exactly what this verdict
-        already asserts. Item 3's streak bound covers a chronically-moving
-        red base instead."""
+        already asserts. #4532: the verdict is INCONCLUSIVE either way
+        (never a pass), so a base move changes nothing about the outcome."""
         board = self._board(completed=[self._baseline_red_skip()])
         entry = _q("w1", target="main")
         entry.target_branch_head_sha = "base-new"
 
         verdict = mq.evaluate_smoke_verdict(entry, board)
 
-        assert verdict.ok is True
-        assert verdict.kind == mq.SMOKE_OK
+        assert verdict.ok is False
+        assert verdict.kind == mq.SMOKE_BASELINE_RED_INCONCLUSIVE
 
-    def test_baseline_red_skip_goes_stale_when_branch_content_changed(self) -> None:
-        """#3386 item 4: the live defect on #3376 — a skip cited from a
-        since-superseded assignment (a fix round pushed new commits) no
-        longer describes what is actually on the branch."""
+    def test_baseline_red_skip_stays_inconclusive_when_branch_content_changed(self) -> None:
+        """#4532: a baseline-red skip never reaches the #1479 branch-content
+        staleness check at all (the `SMOKE_BASELINE_RED_INCONCLUSIVE` return
+        fires first, unconditionally) — content changing doesn't make an
+        already-inconclusive verdict WORSE; `dispatch_pending_smoke` treats
+        both `SMOKE_STALE` and this kind as equally re-dispatchable."""
         board = self._board(completed=[self._baseline_red_skip()])
         entry = _q("w1", target="main")
         entry.branch_head_sha = "branch-new"    # new commit pushed
@@ -16532,8 +16542,72 @@ class TestStaleSmokeVerdictReporting:
         verdict = mq.evaluate_smoke_verdict(entry, board)
 
         assert verdict.ok is False
-        assert verdict.kind == mq.SMOKE_STALE
-        assert verdict.anchor == "branch"
+        assert verdict.kind == mq.SMOKE_BASELINE_RED_INCONCLUSIVE
+
+    def test_incident_4511_sequence_never_reads_as_passed_or_dispatches_review(
+        self,
+    ) -> None:
+        """#4532 regression, replaying the claude-coordinator#4511/#4523
+        incident on one work row's `test_state`/`test_confirmation`: two
+        genuine branch-owned Test failures (`GateSnapshot doesn't
+        implement [...]`), then a baseline-red (#2170) leg on the SAME SHA
+        (nothing pushed in between — `record_test_verdict` only ever writes
+        the row's CURRENT columns, so the row's final state after the third
+        leg is exactly what both gates read). Before #4532 the merge gate
+        read the fresh "skipped"/"baseline_red" row as `ok=True` — an
+        unqualified pass that masked the two real failures underneath it —
+        and the review-dispatch order gate read the same row's bare
+        `test_state="skipped"` as satisfied, dispatching Review on a branch
+        that was still broken.
+        """
+        from coord.review import bulk_review_eligibility_blockers
+        from coord.state import record_test_verdict
+
+        work = self._tested_work()
+        work.test_state = None  # no verdict yet
+
+        # Leg 1 and leg 2: genuine branch-owned failures.
+        for _ in range(2):
+            record_test_verdict(
+                assignment_id=work.assignment_id,
+                test_state="failed",
+                test_reason=(
+                    "GateSnapshot doesn't implement "
+                    "['repo_allows_rebase_merge', 'update_pr_branch'] — "
+                    "baseline re-run: every failing test PASSES on the "
+                    "merge-base, the branch owns this failure"
+                ),
+            )
+            work.test_state = "failed"
+
+        # Leg 3: the SAME SHA, now baseline-red.
+        record_test_verdict(
+            assignment_id=work.assignment_id,
+            test_state="skipped",
+            test_reason=(
+                "baseline-red (#2170): all 31 failing test(s) fail "
+                "identically on the merge-base"
+            ),
+            test_confirmation="baseline_red",
+        )
+        work.test_state = "skipped"
+        work.test_confirmation = "baseline_red"
+
+        board = self._board(completed=[work])
+        entry = _q(work.assignment_id, target="main")
+
+        verdict = mq.evaluate_smoke_verdict(entry, board)
+        assert verdict.ok is False
+        assert verdict.kind == mq.SMOKE_BASELINE_RED_INCONCLUSIVE
+
+        work.review_state = None
+        reasons = bulk_review_eligibility_blockers(work, board, gate_test=True)
+        assert reasons, (
+            "Review must stay held — the only verdict on this SHA is a "
+            "baseline-red classification, not genuine evidence the branch "
+            "is fine"
+        )
+        assert any("baseline-red" in r for r in reasons)
 
     def test_baseline_red_skip_blocked_after_consecutive_streak_limit(self) -> None:
         """#3386 item 3, the headline: a repo that has racked up

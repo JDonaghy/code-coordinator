@@ -53,7 +53,6 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 from coord.confirm_test import (
-    TEST_CONFIRMATION_BASELINE_RED,
     TEST_CONFIRMATION_NATIVE_UNVERIFIED,
     TEST_CONFIRMATION_UNCONFIRMED,
 )
@@ -1263,12 +1262,21 @@ def format_gate_report(report: GateReport) -> str:
                 # this column, ...) both stay silent, matching today's output
                 # exactly; only the two cases worth an operator's attention
                 # get an annotation.
+                # #4532: a `TEST_CONFIRMATION_BASELINE_RED` row can no
+                # longer reach this `test.ok` branch at all —
+                # `coord.merge_queue.evaluate_smoke_verdict` now reports
+                # `SMOKE_BASELINE_RED_INCONCLUSIVE` (`ok=False`) for exactly
+                # that confirmation, below the streak limit, and
+                # `SMOKE_BASELINE_RED_BLOCKED` (also `ok=False`) above it —
+                # so there is no longer a baseline-red suffix to print here;
+                # the BLOCKED rendering further down carries the real
+                # explanation instead. A bare "test : passed" must never
+                # again be the only thing printed for a verdict whose only
+                # support is a baseline-red leg.
                 confirmation = _row_test_confirmation(report, test.assignment_id)
                 suffix = ""
                 if confirmation == TEST_CONFIRMATION_UNCONFIRMED:
                     suffix = " (UNCONFIRMED — suite never ran)"
-                elif confirmation == TEST_CONFIRMATION_BASELINE_RED:
-                    suffix = " (baseline-red — branch not at fault, #2170)"
                 elif confirmation == TEST_CONFIRMATION_NATIVE_UNVERIFIED:
                     # #3455: this leg ran on a machine that declares only the
                     # bare/build side of a required capability (e.g. a

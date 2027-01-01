@@ -2913,6 +2913,26 @@ SMOKE_UNKNOWN = "unknown"
 SMOKE_BASELINE_RED_BLOCKED = "baseline_red_blocked"
 SMOKE_FAILED = "failed"
 
+# #4532: a SEVENTH (sixth is SMOKE_FAILED above, fifth historically) —
+# SMOKE_BASELINE_RED_INCONCLUSIVE. A fresh `baseline_red`-confirmed skip
+# (#2170) BELOW the #3386 streak limit used to fall straight through to
+# SMOKE_OK: "the branch is not at fault" got read as "the branch passed",
+# which is not the same claim. A baseline-red classification proves the
+# TEST MACHINE's own merge-base is red — it proves nothing about the
+# branch, favorable or not, and a branch that genuinely broke something can
+# sit behind it unnoticed (claude-coordinator#4511/#4523: two real
+# branch-owned failures were followed by a baseline-red leg whose "skipped"
+# verdict read as an unqualified pass, and Review dispatched on a branch
+# that was still broken). This kind keeps the gate CLOSED (``ok=False``)
+# without claiming a failure either — the merge/review gates hold for a
+# genuine verdict, and `coord.smoke.dispatch_pending_smoke` treats it as
+# re-dispatchable (mirroring :data:`SMOKE_STALE`), preferring a machine
+# other than the one that just returned red. Only once the streak exceeds
+# `coord.state.BASELINE_RED_STREAK_LIMIT` does this escalate to the harder
+# :data:`SMOKE_BASELINE_RED_BLOCKED` refusal, which surfaces the repo-wide
+# problem to a human instead of retrying forever.
+SMOKE_BASELINE_RED_INCONCLUSIVE = "baseline_red_inconclusive"
+
 
 def _short_sha(sha: str | None) -> str:
     """7-char display form of *sha*, or ``"unknown"`` when it isn't known."""
@@ -2957,6 +2977,7 @@ class SmokeVerdictStatus:
 
     ok: bool
     kind: str  # SMOKE_OK | SMOKE_MISSING | SMOKE_STALE | SMOKE_UNKNOWN | SMOKE_FAILED
+    # | SMOKE_BASELINE_RED_BLOCKED | SMOKE_BASELINE_RED_INCONCLUSIVE
     assignment_id: str | None = None
     anchor: str | None = None  # "base" | "branch" | "run" (SMOKE_STALE/SMOKE_UNKNOWN only)
     recorded_sha: str | None = None
@@ -2994,6 +3015,8 @@ class SmokeVerdictStatus:
                 f"{self.baseline_red_streak} consecutive baseline-red "
                 "classifications — merge base needs fixing (#3386)"
             )
+        if self.kind == SMOKE_BASELINE_RED_INCONCLUSIVE:
+            return "test verdict inconclusive (baseline-red — #4532)"
         if self.kind == SMOKE_STALE:
             if self.anchor == "run":
                 return (
@@ -3039,6 +3062,21 @@ class SmokeVerdictStatus:
                 "baseline-red (#2170) classifications on this repo with no "
                 "genuine passed verdict in between — the merge base itself "
                 "needs fixing, not another branch (#3386)"
+            )
+        if self.kind == SMOKE_BASELINE_RED_INCONCLUSIVE:
+            # #4532: distinct from SMOKE_BASELINE_RED_BLOCKED's message
+            # above — this is NOT yet a repo-wide refusal, just a verdict
+            # that proved nothing about the branch. Never rendered as
+            # "passed": `coord gates`/`coord merge --plan` only print that
+            # word on `ok=True`, which this deliberately is not.
+            aid = self.assignment_id or "<assignment>"
+            return (
+                "smoke test is INCONCLUSIVE: the only verdict recorded is a "
+                "baseline-red (#2170) classification — this Test machine's "
+                "own merge-base is red, which proves nothing about the "
+                "branch (#4532). Re-dispatch Test on a machine with a "
+                "healthy baseline, or once a real result lands, `coord "
+                f"test {aid} --passed`"
             )
         if self.kind == SMOKE_STALE:
             aid = self.assignment_id or "<assignment>"
@@ -5584,6 +5622,25 @@ def evaluate_smoke_verdict(
                     assignment_id=getattr(a, "assignment_id", None),
                     baseline_red_streak=baseline_red_streak(repo_for_streak),
                 )
+            # #4532: NOT past the streak limit, but still not a pass —
+            # falling through to the branch-content check below (and, on a
+            # byte-identical branch, straight to SMOKE_OK) is the actual
+            # defect: a baseline-red classification proves only that THIS
+            # machine's own merge-base is red, nothing about the branch.
+            # claude-coordinator#4511/#4523: two genuine branch-owned Test
+            # failures were followed by a baseline-red leg on the SAME SHA,
+            # whose "skipped" verdict then read as an unqualified pass and
+            # Review dispatched on a branch that was still broken. Returning
+            # here — before the content check — keeps the gate CLOSED
+            # without claiming the branch failed either;
+            # `coord.smoke.dispatch_pending_smoke`/`_test_verdict_is_stale`
+            # treat this kind as re-dispatchable, preferring a different
+            # machine (#4532 item 3) over the one that just returned red.
+            return SmokeVerdictStatus(
+                ok=False,
+                kind=SMOKE_BASELINE_RED_INCONCLUSIVE,
+                assignment_id=getattr(a, "assignment_id", None),
+            )
 
         base_move_spare_reason: str | None = None
         test_base_sha = getattr(a, "test_base_sha", None)
