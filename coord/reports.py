@@ -296,6 +296,12 @@ class ReportDef:
     #: :class:`RowIdentity`; ``None`` means "this report's rows are not
     #: about one issue".
     row_identity: RowIdentity | None = None
+    #: #4541 — optional free-form grouping label for the catalogue sidebar
+    #: (e.g. ``"Activity"``, ``"Queue"``).  ``None`` means ungrouped; a
+    #: client that understands the field puts ungrouped reports in a
+    #: trailing "Other" folder, and a client that predates it ignores the
+    #: key entirely and renders the flat list it always has.
+    group: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Catalogue entry — everything a client needs except the callable."""
@@ -310,6 +316,8 @@ class ReportDef:
             "row_identity": (
                 None if self.row_identity is None else self.row_identity.to_dict()
             ),
+            # #4541: additive grouping label for a tree-shaped catalogue.
+            "group": self.group,
         }
 
 
@@ -5383,6 +5391,7 @@ ISSUE_ACTIVITY = ReportDef(
     # #2454: one row per issue, with `repo`/`issue` naming it — so a client
     # can offer per-row navigation here for free.
     row_identity=RowIdentity(repo_column="repo", issue_column="issue"),
+    group="Activity",
 )
 
 
@@ -5436,6 +5445,7 @@ COMPLETED = ReportDef(
     ),
     run=run_completed,
     row_identity=RowIdentity(repo_column="repo", issue_column="issue"),
+    group="Activity",
 )
 
 
@@ -5460,6 +5470,7 @@ DRIVE_QUEUE_STATUS = ReportDef(
         ),
     ),
     run=run_drive_queue_status,
+    group="Queue",
 )
 
 
@@ -5484,6 +5495,7 @@ DECISIONS = ReportDef(
         ),
     ),
     run=run_decisions,
+    group="Activity",
 )
 
 
@@ -5526,6 +5538,7 @@ USAGE = ReportDef(
         ),
     ),
     run=run_usage,
+    group="Cost and usage",
 )
 
 
@@ -5578,6 +5591,7 @@ QUEUE_OUTCOMES = ReportDef(
         ),
     ),
     run=run_queue_outcomes,
+    group="Queue",
 )
 
 
@@ -5627,6 +5641,7 @@ TREND = ReportDef(
         ),
     ),
     run=run_trend,
+    group="Cost and usage",
 )
 
 
@@ -5692,6 +5707,7 @@ ISSUE_COST = ReportDef(
     ),
     run=run_issue_cost,
     row_identity=RowIdentity(repo_column="repo", issue_column="issue"),
+    group="Cost and usage",
 )
 
 
@@ -5753,6 +5769,7 @@ SCORECARD = ReportDef(
     # Rows are per-repo (plus a fleet total), never about one `(repo, issue)`
     # — same reasoning `usage`'s grouped rows and `trend`'s buckets declare
     # no row_identity.
+    group="Quality and health",
 )
 
 
@@ -5776,6 +5793,7 @@ DEPRECATED_ROUTES = ReportDef(
     ),
     params=(),
     run=run_deprecated_routes,
+    group="Quality and health",
 )
 
 
@@ -7090,6 +7108,7 @@ RELEASE_PARITY_MATRIX = ReportDef(
         ),
     ),
     run=run_release_parity_matrix,
+    group="Quality and health",
 )
 
 

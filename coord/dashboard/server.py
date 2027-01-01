@@ -1153,6 +1153,7 @@ def openapi_spec() -> dict:
             "description": {"type": "string"},
             "params": {"type": "array", "items": report_param_ref},
             "row_identity": {**row_identity_ref, "nullable": True},
+            "group": {"type": "string", "nullable": True},
         },
         "required": ["id", "title", "description", "params"],
     }
