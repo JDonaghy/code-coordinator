@@ -5291,15 +5291,11 @@ def post_transition(transition: Transition, record: dict, entry: dict) -> None:
         # gated on a `review_of_assignment_id` parent this leg doesn't have).
         if transition.event in (EVENT_COMPLETION, EVENT_FAILURE):
             _record_standalone_smoke_leg_verdict(transition, entry)
-        _failure_reason = (
-            entry.get("usage_limit_reason")
-            or entry.get("api_error_reason")
-            or entry.get("push_failure_reason")
-            or entry.get("spend_ceiling_reason")
-            or entry.get("truncation_reason")
-            or entry.get("runtime_ceiling_reason")
-            or entry.get("host_sleep_reason")
+        from coord.failure_class import (  # noqa: PLC0415
+            resolve_terminal_failure_reason,
         )
+
+        _failure_reason = resolve_terminal_failure_reason(entry)
         mark_notified(
             transition.assignment_id,
             transition.event,
@@ -5325,20 +5321,16 @@ def post_transition(transition: Transition, record: dict, entry: dict) -> None:
         #
         # Non-blocking #3039 follow-up: thread the same failure-reason/
         # exit-code pair every other EVENT_FAILURE branch in this function
-        # carries (see the identical `or` chain a few branches down) so an
+        # carries (see the identical helper call a few branches down) so an
         # EVENT_FAILURE sentinel row doesn't land as `status='failed'` with
         # both columns null — `mark_notified` only applies them on an
         # EVENT_FAILURE-flavoured write, so passing them unconditionally is
         # a no-op for every other event.
-        _failure_reason = (
-            entry.get("usage_limit_reason")
-            or entry.get("api_error_reason")
-            or entry.get("push_failure_reason")
-            or entry.get("spend_ceiling_reason")
-            or entry.get("truncation_reason")
-            or entry.get("runtime_ceiling_reason")
-            or entry.get("host_sleep_reason")
+        from coord.failure_class import (  # noqa: PLC0415
+            resolve_terminal_failure_reason,
         )
+
+        _failure_reason = resolve_terminal_failure_reason(entry)
         mark_notified(
             transition.assignment_id,
             transition.event,
@@ -5739,15 +5731,27 @@ def post_transition(transition: Transition, record: dict, entry: dict) -> None:
         # ceiling" / "host sleep detected" instead of leaving the operator to
         # `journalctl | grep suspend`. Mutually exclusive with the other five
         # (see `coord.reconcile.reconcile_completed_assignments`).
-        _failure_reason = (
-            entry.get("usage_limit_reason")
-            or entry.get("api_error_reason")
-            or entry.get("push_failure_reason")
-            or entry.get("spend_ceiling_reason")
-            or entry.get("truncation_reason")
-            or entry.get("runtime_ceiling_reason")
-            or entry.get("host_sleep_reason")
+        # #4537 review: falls back to `entry.get("error")` (via
+        # `resolve_terminal_failure_reason`) when none of the seven
+        # `_reap`-stamped columns fired — the shape of a leg that never
+        # spawned a worker at all, including #4536's worktree-collision
+        # refusal (`AgentServer.assign`'s except-clause sets `error` to the
+        # same collision text it sets `worktree_collision_reason` to).
+        # Without this fallback, `_failure_reason` below is `None` for a
+        # collision-refused leg, `propagate_smoke_terminal_failure`'s
+        # `classify_failure` call never sees the collision text, and the
+        # #3705 silent-death branch misreads the refusal as an environmental
+        # death — exactly incident 1 (claude-coordinator#4513): three
+        # collision refusals burned the whole `ENVIRONMENTAL_SMOKE_RETRY_
+        # BUDGET` and parked the row. `coord.reconcile.
+        # reconcile_completed_assignments` resolves the same way — this
+        # shares that helper so whichever surface observes the terminal
+        # failure first answers the same question the same way.
+        from coord.failure_class import (  # noqa: PLC0415
+            resolve_terminal_failure_reason,
         )
+
+        _failure_reason = resolve_terminal_failure_reason(entry)
         post_failure(
             exit_code=transition.exit_code,
             error=entry.get("error") or _failure_reason or "",
@@ -5926,15 +5930,15 @@ def post_transition(transition: Transition, record: dict, entry: dict) -> None:
         # ceiling" / "host sleep detected" instead of leaving the operator to
         # `journalctl | grep suspend`. Mutually exclusive with the other five
         # (see `coord.reconcile.reconcile_completed_assignments`).
-        _failure_reason = (
-            entry.get("usage_limit_reason")
-            or entry.get("api_error_reason")
-            or entry.get("push_failure_reason")
-            or entry.get("spend_ceiling_reason")
-            or entry.get("truncation_reason")
-            or entry.get("runtime_ceiling_reason")
-            or entry.get("host_sleep_reason")
+        # #4537 review: falls back to `entry.get("error")` (via
+        # `resolve_terminal_failure_reason`) for the same pre-spawn-failure
+        # shape `coord.reconcile.reconcile_completed_assignments` already
+        # falls back for — a worktree-collision refusal (#4536) among them.
+        from coord.failure_class import (  # noqa: PLC0415
+            resolve_terminal_failure_reason,
         )
+
+        _failure_reason = resolve_terminal_failure_reason(entry)
         post_failure(
             exit_code=transition.exit_code,
             error=entry.get("error") or _failure_reason or "",
