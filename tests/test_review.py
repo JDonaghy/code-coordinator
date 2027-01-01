@@ -6823,6 +6823,61 @@ def test_dispatch_scoped_reviews_for_queue_holds_when_fix_round_test_state_not_r
     assert len(dispatched2) == 1
 
 
+def test_dispatch_scoped_reviews_for_queue_holds_for_baseline_red_fix_round(
+    two_machine_config: Config,
+) -> None:
+    """#4532: a DONE fix-round leg whose only Test verdict is a #2170
+    baseline-red skip (``test_state="skipped"``, ``test_confirmation=
+    "baseline_red"``) must NOT satisfy this sweep's Test gate either. This
+    sweep (`dispatch_scoped_reviews_for_queue` via
+    `_intervening_legs_pass_test_gate`) runs on its own schedule,
+    independent of `coord.review.bulk_review_eligibility_blockers` (the
+    bulk pass) and `coord.auto_loop.run_for_fix_transition` — both of
+    which already refuse this shape — and before this fix could win the
+    race against them and dispatch Review on a branch whose Test stage
+    had learned nothing (claude-coordinator#4511/#4523)."""
+    from coord import merge_queue as mq
+
+    work = Assignment(
+        machine_name="laptop", repo_name="api", issue_number=1, issue_title="t",
+        assignment_id="w1", type="work", status="done", branch="issue-1-fix",
+    )
+    prior = _scoped_prior_review()
+    fix_round = Assignment(
+        machine_name="laptop", repo_name="api", issue_number=1,
+        issue_title="[fix-1] t", assignment_id="fix1", type="work",
+        status="done", branch="issue-1-fix", review_of_assignment_id="w1",
+        dispatched_at=200.0, test_state="skipped",
+        test_confirmation="baseline_red",
+    )
+    board = Board(completed=[work, prior, fix_round])
+    entry = _scoped_entry(state=mq.PENDING)
+    entry.branch_head_sha = "newsha"
+    entry.branch_patch_id = "patchid-new"
+
+    client = _FakeHTTPClient({"id": "scoped-baseline-red"})
+    dispatched = dispatch_scoped_reviews_for_queue(
+        board, two_machine_config,
+        queue_items=[entry],
+        http_client=client,
+        diff_fetcher=_scoped_diff_fetcher,
+    )
+    assert dispatched == []
+    assert client.calls == []
+
+    # Once a genuine Test verdict lands, the scoped dispatch proceeds.
+    fix_round.test_state = "passed"
+    fix_round.test_confirmation = None
+    client2 = _FakeHTTPClient({"id": "scoped-test-passed"})
+    dispatched2 = dispatch_scoped_reviews_for_queue(
+        board, two_machine_config,
+        queue_items=[entry],
+        http_client=client2,
+        diff_fetcher=_scoped_diff_fetcher,
+    )
+    assert len(dispatched2) == 1
+
+
 def test_dispatch_scoped_reviews_for_queue_test_gate_off_dispatches_without_test_state(
     repo: Repo,
 ) -> None:

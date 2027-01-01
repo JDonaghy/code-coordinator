@@ -92,6 +92,7 @@ from coord.state import (
     comment_on_issue,
     dismiss_drive_escalation,
     get_merge_reservation,
+    is_baseline_red_confirmed_skip,
     load_ride_along_for_anchor,
     record_uat_verdict,
     release_merge_reservation,
@@ -2913,7 +2914,8 @@ SMOKE_UNKNOWN = "unknown"
 SMOKE_BASELINE_RED_BLOCKED = "baseline_red_blocked"
 SMOKE_FAILED = "failed"
 
-# #4532: a SEVENTH (sixth is SMOKE_FAILED above, fifth historically) —
+# #4532: a new kind alongside SMOKE_OK/SMOKE_MISSING/SMOKE_STALE/
+# SMOKE_UNKNOWN/SMOKE_BASELINE_RED_BLOCKED/SMOKE_FAILED above —
 # SMOKE_BASELINE_RED_INCONCLUSIVE. A fresh `baseline_red`-confirmed skip
 # (#2170) BELOW the #3386 streak limit used to fall straight through to
 # SMOKE_OK: "the branch is not at fault" got read as "the branch passed",
@@ -5574,17 +5576,20 @@ def evaluate_smoke_verdict(
         # this classification already asserts — item 3's streak bound is
         # what covers a chronically-moving red base instead.
         test_confirmation = getattr(a, "test_confirmation", None)
-        # "baseline_red" / "ci_and_worker" mirror `coord.confirm_test.
-        # TEST_CONFIRMATION_BASELINE_RED` / `TEST_CONFIRMATION_CI_AND_WORKER`
-        # — kept as literals (not an import) to avoid a module-level import
-        # of `coord.confirm_test`, which imports `coord.revalidate`, which
-        # imports THIS module. Pinned against drift by
-        # `tests/test_merge_queue.py::TestStaleSmokeVerdictReporting::
-        # test_literal_matches_the_canonical_confirm_test_constant` (and its
-        # `ci_and_worker` sibling).
-        is_baseline_red_skip = (
-            test_state == "skipped" and test_confirmation == "baseline_red"
-        )
+        # #4532: routed through `coord.state.is_baseline_red_confirmed_skip`
+        # — the same predicate `coord.review.bulk_review_eligibility_
+        # blockers` and `coord.gates` use — rather than a second inline
+        # copy of the same two-field check, so they can never drift apart
+        # on what counts as this #2170 bypass shape. `coord.state` is
+        # already imported above; no cycle to avoid here (unlike the
+        # "ci_and_worker" sibling just below, which mirrors `coord.
+        # confirm_test.TEST_CONFIRMATION_CI_AND_WORKER` as a literal
+        # specifically to avoid importing `coord.confirm_test`, which
+        # imports `coord.revalidate`, which imports THIS module). Pinned
+        # against drift by `tests/test_merge_queue.py::
+        # TestStaleSmokeVerdictReporting::
+        # test_literal_matches_the_canonical_confirm_test_constant`.
+        is_baseline_red_skip = is_baseline_red_confirmed_skip(test_state, test_confirmation)
         # #3673 review round 1: a `skipped` verdict recorded by
         # `coord.smoke._gate_covered_by_ci_and_worker_run` is NOT the #1732
         # structural claim either — it is pinned to the exact `test_head_sha`

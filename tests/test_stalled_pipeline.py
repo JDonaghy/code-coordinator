@@ -66,6 +66,7 @@ def _work(
     *,
     status: str = "done",
     test_state: str | None = None,
+    test_confirmation: str | None = None,
     provider_name: str | None = None,
     review_state: str | None = None,
     required_gates: list[str] | None = None,
@@ -84,6 +85,7 @@ def _work(
         type="work",
         branch=f"issue-{issue_number}-fix",
         test_state=test_state,
+        test_confirmation=test_confirmation,
         provider_name=provider_name,
         review_state=review_state,
         required_gates=required_gates or [],
@@ -387,6 +389,24 @@ class TestDoneNoReview:
         )
         assert len(results) == 1
         assert results[0][0].reason == "done_no_review"
+
+    def test_not_flagged_for_baseline_red_skip(self, config: Config) -> None:
+        """#4532: a #2170 baseline-red skip (`test_state="skipped"`,
+        `test_confirmation="baseline_red"`) is a statement about the TEST
+        MACHINE's own merge-base, not the branch — it must not satisfy
+        this arm's Test gate either, or the stall recovery at
+        `notify.py`'s `done_no_review` handling would call `dispatch_review`
+        directly (no Test gate of its own) on a branch whose Test stage
+        learned nothing (claude-coordinator#4511/#4523)."""
+        board = _board(
+            _work(
+                "work-1", test_state="skipped", test_confirmation="baseline_red",
+            )
+        )
+        results = notify_mod.detect_stalled_pipeline(
+            config, board=board, merge_queue_items=[]
+        )
+        assert results == []
 
     def test_not_flagged_when_a_scoped_review_covers_the_leg(self, config: Config) -> None:
         """#4089: a scoped re-review names the leg only in
