@@ -5613,6 +5613,20 @@ class TestRowIdentity:
             assert "row_identity" in rep
 
 
+class TestGroup:
+    """#4541: every built-in report declares a catalogue `group`, so a
+    client rendering the catalogue as a tree never lands every report in
+    the ungrouped "Other" folder by accident."""
+
+    def test_every_built_in_report_has_a_group(self) -> None:
+        for rep in catalogue()["reports"]:
+            assert rep["group"] is not None, rep["id"]
+
+    def test_the_key_is_always_present_so_a_client_can_rely_on_it(self) -> None:
+        for rep in catalogue()["reports"]:
+            assert "group" in rep
+
+
 # ── #2826: the `trend` report ────────────────────────────────────────────
 
 #: `7d`'s bucket width (6h) and point count (28), chosen so `TR_END` lands
