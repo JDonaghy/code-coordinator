@@ -1597,6 +1597,35 @@ def is_merge_landed_reason(text: str | None) -> bool:
     return bool(text) and MERGE_LANDED_MARKER in text
 
 
+# #4533: the machine-readable tag `coord.drive`'s RUN-action executor embeds
+# in a `DriveError` message when a `coord fix` dispatch exhausted its
+# bounded in-process retry budget against a TRANSIENT failure (an HTTP read
+# timeout, a connection reset, or a 5xx) — never for a deterministic refusal
+# (a 4xx, or a guard saying no), which exits at once with no retry and
+# carries no such marker.
+#
+# `coord/drive_queue.py`'s `_retry_backoff_reason` recognises this straight
+# out of the drive's own `drive_exited` audit summary (`own_reason`) and
+# waives the #2273 retry-spacing window entirely for this row: the drive
+# already spent its own bounded retry budget — and, before each retry,
+# confirmed via a live board re-read that the dispatch had not actually
+# landed — before giving up, so there is nothing left for more wall-clock
+# spacing to buy. The repo's freed slot goes back to THIS row on the very
+# next tick, ahead of any other row merely waiting its turn, rather than
+# let a competing row win the race while this one serves out a spacing
+# window it already earned past.
+TRANSIENT_DISPATCH_RETRY_EXHAUSTED_MARKER = (
+    "[drive-transient-dispatch-retry-exhausted #4533]"
+)
+
+
+def is_transient_dispatch_retry_exhausted_reason(text: str | None) -> bool:
+    """Whether *text* is a #4533 transient-dispatch-retry-exhausted drive-exit
+    reason — see :data:`TRANSIENT_DISPATCH_RETRY_EXHAUSTED_MARKER`.
+    """
+    return bool(text) and TRANSIENT_DISPATCH_RETRY_EXHAUSTED_MARKER in text
+
+
 # #4233 (part 1 of #4220): the three turn shapes a workflow-mode Work leg's
 # own orchestration can run. `implement` is the initial (or a later
 # fix-round) worker turn producing/updating the diff; `review` is an

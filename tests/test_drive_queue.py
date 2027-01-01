@@ -105,6 +105,7 @@ from coord.models import (
     MERGE_LANDED_MARKER,
     NEEDS_DECOMPOSITION_MARKER,
     PREMISE_REFUSAL_MARKER,
+    TRANSIENT_DISPATCH_RETRY_EXHAUSTED_MARKER,
     UPSTREAM_GAP_PARK_MARKER,
 )
 
@@ -4938,6 +4939,54 @@ def test_a_merge_gate_block_retry_does_not_get_the_widened_backoff():
     view = BoardView(issues={entry_key(REPO, 1650): facts})
     plan = plan_tick(entries, view, capacity=1, now=NOW)
     assert plan.launch is not None and plan.launch.issue == 1650
+
+
+def test_a_transient_dispatch_retry_exhausted_row_relaunches_before_a_waiting_sibling():
+    """#4533 acceptance bullet 3: after a transient-error drive exit, the
+    next tick launches that row BEFORE another waiting row in the same
+    one-slot repo.
+
+    The died row's `last_reason` carries `TRANSIENT_DISPATCH_RETRY_
+    EXHAUSTED_MARKER` — `coord/drive.py`'s `Driver._run_fix_dispatch`
+    already spent its own bounded in-process retry budget (3 attempts over
+    ~5 minutes) against the transient failure before giving up, so the
+    #2273 retry-spacing window buys nothing further and must not cost this
+    row its place. `retry_backoff_at` is set to `NOW` itself (the death
+    just happened, the worst case for the ordinary #2273 window, which
+    would otherwise defer this row for a full `RETRY_BACKOFF_SECONDS[0]`
+    (60s) before it could even be considered) so a plain retry — without
+    the #4533 bypass — would lose the very next tick's slot to the sibling
+    row below, reproducing the claude-coordinator#4511 incident.
+    """
+    died_reason = (
+        "coord fix b8221de3a38b failed to dispatch.\n"
+        f"   {TRANSIENT_DISPATCH_RETRY_EXHAUSTED_MARKER}"
+    )
+    entries = [
+        entry(
+            4511,
+            position=1,
+            state=STATE_WAITING,
+            attempts=1,
+            launched_at=NOW - DRIVE_STARTUP_GRACE_SECONDS - 60.0,
+            retry_backoff_at=NOW,
+            last_reason=died_reason,
+        ),
+        # A second, later-queued row in the SAME repo, merely waiting its
+        # turn — no death, no backoff, eligible the instant a slot frees.
+        entry(4513, position=2, state=STATE_WAITING),
+    ]
+    facts = {
+        entry_key(REPO, 4511): IssueFacts(known=True, issue_state="open"),
+        entry_key(REPO, 4513): IssueFacts(known=True, issue_state="open"),
+    }
+    view = BoardView(issues=facts)
+    plan = plan_tick(entries, view, capacity=1, now=NOW)
+    assert plan.launch is not None and plan.launch.issue == 4511, (
+        "the transient-retry-exhausted row did not win the freed slot over "
+        "a sibling merely waiting its turn — #4533's 'keep the slot' "
+        "criterion regressed"
+    )
 
 
 def test_prior_done_work_does_not_get_the_widened_backoff():
