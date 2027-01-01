@@ -549,6 +549,13 @@ class CiRead:
     story: str | None = None
     unread_reason: str | None = None
     pr_number: int | None = None
+    #: Set alongside ``pr_number`` whenever a genuine read found nothing red,
+    #: so a caller's "reported no failing completed check" note can name the
+    #: exact evidence behind it (which head commit, how many checks) rather
+    #: than a bare, unfalsifiable "CI is green". Left unset on an
+    #: ``unread_reason`` return — there was no read to describe.
+    head_sha: str | None = None
+    checks_read: int | None = None
 
     @property
     def is_red(self) -> bool:
@@ -635,8 +642,26 @@ def _read_ci(cfg: Config, assignment) -> CiRead:
             )
         )
 
+    # Read the UNFILTERED check list, not `list_checks_for_pr`'s
+    # required-contexts-narrowed view (`coord.ci_github.GitHubCi.
+    # list_checks_for_pr`). That narrowing exists so the MERGE gate doesn't
+    # block on a merely-advisory check — but this call site isn't the merge
+    # gate, it's "is there evidence this branch needs a fix", and a failing
+    # advisory check (e.g. a platform-specific job branch protection doesn't
+    # require) is exactly that evidence; narrowed to the required view, such
+    # a failure is invisible here even while every required check passes,
+    # and the refusal below would read as a green-CI finding.
+    # `list_all_checks_for_pr` is optional/duck-typed (see its docstring on
+    # `coord.ci_store.CiStore`) — fall back to the narrowed view for a
+    # `CiStore` stand-in that predates it, the same idiom `coord.merge_queue`
+    # uses for its own `ci_summary_all`.
+    list_all = getattr(store, "list_all_checks_for_pr", None)
     try:
-        checks = store.list_checks_for_pr(repo.github, pr_number)
+        checks = (
+            list_all(repo.github, pr_number)
+            if list_all is not None
+            else store.list_checks_for_pr(repo.github, pr_number)
+        )
     except Exception as exc:  # noqa: BLE001 — CI read is advisory, never fatal
         click.echo(f"warning: could not read CI checks for PR #{pr_number}: {exc}", err=True)
         return CiRead(
@@ -663,7 +688,19 @@ def _read_ci(cfg: Config, assignment) -> CiRead:
                     f"({summarize(checks)}) — no completed verdict yet"
                 ),
             )
-        return CiRead(pr_number=pr_number)
+        # Name the exact evidence behind "nothing red" — which head commit
+        # and how many checks — so a caller printing this as a note lets an
+        # operator spot a wrong-SHA or truncated read at a glance, rather
+        # than taking a bare "no failing completed check" on faith.
+        # Best-effort and fail-quiet like the rest of this function: a head
+        # SHA that can't be resolved just means the note omits it.
+        from coord import github_ops  # noqa: PLC0415
+
+        try:
+            head_sha = github_ops.get_pr_head_sha(repo.github, pr_number)
+        except Exception:  # noqa: BLE001 — advisory lookup, never fatal
+            head_sha = None
+        return CiRead(pr_number=pr_number, head_sha=head_sha, checks_read=len(checks))
 
     lines = [
         f"CI on PR #{pr_number} is RED ({summarize(checks)}).",
@@ -1248,9 +1285,25 @@ def fix(
                     err=True,
                 )
             elif ci_read.pr_number is not None:
+                # Name the exact evidence, not just the conclusion: an
+                # operator who can see WHICH head commit and HOW MANY checks
+                # were read can spot a wrong-SHA or truncated read at a
+                # glance, rather than taking the conclusion on faith.
+                sha_part = (
+                    f"head {ci_read.head_sha[:12]}"
+                    if ci_read.head_sha
+                    else "an unresolved head commit"
+                )
+                count_part = (
+                    f"{ci_read.checks_read} check"
+                    f"{'s' if ci_read.checks_read != 1 else ''}"
+                    if ci_read.checks_read is not None
+                    else "an unknown number of checks"
+                )
                 click.echo(
-                    f"  note: live CI on PR #{ci_read.pr_number} was read and "
-                    "reported no failing completed check.",
+                    f"  note: live CI on PR #{ci_read.pr_number} ({sha_part}) "
+                    f"was read ({count_part}) and reported no failing "
+                    "completed check.",
                     err=True,
                 )
             sys.exit(1)
