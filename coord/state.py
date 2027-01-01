@@ -1996,6 +1996,26 @@ def is_genuine_test_pass(test_state: str | None, test_confirmation: str | None) 
     return test_state == "passed" and test_confirmation != "unconfirmed"
 
 
+def is_baseline_red_confirmed_skip(
+    test_state: str | None, test_confirmation: str | None,
+) -> bool:
+    """Whether a ``(test_state, test_confirmation)`` pair is a #2170
+    baseline-red bypass — a ``"skipped"`` verdict whose only support is the
+    TEST MACHINE's own merge-base being red, not genuine evidence about the
+    branch (#4532: one question, one answer).
+
+    Both :func:`coord.merge_queue.evaluate_smoke_verdict` (the merge gate)
+    and :func:`coord.review.bulk_review_eligibility_blockers` (the
+    ``pipeline.test_precedes_review`` order gate) need to recognise this
+    exact shape so a baseline-red classification can satisfy neither gate
+    by itself — before #4532 the merge gate alone resisted it
+    (:data:`~coord.merge_queue.SMOKE_BASELINE_RED_BLOCKED`'s streak), while
+    the review gate kept reading the row's bare ``test_state="skipped"``
+    and dispatched review on a branch whose Test stage had learned nothing.
+    """
+    return test_state == "skipped" and test_confirmation == "baseline_red"
+
+
 def _record_test_verdict_local(
     *,
     assignment_id: str,

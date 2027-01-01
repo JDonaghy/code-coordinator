@@ -1572,6 +1572,8 @@ class SmokeMachineChoice:
 def _capability_matched_machines(
     required_caps: list[str], repo_name: str, config: Config,
     board: Board | None = None,
+    *,
+    exclude_machines: frozenset[str] = frozenset(),
 ) -> list[Machine]:
     """Every machine that can build *repo_name* and declares every one of
     *required_caps* — capability/repo matching only, no pause/quiet-hours or
@@ -1586,12 +1588,16 @@ def _capability_matched_machines(
     cargo-heavy concurrency cap (:func:`machine_over_cargo_heavy_cap`) —
     `None` (the default, and every call site predating #3673) performs no
     such filtering, matching this function's exact pre-#3673 behaviour.
+
+    *exclude_machines* (#4532) drops any machine named in it regardless of
+    capability — empty (the default) for every pre-#4532 caller.
     """
     return [
         m for m in config.machines
         if m.can_work_on(repo_name)
         and all(cap in m.capabilities for cap in required_caps)
         and (board is None or not machine_over_cargo_heavy_cap(m, board, config))
+        and m.name not in exclude_machines
     ]
 
 
@@ -1604,9 +1610,18 @@ def rank_smoke_machines(
     *,
     prefer_worker: bool = True,
     now: "datetime | None" = None,
+    exclude_machines: frozenset[str] = frozenset(),
 ) -> list[SmokeMachineChoice]:
     """Every machine that can smoke-test `repo_name` with all `required_caps`,
     best candidate first (#1672).
+
+    *exclude_machines* (#4532) drops any machine named in it from every
+    tier below, regardless of capability, idle state, or worker identity —
+    used to route a baseline-red-inconclusive re-dispatch
+    (`coord.smoke.dispatch_pending_smoke`) away from the host whose own
+    merge-base just read red, since running the identical suite there again
+    answers nothing new. Empty (the default) for every pre-#4532 caller,
+    identical to before this existed.
 
     Preference order (#1402):
     1. The worker's own machine, if capable and idle
@@ -1681,7 +1696,9 @@ def rank_smoke_machines(
     specific wall-clock moment instead of depending on whatever instant the
     suite happens to run at.
     """
-    candidates = _capability_matched_machines(required_caps, repo_name, config, board)
+    candidates = _capability_matched_machines(
+        required_caps, repo_name, config, board, exclude_machines=exclude_machines,
+    )
     if not candidates:
         return []
 
@@ -3490,8 +3507,19 @@ def _test_verdict_is_stale(
     ``coord merge`` pass (#2085) — mirrors exactly what
     :func:`coord.gates.build_gate_report` does for the same reason.
 
-    Only a genuinely :data:`~coord.merge_queue.SMOKE_STALE` result returns
-    ``True``. That now INCLUDES a ``"failed"`` verdict whose own anchor
+    A genuinely :data:`~coord.merge_queue.SMOKE_STALE` result returns
+    ``True`` — and so, since #4532, does
+    :data:`~coord.merge_queue.SMOKE_BASELINE_RED_INCONCLUSIVE`: a baseline-
+    red (#2170) classification below the #3386 streak limit is not a
+    "fresh, satisfied" verdict either, it is a verdict that never actually
+    answered the question. Re-dispatching it is the one thing that can turn
+    it into a real answer, exactly like a #1479-stale verdict — the
+    difference is WHY the recorded verdict doesn't count, not whether a
+    fresh Test leg is the right response. :data:`~coord.merge_queue.
+    SMOKE_BASELINE_RED_BLOCKED` (the streak exceeded) is deliberately
+    excluded: that is a repo-wide problem for a human, not something
+    another retry on another machine can out-run.
+    That ALSO INCLUDES a ``"failed"`` verdict whose own anchor
     disagrees with the live head — but #4467 scopes that to a #3182 fan-out
     aggregate failure specifically (its ``test_reason`` carries a
     ``[[smoke-fanout:...]]`` manifest, the only shape that ever legitimately
@@ -3528,7 +3556,44 @@ def _test_verdict_is_stale(
     )
     entry = mq.live_gate_entry(completed, repo.github, target_branch, gh_ops)
     status = mq.evaluate_smoke_verdict(entry, board, gh_ops)
-    return (not status.ok) and status.kind == mq.SMOKE_STALE
+    return (not status.ok) and status.kind in (
+        mq.SMOKE_STALE, mq.SMOKE_BASELINE_RED_INCONCLUSIVE,
+    )
+
+
+def _baseline_red_verdict_host(completed: Assignment, board: Board) -> str | None:
+    """The machine that actually RAN *completed*'s current baseline-red
+    (#2170) Test verdict — #4532's input for routing the re-dispatch to a
+    different machine, since a host whose own baseline is red proves
+    nothing by running again on the same host.
+
+    ``record_test_verdict`` always writes onto the PARENT `type="work"` row
+    (*completed* here), whose own ``machine_name`` is the WORK host, not
+    the Test host — those are routinely different machines (`rank_smoke_
+    machines` prefers the worker's machine for cache reasons, but capacity/
+    capability can still route Test elsewhere). The leg that actually ran
+    the suite is the `type="smoke"` child row pointing back at *completed*
+    via ``review_of_assignment_id`` — mirrors `coord.board_doctor.
+    host_env_baseline_red_host`'s identical `_test_host` lookup (#2096: one
+    question, one answer), narrowed to just the single freshest child here
+    rather than reconstructing a whole streak window.
+
+    Falls back to *completed*'s own ``machine_name`` when no such child row
+    is found (the row already IS the smoke leg itself, e.g. a #3182
+    fan-out partition that self-records its own verdict) — never ``None``
+    merely because there's nothing to prefer, so a caller with exactly one
+    capable machine still gets *something* to exclude rather than crashing
+    on it.
+    """
+    children = [
+        a for a in (*board.active, *board.completed)
+        if a.type == "smoke" and a.review_of_assignment_id == completed.assignment_id
+    ]
+    if children:
+        newest = max(children, key=lambda a: a.finished_at or a.dispatched_at or 0.0)
+        if newest.machine_name:
+            return newest.machine_name
+    return completed.machine_name
 
 
 # ── Mute Test-stage legs: the retry budget (#2244/#2272) ────────────────────
@@ -5036,6 +5101,7 @@ def _dispatch_smoke_legs(
     diff_lookup: DiffLookup = _fetch_touched_files,
     now: float | None = None,
     skip_cross_platform_precheck: bool = False,
+    exclude_machines: frozenset[str] = frozenset(),
 ) -> list[Assignment]:
     """The real implementation behind :func:`dispatch_smoke` — returns EVERY
     leg dispatched this call (0, 1, or, for a #3182 fan-out, more). Also
@@ -5049,6 +5115,12 @@ def _dispatch_smoke_legs(
     cleared to `None` and immediately re-dispatch the same precheck round
     it just finished, forever. Every other caller leaves this `False` (the
     default) and is unaffected.
+
+    *exclude_machines* (#4532) names machine(s) to leave out of candidate
+    ranking regardless of capability/idle state — today populated only by
+    `dispatch_pending_smoke`'s baseline-red-inconclusive re-dispatch, to
+    route away from the host whose own merge-base just read red. Empty (the
+    default) for every other caller, identical to before this existed.
     """
     smoke_cfg = getattr(config, "smoke_tests", SmokeTestsConfig())
     if not smoke_cfg.auto_queue:
@@ -5201,14 +5273,14 @@ def _dispatch_smoke_legs(
         # Exactly today's behaviour — the pre-#3182 single-leg path.
         leg = _dispatch_smoke_single_leg(
             completed, board, config, touched=touched,
-            http_client=http_client, now=now,
+            http_client=http_client, now=now, exclude_machines=exclude_machines,
         )
         return [leg] if leg is not None else []
 
     return _dispatch_smoke_fanout(
         completed, board, config, touched=touched, partitions=partitions,
         unroutable=unroutable,
-        http_client=http_client, now=now,
+        http_client=http_client, now=now, exclude_machines=exclude_machines,
     )
 
 
@@ -5220,11 +5292,15 @@ def _dispatch_smoke_single_leg(
     touched: list[str],
     http_client: httpx.Client | None = None,
     now: float | None = None,
+    exclude_machines: frozenset[str] = frozenset(),
 ) -> Assignment | None:
     """The pre-#3182 single-Test-stage-leg dispatch path — used whenever a
     diff's matched capability rules partition (#3177) into AT MOST one
     machine-satisfiable set. See `dispatch_smoke` for the #3182 fan-out this
     now sits beside for the multi-partition case.
+
+    *exclude_machines* (#4532) forwards straight to `rank_smoke_machines` —
+    see `_dispatch_smoke_legs`'s docstring for when it's non-empty.
 
     #3920: takes `claim_smoke_dispatch` (the same atomic DB-level claim
     `_dispatch_smoke_fanout` has taken since #3333) before dispatching, under
@@ -5390,7 +5466,8 @@ def _dispatch_smoke_single_leg(
     # relaxed: `rank_smoke_machines` only ever yields machines that genuinely
     # declare every required capability.
     candidates = rank_smoke_machines(
-        required_caps, completed.repo_name, completed.machine_name, board, config
+        required_caps, completed.repo_name, completed.machine_name, board, config,
+        exclude_machines=exclude_machines,
     )
     # #2636: an empty ranking is ambiguous by itself — capability-empty and
     # every-candidate-paused/quiet both come back as `[]`. Re-derive the
@@ -5683,6 +5760,7 @@ def _dispatch_smoke_fanout(
     unroutable: Sequence[UnroutableCapability] = (),
     http_client: httpx.Client | None = None,
     now: float | None = None,
+    exclude_machines: frozenset[str] = frozenset(),
 ) -> list[Assignment]:
     """#3182: one smoke leg per capability partition — the fan-out
     `partition_capability_requirements` (#3177) routes for but never
@@ -5879,6 +5957,7 @@ def _dispatch_smoke_fanout(
 
         candidates = rank_smoke_machines(
             caps, completed.repo_name, completed.machine_name, board, config,
+            exclude_machines=exclude_machines,
         )
 
         def _build_briefing(
@@ -6376,6 +6455,11 @@ def dispatch_pending_smoke(
         # every ~60s tick, the same row re-aborts the identical call
         # indefinitely, starving the whole Test-stage backlog with no
         # smoke, no review, and no CI-fix round ever dispatched (#3657).
+        # #4532: which machine(s) THIS row's re-dispatch, if any, should
+        # avoid — populated only for a baseline-red-inconclusive re-dispatch
+        # below; every other row dispatches with no exclusion, identical to
+        # before this existed.
+        exclude_machines: frozenset[str] = frozenset()
         try:
             # #3343/#4505: refresh `test_state`, `test_reason`, and the
             # #1479 freshness anchors (`test_head_sha`/`test_base_sha`/
@@ -6568,14 +6652,54 @@ def dispatch_pending_smoke(
                             _reason_before_clear,
                         )
                         continue
-                    record_test_verdict(
-                        assignment_id=completed.assignment_id,
-                        test_state=None,
-                        test_reason=(
+                    # #4532: a baseline-red-inconclusive re-dispatch (as
+                    # opposed to an ordinary #1479-stale one) should prefer a
+                    # machine OTHER than the one that just returned red — a
+                    # host whose own merge-base is red proves nothing by
+                    # running the identical suite again. `test_confirmation`
+                    # is not part of the top-of-loop refresh above (only
+                    # `test_state`/`test_reason`/the #1479 anchors are), so
+                    # read it fresh here rather than trust the possibly-
+                    # stale in-memory `completed.test_confirmation`.
+                    from coord.state import (  # noqa: PLC0415
+                        load_assignment_test_confirmation,
+                    )
+
+                    is_baseline_red_reroute = (
+                        load_assignment_test_confirmation(completed.assignment_id)
+                        == "baseline_red"
+                    )
+                    red_host = None
+                    if is_baseline_red_reroute:
+                        red_host = _baseline_red_verdict_host(completed, board)
+                        if red_host:
+                            exclude_machines = frozenset({red_host})
+                        logger.info(
+                            "dispatch_pending_smoke: %s#%s row %s's Test "
+                            "verdict is baseline-red-inconclusive (#4532) — "
+                            "re-dispatching with %s excluded from routing.",
+                            completed.repo_name, completed.issue_number,
+                            completed.assignment_id, red_host or "<unknown host>",
+                        )
+                    clear_reason = (
+                        (
+                            f"Cleared a baseline-red-inconclusive (#4532) Test "
+                            f"verdict for re-dispatch on a different machine — "
+                            f"{red_host or 'the host that recorded it'} proved "
+                            "nothing about the branch, only that its own "
+                            "merge-base is red right now."
+                        )
+                        if is_baseline_red_reroute
+                        else (
                             f"Cleared a #1479-stale {completed.test_state!r} Test "
                             "verdict for re-dispatch — the recorded verdict was "
                             "against a base/branch that has since moved (#3309)."
-                        ),
+                        )
+                    )
+                    record_test_verdict(
+                        assignment_id=completed.assignment_id,
+                        test_state=None,
+                        test_reason=clear_reason,
                     )
                 completed.test_state = None
 
@@ -6745,6 +6869,9 @@ def dispatch_pending_smoke(
                     # cross-platform coverage for THIS SHA is already
                     # established.
                     skip_cross_platform_precheck=precheck_resolved_pass,
+                    # #4532: empty for every row except a baseline-red-
+                    # inconclusive re-dispatch, computed just above.
+                    exclude_machines=exclude_machines,
                 )
             )
         except Exception:  # noqa: BLE001 — isolate; see #3657 comment above

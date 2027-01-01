@@ -3745,6 +3745,49 @@ class TestRunForFixTransition:
         assert entry is not None
         assert entry.review_state == "pending"
 
+    def test_run_for_fix_transition_holds_for_baseline_red_fix(
+        self, config: Config, coord_db
+    ) -> None:
+        """#4532: a baseline-red (#2170) classification is a statement
+        about the Test machine's own merge-base, not the fix round — this
+        call site is the OTHER auto-dispatch path
+        `coord.review.bulk_review_eligibility_blockers` names in its own
+        #4532 comment, and before this fix it alone could bypass that gate:
+        `fix.test_state == "skipped"` satisfied the raw tuple check here
+        and reached `dispatch_review` directly, without ever consulting
+        `fix.test_confirmation`.
+        """
+        from coord.state import load_board, record_test_verdict, save_board
+
+        assert config.pipeline.test_precedes_review()  # sanity: default_gates order
+
+        fix = _fix_assignment(assignment_id="fix-baseline-red", test_state="skipped")
+        board = Board(completed=[fix])
+        save_board(board)
+        # `save_board`'s whole-board upsert (#1337) excludes `test_confirmation`
+        # the same way it excludes `test_reason` — stamp it via the real
+        # single-row writer, mirroring every other test in this module that
+        # needs a field outside the bulk upsert's column set.
+        record_test_verdict(
+            assignment_id="fix-baseline-red",
+            test_state="skipped",
+            test_confirmation="baseline_red",
+        )
+
+        with patch("coord.auto_loop.dispatch_review") as mock_dispatch:
+            actions = run_for_fix_transition("fix-baseline-red", config)
+
+        mock_dispatch.assert_not_called()
+        assert len(actions) == 1
+        assert actions[0].kind == "test_gate_held"
+        assert actions[0].assignment_id == "fix-baseline-red"
+
+        loaded = load_board()
+        assert loaded is not None
+        entry = loaded.find_by_id("fix-baseline-red")
+        assert entry is not None
+        assert entry.review_state == "pending"
+
     def test_run_for_fix_transition_held_fix_then_picked_up_by_dispatch_pending_reviews(
         self, config: Config, coord_db
     ) -> None:

@@ -2847,14 +2847,27 @@ def run_for_fix_transition(
     # eligible for `dispatch_pending_reviews`, which runs every pass and
     # already carries the correct gate — this is a deferral to that path, not
     # a drop.
-    if config.pipeline.test_precedes_review() and fix.test_state not in (
+    # #4532: a baseline-red (#2170) classification must hold this gate the
+    # SAME way a missing/failed verdict does — it is a statement about the
+    # Test machine's own merge-base, not about the fix round, so it must
+    # never independently satisfy "Test precedes Review" here any more than
+    # it does in `coord.review.bulk_review_eligibility_blockers` (#2096: one
+    # question, one answer — this call site is the OTHER auto-dispatch path
+    # the comment above already names, and before this fix it alone could
+    # still bypass the review.py gate by reaching `dispatch_review` directly
+    # below on a bare "skipped" reading).
+    from coord.state import is_baseline_red_confirmed_skip  # noqa: PLC0415
+
+    test_gate_unmet = fix.test_state not in (
         "passed", "skipped",
-    ):
+    ) or is_baseline_red_confirmed_skip(fix.test_state, fix.test_confirmation)
+    if config.pipeline.test_precedes_review() and test_gate_unmet:
         log.info(
             "auto_loop: NOT dispatching re-review for %s yet — test gate is "
-            "active and fix.test_state=%r is not a passed/skipped verdict; "
-            "deferring to dispatch_pending_reviews",
-            assignment_id, fix.test_state,
+            "active and fix.test_state=%r/test_confirmation=%r is not a "
+            "genuine passed/skipped verdict; deferring to "
+            "dispatch_pending_reviews",
+            assignment_id, fix.test_state, fix.test_confirmation,
         )
         fix.review_state = "pending"
         write_board(board)
@@ -2862,9 +2875,11 @@ def run_for_fix_transition(
             kind="test_gate_held",
             assignment_id=assignment_id,
             detail=(
-                f"test gate active — fix.test_state={fix.test_state!r} is not "
-                "passed/skipped; review_state set to 'pending' for "
-                "dispatch_pending_reviews to pick up once the verdict lands"
+                f"test gate active — fix.test_state={fix.test_state!r} "
+                f"(test_confirmation={fix.test_confirmation!r}) is not a "
+                "genuine passed/skipped verdict; review_state set to "
+                "'pending' for dispatch_pending_reviews to pick up once a "
+                "real verdict lands"
             ),
         )]
 
