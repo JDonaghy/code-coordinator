@@ -475,6 +475,61 @@ class TestClassifyWorktreeCollision:
         assert c.holder is None
 
 
+# ── #4537 review: the one `failure_reason` a terminal `/status` entry
+# carries, shared by `coord.reconcile` and `coord.notify` so both surfaces
+# answer "what failed, and why" the same way.
+
+
+class TestResolveTerminalFailureReason:
+    def test_reap_stamped_reason_wins_over_error(self) -> None:
+        from coord.failure_class import (  # noqa: PLC0415
+            reap_stamped_failure_reason,
+            resolve_terminal_failure_reason,
+        )
+
+        entry = {
+            "usage_limit_reason": "usage limit hit",
+            "error": "some stale bookkeeping error",
+        }
+        assert reap_stamped_failure_reason(entry) == "usage limit hit"
+        assert resolve_terminal_failure_reason(entry) == "usage limit hit"
+
+    def test_falls_back_to_error_when_no_reap_stamped_reason(self) -> None:
+        from coord.failure_class import (  # noqa: PLC0415
+            reap_stamped_failure_reason,
+            resolve_terminal_failure_reason,
+        )
+
+        entry = {"error": self._REASON}
+        assert reap_stamped_failure_reason(entry) is None
+        assert resolve_terminal_failure_reason(entry) == self._REASON
+
+    def test_worktree_collision_error_resolves_and_classifies(self) -> None:
+        """The exact pre-spawn shape `AgentServer.assign` persists for a
+        #4536 collision refusal: no `_reap`-stamped reason (the worker
+        never spawned), only `error` carrying the wrapped collision text.
+        `classify_failure` must see it via the resolved reason."""
+        from coord.failure_class import (  # noqa: PLC0415
+            resolve_terminal_failure_reason,
+        )
+
+        entry = {"error": self._REASON, "worktree_collision_reason": self._REASON}
+        resolved = resolve_terminal_failure_reason(entry)
+        c = classify_failure(failure_reason=resolved)
+        assert c.is_worktree_collision
+        assert c.holder == "71ec18a4d172"
+
+    def test_none_when_entry_carries_no_reason_at_all(self) -> None:
+        from coord.failure_class import (  # noqa: PLC0415
+            resolve_terminal_failure_reason,
+        )
+
+        assert resolve_terminal_failure_reason({}) is None
+        assert resolve_terminal_failure_reason({"error": None}) is None
+
+    _REASON = TestClassifyWorktreeCollision._REASON
+
+
 # ── #4402: the host itself ran out of disk — the OS's own ENOSPC/"No space ─
 # left on device" errno text classifies environmental, never as a code
 # defect. The live incident: `ensurepip`'s `OSError: [Errno 28] No space

@@ -286,6 +286,60 @@ def worktree_collision_holder(reason: str | None) -> str | None:
     return match.group("holder") if match else None
 
 
+#: The seven mutually-exclusive columns `AgentServer._reap` stamps onto a
+#: `/status` entry once a worker process actually started and exited — a
+#: usage-limit kill, a terminal API-error classification, an auth-shaped
+#: push failure, a per-leg spend ceiling, an output-token truncation, a
+#: wall-clock runtime ceiling, or a host-sleep kill.
+_REAP_STAMPED_REASON_KEYS = (
+    "usage_limit_reason",
+    "api_error_reason",
+    "push_failure_reason",
+    "spend_ceiling_reason",
+    "truncation_reason",
+    "runtime_ceiling_reason",
+    "host_sleep_reason",
+)
+
+
+def reap_stamped_failure_reason(entry: dict) -> str | None:
+    """The first populated `_reap`-stamped reason column on *entry*, if any.
+
+    ``None`` when none of the seven fired — the shape of a failure that
+    happened before any worker process ever spawned (a worktree setup
+    failure, a `pull_repos` pull, a bare process-spawn `OSError`, or #4536's
+    worktree-collision refusal).
+    """
+    for key in _REAP_STAMPED_REASON_KEYS:
+        value = entry.get(key)
+        if value:
+            return value
+    return None
+
+
+def resolve_terminal_failure_reason(entry: dict) -> str | None:
+    """The one `failure_reason` string a terminal `/status` entry carries,
+    for any consumer deciding whether a leg's death was a provider outage,
+    a worktree collision, or a genuine work failure.
+
+    Tries :func:`reap_stamped_failure_reason` first, then falls back to
+    ``AgentAssignment.error`` — the ONLY column set for a pre-spawn failure,
+    since none of the seven reap-stamped reasons can ever be set on such an
+    entry. #4536's worktree-collision refusal is exactly this shape:
+    `AgentServer.assign`'s except-clause sets `error` to the same collision
+    text it sets `worktree_collision_reason` to, so this fallback is what
+    lets :func:`classify_failure` see it at all — without it, a consumer
+    that only ever reads the seven reap-stamped columns sees a `None`
+    *failure_reason* and misreads the refusal as a silent #1605 death
+    (claude-coordinator#4537 incident 1).
+
+    #4537 review: shared by `coord.reconcile.reconcile_completed_assignments`
+    and `coord.notify.post_transition` so both surfaces answer "what failed,
+    and why" identically instead of drifting — one question, one answer.
+    """
+    return reap_stamped_failure_reason(entry) or entry.get("error")
+
+
 # Wire-format tokens for a Claude API server error. Anchored on the literal
 # field/type names the CLI and the SDK emit, so a work-failure summary that
 # happens to contain a three-digit number never matches.

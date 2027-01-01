@@ -902,16 +902,12 @@ def reconcile_completed_assignments(
         # drive's die message, and `coord log <aid>` 404s because no log
         # file was ever created to begin with, so this was the ONLY
         # surviving copy of the diagnostic.
-        _agent_error = entry.get("error")
-        _reap_stamped_reason = (
-            entry.get("usage_limit_reason")
-            or entry.get("api_error_reason")
-            or entry.get("push_failure_reason")
-            or entry.get("spend_ceiling_reason")
-            or entry.get("truncation_reason")
-            or entry.get("runtime_ceiling_reason")
-            or entry.get("host_sleep_reason")
+        from coord.failure_class import (  # noqa: PLC0415
+            reap_stamped_failure_reason,
         )
+
+        _agent_error = entry.get("error")
+        _reap_stamped_reason = reap_stamped_failure_reason(entry)
         _failure_reason = _reap_stamped_reason or _agent_error
         # #4018 review: every `AgentAssignment.error` string (see the block
         # above) is written by the agent's own code describing the agent's

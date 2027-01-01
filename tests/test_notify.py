@@ -3736,19 +3736,20 @@ class TestSmokeCompletionVerdict:
     def test_worktree_collision_losers_own_error_text_does_not_clobber_sibling_pass(
         self, coord_db,
     ) -> None:
-        """#3912 review (non-blocking): the collision-loser's own
-        `_GitError` text (`coord.agent._git_worktree_add`'s new #3912
-        liveness refusal — "...is still live (RUNNING/PENDING or an active
-        tmux session)") matches no environmental/infra signature of its
-        own. It only survives as a bounded silent-death retry today because
-        `entry["error"]` never feeds `coord.notify`'s `_failure_reason` —
-        the SAME mechanism `test_silent_fanout_leg_death_clears_the_leg_
-        for_a_bounded_retry` pins generically, pinned here specifically
-        against the actual #3912 collision message so a future change that
-        starts forwarding `entry["error"]` into `_failure_reason` is caught
-        by this test before it reintroduces #3912 end-to-end (a fan-out
-        leg that merely loses a worktree race would then clobber its
-        sibling's genuine pass)."""
+        """#4537 review: the collision-loser's `entry["error"]` carries
+        `AgentServer.assign`'s #4536 wrapper around the #3912 liveness
+        refusal ("worktree collision: blocked by still-live assignment
+        '<holder>' ... : ...is still live (RUNNING/PENDING or an active
+        tmux session)..."). `coord.notify`'s `_failure_reason` now forwards
+        `entry["error"]` (via `resolve_terminal_failure_reason`) specifically
+        so `classify_failure` CAN see this text — without the forward, a
+        collision-refused leg reads as a silent #1605 death instead of the
+        named collision (claude-coordinator#4513 incident 1). The #4536
+        wrapper's own anchored prefix is what keeps this from clobbering the
+        sibling's genuine pass: `classify_failure` recognizes it as
+        `KIND_WORKTREE_COLLISION` (never generic `WORK`), so the loser still
+        clears for a bounded automatic retry of its own partition rather
+        than recording a `failed` verdict."""
         from coord.notify import (  # noqa: PLC0415
             EVENT_COMPLETION,
             EVENT_FAILURE,
@@ -3811,8 +3812,9 @@ class TestSmokeCompletionVerdict:
         record_test_verdict(assignment_id="leg-gtk-collision", test_state="passed")
 
         # The windows leg LOST the worktree race: `_git_worktree_add`
-        # refused the collision with the #3912 liveness error and the
-        # agent reports EVENT_FAILURE carrying that error text verbatim.
+        # refused the collision with the #3912 liveness error,
+        # `AgentServer.assign`'s except-clause wraps it per #4536, and the
+        # agent reports EVENT_FAILURE carrying the wrapped text verbatim.
         failure = Transition(
             assignment_id="leg-win-collision", machine_name="dell64",
             repo_name="api", issue_number=42, event=EVENT_FAILURE,
@@ -3823,16 +3825,21 @@ class TestSmokeCompletionVerdict:
             "review_of_assignment_id": "work-collision",
             "issue_title": "[smoke:windows] Fix thing",
         }
+        _raw_git_error = (
+            "cannot create a worktree for branch 'issue-42-fix-thing': "
+            "the conflicting worktree '/state/worktrees/leg-gtk-"
+            "collision' belongs to assignment 'leg-gtk-collision', "
+            "which is still live (RUNNING/PENDING or an active tmux "
+            "session). Refusing to remove it (#3912) — re-dispatch "
+            "once that assignment finishes."
+        )
         failure_entry = {
             "started_at": 1000.0, "finished_at": 1010.0,
             "branch": "issue-42-fix-thing", "log_path": None,
             "error": (
-                "cannot create a worktree for branch 'issue-42-fix-thing': "
-                "the conflicting worktree '/state/worktrees/leg-gtk-"
-                "collision' belongs to assignment 'leg-gtk-collision', "
-                "which is still live (RUNNING/PENDING or an active tmux "
-                "session). Refusing to remove it (#3912) — re-dispatch "
-                "once that assignment finishes."
+                "worktree collision: blocked by still-live assignment "
+                "'leg-gtk-collision', which holds this branch's worktree "
+                f"(#3670/#3912): {_raw_git_error}"
             ),
         }
         with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6]:
@@ -3854,6 +3861,94 @@ class TestSmokeCompletionVerdict:
             f"— got {row['test_state']!r}"
         )
         assert load_assignment_test_state("leg-gtk-collision") == "passed"
+
+    def test_collision_refused_leg_via_status_entry_is_not_tallied_or_parked(
+        self, coord_db,
+    ) -> None:
+        """claude-coordinator#4537 incident 1 (claude-coordinator#4513), fed
+        through the actual `coord.notify` EVENT_FAILURE path rather than
+        calling `propagate_smoke_terminal_failure` directly: three solo
+        (non-fan-out) Test legs in a row are each refused before a worker
+        ever spawns, by the SAME still-live holder, exactly the `/status`
+        FAILED entry shape `AgentServer.assign` produces (`error`/
+        `worktree_collision_reason` set, no `_reap`-stamped reason, no
+        `exit_code`). Before the #4537 review fix, `coord.notify`'s
+        `_failure_reason` never saw `entry["error"]`, so each refusal read
+        as a silent #1605 death and burned `ENVIRONMENTAL_SMOKE_RETRY_
+        BUDGET` — well past the budget here would have parked the row at
+        `TEST_STATE_BLOCKED`."""
+        from coord.notify import (  # noqa: PLC0415
+            EVENT_FAILURE,
+            Transition,
+            post_transition,
+        )
+        from coord.smoke import (  # noqa: PLC0415
+            ENVIRONMENTAL_SMOKE_RETRY_BUDGET,
+            TEST_STATE_BLOCKED,
+            WORKTREE_COLLISION_SMOKE_MARKER,
+            environmental_smoke_legs,
+        )
+        from coord.state import get_connection  # noqa: PLC0415
+
+        self._record_work("work-4513")
+
+        for i in range(ENVIRONMENTAL_SMOKE_RETRY_BUDGET + 2):
+            smoke_id = f"smoke-4513-{i}"
+            self._record_smoke(smoke_id, parent_id="work-4513")
+            transition = Transition(
+                assignment_id=smoke_id, machine_name="precision",
+                repo_name="api", issue_number=42, event=EVENT_FAILURE,
+                exit_code=None,
+            )
+            record = {
+                "repo_github": "acme/api", "type": "smoke",
+                "review_of_assignment_id": "work-4513",
+            }
+            # The exact `/status` shape `AgentServer.assign`'s except-clause
+            # persists (#4536): no `_reap`-stamped reason was ever set
+            # (the worker never spawned), only `error`/
+            # `worktree_collision_reason`, both carrying the wrapped
+            # collision text.
+            collision_text = (
+                "worktree collision: blocked by still-live assignment "
+                "'310c1441cfb6', which holds this branch's worktree "
+                "(#3670/#3912): cannot create a worktree for branch "
+                "'issue-4513-x'"
+            )
+            entry = {
+                "started_at": 1000.0, "finished_at": 1001.0,
+                "branch": "issue-4513-x", "log_path": None,
+                "error": collision_text,
+                "worktree_collision_reason": collision_text,
+            }
+            with (
+                patch("coord.notify.post_failure"),
+                patch("coord.notify.mark_notified"),
+                patch("coord.notify._capture_cost"),
+                patch("coord.notify._capture_smoke_tests"),
+                patch("coord.notify._capture_completion_summary"),
+                patch("coord.notify._capture_claude_session_id"),
+            ):
+                post_transition(transition, record, entry)
+
+            row = get_connection().execute(
+                "SELECT test_state, test_reason FROM assignments WHERE "
+                "assignment_id=?",
+                ("work-4513",),
+            ).fetchone()
+            assert row["test_state"] is None, (
+                "a worktree-collision refusal observed via the notify "
+                "EVENT_FAILURE path must clear for deferred re-dispatch, "
+                f"never fail or park — got {row['test_state']!r}"
+            )
+            assert row["test_state"] != TEST_STATE_BLOCKED
+            assert environmental_smoke_legs(row["test_reason"]) == 0, (
+                "a worktree-collision refusal must never be counted "
+                "against the shared environmental-retry budget — "
+                f"test_reason={row['test_reason']!r}"
+            )
+            assert WORKTREE_COLLISION_SMOKE_MARKER in row["test_reason"]
+            assert "310c1441cfb6" in row["test_reason"]
 
     def test_operator_cancelled_leg_does_not_fail_the_parent_while_sibling_runs(
         self, coord_db,
