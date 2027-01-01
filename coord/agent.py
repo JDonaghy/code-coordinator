@@ -7525,6 +7525,62 @@ def _user_message_line(text: str) -> bytes:
     return (json.dumps(payload) + "\n").encode("utf-8")
 
 
+#: #4567: bound on the briefing text recorded alongside a leg's log. A
+#: briefing is ordinary prose (an issue body plus any review findings / CI
+#: failure detail folded in) — this cap exists only to keep a pathological
+#: briefing from bloating the log file indefinitely, not to protect against
+#: anything adversarial.
+BRIEFING_RECORD_MAX_CHARS = 200_000
+
+#: #4567: the line prefix marking the briefing record below — deliberately
+#: a ``#`` comment line (matching ``_spawn_single_session``'s own
+#: ``# agent=... argv=...`` header), NOT an NDJSON event. The log's
+#: first-line shape already drives real decisions elsewhere:
+#: `coord.worker_events.is_stream_json` treats the first non-comment,
+#: non-blank line as the format signal for the WHOLE file, and
+#: `coord.progress.parse_completion_summary_from_log` branches its entire
+#: parse strategy on that call. A genuinely plain-text log (a
+#: `plain_runner` smoke leg, a workflow leg's main log that only ever
+#: gets a `### Summary` block appended to it) must keep reading as
+#: plain-text; giving the briefing its own NDJSON `type` would poison
+#: that heuristic for every such log, since both already skip `#` lines
+#: unconditionally while detecting format.
+BRIEFING_RECORD_PREFIX = "# coord:briefing="
+
+
+def _briefing_record_line(briefing: str) -> str:
+    """Build the comment line recording the briefing a leg was dispatched
+    with (#4567), written as the very first line of the leg's log.
+
+    Deliberately records ONLY ``spec.briefing`` — never the rest of
+    ``AssignmentSpec`` — so this can never leak a secret redacted
+    elsewhere: `spec.provider_def`, in particular, can carry a provider's
+    API key in its own `env` mapping (see `AgentServer._resolve_provider`'s
+    docstring), and nothing that walks this record for audit purposes
+    should be able to recover it from here. Truncated to
+    :data:`BRIEFING_RECORD_MAX_CHARS` with an explicit marker appended —
+    never silently — so a reader can tell "no more was sent" apart from
+    "the rest was cut off".
+
+    The JSON payload after :data:`BRIEFING_RECORD_PREFIX` rides every
+    existing log-fetch path (`coord log`, `coord log --machine`, the
+    `/logs/{id}` HTTP route) with no new transport of its own — it is just
+    another line of the same file. `coord.commands.sessions.
+    _extract_briefing_record` is the one place that parses it back out.
+    """
+    text = briefing
+    truncated = False
+    if len(text) > BRIEFING_RECORD_MAX_CHARS:
+        omitted = len(text) - BRIEFING_RECORD_MAX_CHARS
+        text = (
+            text[:BRIEFING_RECORD_MAX_CHARS]
+            + f"\n\n[... briefing truncated — {omitted} more chars omitted (#4567) ...]"
+        )
+        truncated = True
+    payload = {"text": text, "truncated": truncated}
+    return BRIEFING_RECORD_PREFIX + json.dumps(payload) + "\n"
+
+
 #: #4130: this host's current OS load, read fresh on every call — published
 #: in `/health` (`AgentServer.health`) for a dispatcher's load-aware Test
 #: admission, and stamped onto a plain-runner timeout kill
@@ -11212,6 +11268,20 @@ class AgentServer:
             status=PENDING,
         )
         assignment.log_path = str(self.log_dir / f"{assignment.id}.log")
+        # #4567: record the briefing as the FIRST line of the log, before
+        # any of the branches below (pull-deps, worktree setup, the actual
+        # spawn) touch the file — every one of them opens `log_path` in
+        # append mode, so whatever is written here survives as line 1
+        # regardless of which path this assignment takes, including one
+        # that fails before a worker is ever spawned.
+        try:
+            with open(assignment.log_path, "w", encoding="utf-8") as _briefing_fh:
+                _briefing_fh.write(_briefing_record_line(spec.briefing))
+        except OSError:
+            # Best-effort — an unwritable log dir is caught (and reported)
+            # by the spawn path itself moments later; never refuse
+            # dispatch just because the audit record couldn't be written.
+            pass
 
         if spec.type in ("plan", "refinement", "test-chat", "new-issue-chat", "milestone-chat"):
             # No-worktree run: none of these touch git (no branch is created
@@ -12328,8 +12398,12 @@ class AgentServer:
 
         On any failure: mark the assignment FAILED and skip spawn. The HTTP
         client polls status to discover this.
+
+        #4567: opens in APPEND mode, not "w" — `assign()` already wrote the
+        briefing record as line 1 of this file before this method's thread
+        was even started; "w" here would truncate it away.
         """
-        with open(assignment.log_path, "w", encoding="utf-8") as log_fh:
+        with open(assignment.log_path, "a", encoding="utf-8") as log_fh:
             log_fh.write(
                 f"# pulling dependencies: {assignment.spec.pull_repos}\n"
             )
@@ -13650,6 +13724,16 @@ class AgentServer:
         )
         log_fh.write(header)
         log_fh.flush()
+        # #4567: everything written to this file BEFORE the PTY pump starts
+        # (the briefing record `assign()` wrote as line 1, plus the header
+        # just above) is static prose, not worker output — and the briefing
+        # record in particular contains the literal briefing text verbatim.
+        # The readiness/paste-verification reads below must only ever look
+        # at bytes the PTY pump itself appended, or a briefing whose own
+        # text happens to satisfy `paste_landed_bytes`' fingerprint check
+        # would report "landed" before any real paste reached the worker —
+        # exactly the false-positive #865's retry logic exists to rule out.
+        pty_output_start_offset = log_fh.tell()
 
         # Open the PTY.  ``master_fd`` stays in this (parent) process; the
         # ``slave_fd`` is dup'd into the child's stdin/stdout/stderr and
@@ -13862,6 +13946,7 @@ class AgentServer:
             while time.monotonic() < deadline:
                 try:
                     with open(log_path, "rb") as _rf:
+                        _rf.seek(pty_output_start_offset)
                         if BRACKETED_PASTE_ENABLE in _rf.read():
                             break
                 except OSError:
@@ -13882,6 +13967,7 @@ class AgentServer:
             while time.monotonic() < quiet_cap:
                 try:
                     with open(log_path, "rb") as _rf:
+                        _rf.seek(pty_output_start_offset)
                         _tail = _rf.read()
                 except OSError:
                     _tail = b""
@@ -13944,6 +14030,7 @@ class AgentServer:
                 time.sleep(_PTY_INJECT_VERIFY_SETTLE_S)
                 try:
                     with open(log_path, "rb") as _rf:
+                        _rf.seek(pty_output_start_offset)
                         _tail = _rf.read()
                 except OSError:
                     _tail = b""

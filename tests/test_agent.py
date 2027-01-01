@@ -20,6 +20,8 @@ from coord import agent
 from coord.agent import (
     _GitError,
     ADVISORY,
+    BRIEFING_RECORD_MAX_CHARS,
+    BRIEFING_RECORD_PREFIX,
     CANCELLED,
     DONE,
     FAILED,
@@ -41,6 +43,7 @@ from coord.agent import (
     _WIP_RESCUE_TYPES,
     _ZERO_COMMIT_TYPES,
     _base_checkout_write_guard_tools,
+    _briefing_record_line,
     _git,
     _sealed_write_guard_tools,
     _worker_subprocess_env,
@@ -665,6 +668,103 @@ def test_initial_briefing_is_written_to_worker_stdin(tmp_path: Path) -> None:
     log = Path(final.log_path).read_text()
     assert '"type": "user"' in log, "stream-json envelope missing from stdin echo"
     assert "hello world" in log, "briefing text missing from stdin echo"
+
+
+def test_briefing_record_is_first_line_of_log_and_matches_prompt_sent(
+    tmp_path: Path,
+) -> None:
+    """#4567: the full briefing text a leg was dispatched with must be
+    retrievable from its own log, identical to the prompt actually sent."""
+    repo = _init_repo(tmp_path / "repo")
+    server = _server(tmp_path, repo_path=repo)
+    briefing = "fix the thing: see review findings X, Y, Z"
+    a = server.assign(_spec(repo, briefing=briefing))
+    final = server.wait_for(a.id)
+
+    first_line = Path(final.log_path).read_text().splitlines()[0]
+    assert first_line.startswith(BRIEFING_RECORD_PREFIX)
+    record = json.loads(first_line[len(BRIEFING_RECORD_PREFIX):])
+    assert record["text"] == briefing
+    assert record["truncated"] is False
+    server.shutdown()
+
+
+def test_briefing_record_does_not_change_plain_text_log_classification(
+    tmp_path: Path,
+) -> None:
+    """#4567 regression guard: the briefing record is a ``#`` comment line,
+    not its own NDJSON event — `coord.worker_events.is_stream_json` must
+    keep classifying a log whose real content is plain text as plain text,
+    exactly as it did before this record existed. A JSON-shaped briefing
+    line would poison that heuristic for every non-stream-json leg (e.g. a
+    `plain_runner` smoke leg), breaking `coord.progress.
+    parse_completion_summary_from_log` for all of them."""
+    from coord.worker_events import is_stream_json
+
+    repo = _init_repo(tmp_path / "repo")
+    server = _server(
+        tmp_path,
+        argv=[sys.executable, "-c", "print('plain text output, not json')"],
+        repo_path=repo,
+    )
+    a = server.assign(_spec(repo, briefing="some briefing"))
+    final = server.wait_for(a.id)
+    assert is_stream_json(final.log_path) is False
+    server.shutdown()
+
+
+def test_briefing_record_survives_pull_repos_header(tmp_path: Path) -> None:
+    """#4567: `_pull_then_spawn`'s own header write must not clobber the
+    briefing record written moments earlier by `assign()` — regression
+    guard for the `_pull_then_spawn` log-open mode (must be append, not
+    write, now that `assign()` always writes line 1 first)."""
+    repo = _init_repo(tmp_path / "repo")
+    other = _init_repo(tmp_path / "other")
+    server = AgentServer(
+        machine_name="test",
+        capabilities=["python"],
+        repos=["api", "other"],
+        state_dir=tmp_path / "state",
+        worker_command=lambda spec: [sys.executable, "-c", "print('hi')"],
+        repo_paths={"api": str(repo), "other": str(other)},
+    )
+    briefing = "pull-repos dispatch"
+    a = server.assign(
+        _spec(
+            repo,
+            briefing=briefing,
+            type="plan",
+            pull_repos=["other"],
+        )
+    )
+    final = server.wait_for(a.id)
+    log_text = Path(final.log_path).read_text()
+    first_line = log_text.splitlines()[0]
+    assert first_line.startswith(BRIEFING_RECORD_PREFIX)
+    record = json.loads(first_line[len(BRIEFING_RECORD_PREFIX):])
+    assert record["text"] == briefing
+    assert "# pulling dependencies" in log_text
+    server.shutdown()
+
+
+def test_briefing_record_truncated_with_explicit_marker() -> None:
+    """#4567: an oversized briefing is truncated, never silently."""
+    oversized = "x" * (BRIEFING_RECORD_MAX_CHARS + 500)
+    line = _briefing_record_line(oversized)
+    assert line.startswith(BRIEFING_RECORD_PREFIX)
+    record = json.loads(line[len(BRIEFING_RECORD_PREFIX):])
+    assert record["truncated"] is True
+    assert len(record["text"]) > BRIEFING_RECORD_MAX_CHARS  # marker text added
+    assert "truncated" in record["text"]
+    assert "500 more chars omitted" in record["text"]
+
+
+def test_briefing_record_not_truncated_when_under_limit() -> None:
+    line = _briefing_record_line("short briefing")
+    assert line.startswith(BRIEFING_RECORD_PREFIX)
+    record = json.loads(line[len(BRIEFING_RECORD_PREFIX):])
+    assert record["truncated"] is False
+    assert record["text"] == "short briefing"
 
 
 def test_inject_message_writes_to_worker_stdin(tmp_path: Path) -> None:
@@ -2262,7 +2362,10 @@ def test_assign_wires_the_review_deny_list_into_the_real_dispatch(tmp_path: Path
     assert final.exit_code == 0
 
     log = Path(final.log_path).read_text()
-    header = log.splitlines()[0]
+    # #4567: line 0 is now the briefing record `assign()` writes before
+    # anything else touches the log — the argv header is the next comment
+    # line, not necessarily line 0 any more.
+    header = next(line for line in log.splitlines() if line.startswith("# agent="))
     assert "--disallowedTools" in header
     for pattern in REVIEW_DENY_COMMANDS:
         assert pattern in header
@@ -2499,7 +2602,10 @@ def test_assign_wires_the_base_checkout_guard_into_the_real_dispatch(tmp_path: P
     assert final.exit_code == 0
 
     log = Path(final.log_path).read_text()
-    header = log.splitlines()[0]
+    # #4567: line 0 is now the briefing record `assign()` writes before
+    # anything else touches the log — the argv header is the next comment
+    # line, not necessarily line 0 any more.
+    header = next(line for line in log.splitlines() if line.startswith("# agent="))
     assert "--disallowedTools" in header
     for pattern in _base_checkout_write_guard_tools(str(repo)):
         assert pattern in header
