@@ -136,6 +136,7 @@ from coord.models import (
     is_needs_decomposition_reason,
     is_policy_refusal_reason,
     is_premise_refusal_reason,
+    is_transient_dispatch_retry_exhausted_reason,
     is_upstream_gap_park_reason,
     parse_issue_resolution,
 )
@@ -8190,7 +8191,22 @@ def _retry_backoff_reason(
     for why that shape keeps the widened floor on purpose. ``None`` (the
     default) degrades to the pre-#2424-follow-up behaviour exactly, for
     callers that have not been updated to pass it.
+
+    #4533: bypasses the window ENTIRELY (returns ``''`` with no spacing at
+    all, not merely the un-widened floor the merge-gate/work-done exclusions
+    above fall back to) when *own_reason* carries `coord.models.
+    TRANSIENT_DISPATCH_RETRY_EXHAUSTED_MARKER` — `coord/drive.py`'s
+    `Driver._run_fix_dispatch` already spent a bounded in-process retry
+    budget (3 attempts over ~5 minutes) against the transient failure, and
+    confirmed before each retry, via a live board read, that the dispatch
+    never actually landed, before giving up. More wall-clock spacing on top
+    of that would buy nothing; instead the repo's freed slot should go back
+    to THIS row on the very next tick, ahead of any other row merely
+    waiting its turn — exactly the "keep the slot" acceptance criterion the
+    marker exists for.
     """
+    if is_transient_dispatch_retry_exhausted_reason(own_reason):
+        return ""
     if now is None or attempts <= 0 or retry_backoff_at is None:
         return ""
     age = now - retry_backoff_at

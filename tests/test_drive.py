@@ -9945,6 +9945,165 @@ def test_looks_like_daemon_connection_refused_matches_known_signatures():
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+# #4533: a `coord fix` dispatch that hits an AMBIGUOUS transient failure (a
+# read timeout, a connection reset, a 5xx) must not cost the drive its exit
+# (and the repo its running slot) on the first hit. `_run_fix_dispatch` is
+# the ONE place this retry loop lives; these exercise it directly (the same
+# posture the #2618 `_spawn` tests above take for the connection-refused
+# case) so the retry/give-up/already-landed boundaries are pinned precisely.
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def test_fix_dispatch_retries_a_transient_timeout_then_succeeds(
+    driver_factory, monkeypatch,
+):
+    """#4533 acceptance bullet 1: a dispatch that raises `httpx.ReadTimeout`
+    twice then succeeds results in one dispatched fix and no drive exit."""
+    driver = driver_factory([board(status="merged")])
+    driver.fix_already_landed = lambda *a, **k: False  # never landed
+    calls: list[list[str]] = []
+
+    def flaky_run(argv, **kw):
+        calls.append(list(argv))
+        if len(calls) <= 2:
+            return subprocess.CompletedProcess(
+                argv, 1, "", "error: dispatch failed: httpx.ReadTimeout: timed out",
+            )
+        return subprocess.CompletedProcess(argv, 0, "Fix-up worker dispatched\n", "")
+
+    monkeypatch.setattr("coord.drive.subprocess.run", flaky_run)
+    action = Action(
+        kind=RUN, command=("fix", "w1"), error_message="coord fix w1 failed to dispatch.",
+    )
+    rc = driver._run_fix_dispatch(action)
+    assert rc == 0
+    assert len(calls) == 3  # two timeouts ridden out, then the real attempt
+    assert driver._transient_dispatch_retry_exhausted is False
+
+
+def test_fix_dispatch_detects_a_late_landing_and_does_not_redispatch(
+    driver_factory, monkeypatch,
+):
+    """#4533 acceptance bullet 2: a dispatch that times out on THIS client
+    after the server actually created the assignment is detected on retry
+    (via a board re-check) and never dispatched a second time."""
+    driver = driver_factory([board(status="merged")])
+    landed_checks: list[tuple[str, float]] = []
+
+    def fake_landed(work_aid: str, since: float) -> bool:
+        landed_checks.append((work_aid, since))
+        return True  # the server DID create the follow-up assignment
+
+    driver.fix_already_landed = fake_landed
+    calls: list[list[str]] = []
+
+    def always_times_out(argv, **kw):
+        calls.append(list(argv))
+        return subprocess.CompletedProcess(
+            argv, 1, "", "error: dispatch failed: httpx.ReadTimeout: timed out",
+        )
+
+    monkeypatch.setattr("coord.drive.subprocess.run", always_times_out)
+    action = Action(
+        kind=RUN, command=("fix", "w1"), error_message="coord fix w1 failed to dispatch.",
+    )
+    rc = driver._run_fix_dispatch(action)
+    assert rc == 0, "a confirmed late landing must read as success, not a failure"
+    assert len(calls) == 1, "the landed follow-up must never be dispatched a second time"
+    assert len(landed_checks) == 1 and landed_checks[0][0] == "w1"
+
+
+def test_fix_dispatch_gives_up_after_the_retry_budget_and_tags_the_marker(
+    driver_factory, monkeypatch,
+):
+    """Exhausting the bounded retry budget against a genuinely-dead daemon
+    still surfaces as a failure (never an unbounded retry) — and tags
+    `_transient_dispatch_retry_exhausted` so `_loop`'s failure-handling code
+    can mark the eventual `DriveError` with
+    `TRANSIENT_DISPATCH_RETRY_EXHAUSTED_MARKER` for #4533's "keep the slot"
+    drive-queue behaviour."""
+    from coord.drive import _TRANSIENT_DISPATCH_MAX_ATTEMPTS
+
+    driver = driver_factory([board(status="merged")])
+    driver.fix_already_landed = lambda *a, **k: False
+    calls: list[list[str]] = []
+
+    def always_times_out(argv, **kw):
+        calls.append(list(argv))
+        return subprocess.CompletedProcess(
+            argv, 1, "", "error: dispatch failed: httpx.ReadTimeout: timed out",
+        )
+
+    monkeypatch.setattr("coord.drive.subprocess.run", always_times_out)
+    action = Action(
+        kind=RUN, command=("fix", "w1"), error_message="coord fix w1 failed to dispatch.",
+    )
+    rc = driver._run_fix_dispatch(action)
+    assert rc == 1
+    assert len(calls) == _TRANSIENT_DISPATCH_MAX_ATTEMPTS  # bounded, not infinite
+    assert driver._transient_dispatch_retry_exhausted is True
+
+
+def test_fix_dispatch_does_not_retry_a_deterministic_refusal(
+    driver_factory, monkeypatch,
+):
+    """A definite refusal (EXIT_DISPATCH_REFUSED — a 4xx, or a guard saying
+    no) still exits at once: nothing about retrying it could change the
+    outcome, and it is not one of the ambiguous transient shapes anyway."""
+    driver = driver_factory([board(status="merged")])
+    calls: list[list[str]] = []
+
+    def refused_run(argv, **kw):
+        calls.append(list(argv))
+        return subprocess.CompletedProcess(
+            argv, EXIT_DISPATCH_REFUSED, "", "dispatch failed: no acceptance slice yet",
+        )
+
+    monkeypatch.setattr("coord.drive.subprocess.run", refused_run)
+    action = Action(kind=RUN, command=("fix", "w1"))
+    rc = driver._run_fix_dispatch(action)
+    assert rc == EXIT_DISPATCH_REFUSED
+    assert len(calls) == 1
+    assert driver._transient_dispatch_retry_exhausted is False
+
+
+def test_fix_dispatch_does_not_retry_an_ordinary_non_transient_failure(
+    driver_factory, monkeypatch,
+):
+    """A plain failure (a bad briefing, a stack trace) carries none of the
+    transient markers, so it is never retried — same posture as `_spawn`'s
+    own connection-refused check, and critical for a non-idempotent RUN
+    action: retrying a genuine failure risks a double dispatch for no
+    reason."""
+    driver = driver_factory([board(status="merged")])
+    calls: list[list[str]] = []
+
+    def failing_run(argv, **kw):
+        calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 1, "", "ValueError: boom")
+
+    monkeypatch.setattr("coord.drive.subprocess.run", failing_run)
+    action = Action(kind=RUN, command=("fix", "w1"))
+    rc = driver._run_fix_dispatch(action)
+    assert rc == 1
+    assert len(calls) == 1
+    assert driver._transient_dispatch_retry_exhausted is False
+
+
+def test_looks_like_transient_dispatch_failure_matches_known_signatures():
+    from coord.drive import _looks_like_transient_dispatch_failure as looks
+
+    assert looks("httpx.ReadTimeout: timed out")
+    assert looks("Server error '503 Service Unavailable' for url '...'")
+    assert looks("ConnectionResetError: [Errno 104] Connection reset by peer")
+    assert not looks("ValueError: no such machine 'elitebook'")
+    assert not looks("")
+    # The #2618 clean-refusal shape is a DIFFERENT, unambiguous case — never
+    # routed through the board-check retry this function gates.
+    assert not looks("httpx.ConnectError: [Errno 111] Connection refused")
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 # #1844: a permanent pre-dispatch refusal is NOT a generic RUN-action
 # failure. `coord assign`/`coord approve-plan`/`coord fix` exit
 # EXIT_DISPATCH_REFUSED (not the generic 1) when `enforce_oracle_readiness`/

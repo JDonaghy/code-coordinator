@@ -8,6 +8,7 @@ from coord.models import (
     CLOSES_ISSUE_TYPES,
     EPIC_DECOMPOSE_TYPE,
     SEALED_PATH_AUTHOR_TYPES,
+    TRANSIENT_DISPATCH_RETRY_EXHAUSTED_MARKER,
     WORK_LIKE_TYPES,
     Assignment,
     Board,
@@ -15,6 +16,7 @@ from coord.models import (
     Machine,
     Repo,
     is_blank_issue_resolution_reason,
+    is_transient_dispatch_retry_exhausted_reason,
     parse_issue_resolution,
     trust_issue_closed_for,
 )
@@ -471,3 +473,22 @@ def test_parse_issue_resolution_3916_review_text_regression() -> None:
         "expected."
     )
     assert parse_issue_resolution(text) == IssueResolution("resolved", "")
+
+
+def test_is_transient_dispatch_retry_exhausted_reason_matches_the_marker() -> None:
+    """#4533: `coord/drive.py` embeds this marker verbatim somewhere inside
+    a `DriveError` message built from `action.error_message` plus the
+    captured subprocess output — never as the whole string — so the
+    predicate must match it as a substring, in context, and reject ordinary
+    prose that merely mentions a dispatch failure without the marker."""
+    message = (
+        "coord fix w1 failed to dispatch.\n"
+        f"   {TRANSIENT_DISPATCH_RETRY_EXHAUSTED_MARKER}\n"
+        "   output: error: dispatch failed: httpx.ReadTimeout: timed out"
+    )
+    assert is_transient_dispatch_retry_exhausted_reason(message)
+    assert not is_transient_dispatch_retry_exhausted_reason(
+        "coord fix w1 failed to dispatch: httpx.ReadTimeout: timed out"
+    )
+    assert not is_transient_dispatch_retry_exhausted_reason(None)
+    assert not is_transient_dispatch_retry_exhausted_reason("")

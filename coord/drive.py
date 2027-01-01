@@ -155,6 +155,7 @@ from coord.models import (
     NEEDS_DECOMPOSITION_MARKER,
     POLICY_REFUSAL_MARKER,
     PREMISE_REFUSAL_MARKER,
+    TRANSIENT_DISPATCH_RETRY_EXHAUSTED_MARKER,
     TrancheChild,
     TrancheRow,
 )
@@ -567,6 +568,91 @@ def _looks_like_daemon_connection_refused(output: str) -> bool:
     """
     lowered = output.lower()
     return any(marker in lowered for marker in _DAEMON_CONN_REFUSED_MARKERS)
+
+
+# #4533: an HTTP-layer failure that is AMBIGUOUS about whether the request
+# reached the daemon — unlike `_looks_like_daemon_connection_refused`'s
+# clean refusal (nothing was listening; the request never arrived), a read
+# timeout, a connection reset, or a 5xx can mean the daemon accepted the
+# dispatch and is still (or already) working on it. Blindly retrying one of
+# these risks the exact duplicate-dispatch shape the comment above this one
+# warns about, so a retry against one of these markers MUST confirm against
+# the live board that the dispatch has not already landed before trying
+# again — see `Driver._run_fix_dispatch`/`Driver._fix_already_landed`, the
+# only caller.
+_TRANSIENT_DISPATCH_MARKERS = (
+    "timed out",
+    "timeout",
+    "connection reset",
+    "remote end closed connection",
+    "service unavailable",  # httpx's str(HTTPStatusError) for a 503
+    "502 bad gateway",
+    "504 gateway time",
+)
+
+#: #4533 acceptance: "3 tries over about 5 minutes" — the first attempt plus
+#: two retries, spaced so the total elapsed time across all three attempts
+#: comes out close to 5 minutes, comfortably long enough to ride out an
+#: overloaded daemon without giving a genuinely dead one an unbounded
+#: amount of real time before this drive gives up its slot.
+_TRANSIENT_DISPATCH_MAX_ATTEMPTS = 3
+_TRANSIENT_DISPATCH_RETRY_DELAY_SECS = 150.0
+
+
+def _looks_like_transient_dispatch_failure(output: str) -> bool:
+    """Does *output* carry an AMBIGUOUS transient-failure signature — a
+    timeout, a connection reset, or a 5xx — as opposed to a clean refusal
+    (`_looks_like_daemon_connection_refused`) or an ordinary command
+    failure (a bad briefing, a genuine guard refusal, an unrelated crash)?
+
+    Same posture as `_looks_like_daemon_connection_refused`: a short,
+    specific, lowercased-substring allow-list, never a blanket "any error"
+    catch — a bare non-zero exit with an unrelated traceback must not be
+    mistaken for a transient daemon hiccup and retried into a duplicate
+    dispatch.
+    """
+    lowered = output.lower()
+    return any(marker in lowered for marker in _TRANSIENT_DISPATCH_MARKERS)
+
+
+def _live_fix_already_landed(work_aid: str, since: float) -> bool:
+    """#4533: has a NEW follow-up assignment for *work_aid* appeared on the
+    live board at or after *since* — i.e. did a `coord fix <work_aid>` that
+    THIS client believes timed out actually land anyway?
+
+    Read fresh off `coord.board_service.read_board` (never the in-memory
+    `IssueState` a poll started from): the whole point of this check is
+    that this client's own view of whether the dispatch succeeded may be
+    wrong, so trusting anything cached here would defeat it.
+
+    `Assignment` carries no "follow-up of" link back to the work it
+    continues, so this matches on shape instead: a work-type assignment for
+    the same repo/issue/branch as the original, dispatched at or after
+    *since*, that isn't the original assignment itself. Cheap and fails
+    SAFE — a false positive here only skips a retry that would otherwise be
+    harmless anyway (if the fix genuinely never landed, no new matching
+    assignment exists to find), and a failed board read returns `False`
+    (never crashes the retry loop) so a transport blip during the check
+    falls back to the pre-#4533 behaviour of just retrying.
+    """
+    try:
+        from coord.board_service import read_board  # noqa: PLC0415
+
+        board = read_board()
+    except Exception:  # noqa: BLE001 — a failed confirmation read must never crash the retry loop
+        return False
+    original = board.find_by_id(work_aid)
+    if original is None:
+        return False
+    return any(
+        a.assignment_id != work_aid
+        and a.type == "work"
+        and a.repo_name == original.repo_name
+        and a.issue_number == original.issue_number
+        and a.branch == original.branch
+        and (a.dispatched_at or 0.0) >= since
+        for a in board.active
+    )
 
 
 # The exact refusal shapes `coord.review.dispatch_review` (through `coord
@@ -7839,6 +7925,11 @@ class Driver:
     # ``$COORD_CONFIG`` → ``~/.coord/coordinator.yml`` → ``./coordinator.yml``
     # chain) fresh every call — see ``_reload_config``.
     config_loader: Callable[[str], Any] = _load_config_for_drive
+    # #4533: injected so tests can script whether a timed-out `coord fix`
+    # dispatch already landed, without a real board read — same injection
+    # shape as *usage_prober*/*self_head_probe* above. Defaults to the real
+    # check, a live `coord.board_service.read_board` lookup.
+    fix_already_landed: Callable[[str, float], bool] = _live_fix_already_landed
 
     _run_log: Path | None = field(default=None, init=False, repr=False)
     # #2443: this session's own on-disk `coord` HEAD, captured once by
@@ -7880,6 +7971,16 @@ class Driver:
     # call, so it is only ever trustworthy read immediately after one, which
     # is exactly how `_loop` uses it.
     _last_run_output: str = field(default="", init=False, repr=False)
+    # #4533: set by `_run_fix_dispatch` the instant its bounded in-process
+    # retry budget against a transient dispatch failure is exhausted — read
+    # right after by `_loop`'s RUN-action failure handling to decide
+    # whether to tag the raised `DriveError`'s message with
+    # `TRANSIENT_DISPATCH_RETRY_EXHAUSTED_MARKER`. Reset at the top of every
+    # `_run_fix_dispatch` call so a later, unrelated RUN action never
+    # inherits a stale `True` from an earlier fix dispatch this same run.
+    _transient_dispatch_retry_exhausted: bool = field(
+        default=False, init=False, repr=False
+    )
     # #1654: latches so a coordinator.yml that fails to parse mid-run (an
     # operator mid-edit, a truncated write) warns ONCE for the whole broken
     # window, not once per poll — `_reload_config` sets this on a failed
@@ -8084,6 +8185,66 @@ class Driver:
         # `_drive_exit_summary`, not a log file.
         self._last_run_output = _bounded_tail(combined.strip())
         return proc.returncode
+
+    def _run_fix_dispatch(self, action: "Action") -> int:
+        """#4533: execute a ``coord fix <work_aid>`` RUN action with a
+        bounded, board-checked in-process retry against a TRANSIENT
+        dispatch failure — an HTTP read timeout, a connection reset, or a
+        5xx — so one daemon hiccup no longer costs this drive its exit (and
+        the repo its running slot) on the very first hit.
+
+        A deterministic refusal (`EXIT_DISPATCH_REFUSED`) or any failure
+        whose captured output does NOT look transient
+        (`_looks_like_transient_dispatch_failure`) returns immediately on
+        the first attempt, exactly as before #4533 — only the ambiguous
+        HTTP-layer shape is retried.
+
+        Before each retry (never before the first attempt, which has
+        nothing yet to check), this confirms via `self.fix_already_landed`
+        that the previous attempt genuinely did not land — a timeout is
+        ambiguous about whether the daemon actually processed the request,
+        and retrying blind risks dispatching a second fix worker for the
+        same failure. When it finds the dispatch DID land after all, this
+        treats the action as having succeeded (``rc=0``) rather than
+        retrying into a duplicate.
+
+        Sets `self._transient_dispatch_retry_exhausted` when every attempt
+        is spent and the final one still looks transient — the signal
+        `_loop`'s failure-handling code uses, right after this returns, to
+        tag the eventual `DriveError` with
+        `TRANSIENT_DISPATCH_RETRY_EXHAUSTED_MARKER` so `coord/drive_queue.
+        py` can prioritise relaunching this row (see that marker's own
+        docstring in `coord/models.py`).
+        """
+        self._transient_dispatch_retry_exhausted = False
+        work_aid = action.command[1] if len(action.command) > 1 else None
+        started_at = time.time()
+        attempt = 1
+        while True:
+            rc = self.run_coord(action.command, serialize_merge=action.serialize_merge)
+            if rc == 0 or rc == EXIT_DISPATCH_REFUSED:
+                return rc
+            if not _looks_like_transient_dispatch_failure(self._last_run_output or ""):
+                return rc
+            if attempt >= _TRANSIENT_DISPATCH_MAX_ATTEMPTS:
+                self._transient_dispatch_retry_exhausted = True
+                return rc
+            if work_aid and self.fix_already_landed(work_aid, started_at):
+                self.warn(
+                    f"coord fix {work_aid} looked like it timed out on this "
+                    "client, but a follow-up assignment already exists on "
+                    "the board (#4533) — it landed; not retrying, to avoid "
+                    "dispatching a second fix worker for the same failure."
+                )
+                return 0
+            self.warn(
+                f"coord fix {work_aid} hit a transient dispatch failure "
+                f"(attempt {attempt}/{_TRANSIENT_DISPATCH_MAX_ATTEMPTS}, "
+                f"#4533) — retrying in {_TRANSIENT_DISPATCH_RETRY_DELAY_SECS:g}s: "
+                f"{self._last_run_output}"
+            )
+            self.sleeper(_TRANSIENT_DISPATCH_RETRY_DELAY_SECS)
+            attempt += 1
 
     def run_notify(self) -> None:
         """Nudge ``coord notify`` under the shared lock, to cut timer latency."""
@@ -8734,9 +8895,29 @@ class Driver:
                 if gate_warning and gate_warning != self._last_usage_gate_warning:
                     self.warn(gate_warning)
                     self._last_usage_gate_warning = gate_warning
-                rc = self.run_coord(
-                    action.command, serialize_merge=action.serialize_merge
-                )
+                if (
+                    action.command
+                    and action.command[0] == "fix"
+                    and action.dispatch_kind != "uat_fixup"
+                ):
+                    # #4533: `coord fix` is the one RUN command whose
+                    # failure can be an ambiguous HTTP-layer blip rather
+                    # than a genuine refusal/crash — see
+                    # `_run_fix_dispatch`'s own docstring for the bounded,
+                    # board-checked retry this routes through instead of a
+                    # single `run_coord` call. Excludes `dispatch_kind ==
+                    # "uat_fixup"`: that `coord fix --force` door already
+                    # has its OWN bounded retry/park mechanism just below
+                    # (`_UAT_FIXUP_DISPATCH_RETRY_LIMIT`, #3214) with
+                    # different semantics (it ends in `EXIT_DISPATCH_
+                    # REFUSED`/parked, never an unbounded `DriveError`) —
+                    # stacking this retry loop underneath it would multiply
+                    # attempts instead of bounding them.
+                    rc = self._run_fix_dispatch(action)
+                else:
+                    rc = self.run_coord(
+                        action.command, serialize_merge=action.serialize_merge
+                    )
                 if action.serialize_merge:
                     # #2078: `serialize_merge` marks a real `coord merge
                     # --only <aid>` attempt — `_decide_merge`'s bounded
@@ -8815,6 +8996,26 @@ class Driver:
                     base_msg = action.error_message or (
                         f"coord {' '.join(action.command)} exited {rc}"
                     )
+                    if self._transient_dispatch_retry_exhausted:
+                        # #4533: `_run_fix_dispatch` already spent its
+                        # bounded in-process retry budget against a
+                        # transient failure and confirmed, before each
+                        # retry, that the dispatch never actually landed —
+                        # tag the reason so `coord/drive_queue.py`'s
+                        # `_retry_backoff_reason` can waive the #2273
+                        # retry-spacing window for this row instead of
+                        # treating this exit as a fresh, unspent failure.
+                        base_msg = (
+                            f"{base_msg}\n   {TRANSIENT_DISPATCH_RETRY_EXHAUSTED_MARKER}"
+                        )
+                        # Consumed — never let a stale `True` from this
+                        # fix dispatch leak into a later, unrelated RUN
+                        # action's failure message within the same drive
+                        # session (defensive: every current "fix" Action
+                        # this flag can be set for uses the default
+                        # `on_error="die"`, which exits right here anyway,
+                        # but nothing enforces that staying true forever).
+                        self._transient_dispatch_retry_exhausted = False
                     msg = _lead_with_dispatch_failure(
                         self._last_run_output,
                         (
