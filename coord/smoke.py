@@ -3849,6 +3849,127 @@ def abandoned_background_smoke_tally(count: int) -> str:
     return f"{ABANDONED_BACKGROUND_SMOKE_MARKER} x{count}"
 
 
+# ── Worktree-collision Test-stage deferrals (#4537) ─────────────────────────
+#
+# A Test leg refused before it ever started because a SIBLING assignment
+# still holds the branch's worktree (`coord.agent`'s #3670/#3912 refusal,
+# classified by `coord.failure_class.classify_failure` as
+# `KIND_WORKTREE_COLLISION`, #4536) is temporary: it clears on its own the
+# instant the named holder assignment finishes. Before this, incident 1
+# (claude-coordinator#4513) showed three such refusals read as silent #1605
+# deaths and burn the WHOLE `ENVIRONMENTAL_SMOKE_RETRY_BUDGET`, parking the
+# row `TEST_STATE_BLOCKED` on a collision that had, by the time anyone
+# looked, already cleared.
+#
+# This marker — unlike `ENVIRONMENTAL_SMOKE_MARKER`/`ABANDONED_BACKGROUND_
+# SMOKE_MARKER` above — carries no `xN` tally and spends no budget at all:
+# `coord.reconcile.propagate_smoke_terminal_failure` clears the leg's row to
+# `test_state=None` every time, unconditionally, and the holder's own id +
+# the moment the wait started ride along in `test_reason` so
+# `_worktree_collision_holder_outstanding` (used by
+# :func:`dispatch_pending_smoke`) can defer re-dispatch until the board
+# shows that holder terminal — or, failing that, until the bounded wait
+# below elapses, mirroring `_work_completion_outstanding`'s own "dispatch
+# once the real condition resolves, or once the bounded wait expires, never
+# wait forever" shape.
+
+#: The marker left in a Test-stage leg's own `test_reason` when it is
+#: cleared for deferred re-dispatch because a sibling assignment still
+#: holds the branch's worktree.
+WORKTREE_COLLISION_SMOKE_MARKER = "worktree-collision (#4537)"
+
+#: Matches the marker together with the holder's assignment id and the
+#: epoch timestamp the wait started at — e.g. ``"worktree-collision
+#: (#4537): waiting on assignment 'abc123' since 1798700000"``. The holder
+#: id is whatever `coord.failure_class`'s own collision regex extracted
+#: (an opaque token, never containing a quote), so a bare `[^']+` capture
+#: is exact, not a heuristic.
+_WORKTREE_COLLISION_SMOKE_RE = re.compile(
+    re.escape(WORKTREE_COLLISION_SMOKE_MARKER)
+    + r": waiting on assignment '(?P<holder>[^']+)' since (?P<since>[0-9.]+)",
+)
+
+
+def worktree_collision_smoke_reason(holder: str, *, now: float) -> str:
+    """The `test_reason` to record for a Test-stage leg refused by a
+    worktree collision with still-live assignment *holder*, stamped with
+    *now* so :func:`_worktree_collision_holder_outstanding` can bound how
+    long it defers re-dispatch."""
+    return (
+        f"{WORKTREE_COLLISION_SMOKE_MARKER}: waiting on assignment "
+        f"{holder!r} since {now:.0f} — blocked by a sibling assignment that "
+        "still holds this branch's worktree (#3670/#3912); deferred for "
+        "automatic re-dispatch once it finishes, not counted against the "
+        "Test-stage environmental-retry budget (#3315)."
+    )
+
+
+def worktree_collision_smoke_wait(
+    test_reason: str | None,
+) -> tuple[str | None, float | None]:
+    """The ``(holder, since)`` pair :func:`worktree_collision_smoke_reason`
+    embedded in *test_reason*, or ``(None, None)`` when it carries no
+    worktree-collision deferral at all."""
+    if not test_reason:
+        return None, None
+    match = _WORKTREE_COLLISION_SMOKE_RE.search(test_reason)
+    if match is None:
+        return None, None
+    try:
+        since = float(match.group("since"))
+    except ValueError:  # pragma: no cover — regex only matches digits/dot
+        since = None
+    return match.group("holder"), since
+
+
+#: #4537: the safety-net ceiling on how long a deferred leg waits on a
+#: board-reported-live holder before dispatching anyway. Not the ordinary
+#: case — the holder finishing (or the board already showing it terminal)
+#: is what normally ends the wait, often in minutes — this bound exists
+#: only so a holder whose liveness the board itself misreports (a stale
+#: `active` entry, a crashed `_reap` thread — the #4536 incident-2 root
+#: cause that fix hardens against, but "hardens against" is not "can never
+#: recur") cannot strand the row forever. Generous on purpose: incident 1's
+#: genuine holder ran for ~41 minutes, so a short bound would cut off a
+#: perfectly ordinary wait.
+WORKTREE_COLLISION_SMOKE_WAIT_SECONDS = 3600.0
+
+
+def _worktree_collision_holder_outstanding(
+    completed: Assignment,
+    board: Board,
+    *,
+    now: float,
+) -> str | None:
+    """Why *completed* — a Test-stage leg cleared back to `test_state=None`
+    by a worktree-collision deferral (#4537) — must NOT be re-dispatched
+    just yet, or ``None`` when it may proceed.
+
+    Mirrors :func:`_work_completion_outstanding`'s shape: returns a short,
+    log-ready reason while the named holder is still live on *board* AND
+    the bounded wait hasn't elapsed; ``None`` the moment EITHER condition
+    flips, so a holder the board can no longer find at all (finished,
+    reaped, or never on this board in the first place) never blocks a
+    retry.
+    """
+    holder, since = worktree_collision_smoke_wait(completed.test_reason)
+    if holder is None:
+        return None
+    from coord.dao import TERMINAL_STATUSES  # noqa: PLC0415
+
+    holder_row = board.find_by_id(holder)
+    holder_live = holder_row is not None and holder_row.status not in TERMINAL_STATUSES
+    if not holder_live:
+        return None
+    if since is not None and (now - since) >= WORKTREE_COLLISION_SMOKE_WAIT_SECONDS:
+        return None
+    return (
+        f"deferred by a worktree collision with still-live assignment "
+        f"{holder!r}, which holds this branch's worktree (#3670/#3912/"
+        "#4537) — waiting for it to finish before retrying"
+    )
+
+
 # ── Low-load fan-out smoke timeouts: no fix leg, one bigger retry (#4301) ───
 #
 # #4130 already classifies ANY Test-stage timeout-under-load
@@ -6832,6 +6953,27 @@ def dispatch_pending_smoke(
                         "row %s — %s",
                         completed.repo_name, completed.issue_number,
                         completed.assignment_id, refusal.reason,
+                    )
+                    continue
+
+            # #4537: a row cleared back to `test_state=None` by
+            # `coord.reconcile.propagate_smoke_terminal_failure`'s
+            # worktree-collision branch must not be re-dispatched into the
+            # SAME still-live holder it was just refused by — checked
+            # unconditionally (not gated on `never_dispatched`: from this
+            # function's own point of view a collision-deferred row always
+            # looks "never dispatched", since it never recorded a non-None
+            # `test_state`, but the check is correct either way) and before
+            # any dispatch call below.
+            if completed.assignment_id is not None:
+                collision_outstanding = _worktree_collision_holder_outstanding(
+                    completed, board, now=effective_now,
+                )
+                if collision_outstanding is not None:
+                    logger.info(
+                        "dispatch_pending_smoke: deferring %s#%s row %s — %s.",
+                        completed.repo_name, completed.issue_number,
+                        completed.assignment_id, collision_outstanding,
                     )
                     continue
 
