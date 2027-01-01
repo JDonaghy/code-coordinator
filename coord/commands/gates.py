@@ -10,12 +10,83 @@ read-only, thin-client-reachable call.
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import click
 
 from coord.commands._common import _CONFIG_OPTION, _load_config
+
+if TYPE_CHECKING:
+    from coord.gates import GateReport
+
+# `coord.agent`'s worktree-add/worktree-free refusal raises (or logs) a
+# message naming the still-live assignment that holds the conflicting
+# worktree, quoted and paired with either "(#3670)" or "(#3912)" — e.g.
+# "...the conflicting worktree '<path>' belongs to assignment '<aid>',
+# which is still live (RUNNING/PENDING or an active tmux session).
+# Refusing to remove it (#3912) — re-dispatch once that assignment
+# finishes." A classifier that folds this text (verbatim, or preserving
+# these tokens) into a row's `test_reason` gives this pattern something to
+# recognise; until one does, it simply never matches and rendering is
+# unchanged.
+_WORKTREE_COLLISION_RE = re.compile(
+    r"assignment ['\"](?P<holder>[^'\"]+)['\"][^.]*?\bstill live\b.*?\((#3670|#3912)\)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _worktree_collision_holder(reason: str | None) -> str | None:
+    """The still-live holder assignment id named in *reason*, or ``None``
+    when *reason* does not carry the worktree-collision refusal text —
+    including an otherwise-unexplained reason like a silent-death
+    classification, which names no holder at all."""
+    if not reason:
+        return None
+    match = _WORKTREE_COLLISION_RE.search(reason)
+    return match.group("holder") if match else None
+
+
+def _annotate_worktree_collision(report: "GateReport") -> None:
+    """Rewrite the "test" gate decision's reason, in place on *report*, to
+    name the collision and its holder distinctly when one of the rows
+    backing it carries that signature in its own ``test_reason`` — rather
+    than leaving it to read as an ordinary "smoke test failed" or
+    unexplained silent-death message.
+
+    Mutating *report* (rather than computing a second, parallel message) is
+    what keeps the human-readable render, the ``--json`` payload, and
+    ``next_action_reason`` in agreement — all three read this same
+    ``GateDecision.reason`` downstream of this call.
+    """
+    rows_by_id = {row.assignment_id: row for row in report.rows if row.assignment_id}
+    for decision in report.decisions:
+        if decision.gate != "test" or not decision.required or decision.ok:
+            continue
+        if decision.assignment_id is None:
+            continue
+        candidates = []
+        work_row = rows_by_id.get(decision.assignment_id)
+        if work_row is not None:
+            candidates.append(work_row)
+        # A Test-stage leg's own row can be the only place the refusal text
+        # ever landed, even though the gate itself reads the work row.
+        candidates.extend(
+            row for row in report.rows
+            if row.type == "smoke" and row.review_of_assignment_id == decision.assignment_id
+        )
+        for row in candidates:
+            holder = _worktree_collision_holder(row.test_reason)
+            if holder is not None:
+                decision.reason = (
+                    f"worktree collision: blocked by still-live assignment "
+                    f"{holder!r}, which holds this branch's worktree — wait "
+                    f"for it to finish, then re-dispatch (seen on "
+                    f"{row.assignment_id!r})"
+                )
+                return
 
 
 def _gates_via_daemon(svc, params: dict) -> None:
@@ -87,6 +158,11 @@ def gates(repo: str, issue: int, as_json: bool, config_path: Path) -> None:
     cfg = _load_config(config_path)
     board = build_board()
     report = build_gate_report(board, cfg, repo, issue, gh_ops=gh_ops)
+    # Name a worktree-collision refusal and its holder distinctly, before
+    # anything downstream renders or derives from `report.decisions` —
+    # see `_annotate_worktree_collision`'s own docstring for why that
+    # must happen here, once, ahead of both branches below.
+    _annotate_worktree_collision(report)
     # #3922: the SAME `report` snapshot this command already built, plus the
     # merge-side (PR lifecycle/CI) and issue-state facts that report doesn't
     # itself compute, reconciled into one next_action — so what this prints
