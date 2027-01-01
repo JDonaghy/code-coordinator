@@ -23,6 +23,8 @@ from coord.smoke import (
     NO_SMOKE_VERDICT_MARKER,
     SMOKE_SYSTEM_PROMPT,
     TEST_DISPATCH_COMPLETION_WAIT_SECONDS,
+    WORKTREE_COLLISION_SMOKE_MARKER,
+    WORKTREE_COLLISION_SMOKE_WAIT_SECONDS,
     SmokeCommand,
     SmokePartition,
     UnroutableCapability,
@@ -46,6 +48,8 @@ from coord.smoke import (
     smoke_leg_capabilities,
     smoke_leg_issue_title,
     unverified_native_capabilities,
+    worktree_collision_smoke_reason,
+    worktree_collision_smoke_wait,
 )
 
 
@@ -1832,6 +1836,219 @@ def test_propagate_smoke_terminal_failure_does_not_park_a_transient_blip(
     ).fetchone()
     assert row["test_state"] is None
     assert environmental_smoke_legs(row["test_reason"]) == 1
+
+
+# ── #4537: a worktree-collision refusal must not spend the environmental-
+# retry budget, and a deferred leg must auto-dispatch once the holder clears
+# ──────────────────────────────────────────────────────────────────────────
+
+
+def _collision_reason(holder: str = "310c1441cfb6") -> str:
+    """The literal text `coord.agent`'s `AgentServer.assign` records on
+    `AgentAssignment.error` (and from there the board's `failure_reason`)
+    for a #3670/#3912 worktree-collision refusal — see `coord.failure_class`
+    `_WORKTREE_COLLISION_RE` (#4536)."""
+    return (
+        f"worktree collision: blocked by still-live assignment {holder!r}, "
+        "which holds this branch's worktree (#3670/#3912): cannot create a "
+        "worktree for branch 'issue-4513-x'"
+    )
+
+
+def test_worktree_collision_refusal_is_not_an_environmental_death(
+    coord_db,
+) -> None:
+    """claude-coordinator#4513 incident 1: three Test legs refused in a row
+    by the SAME still-live holder must never be counted as environmental
+    deaths (`ENVIRONMENTAL_SMOKE_RETRY_BUDGET` untouched) and must never
+    dead-end the row — the bug was all three being misread as a silent
+    #1605 death, spending the whole budget and landing the row at
+    `TEST_STATE_BLOCKED`."""
+    from coord.reconcile import propagate_smoke_terminal_failure  # noqa: PLC0415
+    from coord.smoke import TEST_STATE_BLOCKED  # noqa: PLC0415
+    from coord.state import (  # noqa: PLC0415
+        _record_dispatched_assignment_local,
+        get_connection,
+    )
+
+    work = Assignment(
+        assignment_id="w-4513", machine_name="precision", repo_name="api",
+        issue_number=4513, issue_title="X", type="work", status="done",
+        branch="issue-4513-x",
+    )
+    _record_dispatched_assignment_local(assignment=work, repo_github="acme/api")
+
+    # Well more than ENVIRONMENTAL_SMOKE_RETRY_BUDGET consecutive refusals —
+    # if this were spending that budget, the row would already be parked.
+    for _ in range(ENVIRONMENTAL_SMOKE_RETRY_BUDGET + 2):
+        propagate_smoke_terminal_failure(
+            parent_assignment_id="w-4513",
+            failure_reason=_collision_reason(),
+        )
+        row = get_connection().execute(
+            "SELECT test_state, test_reason FROM assignments WHERE "
+            "assignment_id=?",
+            ("w-4513",),
+        ).fetchone()
+        assert row["test_state"] is None, (
+            "a worktree-collision refusal must clear for deferred "
+            f"re-dispatch, never fail or park — got {row['test_state']!r}"
+        )
+        assert row["test_state"] != TEST_STATE_BLOCKED
+        assert environmental_smoke_legs(row["test_reason"]) == 0, (
+            "a worktree-collision refusal must never be counted against "
+            "the shared environmental-retry budget — "
+            f"test_reason={row['test_reason']!r}"
+        )
+        assert WORKTREE_COLLISION_SMOKE_MARKER in row["test_reason"]
+        assert "310c1441cfb6" in row["test_reason"]
+
+
+def test_worktree_collision_overrides_a_caller_environmental_override(
+    coord_db,
+) -> None:
+    """The collision classification is checked BEFORE any caller-supplied
+    `environmental=` override (#4018's `_smoke_environmental_override` is
+    exactly the shape that would otherwise short-circuit it, since the
+    collision text lives on `AgentAssignment.error`, the #4018 fallback
+    field) — it must still record the collision-specific, budget-free
+    marker rather than the ordinary environmental-death one."""
+    from coord.reconcile import propagate_smoke_terminal_failure  # noqa: PLC0415
+    from coord.state import (  # noqa: PLC0415
+        _record_dispatched_assignment_local,
+        get_connection,
+    )
+
+    work = Assignment(
+        assignment_id="w-4018collision", machine_name="laptop", repo_name="api",
+        issue_number=4018, issue_title="X", type="work", status="done",
+        branch="issue-4018",
+    )
+    _record_dispatched_assignment_local(assignment=work, repo_github="acme/api")
+
+    propagate_smoke_terminal_failure(
+        parent_assignment_id="w-4018collision",
+        failure_reason=_collision_reason(),
+        environmental=True,
+    )
+
+    row = get_connection().execute(
+        "SELECT test_state, test_reason FROM assignments WHERE assignment_id=?",
+        ("w-4018collision",),
+    ).fetchone()
+    assert row["test_state"] is None
+    assert WORKTREE_COLLISION_SMOKE_MARKER in row["test_reason"]
+    assert ENVIRONMENTAL_SMOKE_MARKER not in row["test_reason"]
+    assert environmental_smoke_legs(row["test_reason"]) == 0
+
+
+def test_worktree_collision_smoke_reason_round_trips_holder_and_timestamp() -> None:
+    reason = worktree_collision_smoke_reason("abc123", now=1798700000.0)
+    holder, since = worktree_collision_smoke_wait(reason)
+    assert holder == "abc123"
+    assert since == 1798700000.0
+
+
+def test_dispatch_pending_smoke_defers_while_worktree_collision_holder_is_live(
+    gtk_and_server_config: Config, monkeypatch,
+) -> None:
+    """Sibling of `_work_completion_outstanding`'s own deferral tests: a Test
+    row cleared by the #4537 worktree-collision branch must not be
+    re-dispatched into the SAME still-live holder it was just refused by."""
+    from unittest.mock import patch as _patch
+
+    monkeypatch.setattr("coord.state.get_issue_test_mode", lambda *a, **k: None)
+    monkeypatch.setattr("coord.state.load_notified", lambda: {"abc123": {}})
+
+    # `type="smoke"` — a sibling Test-stage leg still holding the branch's
+    # worktree, on the SAME branch as *row* (a worktree collision is always
+    # same-branch, #3670/#3912) but NOT in `WORK_LIKE_TYPES`, so it never
+    # trips the unrelated #1819/#4505 "later work row supersedes this one"
+    # guard (`coord.claim.superseding_work_row`), which would otherwise
+    # skip *row* for a different reason and make this test pass vacuously.
+    holder = replace(
+        _completed(), assignment_id="holder-1", status="running",
+        finished_at=None, type="smoke",
+    )
+    row = replace(
+        _completed(),
+        test_state=None,
+        test_reason=worktree_collision_smoke_reason("holder-1", now=1000.0),
+        finished_at=1000.0,
+    )
+    board = Board(active=[holder], completed=[row])
+    with _patch("coord.smoke._dispatch_smoke_legs") as mock_dispatch:
+        result = dispatch_pending_smoke(board, gtk_and_server_config, now=1010.0)
+
+    assert result == []
+    assert not mock_dispatch.called, (
+        "the named holder is still live on the board — the deferred leg "
+        "must not be re-dispatched into the same collision"
+    )
+
+
+def test_dispatch_pending_smoke_dispatches_once_the_collision_holder_finishes(
+    gtk_and_server_config: Config, monkeypatch,
+) -> None:
+    """Sibling of the test above: once the holder reaches a terminal status,
+    the deferred leg dispatches automatically — no operator action."""
+    from unittest.mock import patch as _patch
+
+    monkeypatch.setattr("coord.state.get_issue_test_mode", lambda *a, **k: None)
+    monkeypatch.setattr("coord.state.load_notified", lambda: {"abc123": {}})
+
+    # `type="smoke"` — see the sibling "defers" test above for why this
+    # (rather than `type="work"`) avoids the unrelated #1819/#4505
+    # superseding-row guard on the same branch.
+    holder = replace(
+        _completed(), assignment_id="holder-1", status="done", type="smoke",
+    )
+    row = replace(
+        _completed(),
+        test_state=None,
+        test_reason=worktree_collision_smoke_reason("holder-1", now=1000.0),
+        finished_at=1000.0,
+    )
+    board = Board(completed=[holder, row])
+    with _patch("coord.smoke._dispatch_smoke_legs", return_value=[]) as mock_dispatch:
+        dispatch_pending_smoke(board, gtk_and_server_config, now=1010.0)
+
+    assert mock_dispatch.called, (
+        "the named holder is terminal — the deferred leg must dispatch "
+        "automatically with no operator action"
+    )
+
+
+def test_dispatch_pending_smoke_dispatches_after_the_collision_bounded_wait_even_if_holder_never_clears(
+    gtk_and_server_config: Config, monkeypatch,
+) -> None:
+    """A holder the board keeps reporting live forever (the shape #4536's
+    own stale-liveness fix guards against, but not provably never recurs)
+    must not strand the row past the bounded wait."""
+    from unittest.mock import patch as _patch
+
+    monkeypatch.setattr("coord.state.get_issue_test_mode", lambda *a, **k: None)
+    monkeypatch.setattr("coord.state.load_notified", lambda: {"abc123": {}})
+
+    holder = replace(
+        _completed(), assignment_id="holder-1", status="running",
+        finished_at=None, type="smoke",
+    )
+    row = replace(
+        _completed(),
+        test_state=None,
+        test_reason=worktree_collision_smoke_reason("holder-1", now=1000.0),
+        finished_at=1000.0,
+    )
+    board = Board(active=[holder], completed=[row])
+    now = 1000.0 + WORKTREE_COLLISION_SMOKE_WAIT_SECONDS + 1.0
+    with _patch("coord.smoke._dispatch_smoke_legs", return_value=[]) as mock_dispatch:
+        dispatch_pending_smoke(board, gtk_and_server_config, now=now)
+
+    assert mock_dispatch.called, (
+        "the bounded wait elapsed with the holder still reported live — "
+        "Test must dispatch anyway rather than strand the row forever"
+    )
 
 
 def test_sustained_429_caps_smoke_legs_and_parks_the_row(

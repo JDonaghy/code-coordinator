@@ -902,16 +902,12 @@ def reconcile_completed_assignments(
         # drive's die message, and `coord log <aid>` 404s because no log
         # file was ever created to begin with, so this was the ONLY
         # surviving copy of the diagnostic.
-        _agent_error = entry.get("error")
-        _reap_stamped_reason = (
-            entry.get("usage_limit_reason")
-            or entry.get("api_error_reason")
-            or entry.get("push_failure_reason")
-            or entry.get("spend_ceiling_reason")
-            or entry.get("truncation_reason")
-            or entry.get("runtime_ceiling_reason")
-            or entry.get("host_sleep_reason")
+        from coord.failure_class import (  # noqa: PLC0415
+            reap_stamped_failure_reason,
         )
+
+        _agent_error = entry.get("error")
+        _reap_stamped_reason = reap_stamped_failure_reason(entry)
         _failure_reason = _reap_stamped_reason or _agent_error
         # #4018 review: every `AgentAssignment.error` string (see the block
         # above) is written by the agent's own code describing the agent's
@@ -1859,6 +1855,20 @@ def propagate_smoke_terminal_failure(
     same #1590 environmental-vs-work split already used for the work/review
     stages, applied here for the first time to the Test stage:
 
+    * **worktree collision** (#4536/#4537: `classify_failure` reports
+      `KIND_WORKTREE_COLLISION` — a SIBLING assignment still holds this
+      branch's worktree, per the agent's own #3670/#3912 refusal) — checked
+      BEFORE every other classification below, including a caller-supplied
+      *environmental* override: a scheduling fault, not a provider outage
+      or a work defect, so it is cleared unconditionally and does not
+      spend `ENVIRONMENTAL_SMOKE_RETRY_BUDGET` (or any other budget) at
+      all. The holder's assignment id and the moment the wait started ride
+      along in `test_reason`
+      (:func:`coord.smoke.worktree_collision_smoke_reason`) so
+      :func:`coord.smoke.dispatch_pending_smoke`'s own
+      `_worktree_collision_holder_outstanding` gate defers re-dispatch
+      until the board shows that holder terminal, or a bounded wait
+      expires — never indefinitely, and never requiring an operator.
     * **environmental** (usage limit, an API 5xx, a network drop) — the
       provider's fault, not the work's. Clears ``test_state`` back to
       ``NULL`` (not ``"failed"``) so the daemon's normal
@@ -1954,6 +1964,7 @@ def propagate_smoke_terminal_failure(
         environmental_smoke_tally_reset,
         mute_smoke_legs,
         mute_smoke_tally,
+        worktree_collision_smoke_reason,
     )
     from coord.state import (  # noqa: PLC0415
         load_assignment_test_reason,
@@ -1996,6 +2007,34 @@ def propagate_smoke_terminal_failure(
             return
 
     classification = classify_failure(failure_reason=failure_reason)
+
+    # #4537: a worktree-collision refusal (#4536's `KIND_WORKTREE_
+    # COLLISION` — the agent's own #3670/#3912 "a sibling assignment still
+    # holds this branch's worktree" refusal) is checked FIRST, before any
+    # caller-supplied *environmental* override below, for the same reason
+    # `coord.drive`'s `_decide_worktree_collision` (#4538) checks it before
+    # its own `classify_failure` call: this is a scheduling fault, not a
+    # provider outage or a work defect, and it must spend NEITHER the
+    # `KIND_WORK` "failed" bucket NOR the generic environmental-retry
+    # budget a few lines down — `ENVIRONMENTAL_SMOKE_RETRY_BUDGET` is
+    # shared across every other environmental cause (a usage limit, an API
+    # 5xx), and incident 1 (claude-coordinator#4513) is exactly what
+    # spending it here looks like: three collision refusals misread as
+    # silent #1605 deaths burned the whole budget and parked the row.
+    # Cleared unconditionally instead, every time, carrying the holder's id
+    # and the moment the wait started so `coord.smoke.dispatch_pending_
+    # smoke`'s own `_worktree_collision_holder_outstanding` gate can defer
+    # re-dispatch until that holder goes terminal (or the bounded wait
+    # expires) — no operator action, no budget spent.
+    if classification.is_worktree_collision:
+        holder = classification.holder or "<unknown>"
+        record_test_verdict(
+            assignment_id=parent_assignment_id,
+            test_state=None,
+            test_reason=worktree_collision_smoke_reason(holder, now=time.time()),
+        )
+        return
+
     if environmental is None:
         is_environmental = classification.is_environmental
         cause = classification.reason

@@ -1545,6 +1545,57 @@ def test_worktree_assignment_is_live_checks_status_then_protect_then_tmux(
     assert tmux_calls == ["t1"]
 
 
+# ── #4536: process_alive double-checks a stale RUNNING status ──────────────
+
+
+def test_worktree_assignment_is_live_process_alive_refutes_stale_running(
+    monkeypatch,
+) -> None:
+    """A crashed `_reap` thread (an unhandled exception before its own
+    status-flip) leaves an `AgentAssignment` stuck at RUNNING forever, even
+    though the underlying worker process is long gone — the claude-
+    coordinator#4511 incident. When the caller has a `process_alive` ground
+    truth and it says the process already exited, that must win over the
+    stale in-memory flag rather than reporting the holder as live."""
+    from coord.agent import AgentAssignment, _worktree_assignment_is_live
+
+    monkeypatch.setattr(
+        AgentServer, "_tmux_session_alive", staticmethod(lambda aid: False)
+    )
+    running = AgentAssignment(
+        id="r1", spec=_spec(Path("/nonexistent/repo"), branch="b"), status=RUNNING,
+    )
+    assert _worktree_assignment_is_live(
+        "r1", {"r1": running}, process_alive=lambda aid: False,
+    ) is False
+    # The process genuinely still running must still read as live.
+    assert _worktree_assignment_is_live(
+        "r1", {"r1": running}, process_alive=lambda aid: True,
+    ) is True
+    # No process_alive callable supplied at all — unchanged prior behaviour,
+    # trusting the in-memory status alone.
+    assert _worktree_assignment_is_live("r1", {"r1": running}) is True
+
+
+def test_worktree_assignment_is_live_process_alive_not_consulted_for_pending(
+    monkeypatch,
+) -> None:
+    """A PENDING assignment has no `Popen` yet (`_spawn` hasn't run) — calling
+    `process_alive` for it would misread "not started yet" as "already dead".
+    It must stay live regardless of what `process_alive` would say."""
+    from coord.agent import AgentAssignment, _worktree_assignment_is_live
+
+    monkeypatch.setattr(
+        AgentServer, "_tmux_session_alive", staticmethod(lambda aid: False)
+    )
+    pending = AgentAssignment(
+        id="p1", spec=_spec(Path("/nonexistent/repo"), branch="b"), status=PENDING,
+    )
+    assert _worktree_assignment_is_live(
+        "p1", {"p1": pending}, process_alive=lambda aid: False,
+    ) is True
+
+
 # ── #3670: _free_branch_in_worktrees must never evict a LIVE worktree ───────
 
 
@@ -3280,6 +3331,158 @@ def test_assign_worktree_writable_settings_files_override(tmp_path: Path) -> Non
     assert a.error is not None
     assert "permission rule" in a.error
     server.shutdown()
+
+
+def test_assign_classifies_worktree_collision_with_holder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#4536 acceptance: when `_setup_worktree` fails with the #3670/#3912
+    collision refusal, `assign()`'s except-clause must record the still-live
+    holder's assignment id in `worktree_collision_reason`, distinct from the
+    generic `worktree setup failed` bucket — and the text must still feed
+    `coord.failure_class.classify_failure` into `KIND_WORKTREE_COLLISION`,
+    naming the same holder."""
+    from coord.agent import AgentAssignment
+    from coord.failure_class import KIND_WORKTREE_COLLISION, classify_failure
+
+    repo = _init_repo(tmp_path / "repo")
+    server = _server(tmp_path, repo_path=repo)
+    monkeypatch.setattr(
+        AgentServer, "_tmux_session_alive", staticmethod(lambda aid: False)
+    )
+    # Deterministic regardless of the test host's actual free disk space.
+    monkeypatch.setattr(server, "_low_disk_reason", lambda: None)
+
+    holder_id = "holder-leg-1"
+    holder_wt = tmp_path / "state" / "worktrees" / holder_id
+    holder_wt.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["git", "worktree", "add", "-b", "issue-1-fix", str(holder_wt)],
+        cwd=str(repo), check=True, capture_output=True,
+    )
+    server._assignments[holder_id] = AgentAssignment(
+        id=holder_id,
+        spec=_spec(repo, target_branch="issue-1-fix"),
+        status=RUNNING,
+    )
+    # A genuinely-live holder: a real subprocess registered under its
+    # assignment id, so `_process_is_alive` confirms the RUNNING status
+    # rather than refuting it as stale (#4536).
+    holder_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"])
+    server._processes[holder_id] = holder_proc
+
+    try:
+        a = server.assign(_spec(repo, target_branch="issue-1-fix"))
+        assert a.status == FAILED
+        assert a.worktree_collision_reason is not None
+        assert holder_id in a.worktree_collision_reason
+        assert a.error == a.worktree_collision_reason
+        # Never the generic permanent-setup bucket.
+        assert "worktree setup failed" not in a.error
+
+        c = classify_failure(failure_reason=a.error)
+        assert c.kind == KIND_WORKTREE_COLLISION
+        assert c.holder == holder_id
+    finally:
+        holder_proc.kill()
+        holder_proc.wait()
+        server.shutdown()
+
+
+def test_assign_reclaims_worktree_from_a_stale_running_holder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#4536 incident 2: a holder whose `_reap` thread crashed before its
+    own status-flip (`_reap_guarded` logs and swallows the exception) leaves
+    an `AgentAssignment` stuck at RUNNING forever with no matching `Popen` —
+    a stale "active" entry for a holder that is, in fact, gone. This must
+    route through the existing #3670 force-remove-and-retry path instead of
+    refusing a collision that would otherwise never clear on its own."""
+    repo = _init_repo(tmp_path / "repo")
+    server = _server(tmp_path, repo_path=repo)
+    monkeypatch.setattr(
+        AgentServer, "_tmux_session_alive", staticmethod(lambda aid: False)
+    )
+    monkeypatch.setattr(server, "_low_disk_reason", lambda: None)
+
+    from coord.agent import AgentAssignment
+
+    holder_id = "crashed-reap-holder"
+    holder_wt = tmp_path / "state" / "worktrees" / holder_id
+    holder_wt.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["git", "worktree", "add", "-b", "issue-1-fix", str(holder_wt)],
+        cwd=str(repo), check=True, capture_output=True,
+    )
+    # RUNNING in memory, but — unlike the genuinely-live case above — no
+    # Popen registered in `self._processes`: exactly what a crashed `_reap`
+    # thread leaves behind.
+    server._assignments[holder_id] = AgentAssignment(
+        id=holder_id,
+        spec=_spec(repo, target_branch="issue-1-fix"),
+        status=RUNNING,
+    )
+    assert holder_id not in server._processes
+
+    try:
+        a = server.assign(_spec(repo, target_branch="issue-1-fix"))
+        assert a.status == RUNNING
+        assert a.worktree_collision_reason is None
+        # The stale holder's worktree was reclaimed, not left in place.
+        listing = _git(repo, "worktree", "list", "--porcelain")
+        assert str(holder_wt) not in listing
+    finally:
+        server.shutdown()
+
+
+def test_assign_other_git_errors_keep_the_generic_setup_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#4536 regression: a `_GitError`/`OSError` that is NOT the #3912
+    collision shape (e.g. an `origin` configured but unreachable, so
+    `origin/<default_branch>` cannot be resolved) must keep the unchanged,
+    generic `worktree setup failed` reason, with `worktree_collision_reason`
+    left `None`."""
+    repo = _init_repo(tmp_path / "repo")
+    # A configured but unreachable `origin` — `_setup_worktree` cannot
+    # resolve `origin/main` and raises, with no collision involved at all.
+    subprocess.run(
+        ["git", "remote", "add", "origin", "/nonexistent/upstream.git"],
+        cwd=str(repo), check=True, capture_output=True,
+    )
+    server = _server(tmp_path, repo_path=repo)
+    monkeypatch.setattr(server, "_low_disk_reason", lambda: None)
+
+    a = server.assign(_spec(repo))
+    try:
+        assert a.status == FAILED
+        assert a.worktree_collision_reason is None
+        assert a.error is not None
+        assert "worktree setup failed" in a.error
+    finally:
+        server.shutdown()
+
+
+def test_process_is_alive_reflects_popen_poll(tmp_path: Path) -> None:
+    """#4536: `_process_is_alive` is the OS ground-truth check
+    `_worktree_assignment_is_live` uses to refute a stale RUNNING status —
+    true only while `self._processes` holds a `Popen` that hasn't exited
+    yet, false once it has (or was never registered at all)."""
+    server = _server(tmp_path)
+    try:
+        assert server._process_is_alive("no-such-assignment") is False
+
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"])
+        try:
+            server._processes["live"] = proc
+            assert server._process_is_alive("live") is True
+        finally:
+            proc.kill()
+            proc.wait()
+
+        assert server._process_is_alive("live") is False
+    finally:
+        server.shutdown()
 
 
 def test_reap_captures_claude_session_id(tmp_path: Path) -> None:

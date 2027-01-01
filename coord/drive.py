@@ -130,6 +130,7 @@ from coord.failure_class import (
     classify_failure,
     environmental_backoff_secs,
     plan_usage_limit_resume,
+    worktree_collision_holder,
 )
 # #4093: the two buckets that qualify for #3714's one-shot pre-fix-round
 # retry — see `MergeVerifier.triage_test_failure` / `_decide_test` below.
@@ -315,6 +316,178 @@ _ENVIRONMENTAL_WORK_RETRY_BUDGET = ENVIRONMENTAL_RETRY_BUDGET
 # auto-pause has already fired (and the *next* redispatch already avoided
 # this host) before the local budget could ever be the thing that stops it.
 _MACHINE_FAULT_RETRY_BUDGET = machine_fault.AUTO_PAUSE_THRESHOLD + 2
+
+# #4538 review: worst-case bound on a "board says the collision's holder is
+# terminal, but the freshly-minted retry collides with that exact same
+# holder again" loop — see `worktree_collision_clear_key`'s docstring. Kept
+# small and distinct from `_MACHINE_FAULT_RETRY_BUDGET`: this is a
+# board/agent liveness disagreement, not a dead machine, and should
+# escalate well before a machine-fault-sized budget would.
+_WORKTREE_COLLISION_CLEAR_BUDGET = 4
+
+# `AgentServer.assign`'s `_git_worktree_add` raises (coord/agent.py) when a
+# dispatch collides with a worktree another assignment still holds —
+# wrapped into `AgentAssignment.error` as `"worktree setup failed: cannot
+# create a worktree for branch ...: the conflicting worktree '<path>'
+# belongs to assignment '<aid>', which is still live (RUNNING/PENDING or
+# an active tmux session). Refusing to remove it — re-dispatch once that
+# assignment finishes."` and from there into the board's `failure_reason`.
+# This refusal names a holder that is, by construction, temporary: it
+# clears the moment that assignment finishes, so treating it like an
+# ordinary (even "environmental") failure and spending
+# `work_retries`/`fix_rounds` on it — as `classify_failure`'s generic
+# `"worktree setup failed:"` match otherwise would — burns a drive-queue
+# row's whole retry budget and lands it `blocked` on a collision that has,
+# by the time anyone looks, often already cleared. `worktree_collision_holder`
+# (imported above from `coord.failure_class`) is the one shared classifier
+# for this question — `coord gates` reads a row's `test_reason` through the
+# same function, so the two never disagree about the same refusal (#2096,
+# #4538 review).
+
+
+def _worktree_collision_holder_is_live(holder_aid: str) -> bool:
+    """Is *holder_aid* — the assignment `worktree_collision_holder` named —
+    still occupying the worktree, per the board?
+
+    Reads the board fresh (never the caller's own, possibly stale, *state*
+    snapshot — the whole point is to notice the holder finishing since the
+    collision was recorded). Absent from the board at all, or present but
+    in one of `coord.dao.TERMINAL_STATUSES`, both answer "no" — safe to
+    retry. A board read that fails outright (a daemon hiccup) answers "yes"
+    (still live): the conservative default, since wrongly retrying into a
+    real collision costs nothing but the wait this function would have
+    returned anyway, while wrongly declaring a genuinely live holder gone
+    risks evicting a sibling's build.
+    """
+    from coord.dao import TERMINAL_STATUSES  # noqa: PLC0415
+    from coord.state import build_board  # noqa: PLC0415
+
+    try:
+        board = build_board()
+    except Exception:  # noqa: BLE001 — see docstring: fail closed (live).
+        return True
+    holder = board.find_by_id(holder_aid)
+    if holder is None:
+        return False
+    return holder.status not in TERMINAL_STATUSES
+
+
+def _decide_worktree_collision(
+    counters: DriveCounters,
+    *,
+    holder: str,
+    role: str,
+    retry_command: tuple[str, ...],
+    waiting_aid: str,
+) -> Action:
+    """A `work`/`fix` leg was refused by the worktree-collision guard —
+    defer and auto-retry once *holder* is terminal, spending neither
+    `counters.work_retries` nor `counters.fix_rounds`. *retry_command* is
+    the ``coord`` subcommand that re-dispatches it once *holder* clears.
+    Every backoff/budget counter here is keyed on *holder* alone, never on
+    *waiting_aid* — see `worktree_collision_wait_key`'s docstring for why.
+
+    A pending fix-round refund (`counters.fix_round_pending_refund`,
+    armed by every `coord fix` dispatch site) is paid back here exactly
+    once: the fix worker never even started, so the round it was
+    optimistically charged for never happened either.
+    """
+    if counters.fix_round_pending_refund:
+        counters.fix_round_pending_refund = False
+        if counters.fix_rounds > 0:
+            counters.fix_rounds -= 1
+
+    if _worktree_collision_holder_is_live(holder):
+        if counters.worktree_collision_wait_key != holder:
+            counters.worktree_collision_wait_key = holder
+            counters.worktree_collision_wait_attempt = 0
+        counters.worktree_collision_wait_attempt += 1
+        wait_secs = environmental_backoff_secs(counters.worktree_collision_wait_attempt)
+        return Action(
+            kind=WAIT,
+            label=(
+                f"{role.upper()}: {waiting_aid} refused by a worktree "
+                f"collision with still-live assignment {holder!r} — "
+                f"deferring {int(wait_secs)}s, not charged to the issue "
+                "(#4538)"
+            ),
+            sleep_after=wait_secs,
+            warnings=(
+                f"worktree collision: {waiting_aid} could not start because "
+                f"assignment {holder!r} still holds the branch's worktree — "
+                "waiting for it to finish before retrying (#3912/#4538)",
+            ),
+        )
+    counters.worktree_collision_wait_key = ""
+    counters.worktree_collision_wait_attempt = 0
+
+    # The board reports `holder` terminal/gone, so the collision should
+    # have cleared — but if THIS SAME holder shows up here again on a
+    # later poll, the retry this function issued last time collided with
+    # it again: the agent's own liveness read disagreed with the board
+    # once already, and retrying instantly every poll would mint a fresh
+    # assignment forever (#4538 review). `attempt` is the ordinal of the
+    # retry about to be issued; the first one for a given holder always
+    # runs immediately (the common, fast-clearing case), and only a
+    # REPEAT backs off — climbing the same curve as the live-wait branch
+    # above — before eventually escalating once
+    # `_WORKTREE_COLLISION_CLEAR_BUDGET` is spent.
+    if counters.worktree_collision_clear_key != holder:
+        counters.worktree_collision_clear_key = holder
+        counters.worktree_collision_clear_attempt = 0
+        counters.worktree_collision_clear_backoff_attempt = -1
+    attempt = counters.worktree_collision_clear_attempt + 1
+    if attempt > _WORKTREE_COLLISION_CLEAR_BUDGET:
+        return _die(
+            f"{role} {waiting_aid} was refused by a worktree collision with "
+            f"assignment {holder!r} {counters.worktree_collision_clear_attempt} "
+            f"time(s) in a row even though the board reports {holder!r} "
+            "terminal — the agent's own liveness read (its own assignments "
+            "plus tmux state) disagrees with the board; inspect it "
+            "directly instead of retrying again\n"
+            f"   inspect: coord log {holder}"
+        )
+    if attempt > 1:
+        if counters.worktree_collision_clear_backoff_attempt != attempt:
+            # Same one-shot-latch shape as `work_environmental_backoff_
+            # attempt`: back off once per attempt number, then — once that
+            # sleep has actually elapsed and this is called again with
+            # nothing having changed — fall through to the real retry
+            # below instead of returning the same WAIT forever.
+            counters.worktree_collision_clear_backoff_attempt = attempt
+            wait_secs = environmental_backoff_secs(attempt - 1)
+            return Action(
+                kind=WAIT,
+                label=(
+                    f"{role.upper()}: {waiting_aid} collided with {holder!r} "
+                    "again even though the board reported it terminal — "
+                    f"backing off {int(wait_secs)}s before retry "
+                    f"{attempt}/{_WORKTREE_COLLISION_CLEAR_BUDGET}, not "
+                    "charged to the issue (#4538)"
+                ),
+                sleep_after=wait_secs,
+                warnings=(
+                    f"worktree collision: {waiting_aid} collided with "
+                    f"{holder!r} again right after the board called it "
+                    "terminal — the agent's own liveness read disagrees "
+                    f"with the board; backing off before retry {attempt} "
+                    "(#4538)",
+                ),
+            )
+    counters.worktree_collision_clear_attempt = attempt
+    return Action(
+        kind=RUN,
+        label=(
+            f"{role.upper()}: worktree collision with {holder!r} cleared → "
+            f"coord {' '.join(retry_command)} (not charged to the issue, "
+            "#4538)"
+        ),
+        command=retry_command,
+        error_message=(
+            f"coord {' '.join(retry_command)} failed for {waiting_aid} even "
+            f"after the worktree collision with {holder!r} cleared"
+        ),
+    )
 
 
 def _machine_fault_warnings(
@@ -927,6 +1100,60 @@ class DriveCounters:
     # `_MACHINE_FAULT_RETRY_BUDGET`.
     work_machine_fault_retries: int = 0
     review_machine_fault_retries: int = 0
+    # Same shape as the machine-fault counters just above — a
+    # worktree-collision refusal is a fault in SCHEDULING (the holder
+    # hadn't finished yet), not in the work, so it must spend neither
+    # `work_retries` nor `fix_rounds`. `worktree_collision_wait_key` is
+    # the HOLDER assignment id the backoff below is currently counted
+    # against — keyed on the holder alone, never on `waiting_aid`, because
+    # every pass through the "holder cleared" branch of
+    # `_decide_worktree_collision` dispatches a brand-new `waiting_aid` (a
+    # fresh `coord retry`/`coord fix`), so a key that included it would
+    # never see a holder recur across retries. Reset (and the attempt
+    # count zeroed) when the holder itself changes, so a FRESH collision
+    # (a different holder) gets its own full backoff curve rather than
+    # inheriting a stale attempt count. `environmental_backoff_secs` is
+    # designed to be held indefinitely, so there is no separate exhaustion
+    # budget for genuinely waiting on a still-live holder — `coord drive
+    # --deadline` is what eventually bounds an unattended wait.
+    worktree_collision_wait_key: str = ""
+    worktree_collision_wait_attempt: int = 0
+    # Bounds the OTHER failure mode (#4538 review): the board reports
+    # `worktree_collision_wait_key`'s holder terminal/gone, so
+    # `_decide_worktree_collision` resets the wait above and retries — but
+    # the agent's own liveness read (`_worktree_assignment_is_live`: its
+    # `_assignments` plus tmux, never the board) can still disagree, so the
+    # freshly-minted retry collides with the exact same holder again. Keyed
+    # on the holder alone for the same reason as `worktree_collision_wait_key`
+    # above. Climbs `environmental_backoff_secs` rather than retrying
+    # instantly every poll, and `_WORKTREE_COLLISION_CLEAR_BUDGET` caps it —
+    # past that, this is a standing board/agent liveness disagreement, not a
+    # transient race, and the drive escalates instead of minting assignments
+    # forever.
+    worktree_collision_clear_key: str = ""
+    worktree_collision_clear_attempt: int = 0
+    # One-shot latch (mirrors `work_environmental_backoff_attempt`'s own
+    # docstring): the attempt number `_decide_worktree_collision` has
+    # already returned a backoff WAIT for. Without it, a board/state that
+    # hasn't changed during that wait would make `decide()` re-issue the
+    # identical WAIT forever instead of, once the sleep already returned
+    # has elapsed, falling through to the actual retry for that attempt.
+    worktree_collision_clear_backoff_attempt: int = -1
+    # Armed by every `coord fix` dispatch site right after `fix_rounds` is
+    # charged. The ONLY code that ever turns this back off is
+    # `_decide_worktree_collision`, when the fix worker it was armed for
+    # never started at all (a worktree collision) — every other outcome
+    # (the worker ran to completion, or failed for a real, non-collision
+    # reason) leaves it standing at `True` rather than clearing it. That
+    # means a LATER, unrelated worktree collision — on an ordinary `coord
+    # retry` leg, in the same drive run, after the armed fix worker already
+    # ran — reads this stale `True` and refunds a round that was genuinely
+    # spent. Safe only because `_decide_worktree_collision` is reached
+    # solely by a collision refusal, which is rare enough in practice that
+    # this has not yet mis-refunded a real round; not reset by work-id
+    # change, so fixing it needs the flag keyed on the dispatched fix aid,
+    # not just a bare bool.
+    fix_round_pending_refund: bool = False
     # #1692: NOT a second budget — `fix_rounds` above is the budget. This is a
     # de-duplication latch: the assignment id of the review this driver has
     # already spent a fix round on. `coord fix` returns as soon as the fix
@@ -3428,6 +3655,24 @@ def decide(
 
     # ---- work failed: bounded retry ----------------------------------------
     if state.work_status == "failed":
+        # A worktree-collision refusal — the fix/retry leg never started
+        # because another assignment still held this branch's worktree.
+        # Checked FIRST, before `classify_failure` below: its own generic
+        # `"worktree setup failed:"` match would otherwise fold this into
+        # the ordinary environmental-retry budget, spending `work_retries`
+        # (and, if a `coord fix` dispatch is what collided, `fix_rounds`)
+        # on a refusal that clears on its own as soon as the named holder
+        # finishes, burning the whole budget and landing the row `blocked`
+        # on a collision that has, by then, often already cleared.
+        collision_holder = worktree_collision_holder(state.work_failure_reason)
+        if collision_holder is not None:
+            return _decide_worktree_collision(
+                counters,
+                holder=collision_holder,
+                role="work",
+                retry_command=("retry", state.work_aid),
+                waiting_aid=state.work_aid,
+            )
         # #1590 part 6: name the actual cause. "failed 3 retries in: <prose>"
         # sent the morning triage looking at the work even when the provider
         # was the problem; the class is now stated up front.
@@ -4424,6 +4669,10 @@ def _decide_acceptance_gate(
                     f"{state.work_machine or machine}"
                 )
             counters.fix_rounds += 1
+            # Paid back by `_decide_worktree_collision` if this fix worker
+            # never starts (a worktree collision) — see
+            # `DriveCounters.fix_round_pending_refund`.
+            counters.fix_round_pending_refund = True
             return Action(
                 kind=RUN,
                 label=(
@@ -4927,6 +5176,10 @@ def _decide_test(
         counters.fix_rounds += 1
         # Record the branch SHA so #3713 can detect an empty fix round.
         counters.fix_round_dispatched_sha = branch_sha or ""
+        # Paid back by `_decide_worktree_collision` if this fix worker
+        # never starts (a worktree collision) — see
+        # `DriveCounters.fix_round_pending_refund`.
+        counters.fix_round_pending_refund = True
         # `coord fix` gates on the assignment's legacy `smoke_test == "fail"`
         # field — which `coord test --fail` mirrors from `test_state` — and
         # dispatches a follow-up worker with `inherit_branch=True`, so the fix
@@ -5359,6 +5612,10 @@ def _decide_review(
             )
         counters.fix_rounds += 1
         counters.review_fix_dispatched_for = state.review_aid
+        # Paid back by `_decide_worktree_collision` if this fix worker
+        # never starts (a worktree collision) — see
+        # `DriveCounters.fix_round_pending_refund`.
+        counters.fix_round_pending_refund = True
         # #1622 widened `coord fix` to take a REVIEW id whose verdict was
         # request-changes; #1692 is the review arm finally walking through that
         # door. The REVIEW id, not `state.work_aid`: the work-id form gates on

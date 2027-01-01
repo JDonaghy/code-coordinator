@@ -10,7 +10,6 @@ read-only, thin-client-reachable call.
 
 from __future__ import annotations
 
-import re
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -19,34 +18,21 @@ import click
 
 from coord.commands._common import _CONFIG_OPTION, _load_config
 
-if TYPE_CHECKING:
-    from coord.gates import GateReport
-
 # `coord.agent`'s worktree-add/worktree-free refusal raises (or logs) a
 # message naming the still-live assignment that holds the conflicting
-# worktree, quoted and paired with either "(#3670)" or "(#3912)" — e.g.
-# "...the conflicting worktree '<path>' belongs to assignment '<aid>',
-# which is still live (RUNNING/PENDING or an active tmux session).
-# Refusing to remove it (#3912) — re-dispatch once that assignment
-# finishes." A classifier that folds this text (verbatim, or preserving
-# these tokens) into a row's `test_reason` gives this pattern something to
-# recognise; until one does, it simply never matches and rendering is
-# unchanged.
-_WORKTREE_COLLISION_RE = re.compile(
-    r"assignment ['\"](?P<holder>[^'\"]+)['\"][^.]*?\bstill live\b.*?\((#3670|#3912)\)",
-    re.IGNORECASE | re.DOTALL,
-)
+# worktree — e.g. "...the conflicting worktree '<path>' belongs to
+# assignment '<aid>', which is still live (RUNNING/PENDING or an active
+# tmux session). Refusing to remove it (#3912) — re-dispatch once that
+# assignment finishes." `coord.drive`'s retry/fix-budget accounting reads
+# this exact same signature out of a row's failure text, so both import the
+# one shared classifier (#2096, #4538 review) rather than keep independently
+# -tuned copies that could disagree about the same row. Re-exported here
+# under its old private name so existing call sites/tests importing it from
+# this module keep working.
+from coord.failure_class import worktree_collision_holder as _worktree_collision_holder
 
-
-def _worktree_collision_holder(reason: str | None) -> str | None:
-    """The still-live holder assignment id named in *reason*, or ``None``
-    when *reason* does not carry the worktree-collision refusal text —
-    including an otherwise-unexplained reason like a silent-death
-    classification, which names no holder at all."""
-    if not reason:
-        return None
-    match = _WORKTREE_COLLISION_RE.search(reason)
-    return match.group("holder") if match else None
+if TYPE_CHECKING:
+    from coord.gates import GateReport
 
 
 def _annotate_worktree_collision(report: "GateReport") -> None:
