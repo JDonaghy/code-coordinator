@@ -2004,14 +2004,20 @@ def is_baseline_red_confirmed_skip(
     TEST MACHINE's own merge-base being red, not genuine evidence about the
     branch (#4532: one question, one answer).
 
-    Both :func:`coord.merge_queue.evaluate_smoke_verdict` (the merge gate)
-    and :func:`coord.review.bulk_review_eligibility_blockers` (the
-    ``pipeline.test_precedes_review`` order gate) need to recognise this
-    exact shape so a baseline-red classification can satisfy neither gate
-    by itself — before #4532 the merge gate alone resisted it
+    :func:`coord.merge_queue.evaluate_smoke_verdict` (the merge gate),
+    :func:`coord.review.bulk_review_eligibility_blockers` (the bulk
+    ``pipeline.test_precedes_review`` order gate),
+    :func:`coord.review._intervening_legs_pass_test_gate` (the scoped
+    merge-queue sweep's OWN, independently-scheduled copy of that order
+    gate), and :func:`coord.notify.detect_stalled_pipeline`'s
+    ``done_no_review`` arm (whose recovery dispatches review directly, with
+    no Test gate of its own) all need to recognise this exact shape so a
+    baseline-red classification can satisfy none of them by itself —
+    before #4532 the merge gate alone resisted it
     (:data:`~coord.merge_queue.SMOKE_BASELINE_RED_BLOCKED`'s streak), while
-    the review gate kept reading the row's bare ``test_state="skipped"``
-    and dispatched review on a branch whose Test stage had learned nothing.
+    every review-dispatch path kept reading a row's bare
+    ``test_state="skipped"`` and dispatched review on a branch whose Test
+    stage had learned nothing.
     """
     return test_state == "skipped" and test_confirmation == "baseline_red"
 
@@ -2168,15 +2174,15 @@ def _record_test_verdict_local(
         # correctness, but there was no reason to accept even that once
         # both writes are already on the same connection.
         if streak_row is not None and streak_row["repo_name"]:
-            # Mirrors `coord.confirm_test.TEST_CONFIRMATION_BASELINE_RED` —
-            # kept as a literal (not an import) because `coord.confirm_test`
-            # imports `coord.revalidate`, which imports `coord.merge_queue`,
-            # which imports THIS module (for `COORD_DIR`), so a module-level
-            # import of `coord.confirm_test` here would be circular. Pinned
-            # against drift by `tests/test_state.py::
+            # #4532: routed through `is_baseline_red_confirmed_skip` (defined
+            # earlier in this module, so no import needed) rather than a
+            # second inline copy of the two-field check, so this streak
+            # increment can never drift from the gates that read the same
+            # shape. Pinned against drift from `coord.confirm_test.
+            # TEST_CONFIRMATION_BASELINE_RED` by `tests/test_state.py::
             # TestRecordTestVerdictBaselineRedStreak::
             # test_literal_matches_the_canonical_confirm_test_constant`.
-            if test_state == "skipped" and test_confirmation == "baseline_red":
+            if is_baseline_red_confirmed_skip(test_state, test_confirmation):
                 _record_baseline_red_classification_raw(conn, streak_row["repo_name"])
             elif is_genuine_test_pass(test_state, test_confirmation):
                 # #3386 review: an UNCONFIRMED "passed" (`coord.confirm_test`'s

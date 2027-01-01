@@ -103,6 +103,7 @@ from coord.smoke import (
 )
 from coord.state import (
     claim_review_post,
+    is_baseline_red_confirmed_skip,
     load_dispatched,
     load_done_reviews_needing_post,
     load_liveness_audit_state,
@@ -685,7 +686,9 @@ def detect_stalled_pipeline(
        through every check and parked the drive forever (#1582's own
        observed case, #1563).
     3. ``done_no_review`` — the head carries a terminal Test verdict
-       (``passed``/``skipped``), the "review" gate is required, the
+       (``passed``/``skipped``) that is not a #2170 baseline-red bypass
+       (:func:`coord.state.is_baseline_red_confirmed_skip` — #4532: that
+       shape is not "Test cleared"), the "review" gate is required, the
        completion is not an interactive (``provider_name="claude-pty"``)
        session (interactive completions are deliberately excluded from
        automatic review dispatch — #555), and yet no review assignment was
@@ -898,6 +901,12 @@ def detect_stalled_pipeline(
             and "review" in required_gates
             and work.provider_name != "claude-pty"
             and work.test_state in ("passed", "skipped")
+            # #4532: a baseline-red (#2170) "skipped" verdict is a statement
+            # about the TEST MACHINE's own merge-base, not the branch — this
+            # recovery calls `dispatch_review` directly with no Test gate of
+            # its own, so it must not treat that shape as "Test cleared"
+            # either (claude-coordinator#4511/#4523).
+            and not is_baseline_red_confirmed_skip(work.test_state, work.test_confirmation)
             # A scoped re-review covering this leg carries it only in
             # `review_scoped_work_id` until its verdict is propagated; it is
             # a review of this leg, and dispatching another would repeat it.
