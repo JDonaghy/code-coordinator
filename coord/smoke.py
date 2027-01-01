@@ -4703,6 +4703,15 @@ def _walk_candidates_and_dispatch(
             "smoke_needs_judgement": smoke_needs_judgement,
             "smoke_timeout_s": float(smoke_timeout_s) if smoke_timeout_s else None,
         }
+        # #4531: only send worker_plugins when the repo explicitly opted in
+        # (`Repo.worker_plugins: true`) — older agents don't have this field
+        # and will reject the payload with a 400. Every other repo relies on
+        # `AssignmentSpec.worker_plugins`'s own `False` default, which
+        # suppresses this Test leg's Claude Code plugins (incl. LSP), the
+        # same as `coord.dispatch.dispatch`'s identical wiring for Work/Fix/
+        # Review legs.
+        if repo is not None and getattr(repo, "worker_plugins", False):
+            payload["worker_plugins"] = True
 
         url = f"http://{choice.machine.host}:{AGENT_PORT}/assign"
         try:

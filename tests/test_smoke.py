@@ -8764,6 +8764,83 @@ def test_walk_candidates_and_dispatch_skips_overloaded_machine_then_tries_next(
     assert all(a.transient for a in attempts)
 
 
+def test_walk_candidates_and_dispatch_carries_worker_plugins_opt_in() -> None:
+    """#4531: a repo's `worker_plugins: true` opt-in must reach the Test
+    stage's own `/assign` payload too — an opted-in repo's LSP plugins are
+    just as wanted on a Test leg as on a Work leg."""
+    from coord.smoke import SmokeMachineChoice, _walk_candidates_and_dispatch
+
+    machine = _machine("desktop-a", "desktop-a.tail", caps=["python"])
+    candidates = [SmokeMachineChoice(machine=machine, is_worker=False, rationale="r1")]
+
+    class _PostCapturingClient:
+        def __init__(self) -> None:
+            self.posted_json: dict | None = None
+
+        def get(self, url, *, timeout):
+            return _FakeResp({"load": {"load1": 0.1, "cpu_count": 4}})
+
+        def post(self, url, *, json, timeout):
+            self.posted_json = json
+            return _FakeResp({"id": "assigned"})
+
+    client = _PostCapturingClient()
+    dispatched, _attempts = _walk_candidates_and_dispatch(
+        candidates,
+        completed=_completed(),
+        repo=Repo(name="api", github="acme/api", worker_plugins=True),
+        required_caps=[],
+        issue_title="t",
+        build_briefing=lambda is_worker, native_unverified: "briefing",
+        smoke_model_wire="sonnet",
+        http_client=client,
+        smoke_timeout_s=600,
+    )
+
+    assert dispatched is not None
+    assert client.posted_json is not None
+    assert client.posted_json["worker_plugins"] is True
+
+
+def test_walk_candidates_and_dispatch_omits_worker_plugins_by_default() -> None:
+    """The opposite: a repo that never set `worker_plugins` sends no such
+    key — relying on `AssignmentSpec.worker_plugins`'s own `False` default
+    to suppress this Test leg's plugins, same as every other optional wire
+    field's "don't 400 an older agent" discipline."""
+    from coord.smoke import SmokeMachineChoice, _walk_candidates_and_dispatch
+
+    machine = _machine("desktop-a", "desktop-a.tail", caps=["python"])
+    candidates = [SmokeMachineChoice(machine=machine, is_worker=False, rationale="r1")]
+
+    class _PostCapturingClient:
+        def __init__(self) -> None:
+            self.posted_json: dict | None = None
+
+        def get(self, url, *, timeout):
+            return _FakeResp({"load": {"load1": 0.1, "cpu_count": 4}})
+
+        def post(self, url, *, json, timeout):
+            self.posted_json = json
+            return _FakeResp({"id": "assigned"})
+
+    client = _PostCapturingClient()
+    dispatched, _attempts = _walk_candidates_and_dispatch(
+        candidates,
+        completed=_completed(),
+        repo=Repo(name="api", github="acme/api"),  # no worker_plugins
+        required_caps=[],
+        issue_title="t",
+        build_briefing=lambda is_worker, native_unverified: "briefing",
+        smoke_model_wire="sonnet",
+        http_client=client,
+        smoke_timeout_s=600,
+    )
+
+    assert dispatched is not None
+    assert client.posted_json is not None
+    assert "worker_plugins" not in client.posted_json
+
+
 def test_dispatch_smoke_all_overloaded_candidates_leaves_row_redispatchable(
     three_gtk_config: Config, caplog,
 ) -> None:

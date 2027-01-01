@@ -4393,6 +4393,7 @@ _KNOWN_REPO_KEYS = frozenset(
         "precheck",
         "tranche",
         "ride_along",
+        "worker_plugins",
     }
 )
 
@@ -4775,6 +4776,15 @@ def _parse_repos(raw: Any) -> tuple[list[Repo], list[str]]:
         # docstring.
         ride_along_cfg = _parse_ride_along_repo_config(entry.get("ride_along"), i)
 
+        # #4531: worker_plugins — this repo's opt-in to let a headless leg
+        # load the operator's own Claude Code plugins (incl. LSP plugins
+        # like `rust-analyzer-lsp`, which start a per-worker language
+        # server). Absent/False means every leg for this repo gets its
+        # plugins suppressed — see `Repo.worker_plugins`'s docstring.
+        worker_plugins_raw = entry.get("worker_plugins", False)
+        if not isinstance(worker_plugins_raw, bool):
+            raise ConfigError(f"repos[{i}].worker_plugins must be a boolean")
+
         repos.append(
             Repo(
                 name=name,
@@ -4806,6 +4816,7 @@ def _parse_repos(raw: Any) -> tuple[list[Repo], list[str]]:
                 board_doctor=board_doctor_cfg,
                 tranche=tranche_cfg,
                 ride_along=ride_along_cfg,
+                worker_plugins=worker_plugins_raw,
             )
         )
     return repos, warnings

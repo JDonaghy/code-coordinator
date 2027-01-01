@@ -1211,6 +1211,42 @@ def test_uat_live_preview_non_bool_rejected(tmp_path: Path) -> None:
         load(p)
 
 
+def test_worker_plugins_parsed(tmp_path: Path) -> None:
+    p = tmp_path / "coordinator.yml"
+    p.write_text(
+        "repos:\n"
+        "  - name: api\n    github: a/a\n    worker_plugins: true\n"
+        "machines:\n"
+        "  - name: m\n    host: h\n    repos: [api]\n"
+    )
+    cfg = load(p)
+    assert cfg.repo("api").worker_plugins is True
+
+
+def test_worker_plugins_default_false(tmp_path: Path) -> None:
+    p = tmp_path / "coordinator.yml"
+    p.write_text(
+        "repos:\n"
+        "  - name: api\n    github: a/a\n"
+        "machines:\n"
+        "  - name: m\n    host: h\n    repos: [api]\n"
+    )
+    cfg = load(p)
+    assert cfg.repo("api").worker_plugins is False
+
+
+def test_worker_plugins_non_bool_rejected(tmp_path: Path) -> None:
+    p = tmp_path / "coordinator.yml"
+    p.write_text(
+        "repos:\n"
+        "  - name: api\n    github: a/a\n    worker_plugins: 'yes'\n"
+        "machines:\n"
+        "  - name: m\n    host: h\n    repos: [api]\n"
+    )
+    with pytest.raises(ConfigError, match="worker_plugins must be a boolean"):
+        load(p)
+
+
 def test_uat_preview_non_string_rejected(tmp_path: Path) -> None:
     p = tmp_path / "coordinator.yml"
     p.write_text(
