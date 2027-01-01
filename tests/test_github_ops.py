@@ -14,6 +14,7 @@ import shutil
 import socket
 import subprocess
 from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qsl
 
 import pytest
 
@@ -4347,6 +4348,53 @@ class TestGetBranchCommitTimestamp:
     def test_returns_none_on_missing_fields(self) -> None:
         with patch("coord.github_ops._gh", return_value=json.dumps({"commit": {}})):
             assert github_ops.get_branch_commit_timestamp("acme/api", "main") is None
+
+
+class TestGetBranchShaAsOf:
+    """#4518: the historical anchor `_ci_stale_base_move_spared` resolves a
+    CI check's own base against, standing in for a test verdict's recorded
+    `test_base_sha` when no such SHA was ever recorded."""
+
+    def test_returns_the_newest_commit_sha_at_or_before_the_timestamp(self) -> None:
+        payload = json.dumps([{"sha": "abc123def456"}])
+        with patch("coord.github_ops._gh", return_value=payload) as mock_gh:
+            sha = github_ops.get_branch_sha_as_of("acme/api", "main", 1700000000.0)
+        assert sha == "abc123def456"
+        args = mock_gh.call_args.args
+        assert args[0] == "api"
+        # Must stay a plain GET: any `-f`/`-F` field flips `gh api` to POST,
+        # which 404s against the commits-list endpoint (#4518 review). The
+        # request carries no `-f`/`-F` at all — parameters live in the URL.
+        assert "-f" not in args
+        assert "-F" not in args
+        endpoint = args[1]
+        assert endpoint.startswith("repos/acme/api/commits?")
+        query = endpoint.split("?", 1)[1]
+        params = dict(parse_qsl(query))
+        assert params["sha"] == "main"
+        assert params["per_page"] == "1"
+        assert "until" in params
+
+    def test_url_encodes_a_branch_name_with_special_characters(self) -> None:
+        payload = json.dumps([{"sha": "abc123def456"}])
+        with patch("coord.github_ops._gh", return_value=payload) as mock_gh:
+            github_ops.get_branch_sha_as_of("acme/api", "feature/foo bar", 1700000000.0)
+        endpoint = mock_gh.call_args.args[1]
+        query = endpoint.split("?", 1)[1]
+        params = dict(parse_qsl(query))
+        assert params["sha"] == "feature/foo bar"
+
+    def test_returns_none_on_empty_response(self) -> None:
+        with patch("coord.github_ops._gh", return_value="[]"):
+            assert github_ops.get_branch_sha_as_of("acme/api", "main", 1700000000.0) is None
+
+    def test_returns_none_on_gh_error(self) -> None:
+        with patch("coord.github_ops._gh", side_effect=RuntimeError("gh boom")):
+            assert github_ops.get_branch_sha_as_of("acme/api", "main", 1700000000.0) is None
+
+    def test_returns_none_on_malformed_response(self) -> None:
+        with patch("coord.github_ops._gh", return_value="not json"):
+            assert github_ops.get_branch_sha_as_of("acme/api", "main", 1700000000.0) is None
 
 
 class TestPrChecksJsonFieldsAreValid:

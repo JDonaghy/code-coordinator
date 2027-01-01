@@ -12,8 +12,9 @@ import sys
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, NamedTuple
+from urllib.parse import urlencode
 
 from coord import github_throttle
 from coord.forge_availability import record_gh_call
@@ -2678,6 +2679,56 @@ def get_branch_commit_timestamp(repo: str, branch: str) -> float | None:
         date = data["commit"]["commit"]["committer"]["date"]
         return datetime.fromisoformat(str(date).replace("Z", "+00:00")).timestamp()
     except Exception:  # noqa: BLE001 — fail-safe: unknown timestamp is stale, not blocking here
+        return None
+
+
+def get_branch_sha_as_of(repo: str, branch: str, until_ts: float) -> str | None:
+    """Return the newest commit reachable from *branch* that had already
+    landed at *until_ts* (a unix timestamp) as an approximation of
+    *branch*'s tip at that moment — or ``None`` on failure (#4518).
+
+    This is an approximation, not a guaranteed historical tip: in a repo
+    that merges with merge commits, the newest-dated commit reachable from
+    *branch* can be a commit from an already-merged side branch rather than
+    a commit that was ever itself the branch tip, and GitHub's reported
+    date for it can be the author or the committer date. Callers comparing
+    this SHA against another (e.g. a three-dot compare) mostly stay safe
+    under that imprecision because it only ever widens the diff, which
+    fails closed rather than masking a real base move.
+
+    A CI check carries no recorded SHA, only its own ``started_at``, so this
+    is the historical anchor that stands in for a test verdict's recorded
+    ``test_base_sha`` when :func:`coord.merge_queue._base_move_spared`'s
+    #1738/#1778/#1847 escape hatches are asked the same question about a CI
+    result instead: "did the base move between what this evidence actually
+    saw and the current tip touch anything the branch also touches?".
+
+    Uses the commits-list endpoint's ``until`` filter (commits committed at
+    or before the given time, newest first) with ``sha`` pinned to *branch*
+    and ``per_page=1`` — cheaper than fetching history and walking it
+    locally, and works from any host with `gh` on PATH like every other
+    lookup in this module. The query is a plain GET with parameters in the
+    URL (like :func:`branch_has_merge_commit`'s ``?per_page=100``) rather
+    than ``-f``/``-F`` fields, which would flip ``gh api`` from GET to POST
+    and 404 against the commits-list endpoint. Returns ``None`` when
+    *branch* has no commit at or before *until_ts*, or on any ``gh``/parse
+    failure — callers must fail closed on ``None``, same as every other
+    best-effort lookup here.
+    """
+    try:
+        until_iso = (
+            datetime.fromtimestamp(float(until_ts), tz=timezone.utc)
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+        )
+        query = urlencode({"sha": branch, "until": until_iso, "per_page": "1"})
+        raw = _gh(
+            "api", f"repos/{repo}/commits?{query}",
+            caller="github_ops.get_branch_sha_as_of")
+        data = _json_loads_or(raw, default=[])
+        if not data:
+            return None
+        return data[0]["sha"]
+    except Exception:  # noqa: BLE001 — fail-safe: unknown historical SHA is not blocking
         return None
 
 

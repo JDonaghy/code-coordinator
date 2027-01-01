@@ -12524,6 +12524,141 @@ class TestCiChecksAreStale:
         ) is True
 
 
+class TestCiStaleBaseMoveSpared:
+    """#4518: a CI result the timestamp comparison already calls stale can
+    still be spared when the base move it predates is provably disjoint
+    from (or inert relative to) the branch — judged directly against CI's
+    own anchors (the oldest check's ``started_at``), never borrowed from a
+    Test verdict's ``spared_reason`` the way the short-circuit above does."""
+
+    @staticmethod
+    def _checks(started_at: float | None = 500.0):
+        return [CheckRun(
+            name="build", status="completed", conclusion="success",
+            url="", run_id="1", started_at=started_at, completed_at=None,
+        )]
+
+    class _Gh:
+        def __init__(
+            self, *, base_ts=1000.0, historical_sha="hist", base_sha="newbase",
+            head_sha="head", base_files=None, branch_files=None,
+            raise_on_sha_as_of=False, raise_on_compare=False,
+        ):
+            self.base_ts = base_ts
+            self.historical_sha = historical_sha
+            self.base_sha = base_sha
+            self.head_sha = head_sha
+            self.base_files = [] if base_files is None else base_files
+            self.branch_files = [] if branch_files is None else branch_files
+            self.raise_on_sha_as_of = raise_on_sha_as_of
+            self.raise_on_compare = raise_on_compare
+
+        def get_branch_commit_timestamp(self, repo, branch):
+            return self.base_ts
+
+        def get_branch_sha_as_of(self, repo, branch, until_ts):
+            if self.raise_on_sha_as_of:
+                raise RuntimeError("boom")
+            return self.historical_sha
+
+        def get_branch_sha(self, repo, branch):
+            return self.base_sha if branch == "main" else self.head_sha
+
+        def get_compare_files(self, repo, base, head):
+            if self.raise_on_compare:
+                raise RuntimeError("boom")
+            return self.base_files if head == self.base_sha else self.branch_files
+
+    def test_disjoint_base_move_spares_a_timestamp_stale_check(self) -> None:
+        """Acceptance: CI started, base moved through files disjoint from
+        the branch, then Test passed on the new base — `_ci_checks_are_stale`
+        is `False`."""
+        entry = _q("a1")
+        gh = self._Gh(base_files=["unrelated.py"], branch_files=["app.py"])
+        checks = self._checks(started_at=500.0)
+        assert mq._ci_checks_are_stale(
+            checks, gh, "acme/api", "main", None, entry=entry,
+        ) is False
+
+    def test_overlapping_base_move_stays_stale(self) -> None:
+        """Same order, but the base move overlaps the branch's files."""
+        entry = _q("a1")
+        gh = self._Gh(base_files=["app.py"], branch_files=["app.py"])
+        checks = self._checks(started_at=500.0)
+        assert mq._ci_checks_are_stale(
+            checks, gh, "acme/api", "main", None, entry=entry,
+        ) is True
+
+    def test_inert_base_move_is_not_stale(self) -> None:
+        """Same order, inert base move (#1738)."""
+        entry = _q("a1")
+        gh = self._Gh(base_files=["README.md"], branch_files=["app.py"])
+        checks = self._checks(started_at=500.0)
+        assert mq._ci_checks_are_stale(
+            checks, gh, "acme/api", "main", None, entry=entry,
+        ) is False
+
+    def test_unresolvable_historical_sha_stays_stale(self) -> None:
+        entry = _q("a1")
+        gh = self._Gh(raise_on_sha_as_of=True)
+        checks = self._checks(started_at=500.0)
+        assert mq._ci_checks_are_stale(
+            checks, gh, "acme/api", "main", None, entry=entry,
+        ) is True
+
+    def test_unreadable_compare_stays_stale(self) -> None:
+        entry = _q("a1")
+        gh = self._Gh(raise_on_compare=True)
+        checks = self._checks(started_at=500.0)
+        assert mq._ci_checks_are_stale(
+            checks, gh, "acme/api", "main", None, entry=entry,
+        ) is True
+
+    def test_missing_started_at_stays_stale(self) -> None:
+        entry = _q("a1")
+        gh = self._Gh(base_files=["unrelated.py"], branch_files=["app.py"])
+        checks = self._checks(started_at=None)
+        assert mq._ci_checks_are_stale(
+            checks, gh, "acme/api", "main", None, entry=entry,
+        ) is True
+
+    def test_base_tip_unchanged_since_the_oldest_check_stays_stale(self) -> None:
+        """The timestamp check already calls this stale (it believes the
+        base moved after CI started). The historical-SHA lookup resolving
+        to the same commit as the current tip directly disagrees with
+        that — a gate must fail closed on conflicting evidence rather than
+        pick the permissive reading, so this stays stale."""
+        entry = _q("a1")
+        gh = self._Gh(historical_sha="samesha", base_sha="samesha")
+        checks = self._checks(started_at=500.0)
+        assert mq._ci_checks_are_stale(
+            checks, gh, "acme/api", "main", None, entry=entry,
+        ) is True
+
+    def test_no_entry_stays_stale(self) -> None:
+        """Without an `entry`, there is no branch head to compare against —
+        fails closed exactly like every other missing anchor."""
+        gh = self._Gh(base_files=["unrelated.py"], branch_files=["app.py"])
+        checks = self._checks(started_at=500.0)
+        assert mq._ci_checks_are_stale(checks, gh, "acme/api", "main", None) is True
+
+    def test_composite_revalidation_does_not_turn_disjoint_base_into_stale(
+        self,
+    ) -> None:
+        """#4518: a green `--revalidate` composite re-anchors `test_base_sha`
+        to the current base, clearing `smoke.spared_reason` — but the CI gate
+        must still ask the disjointness question directly against its own
+        anchors rather than accept the cleared `spared_reason` as conclusive
+        staleness."""
+        entry = _q("a1")
+        gh = self._Gh(base_files=["unrelated.py"], branch_files=["app.py"])
+        checks = self._checks(started_at=500.0)
+        smoke = mq.SmokeVerdictStatus(ok=True, kind=mq.SMOKE_OK, spared_reason=None)
+        assert mq._ci_checks_are_stale(
+            checks, gh, "acme/api", "main", smoke, entry=entry,
+        ) is False
+
+
 class TestPlanCiStaleness:
     """#1851 acceptance: `plan()`/`_entry_gate_status()` reads a stale-but-
     green CI result distinctly from "CI failed"/"CI running"."""

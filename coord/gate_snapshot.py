@@ -26,6 +26,11 @@ consumer seams:
 * the ``coord.github_ops.get_branch_commit_timestamp`` function
   ``merge_queue._ci_checks_are_stale`` reads for the #1851 CI-staleness gate
   — added by #1998, see below.
+* (#4518) ``coord.github_ops.get_branch_sha_as_of`` and (a second use of)
+  ``get_compare_files`` — ``merge_queue._ci_stale_base_move_spared`` reads
+  these, ONLY for a pending entry the timestamp check above already calls
+  stale, to ask whether the base move it predates is provably disjoint from
+  the branch before accepting that verdict as final.
 
 #1640: the snapshot used to duck-type only the first two seams, and
 ``merge_queue.has_smoke_verdict`` wraps each of its ``gh_ops`` lookups in a
@@ -71,6 +76,27 @@ showed the real, live (200) URL. Same fix, same shape: serve the URL from
 tick-refreshed data (``deployment_urls`` below), populated only for the
 entries that can actually use it — see :meth:`GateSnapshotRefresher.refresh`.
 
+#4518: fourth recurrence, same mechanism, for the disjoint-base-move escape
+hatch ``merge_queue._ci_stale_base_move_spared`` tries once the timestamp
+comparison above already calls a check stale. That function needs a
+historical SHA (``get_branch_sha_as_of``, keyed on the oldest check's own
+``started_at``) and up to two compare-files reads neither of which this
+snapshot cached before — without them it degraded to "not proven spared",
+the same pessimistic-but-safe direction #1640's own note already accepts
+for the *other* base-move escape hatches (#1738/#1778/#1847) on a recorded
+test verdict. Safe in that direction, but it meant the ``/board``-served
+``checks_stale`` never cleared for exactly the disjoint-base-move case this
+issue exists to fix, even though a live ``coord merge --dry-run``/``--only``
+(real ``github_ops``, which always had the capability) correctly read
+READY. Same fix, same shape: resolve it during refresh — but ONLY for an
+entry the cached timestamp comparison already calls stale, mirroring the
+"only call the compare API once the timestamp check says stale" discipline
+every live call site follows — and cache the resolved SHA/file lists
+(``branch_sha_as_of`` / ``compare_files`` below) rather than a derived
+boolean, so :func:`merge_queue._ci_stale_base_move_spared` runs the
+identical #1738/#1778/#1847 reasoning from either a live ``gh_ops`` or this
+snapshot (#2096: one question, one answer).
+
 Fail-open by construction for a pair that has *never* been refreshed at all
 (no backend configured yet, ``ci_available=False``): ``commit_messages`` /
 ``epic_issues`` still yield ``[]`` / ``False`` in that case, and
@@ -98,7 +124,7 @@ import logging
 import time
 from dataclasses import dataclass, field
 
-from coord.ci_store import CheckRun, build_ci_store
+from coord.ci_store import CheckRun, build_ci_store, checks_are_stale
 
 log = logging.getLogger("coord.serve")
 
@@ -201,6 +227,30 @@ class GateSnapshot:
     compare_diffs: dict[tuple[str, str, str], str | None] = field(
         default_factory=dict
     )
+    # #4518: (repo, branch, until_ts) -> that branch's tip SHA as it stood
+    # at `until_ts` (`coord.github_ops.get_branch_sha_as_of`) — the
+    # historical anchor `merge_queue._ci_stale_base_move_spared` resolves
+    # from the oldest check's own `started_at`, standing in for a recorded
+    # test verdict's `test_base_sha`. A key that is absent (never refreshed,
+    # resolve failed, or this entry's checks weren't timestamp-stale in the
+    # first place — see `GateSnapshotRefresher.refresh`) yields `None`,
+    # which that function already treats as "can't anchor" and fails
+    # closed on, same fail-open *caching* convention as `branch_shas` above.
+    branch_sha_as_of: dict[tuple[str, str, float], str | None] = field(
+        default_factory=dict
+    )
+    # #4518: (repo, base, head) -> the changed-file-NAME list for that
+    # three-dot compare (`coord.github_ops.get_compare_files`) — the second
+    # half `_ci_stale_base_move_spared` needs to run the #1738/#1778/#1847
+    # escape hatches against the historical SHA above instead of a recorded
+    # `test_base_sha`. Keyed separately from `compare_diffs` (#3707, full
+    # diff TEXT for a different check) since the two consumers want
+    # different shapes off the same compare endpoint. Same fail-open
+    # *caching* convention as every dict above; `None` reads as "can't
+    # compare" and fails closed in the consumer.
+    compare_files: dict[tuple[str, str, str], list[str] | None] = field(
+        default_factory=dict
+    )
     # #1904: repo -> whether the inner CiStore believes this repo declares
     # CI at all — the signal `expects_checks` below needs to tell "no CI
     # configured" apart from "CI exists but never reported for this PR"
@@ -282,6 +332,16 @@ class GateSnapshot:
     def get_pr_deployment_url(self, repo: str, branch: str) -> str | None:
         return self.deployment_urls.get((repo, branch))
 
+    # ── github_ops view consumed by the #4518 CI disjoint-base-move check ──
+    # (merge_queue._ci_stale_base_move_spared)
+    def get_branch_sha_as_of(
+        self, repo: str, branch: str, until_ts: float
+    ) -> str | None:
+        return self.branch_sha_as_of.get((repo, branch, until_ts))
+
+    def get_compare_files(self, repo: str, base: str, head: str) -> list[str] | None:
+        return self.compare_files.get((repo, base, head))
+
 
 class GateSnapshotRefresher:
     """Owns the current :class:`GateSnapshot`; refreshed by the daemon tick.
@@ -308,9 +368,13 @@ class GateSnapshotRefresher:
         messages (+ epic-ness of any closing-keyword targets) per pending
         entry with a PR, plus (#1640) the branch/base HEAD SHAs and the
         branch's patch-id, (#1998) the target branch's HEAD commit
-        timestamp, and (#3216) the live GitHub-Deployment preview URL for
-        any pending entry whose repo has ``uat_live_preview`` set and no
-        ``uat_preview`` override, for every pending entry, and atomically
+        timestamp, (#3216) the live GitHub-Deployment preview URL for any
+        pending entry whose repo has ``uat_live_preview`` set and no
+        ``uat_preview`` override, and (#4518) — only for an entry whose
+        cached checks the timestamp comparison already calls stale — the
+        historical base SHA implied by its oldest check's ``started_at``
+        plus the compare-files needed to ask whether that base move is
+        disjoint from the branch, for every pending entry, and atomically
         publishes a new snapshot.  Per-entry failures degrade that entry to
         the fail-open values; they never abort the pass or unpublish other
         entries' data.
@@ -327,7 +391,10 @@ class GateSnapshotRefresher:
         call — it is deduped independently, on ``(repo, target_branch)``
         only, so it adds at most one further already-cached-shape ``gh api``
         call per distinct target branch per pass, same bound as the SHA
-        sweep.
+        sweep. The #4518 resolve adds at most one ``gh api commits`` call
+        plus two ``gh api compare`` calls — but ONLY for an entry already
+        timestamp-stale, which on a healthy queue is rare; a fresh-checks
+        entry (the overwhelming common case) pays nothing extra.
         """
         from coord import github_ops  # noqa: PLC0415
         from coord.merge_queue import PENDING, load_queue  # noqa: PLC0415
@@ -370,6 +437,8 @@ class GateSnapshotRefresher:
         branch_patch_ids: dict[tuple[str, str, str], str | None] = {}
         branch_commit_timestamps: dict[tuple[str, str], float | None] = {}
         deployment_urls: dict[tuple[str, str], str | None] = {}
+        branch_sha_as_of: dict[tuple[str, str, float], str | None] = {}
+        compare_files: dict[tuple[str, str, str], list[str] | None] = {}
         workflows_declared: dict[str, bool] = {}
         for entry in pending:
             # Branch HEAD + merge-base HEAD + the branch's patch-id against
@@ -477,6 +546,55 @@ class GateSnapshotRefresher:
                         workflows_declared[entry.repo_github] = inner.expects_checks(*key)
                     except Exception:  # noqa: BLE001 — fail-open for this repo
                         workflows_declared[entry.repo_github] = False
+                # #4518: the disjoint-base-move escape hatch
+                # `merge_queue._ci_stale_base_move_spared` needs — but ONLY
+                # for an entry the cached timestamp comparison already
+                # calls stale, mirroring the "only call the compare API
+                # once the timestamp check says stale" discipline every
+                # live call site follows (never on the common, checks-are-
+                # fresh case this refresh pass also serves).
+                entry_checks = checks[key]
+                base_ts = branch_commit_timestamps.get(
+                    (entry.repo_github, entry.target_branch)
+                )
+                if entry_checks and checks_are_stale(entry_checks, base_ts):
+                    started = [c.started_at for c in entry_checks]
+                    if started and all(s is not None for s in started):
+                        oldest_started = min(started)
+                        sha_key = (entry.repo_github, entry.target_branch, oldest_started)
+                        if sha_key not in branch_sha_as_of:
+                            try:
+                                branch_sha_as_of[sha_key] = (
+                                    github_ops.get_branch_sha_as_of(*sha_key)
+                                )
+                            except Exception:  # noqa: BLE001 — fail-open for this entry
+                                branch_sha_as_of[sha_key] = None
+                        historical_base_sha = branch_sha_as_of[sha_key]
+                        current_base_sha = branch_shas.get(
+                            (entry.repo_github, entry.target_branch)
+                        )
+                        head_sha = branch_shas.get((entry.repo_github, entry.branch))
+                        if (
+                            historical_base_sha
+                            and current_base_sha
+                            and historical_base_sha != current_base_sha
+                        ):
+                            # Mirrors `_base_move_spared`'s own at-most-two-
+                            # compares shape: the base-move diff first, the
+                            # branch's own diff second — cached so a later
+                            # entry sharing either pair never re-fetches it.
+                            for cmp_key in (
+                                (entry.repo_github, historical_base_sha, current_base_sha),
+                                (entry.repo_github, historical_base_sha, head_sha),
+                            ):
+                                if cmp_key[2] is None or cmp_key in compare_files:
+                                    continue
+                                try:
+                                    compare_files[cmp_key] = (
+                                        github_ops.get_compare_files(*cmp_key)
+                                    )
+                                except Exception:  # noqa: BLE001 — fail-open for this pair
+                                    compare_files[cmp_key] = None
             try:
                 msgs = github_ops.get_pr_commit_messages(*key)
             except Exception:  # noqa: BLE001
@@ -503,6 +621,8 @@ class GateSnapshotRefresher:
             branch_patch_ids=branch_patch_ids,
             branch_commit_timestamps=branch_commit_timestamps,
             deployment_urls=deployment_urls,
+            branch_sha_as_of=branch_sha_as_of,
+            compare_files=compare_files,
             workflows_declared=workflows_declared,
             ci_available=ci_available,
             refreshed_at=time.time(),
