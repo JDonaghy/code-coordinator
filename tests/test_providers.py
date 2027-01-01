@@ -109,6 +109,28 @@ def test_parity_strict_mcp_config_present() -> None:
     assert "--strict-mcp-config" in provider_result
 
 
+def test_parity_plugin_suppression_present() -> None:
+    """#4531: both the legacy path and the provider seam must suppress the
+    operator's Claude Code plugins (incl. LSP) by default via a `--settings`
+    override, and both must skip it identically when `worker_plugins=True`."""
+    spec = _make_spec(type="work")
+    legacy = default_worker_command(spec)
+    provider_result = ClaudeProvider().build_command(spec)
+    assert "--settings" in legacy
+    assert "--settings" in provider_result
+
+    opted_in_spec = _make_spec(type="work", worker_plugins=True)
+    legacy_opted_in = default_worker_command(opted_in_spec)
+    provider_opted_in = ClaudeProvider().build_command(opted_in_spec)
+    assert "--settings" not in legacy_opted_in
+    assert "--settings" not in provider_opted_in
+
+
+def test_parity_work_with_worker_plugins_opt_in() -> None:
+    spec = _make_spec(type="work", worker_plugins=True)
+    _parity(spec)
+
+
 def test_parity_work_with_model() -> None:
     """Work assignment with a model alias."""
     spec = _make_spec(type="work", model="sonnet")

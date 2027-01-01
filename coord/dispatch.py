@@ -2216,6 +2216,14 @@ def dispatch(
     # this field and will reject the payload with a 400.
     if precheck:
         payload["precheck"] = precheck
+    # #4531: only send worker_plugins when the repo explicitly opted in
+    # (`Repo.worker_plugins: true`) — older agents don't have this field and
+    # will reject the payload with a 400. Every other repo relies on
+    # `AssignmentSpec.worker_plugins`'s own `False` default, which suppresses
+    # this leg's Claude Code plugins (incl. LSP) regardless of dispatch
+    # type, so omitting the key here is itself the fix, not a gap.
+    if repo is not None and repo.worker_plugins:
+        payload["worker_plugins"] = True
     # Only send fresh_branch when True — older agents don't have this field
     # and will reject the payload with a 400.
     if fresh_branch:

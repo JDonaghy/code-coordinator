@@ -2857,6 +2857,58 @@ def test_default_worker_command_passes_strict_mcp_config_for_every_type() -> Non
         assert "--strict-mcp-config" in argv, f"missing for type={spec_type!r}"
 
 
+def _settings_flag_value(argv: list[str]) -> str | None:
+    if "--settings" not in argv:
+        return None
+    return argv[argv.index("--settings") + 1]
+
+
+def test_default_worker_command_suppresses_plugins_by_default() -> None:
+    """#4531: a headless leg must not load the operator's Claude Code
+    plugins — `rust-analyzer-lsp` and friends start one language server
+    PER WORKER, several GB plus its own background build, counted against
+    no machine memory budget. Default (`worker_plugins` unset) is
+    suppression via a `--settings` override of `enabledPlugins`."""
+    spec = AssignmentSpec(
+        repo_name="api", repo_path="/tmp/repo", issue_number=1,
+        issue_title="t", briefing="b",
+    )
+    argv = default_worker_command(spec)
+    value = _settings_flag_value(argv)
+    assert value is not None
+    assert json.loads(value) == {"enabledPlugins": {}}
+
+
+@pytest.mark.parametrize(
+    "spec_type", ["plan", "refinement", "test-chat", "new-issue-chat",
+                  "milestone-chat", "smoke", "review", "fix"]
+)
+def test_default_worker_command_suppresses_plugins_for_every_type(spec_type: str) -> None:
+    """Same suppression for every spec.type — Test and Review legs fill a
+    machine's memory just as surely as a Work leg does (#4531's macmini
+    incident ran one rust-analyzer under a Work leg and one under a
+    concurrent Test leg at once)."""
+    spec = AssignmentSpec(
+        repo_name="api", repo_path="/tmp/repo", issue_number=1,
+        issue_title="t", briefing="b", type=spec_type,
+    )
+    argv = default_worker_command(spec)
+    assert _settings_flag_value(argv) is not None, f"missing for type={spec_type!r}"
+
+
+def test_default_worker_command_opt_in_skips_plugin_suppression() -> None:
+    """A repo that opted in (`Repo.worker_plugins: true`, carried onto the
+    wire as `AssignmentSpec.worker_plugins`) must get NO `--settings`
+    override — the operator's own plugins load exactly as they did before
+    this field existed."""
+    spec = AssignmentSpec(
+        repo_name="api", repo_path="/tmp/repo", issue_number=1,
+        issue_title="t", briefing="b", worker_plugins=True,
+    )
+    argv = default_worker_command(spec)
+    assert "--settings" not in argv
+
+
 def test_default_worker_command_embeds_claude_md_for_work_type(tmp_path: Path) -> None:
     """#2462: added a CLAUDE.md embed into --system-prompt for work-shaped
     legs (originally to compensate for `--bare` disabling ambient

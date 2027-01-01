@@ -3471,6 +3471,78 @@ class TestPrecheckBriefingContract:
         assert "precheck" not in payload
 
 
+class TestWorkerPluginsOptIn:
+    """#4531: a repo's `worker_plugins: true` opt-in flows from repo config
+    through the dispatch payload, for every assignment type — unlike
+    `precheck`, this isn't work/fix-only, since Test and Review legs load
+    plugins (and start their LSP servers) on the same machine too."""
+
+    @pytest.mark.parametrize("proposal_type", ["work", "fix", "review"])
+    @patch("coord.dispatch.httpx.post")
+    def test_payload_carries_worker_plugins_when_repo_opts_in(
+        self, mock_post: MagicMock, proposal_type: str,
+    ) -> None:
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {"ok": True}
+        mock_post.return_value = mock_resp
+
+        cfg = Config(
+            repos=[Repo(name="api", github="acme/api", worker_plugins=True)],
+            machines=[Machine(
+                name="laptop",
+                host="laptop.tailnet",
+                repos=["api"],
+                repo_paths={"api": "/home/user/src/api"},
+            )],
+        )
+        p = Proposal(
+            id=1,
+            machine_name="laptop",
+            repo_name="api",
+            issue_number=10,
+            issue_title="Fix bug",
+            rationale=proposal_type,
+            type=proposal_type,
+        )
+        dispatch(p, cfg)
+        payload = mock_post.call_args.kwargs["json"]
+        assert payload["worker_plugins"] is True
+
+    @patch("coord.dispatch.httpx.post")
+    def test_payload_omits_worker_plugins_when_not_configured(
+        self, mock_post: MagicMock,
+    ) -> None:
+        """The default (no `worker_plugins` key) is itself the fix — an
+        older agent that predates `AssignmentSpec.worker_plugins` must
+        never see an unrecognized kwarg, and `default_worker_command`'s own
+        `False` default already suppresses plugins for this leg."""
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {"ok": True}
+        mock_post.return_value = mock_resp
+
+        cfg = Config(
+            repos=[Repo(name="api", github="acme/api")],  # no worker_plugins
+            machines=[Machine(
+                name="laptop",
+                host="laptop.tailnet",
+                repos=["api"],
+                repo_paths={"api": "/home/user/src/api"},
+            )],
+        )
+        p = Proposal(
+            id=1,
+            machine_name="laptop",
+            repo_name="api",
+            issue_number=10,
+            issue_title="Fix bug",
+            rationale="work",
+            type="work",
+        )
+        dispatch(p, cfg)
+        payload = mock_post.call_args.kwargs["json"]
+        assert "worker_plugins" not in payload
+
+
 class TestProviderDispatch:
     """#324: dispatch() resolves provider name and threads it through the payload and DB."""
 

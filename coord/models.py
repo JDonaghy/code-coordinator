@@ -566,6 +566,18 @@ class Repo:
     # #4243: this repo's opt-in to ride-along. See
     # `RideAlongRepoConfig.enabled` for the full rationale.
     ride_along: RideAlongRepoConfig = field(default_factory=RideAlongRepoConfig)
+    # #4531: opt-in to let a headless `claude -p` leg for this repo load the
+    # operator's OWN Claude Code plugins (`~/.claude/settings.json`'s
+    # `enabledPlugins`) — in particular LSP plugins like `rust-analyzer-lsp`,
+    # which start one language server (several GB, its own background
+    # `cargo check`) per worker, in that worker's worktree, counted against
+    # no machine limit. `False` (the default) means every leg for this
+    # repo — work, fix, review, test-chat, smoke — gets its plugins
+    # suppressed via `coord.agent.default_worker_command`'s `--settings`
+    # override, regardless of what the dispatching operator's machine has
+    # installed. Set `True` only once the machine's memory budget accounts
+    # for the extra footprint.
+    worker_plugins: bool = False
 
     def unresolved_uat_preview_placeholder(
         self,

@@ -1394,6 +1394,19 @@ class AssignmentSpec:
     # only a dispatch whose issue explicitly carries `TRANCHE_LEG_LABEL`
     # (see `coord/dispatch.py`) ever sets this.
     tranche: bool = False
+    # #4531: this repo's `Repo.worker_plugins` opt-in, carried onto the wire
+    # so a config-free agent (docs/EPHEMERAL_WORKERS.md) doesn't need a local
+    # `coordinator.yml` lookup to know it. ``False`` (the default, and what
+    # every spec predating this field resolves to) means
+    # `default_worker_command` suppresses this leg's Claude Code plugins —
+    # including LSP plugins like `rust-analyzer-lsp`, which otherwise start
+    # one language server per headless worker, uncounted against any machine
+    # memory budget (the macmini swap-fill this field exists to stop). Only
+    # `coord/dispatch.py`'s `dispatch()` ever sets this ``True``, and only
+    # when the repo explicitly opted in — every other call site that builds
+    # an `AssignmentSpec` (smoke, chat types, tests) leaves the suppression
+    # on by default.
+    worker_plugins: bool = False
 
 
 class _GitError(RuntimeError):
@@ -7321,6 +7334,27 @@ def default_worker_command(spec: AssignmentSpec, *, binary: str = DEFAULT_WORKER
         # as a cost measure on its own.
         "--strict-mcp-config",
     ]
+    # #4531: suppress this leg's Claude Code plugins by default — in
+    # particular LSP plugins (`rust-analyzer-lsp`, `pyright-lsp`, ...),
+    # which start one language server PER WORKER in that worker's worktree,
+    # each running its own background build and counted against no machine
+    # memory budget. `--setting-sources user` above still loads the
+    # operator's `~/.claude/settings.json` (needed for everything else it
+    # carries — see that flag's own comment), so its `enabledPlugins` would
+    # otherwise load unchanged into every headless leg on that host. This
+    # `--settings` override is a SEPARATE, higher-priority layer (unlike
+    # `--setting-sources`, which only selects which FILES load) — it does
+    # not touch hooks defined directly in settings.json, auth, or CLAUDE.md
+    # auto-discovery, unlike `--bare` (see the `--setting-sources` comment
+    # above for why `--bare` itself was tried and reverted).
+    #
+    # `spec.worker_plugins` (from `Repo.worker_plugins`, #4531) is the
+    # per-repo opt-in: `True` only once that repo's dispatching machine(s)
+    # have a memory budget accounting for the extra footprint, in which case
+    # this override is skipped entirely and the operator's plugins load as
+    # they did before this field existed.
+    if not spec.worker_plugins:
+        argv.extend(["--settings", json.dumps({"enabledPlugins": {}})])
     if spec.model:
         argv.extend(["--model", spec.model])
     if autocompact_tokens:

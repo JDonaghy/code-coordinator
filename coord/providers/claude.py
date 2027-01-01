@@ -19,6 +19,7 @@ until then the one-way ``claude → agent`` direction is safe because
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -328,6 +329,11 @@ class ClaudeProvider(Provider):
             # comment in default_worker_command for the full measurement.
             "--strict-mcp-config",
         ]
+        # #4531: see the matching comment in default_worker_command — the
+        # same "don't load the operator's plugins into a headless leg"
+        # override, transcribed here for build-command parity.
+        if not spec.worker_plugins:
+            argv.extend(["--settings", json.dumps({"enabledPlugins": {}})])
         if effective_model:
             argv.extend(["--model", effective_model])
         if autocompact_tokens:
