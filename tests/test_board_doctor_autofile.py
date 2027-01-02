@@ -101,10 +101,27 @@ def _incident(
     cause: str = autofile.CAUSE_STALE_VERDICT,
     detail: str = "coord/board_doctor.py:_issue_updated_at",
     streak: int = 0,
+    ts: float = 0.0,
+    streak_start: float = 0.0,
+    streak_ts: tuple[float, ...] = (),
 ) -> CoordBugIncident:
     return CoordBugIncident(
-        repo=repo, issue=issue, cause=cause, detail=detail, streak=streak,
+        repo=repo, issue=issue, cause=cause, detail=detail, streak=streak, ts=ts,
+        streak_start=streak_start, streak_ts=streak_ts,
     )
+
+
+class FakeClosedMatches:
+    """Stand-in for *find_closed_match* — a fingerprint -> closed-issue
+    map, #4565's "was this already fixed" answer. Empty by default: no
+    fingerprint ever matches a closed issue, the same as a fleet with no
+    prior fix on file (see :func:`test_no_closed_match_files_as_before`)."""
+
+    def __init__(self) -> None:
+        self.matches: dict[str, dict] = {}
+
+    def find(self, _coordinator_github_repo: str, fp: str) -> dict | None:
+        return self.matches.get(fp)
 
 
 def _harness(
@@ -114,6 +131,7 @@ def _harness(
     queue = FakeQueue()
     rec = FakeRecorder()
     alerter = FakeAlerter()
+    closed = FakeClosedMatches()
     kwargs: dict = dict(
         coordinator_repo="claude-coordinator",
         coordinator_github_repo="JDonaghy/code-coordinator",
@@ -127,6 +145,7 @@ def _harness(
         decisions_since=rec.decisions_since,
         reported_keys=rec.reported_keys,
         send_cap_alert=alerter.send,
+        find_closed_match=closed.find,
     )
     return gh, queue, rec, alerter, kwargs
 
@@ -311,6 +330,190 @@ def test_a_group_with_nothing_new_reports_and_writes_nothing() -> None:
     assert len(gh.comments.get(coord_issue, [])) == comments_before
     assert len(rec.decisions) == decisions_before
     assert queue.added == [("claude-coordinator", coord_issue)]
+
+
+# ── acceptance: #4565 dedup against an already-closed same-fingerprint issue ──
+
+
+def test_closed_issue_fixed_before_streak_start_files_nothing() -> None:
+    """The fix landed before this group's own earliest incident — the
+    group is stale evidence of the already-fixed bug, not a live
+    regression. No candidate is produced, but exactly one decision is
+    logged naming the closed issue."""
+    gh, queue, rec, _alerter, kwargs = _harness()
+    kwargs["find_closed_match"] = lambda *_a, **_k: {"number": 4527, "fixed_at": 1_000.0}
+    incidents = [
+        _incident("quadraui", 4003, ts=2_000.0),
+        _incident("quadraui", 4046, ts=2_100.0),
+    ]
+
+    results = autofile.run_autofile_sweep(incidents, **kwargs)
+
+    assert results == []
+    assert gh.issues == {}
+    assert gh.comments == {}
+    assert queue.added == []
+    assert len(rec.decisions) == 1
+    decision = rec.decisions[0]
+    assert decision["action"] == autofile.ACTION_SKIPPED_ALREADY_FIXED
+    assert decision["key"] == "claude-coordinator#4527"
+    assert decision["cause"] == autofile.CAUSE_STALE_VERDICT
+    assert decision["evidence"] == [autofile._incident_key(inc) for inc in incidents]
+
+
+def test_closed_issue_fixed_before_streak_start_skip_is_dry_run_silent() -> None:
+    """#4565 review nit: the skip branch's `dry_run=True` posture must
+    match every other disposition in this module — no write, no decision,
+    no result."""
+    gh, queue, rec, _alerter, kwargs = _harness()
+    kwargs["find_closed_match"] = lambda *_a, **_k: {"number": 4527, "fixed_at": 1_000.0}
+    incidents = [
+        _incident("quadraui", 4003, ts=2_000.0),
+        _incident("quadraui", 4046, ts=2_100.0),
+    ]
+
+    results = autofile.run_autofile_sweep(incidents, dry_run=True, **kwargs)
+
+    assert results == []
+    assert gh.issues == {}
+    assert gh.comments == {}
+    assert queue.added == []
+    assert rec.decisions == []
+
+
+def test_closed_issue_fixed_after_streak_start_comments_even_when_latest_ts_is_recent() -> None:  # noqa: E501
+    """#4565 review (blocking): a row that was ALREADY stuck before the fix
+    merged, and is still being flagged on every sweep since, must NOT be
+    silently skipped as stale evidence. The row's latest decision `ts` is
+    long after the fix (it is still being observed right now) — the OLD
+    code compared `fixed_at` against `ts`-as-proxy, which reads as "the
+    fix predates the streak" for nearly every real row (a `ts` still being
+    updated is always recent), so it took the silent
+    `ACTION_SKIPPED_ALREADY_FIXED` branch instead of commenting, exactly
+    the #4565 review's blocking finding. `streak_start` (the row's own
+    earliest sweep, `500.0` here — well BEFORE `fixed_at`) is what now
+    drives the comparison, so this correctly falls through to the comment
+    path instead."""
+    gh, queue, rec, _alerter, kwargs = _harness()
+    kwargs["find_closed_match"] = lambda *_a, **_k: {"number": 4527, "fixed_at": 1_000.0}
+    incidents = [
+        _incident("quadraui", 4003, streak_start=500.0, ts=500.0),
+        # Still being flagged sweep after sweep, long after the fix
+        # landed — but the STREAK itself began before the fix.
+        _incident("quadraui", 4046, streak_start=500.0, ts=5_000.0, streak=50),
+    ]
+
+    results = autofile.run_autofile_sweep(incidents, **kwargs)
+
+    assert len(results) == 1
+    assert results[0]["action"] == autofile.ACTION_COMMENTED
+    assert results[0]["coordinator_issue"] == 4527
+    assert gh.issues == {}  # no second issue filed — not enough post-fix sweeps yet
+    assert queue.added == []
+    assert not any(d["action"] == autofile.ACTION_SKIPPED_ALREADY_FIXED for d in rec.decisions)
+
+
+def test_closed_issue_fixed_after_streak_started_comments_not_files() -> None:
+    """The fix landed mid-streak, and the recurrence since then hasn't yet
+    persisted for `post_fix_escalation_sweeps` incidents — a comment is
+    posted on the closed issue instead of filing a second one."""
+    gh, queue, _rec, _alerter, kwargs = _harness()
+    kwargs["find_closed_match"] = lambda *_a, **_k: {"number": 4527, "fixed_at": 1_000.0}
+    incidents = [
+        _incident("quadraui", 4003, ts=500.0),
+        _incident("quadraui", 4046, ts=600.0),
+    ]
+
+    results = autofile.run_autofile_sweep(incidents, **kwargs)
+
+    assert len(results) == 1
+    result = results[0]
+    assert result["action"] == autofile.ACTION_COMMENTED
+    assert result["coordinator_issue"] == 4527
+    assert gh.issues == {}  # no second issue filed
+    assert queue.added == []
+    assert "quadraui#4003" in gh.comments[4527][0]
+    assert "quadraui#4046" in gh.comments[4527][0]
+
+
+def test_closed_issue_fixed_after_streak_persists_past_threshold_files_new() -> None:
+    """The streak started BEFORE the fix landed (so it began as genuine
+    evidence of the original bug), and a SINGLE row's own recurrence has
+    now persisted `post_fix_escalation_sweeps` SWEEPS past the fix's own
+    landing time — the fix reads as insufficient, so a fresh issue is
+    filed rather than commenting forever on the one that's already closed.
+
+    #4565 review (blocking): this must hold for ONE row stuck across many
+    sweeps, not just several distinct rows — `post_fix_escalation_sweeps`
+    counts sweeps (`streak_ts` entries past `fixed_at`), never rows, since
+    a single stuck row never grows a second distinct row no matter how
+    long it stays stuck.
+    """
+    gh, queue, _rec, _alerter, kwargs = _harness()
+    kwargs["find_closed_match"] = lambda *_a, **_k: {"number": 4527, "fixed_at": 1_000.0}
+    # A lone row whose own streak predates the fix (streak_start=100) and
+    # has been observed on 40 sweeps since the fix landed at ts=1_000.
+    pre_fix_sweeps = tuple(float(t) for t in range(100, 1_000, 100))  # 9 sweeps
+    post_fix_sweeps = tuple(float(t) for t in range(1_050, 5_050, 100))  # 40 sweeps
+    streak_ts = pre_fix_sweeps + post_fix_sweeps
+    incidents = [
+        _incident(
+            "quadraui", 4046,
+            streak_start=streak_ts[0], streak_ts=streak_ts,
+            ts=streak_ts[-1], streak=len(streak_ts),
+        ),
+    ]
+
+    results = autofile.run_autofile_sweep(
+        incidents, post_fix_escalation_sweeps=3, escalation_streak_threshold=10, **kwargs
+    )
+
+    assert len(results) == 1
+    assert results[0]["action"] == autofile.ACTION_FILED_AND_QUEUED
+    assert results[0]["coordinator_issue"] != 4527
+    assert len(gh.issues) == 1
+    assert queue.added == [("claude-coordinator", results[0]["coordinator_issue"])]
+
+
+def test_closed_issue_fixed_after_streak_below_sweep_threshold_keeps_commenting() -> None:
+    """The mirror of the previous test: the SAME lone, long-lived row, but
+    fewer sweeps have elapsed since the fix than `post_fix_escalation_
+    sweeps` requires — still just a comment, never a second issue, however
+    long the row's OVERALL streak (pre- and post-fix combined) has run."""
+    gh, queue, _rec, _alerter, kwargs = _harness()
+    kwargs["find_closed_match"] = lambda *_a, **_k: {"number": 4527, "fixed_at": 1_000.0}
+    streak_ts = (100.0, 200.0, 1_100.0, 1_200.0)  # only 2 sweeps past fixed_at
+    incidents = [
+        _incident(
+            "quadraui", 4046,
+            streak_start=streak_ts[0], streak_ts=streak_ts,
+            ts=streak_ts[-1], streak=50,
+        ),
+    ]
+
+    results = autofile.run_autofile_sweep(
+        incidents, post_fix_escalation_sweeps=3, escalation_streak_threshold=10, **kwargs
+    )
+
+    assert len(results) == 1
+    assert results[0]["action"] == autofile.ACTION_COMMENTED
+    assert results[0]["coordinator_issue"] == 4527
+    assert gh.issues == {}
+    assert queue.added == []
+
+
+def test_no_closed_match_files_as_before() -> None:
+    """No prior closed issue at all (the default for every other test in
+    this module) — existing filing behaviour is unchanged."""
+    gh, queue, _rec, _alerter, kwargs = _harness()
+    incidents = [_incident("quadraui", 4003), _incident("quadraui", 4046)]
+
+    results = autofile.run_autofile_sweep(incidents, **kwargs)
+
+    assert len(results) == 1
+    assert results[0]["action"] == autofile.ACTION_FILED_AND_QUEUED
+    assert len(gh.issues) == 1
+    assert queue.added == [("claude-coordinator", results[0]["coordinator_issue"])]
 
 
 def test_link_incident_targets_the_rows_own_github_repo() -> None:
@@ -564,6 +767,64 @@ def test_candidates_dedupes_a_streaking_rows_repeat_decisions() -> None:
 
     assert len(incidents) == 1
     assert incidents[0].streak == 37  # the LATEST decision's own count
+
+
+def test_candidates_streak_start_is_the_runs_own_first_sweep_not_the_latest_ts() -> None:
+    """#4565 review (blocking): `streak_start` must be the earliest sweep
+    of the CURRENT unbroken run, not the latest decision's own `ts` — a
+    row flagged on 37 consecutive sweeps has a `streak_start` at sweep 1,
+    however long it has been stuck since."""
+    decisions = [
+        {
+            "key": "quadraui#4003", "cause": queue_diagnose.CAUSE_TEST_STALE,
+            "action": "alert", "count": n, "queue": "drive-queue",
+            "recorded_at": f"2026-12-30T00:{n:02d}:00+00:00",
+        }
+        for n in range(1, 38)
+    ]
+
+    incidents = coord_bug_autofile_candidates(decisions)
+
+    assert len(incidents) == 1
+    incident = incidents[0]
+    first_ts = incident.streak_ts[0]
+    last_ts = incident.streak_ts[-1]
+    assert incident.streak_start == first_ts
+    assert incident.streak_start < incident.ts
+    assert incident.ts == last_ts
+    assert len(incident.streak_ts) == 37
+
+
+def test_candidates_streak_start_resets_after_a_gap_in_the_count() -> None:
+    """A streak that cleared and restarted inside the window (count drops
+    back to 1 partway through) must NOT carry the earlier run's own start
+    forward — only the unbroken run ending at the latest decision counts
+    as the CURRENT streak."""
+    decisions = [
+        {
+            "key": "quadraui#4003", "cause": queue_diagnose.CAUSE_TEST_STALE,
+            "action": "alert", "count": n, "queue": "drive-queue",
+            "recorded_at": f"2026-12-30T00:{n:02d}:00+00:00",
+        }
+        for n in range(1, 6)
+    ] + [
+        # The streak cleared (count resets to 1) and restarted later.
+        {
+            "key": "quadraui#4003", "cause": queue_diagnose.CAUSE_TEST_STALE,
+            "action": "alert", "count": n, "queue": "drive-queue",
+            "recorded_at": f"2026-12-30T01:{n:02d}:00+00:00",
+        }
+        for n in range(1, 4)
+    ]
+
+    incidents = coord_bug_autofile_candidates(decisions)
+
+    assert len(incidents) == 1
+    incident = incidents[0]
+    assert incident.streak == 3  # the latest run's own count
+    assert len(incident.streak_ts) == 3  # only the restarted run, not the first 5
+    assert incident.streak_start > incident.streak_ts[0] - 1  # sanity: within the restart
+    assert incident.streak_start == incident.streak_ts[0]
 
 
 def test_candidates_builds_one_incident_per_recognised_decision() -> None:

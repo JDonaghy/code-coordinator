@@ -3217,6 +3217,34 @@ def _coord_bug_cause_for_decision(item: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _continuous_streak_run(
+    entries: Sequence[tuple[float, Mapping[str, Any]]],
+) -> list[tuple[float, Mapping[str, Any]]]:
+    """*entries* — every decision for ONE ``(repo, issue, cause)`` key,
+    sorted ascending by ``ts`` — narrowed to the unbroken run ending at the
+    LAST entry: walking backward, each earlier entry's own ``count`` must
+    be exactly one less than the entry after it to still belong to the
+    same streak as the latest decision. A gap (a ``count`` that is not a
+    plain continuation — the streak was cleared and restarted at some
+    point inside the window) stops the walk there; entries before the gap
+    belong to an earlier, distinct streak and are dropped (#4565 review:
+    the earliest ``ts`` of the group's LATEST decisions is not the same
+    thing as when the current streak actually began).
+    """
+    if not entries:
+        return []
+    run = [entries[-1]]
+    expected = int(entries[-1][1].get("count") or 0) - 1
+    for ts, item in reversed(entries[:-1]):
+        count = int(item.get("count") or 0)
+        if count != expected:
+            break
+        run.append((ts, item))
+        expected = count - 1
+    run.reverse()
+    return run
+
+
 def coord_bug_autofile_candidates(
     decisions: Sequence[Mapping[str, Any]],
 ) -> list[board_doctor_autofile.CoordBugIncident]:
@@ -3231,11 +3259,17 @@ def coord_bug_autofile_candidates(
     One incident per ``(repo, issue, cause)`` — the LATEST decision for
     that combination wins (#4512 review: a stuck row's own `count=37`
     escalation streak used to add one near-identical incident line per
-    decision in the 24h window, not one per genuinely distinct row).
+    decision in the 24h window, not one per genuinely distinct row). The
+    incident's own ``ts`` is that latest decision's moment, but its
+    *streak_start* and *streak_ts* (#4565) carry the full unbroken run
+    leading up to it — :func:`_continuous_streak_run` above — so a later
+    "was this already fixed" check can compare a closed fix's own landing
+    time against when the CURRENT streak actually began, and count real
+    sweeps rather than distinct rows past that fix.
     """
     from coord.state import board_doctor_decision_ts  # noqa: PLC0415
 
-    latest: dict[tuple[str, int, str], tuple[float, Mapping[str, Any]]] = {}
+    by_key: dict[tuple[str, int, str], list[tuple[float, Mapping[str, Any]]]] = {}
     for item in decisions:
         bug_cause = _coord_bug_cause_for_decision(item)
         if bug_cause is None:
@@ -3250,12 +3284,15 @@ def coord_bug_autofile_candidates(
             continue
         ts = board_doctor_decision_ts(dict(item)) or 0.0
         dedup_key = (repo_name, issue_number, bug_cause)
-        prior = latest.get(dedup_key)
-        if prior is None or ts >= prior[0]:
-            latest[dedup_key] = (ts, item)
+        by_key.setdefault(dedup_key, []).append((ts, item))
 
     out: list[board_doctor_autofile.CoordBugIncident] = []
-    for (repo_name, issue_number, bug_cause), (ts, item) in latest.items():
+    for (repo_name, issue_number, bug_cause), entries in by_key.items():
+        entries.sort(key=lambda pair: pair[0])
+        ts, item = entries[-1]
+        streak_run = _continuous_streak_run(entries)
+        streak_start = streak_run[0][0] if streak_run else ts
+        streak_ts = tuple(run_ts for run_ts, _run_item in streak_run)
         out.append(
             board_doctor_autofile.CoordBugIncident(
                 repo=repo_name,
@@ -3269,6 +3306,8 @@ def coord_bug_autofile_candidates(
                 ),
                 ts=ts,
                 streak=int(item.get("count") or 0),
+                streak_start=streak_start,
+                streak_ts=streak_ts,
             )
         )
     return out
