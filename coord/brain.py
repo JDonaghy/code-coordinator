@@ -329,8 +329,11 @@ def call_claude(
     # (e.g. OpenCodeProvider, whose output is unstructured).
     try:
         outer = json.loads(result.stdout)
-        if isinstance(outer, dict) and "result" in outer:
-            return outer["result"]
+        if isinstance(outer, dict):
+            if "result" in outer:
+                return outer["result"]
+            if isinstance(outer.get("response"), str):
+                return outer["response"]
     except (json.JSONDecodeError, ValueError):
         pass
     return result.stdout
