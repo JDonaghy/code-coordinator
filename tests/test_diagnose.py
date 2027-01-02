@@ -35,6 +35,7 @@ def _assign(
     verdict: str | None = None,
     review_state: str | None = None,
     dispatched_at: float | None = None,
+    finished_at: float | None = None,
     failure_reason: str | None = None,
     review_of: str | None = None,
     review_target: str | None = None,
@@ -51,6 +52,7 @@ def _assign(
         review_verdict=verdict,
         review_state=review_state,
         dispatched_at=dispatched_at if dispatched_at is not None else time.time(),
+        finished_at=finished_at,
         failure_reason=failure_reason,
         review_of_assignment_id=review_of,
         review_target=review_target,
@@ -4204,3 +4206,186 @@ def test_gates_cli_names_worktree_collision_holder_not_smoke_failed(
     assert "'holder-aid'" in result.output, result.output
     assert "smoke test failed" not in result.output, result.output
     assert "silent" not in result.output.lower(), result.output
+
+
+# ── #4556: generalize the #2803 stuck-verdict heal to size-triage/review ───
+
+
+def _finalizing_review(
+    *,
+    aid: str = "st1",
+    issue: int = 3392,
+    review_target: str | None = "size-triage-3392",
+    finished_at: float | None = None,
+) -> Assignment:
+    now = time.time()
+    return Assignment(
+        machine_name="precision",
+        repo_name="api",
+        issue_number=issue,
+        issue_title="t",
+        assignment_id=aid,
+        type="review",
+        status="finalizing",
+        branch="issue-3392-foo",
+        review_target=review_target,
+        dispatched_at=now - 7200,
+        finished_at=finished_at if finished_at is not None else now - 7200,
+    )
+
+
+def test_sweep_stuck_finalizing_heals_size_triage_with_completion_and_verdict(
+    monkeypatch, config,
+) -> None:
+    """#4556: the exact shape the issue names — a size-triage row stuck in
+    `finalizing` with a completion notification already recorded AND a log
+    ending `SIZE_TRIAGE_VERDICT: proceed` heals to terminal."""
+    a = _finalizing_review()
+    board = Board(active=[a])
+
+    monkeypatch.setattr(
+        "coord.state.load_notified",
+        lambda: {"st1": {"event": "completion", "posted_at": time.time()}},
+    )
+    monkeypatch.setattr(
+        "coord.notify._fetch_raw_log_text_by_id",
+        lambda aid, log_path, host: "SIZE_TRIAGE_VERDICT: proceed\nEND_SIZE_TRIAGE\n",
+    )
+    marked: list[tuple] = []
+    monkeypatch.setattr(
+        "coord.state.mark_notified",
+        lambda aid, event, **kw: marked.append((aid, event, kw)),
+    )
+    healed_board = Board(active=[], completed=[
+        Assignment(
+            machine_name="precision", repo_name="api", issue_number=3392,
+            issue_title="t", assignment_id="st1", type="review", status="done",
+        ),
+    ])
+    monkeypatch.setattr("coord.board_service.read_board", lambda: healed_board)
+
+    healed = diagnose.sweep_stuck_finalizing_rows(board, config)
+
+    from coord.comments import EVENT_COMPLETION
+
+    assert [h.assignment_id for h in healed] == ["st1"]
+    assert marked == [("st1", EVENT_COMPLETION, {"branch": "issue-3392-foo"})]
+    assert "completion notification" in healed[0].detail
+
+
+def test_sweep_stuck_finalizing_dry_run_does_not_write(monkeypatch, config) -> None:
+    a = _finalizing_review()
+    board = Board(active=[a])
+
+    monkeypatch.setattr(
+        "coord.state.load_notified",
+        lambda: {"st1": {"event": "completion", "posted_at": time.time()}},
+    )
+
+    def _boom(*a, **k):
+        raise AssertionError("dry-run must never write")
+
+    monkeypatch.setattr("coord.state.mark_notified", _boom)
+
+    healed = diagnose.sweep_stuck_finalizing_rows(board, config, dry_run=True)
+
+    assert len(healed) == 1
+    assert healed[0].action.startswith("(dry-run)")
+
+
+def test_sweep_stuck_finalizing_without_evidence_is_left_alone(
+    monkeypatch, config,
+) -> None:
+    """No completion notification, a live (not dead) session, and no
+    parseable verdict in the log — #4556 must never fabricate a heal."""
+    a = _finalizing_review()
+    board = Board(active=[a])
+
+    monkeypatch.setattr("coord.state.load_notified", lambda: {})
+    monkeypatch.setattr(diagnose, "_session_state", lambda a, c: "live")
+    monkeypatch.setattr(
+        "coord.notify._fetch_raw_log_text_by_id",
+        lambda aid, log_path, host: "still running, nothing to see",
+    )
+
+    healed = diagnose.sweep_stuck_finalizing_rows(board, config)
+
+    assert healed == []
+
+
+def test_sweep_stuck_finalizing_before_grace_window_is_skipped(
+    monkeypatch, config,
+) -> None:
+    a = _finalizing_review(finished_at=time.time() - 5.0)
+    board = Board(active=[a])
+    monkeypatch.setattr(
+        "coord.state.load_notified",
+        lambda: {"st1": {"event": "completion", "posted_at": time.time()}},
+    )
+
+    def _boom(*a, **k):
+        raise AssertionError("must not even check evidence before the grace window")
+
+    monkeypatch.setattr(diagnose, "_session_state", _boom)
+
+    healed = diagnose.sweep_stuck_finalizing_rows(board, config)
+
+    assert healed == []
+
+
+def test_sweep_stuck_finalizing_heals_ordinary_review_via_log_verdict(
+    monkeypatch, config,
+) -> None:
+    """A non-size-triage review leg wedged at `finalizing` with no
+    completion notification and a dead-but-unconfirmed session still heals
+    once its own log already carries a parseable `REVIEW_VERDICT:`."""
+    from coord.review import ReviewFindings
+
+    a = _finalizing_review(aid="r1", issue=99, review_target="42")
+    board = Board(active=[a])
+
+    monkeypatch.setattr("coord.state.load_notified", lambda: {})
+    monkeypatch.setattr(diagnose, "_session_state", lambda a, c: "live")
+    monkeypatch.setattr(
+        "coord.review.parse_review_from_agent",
+        lambda host, aid: ReviewFindings(verdict="approve", body="looks good"),
+    )
+    marked: list[tuple] = []
+    monkeypatch.setattr(
+        "coord.state.mark_notified",
+        lambda aid, event, **kw: marked.append((aid, event, kw)),
+    )
+    healed_board = Board(active=[], completed=[
+        Assignment(
+            machine_name="precision", repo_name="api", issue_number=99,
+            issue_title="t", assignment_id="r1", type="review", status="done",
+        ),
+    ])
+    monkeypatch.setattr("coord.board_service.read_board", lambda: healed_board)
+
+    healed = diagnose.sweep_stuck_finalizing_rows(board, config)
+
+    assert [h.assignment_id for h in healed] == ["r1"]
+    assert len(marked) == 1
+    assert "REVIEW_VERDICT" in healed[0].detail
+
+
+def test_sweep_stuck_finalizing_write_not_confirmed_is_not_reported(
+    monkeypatch, config,
+) -> None:
+    """The write raised no exception, but a fresh re-read still shows the
+    row non-terminal (#2096) — must not credit a heal it never confirmed."""
+    a = _finalizing_review()
+    board = Board(active=[a])
+
+    monkeypatch.setattr(
+        "coord.state.load_notified",
+        lambda: {"st1": {"event": "completion", "posted_at": time.time()}},
+    )
+    monkeypatch.setattr("coord.state.mark_notified", lambda aid, event, **kw: None)
+    # Re-read still shows `finalizing` — the write didn't actually land.
+    monkeypatch.setattr("coord.board_service.read_board", lambda: board)
+
+    healed = diagnose.sweep_stuck_finalizing_rows(board, config)
+
+    assert healed == []

@@ -4028,6 +4028,276 @@ def sweep_stuck_test_state_rows(
     return healed
 
 
+# ── #4556: generalize the #2803 stuck-verdict heal beyond the Test stage ────
+#
+# `sweep_stuck_test_state_rows` above only ever looks at the PARENT work
+# row's `test_state` column. It has nothing to say about a size-triage or
+# ordinary review LEG whose own board row is wedged non-terminal — the
+# `status='finalizing'` shape `coord.reconcile`'s passive tick writes (#1566)
+# the instant an agent reports a review-type assignment done, pending the
+# SEPARATE, slower verdict-capture step (`coord.notify._try_parse_and_post_
+# review` / its size-triage sibling, both reached only from a LIVE `coord
+# notify` poll). When nothing ever runs that poll while the row is live —
+# `coord-notify.timer` is disabled fleet-wide; the only caller is a live
+# `coord drive`'s stall nudge (see `coord.notify.run_drain`'s own docstring)
+# — the transition that would have fired it is never observed, and the row
+# sits at `finalizing` forever: `enforce_preflight_guard` (`dispatch.py`)
+# only calls `parse_size_triage_response` on a TERMINAL row, so a park never
+# clears and the drive-queue row it gated stays `parked` too.
+#
+# This sweep is this bug's #2803-shaped watchdog: scan every `type="review"`
+# row (size-triage legs included — both are dispatched `type="review"`,
+# #3975) sitting at `status='finalizing'` well past a grace window, and —
+# ONLY when independent evidence says the underlying work already finished
+# — drive it to a real terminal status through the SAME seam a live
+# completion would (`coord.state.mark_notified`), so whichever gate is
+# waiting on this row's verdict (the size-triage guard, a merge-queue read,
+# `coord drive`) consumes it exactly as it would have the day it actually
+# completed. Never fabricates a verdict of its own: a size-triage leg's
+# "verdict" is read fresh from its own transcript by `enforce_preflight_
+# guard` every time, never stored on this row at all, and an ordinary
+# review's verdict is the one already sitting in `REVIEW_VERDICT:`/
+# `END_REVIEW` in the transcript — this only unsticks the STATUS so that
+# read can happen.
+
+#: How long a `type="review"` row may sit non-terminal before this sweep
+#: will even consider it — mirrors :data:`STUCK_TEST_STATE_GRACE_SECONDS`'s
+#: rationale exactly: long enough that this can never race an assignment
+#: that might still be genuinely live, short enough that a real lost write
+#: doesn't sit for the 240-minute drive-session deadline that #2803's own
+#: incident narrative describes.
+STUCK_FINALIZING_GRACE_SECONDS = 600.0  # 10 minutes
+
+
+@dataclass
+class StuckFinalizingHeal:
+    """One size-triage or review row this sweep found wedged non-terminal
+    well past its own agent session's already-observed completion, and
+    drove (or, in a dry run, WOULD drive) to a real terminal status (#4556).
+
+    Deliberately its own dataclass rather than a reuse of
+    :class:`StuckTestStateHeal` — that one heals a PARENT work row's
+    `test_state` column from a CHILD's resolution; this heals the row's OWN
+    `status` column directly. Same shape (assignment/machine/repo/issue +
+    detail/action) so any future caller can post/audit the two identically.
+    """
+
+    assignment_id: str
+    machine_name: str
+    repo_name: str
+    issue_number: int
+    detail: str
+    action: str = ""
+
+
+def _review_row_has_parseable_verdict(assignment: "Assignment", config: "Config") -> bool:
+    """Whether an ORDINARY (non-size-triage) review row's log already ends
+    in a parseable ``REVIEW_VERDICT:``/``END_REVIEW`` block — the review-leg
+    counterpart to :func:`_size_triage_has_parseable_verdict`, used by
+    :func:`sweep_stuck_finalizing_rows` to confirm a row wedged non-terminal
+    already has its verdict sitting in the transcript, unconsumed only
+    because nothing was listening live when it landed. Read-only; ``False``
+    (never raises) when the machine can't be resolved, the log can't be
+    fetched, or it simply has no parseable verdict yet."""
+    from coord.review import parse_review_from_agent  # noqa: PLC0415
+
+    if not assignment.assignment_id:
+        return False
+    machine = _resolve_machine(config, assignment.machine_name)
+    if machine is None or not machine.host:
+        return False
+    try:
+        return parse_review_from_agent(machine.host, assignment.assignment_id) is not None
+    except Exception:  # noqa: BLE001 — best-effort; any failure means "cannot tell"
+        return False
+
+
+def _finalizing_row_confirmed_done(
+    assignment: "Assignment", config: "Config",
+) -> tuple[bool, str]:
+    """The three OR'd signals #4556 names as proof a non-terminal
+    ``type="review"`` row's underlying agent work has already finished,
+    for :func:`sweep_stuck_finalizing_rows`:
+
+    1. A completion notification is already recorded for this exact
+       assignment (:func:`coord.state.load_notified`) — the GitHub comment
+       already went out; only the board's own `status` write was lost, the
+       same lost-write class :data:`STUCK_TEST_STATE_GRACE_SECONDS`'s own
+       module comment describes for the Test stage.
+    2. The assignment's live session is already confirmed dead
+       (:func:`_session_state`) — covers a row that never even reached
+       `finalizing` (stuck at `running`/`pending` instead) because nothing
+       ever reaped it.
+    3. Its log already ends in a parseable terminal verdict — the size-
+       triage shape the issue names explicitly
+       (:func:`_size_triage_has_parseable_verdict`) or the ordinary-review
+       equivalent (:func:`_review_row_has_parseable_verdict`).
+
+    Returns ``(confirmed, reason)`` — *reason* is a short human-readable
+    clause for the heal's ``detail`` text, empty when ``confirmed`` is
+    ``False``. Checked cheapest-first: a local DB read, then a live probe,
+    then a network log fetch.
+
+    Signal 2 is only ever reached for a row :func:`sweep_stuck_finalizing_
+    rows` has already restricted to ``status == "finalizing"`` — a status
+    `coord.reconcile`'s passive tick writes ONLY after the agent's own
+    ``completed`` entry already read terminal (#1566) — so "session no
+    longer live" can never be misread here as "crashed before finishing"
+    the way it could for a row still genuinely ``running``/``pending``;
+    that ambiguous shape is deliberately out of this function's scope (see
+    the caller's own docstring).
+    """
+    from coord.comments import EVENT_COMPLETION  # noqa: PLC0415
+    from coord.state import load_notified  # noqa: PLC0415
+
+    aid = assignment.assignment_id or ""
+    notified = load_notified().get(aid) if aid else None
+    if notified is not None and notified.get("event") == EVENT_COMPLETION:
+        return True, "a completion notification is already recorded for it"
+
+    if _session_state(assignment, config) == "dead":
+        return True, "its agent session is already confirmed dead"
+
+    if _is_size_triage_row(assignment):
+        if _size_triage_has_parseable_verdict(assignment, config):
+            return True, "its log already ends in a parseable SIZE_TRIAGE_VERDICT"
+    elif _review_row_has_parseable_verdict(assignment, config):
+        return True, "its log already ends in a parseable REVIEW_VERDICT"
+
+    return False, ""
+
+
+def sweep_stuck_finalizing_rows(
+    board: "Board",
+    config: "Config",
+    *,
+    now: float | None = None,
+    dry_run: bool = False,
+) -> list[StuckFinalizingHeal]:
+    """The #4556 generalization of :func:`sweep_stuck_test_state_rows` to
+    size-triage and ordinary review legs — see the module comment above
+    this section for the full rationale.
+
+    Scans every ``type="review"`` row on *board* (fleet-wide, not scoped to
+    one issue — like :func:`sweep_stuck_test_state_rows`) whose own
+    ``status == "finalizing"`` — the non-terminal shape `coord.reconcile`'s
+    passive tick writes (#1566) the instant it observes the agent's own
+    ``completed`` entry already read terminal for this assignment, pending
+    the separate verdict-capture step that may never run. Deliberately
+    narrower than "any non-terminal status": a row still genuinely
+    ``running``/``pending`` is a DIFFERENT, ambiguous shape (the session
+    could be live, or could have died before ever finishing) with its own
+    existing diagnosis (:func:`_recover_review`, `coord diagnose --stage
+    review`) — conflating the two here would risk this sweep writing a
+    fabricated "done" over a row that actually crashed mid-review.
+
+    For each row past :data:`STUCK_FINALIZING_GRACE_SECONDS`,
+    :func:`_finalizing_row_confirmed_done` must independently confirm the
+    underlying work already finished before anything is written — this
+    never fabricates a verdict, only unsticks a status so the real verdict
+    (already sitting in the transcript, or already posted) can be consumed.
+    The write itself is :func:`coord.state.mark_notified` with
+    ``EVENT_COMPLETION`` — the SAME seam a live completion reaches, so the
+    size-triage guard / merge-queue / `coord drive` see exactly the same
+    shape of row they would have on the day it actually completed, never a
+    second, diverging write path (#2096 "one question, one answer").
+
+    Returns one :class:`StuckFinalizingHeal` per row actually healed (or,
+    when *dry_run* is ``True``, per row that WOULD be healed) — never a
+    dict a caller has to know to skip, mirroring
+    :func:`sweep_stuck_test_state_rows`'s own contract.
+    """
+    if now is None:
+        now = time.time()
+
+    healed: list[StuckFinalizingHeal] = []
+    for a in (*board.active, *board.completed):
+        if a.type != "review" or not a.assignment_id:
+            continue
+        if a.status != "finalizing":
+            continue
+        anchor = a.finished_at or a.dispatched_at
+        if anchor is None or (now - anchor) < STUCK_FINALIZING_GRACE_SECONDS:
+            continue
+
+        confirmed, reason = _finalizing_row_confirmed_done(a, config)
+        if not confirmed:
+            continue
+
+        kind = "size-triage" if _is_size_triage_row(a) else "review"
+        detail = (
+            f"{kind} leg wedged at status={a.status!r} for "
+            f"{now - anchor:.0f}s past the #4556 grace window — {reason}"
+        )
+
+        if dry_run:
+            healed.append(StuckFinalizingHeal(
+                assignment_id=a.assignment_id,
+                machine_name=a.machine_name or "unknown",
+                repo_name=a.repo_name,
+                issue_number=a.issue_number,
+                detail=detail,
+                action=(
+                    "(dry-run) would drive to terminal via "
+                    "coord.state.mark_notified(EVENT_COMPLETION)"
+                ),
+            ))
+            continue
+
+        from coord.comments import EVENT_COMPLETION  # noqa: PLC0415
+        from coord.state import mark_notified  # noqa: PLC0415
+
+        try:
+            mark_notified(a.assignment_id, EVENT_COMPLETION, branch=a.branch)
+        except Exception as exc:  # noqa: BLE001 — never sink the sweep
+            log.warning(
+                "sweep_stuck_finalizing_rows: recovery write failed for %s "
+                "(%s) — leaving status=%r for the next tick",
+                a.assignment_id, exc, a.status,
+            )
+            continue
+
+        # #2096: confirm the write actually landed — a fresh read, not the
+        # mere absence of an exception — before crediting a heal.
+        # `mark_notified(..., EVENT_COMPLETION)` writes `status="done"`
+        # unconditionally (`coord.state._mark_notified_local`) — "done" is
+        # therefore the one observation that confirms this exact write
+        # landed, not just "became terminal somehow".
+        from coord.board_service import read_board  # noqa: PLC0415
+
+        fresh = read_board()
+        observed = next(
+            (
+                row.status
+                for row in (*fresh.active, *fresh.completed)
+                if row.assignment_id == a.assignment_id
+            ),
+            None,
+        )
+        if observed != "done":
+            log.warning(
+                "sweep_stuck_finalizing_rows: mark_notified for %s did not "
+                "raise but the re-read shows status=%r, not 'done' — not "
+                "reporting a heal",
+                a.assignment_id, observed,
+            )
+            continue
+
+        healed.append(StuckFinalizingHeal(
+            assignment_id=a.assignment_id,
+            machine_name=a.machine_name or "unknown",
+            repo_name=a.repo_name,
+            issue_number=a.issue_number,
+            detail=detail,
+            action=(
+                "drove status to terminal via coord.state.mark_notified"
+                "(EVENT_COMPLETION) (#4556)"
+            ),
+        ))
+
+    return healed
+
+
 # ── #618: orphaned worktree detection + pruning ──────────────────────────────
 
 
