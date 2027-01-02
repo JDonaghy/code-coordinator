@@ -87,6 +87,8 @@ from coord.drive_queue import (
     build_board_view,
     closed_or_merged_add_refusal,
     conventional_branch_patterns,
+    describe_roll_pending_expiry,
+    describe_roll_pending_hold,
     detect_unreachable_waits,
     diagnose_blocked_after,
     effective_max_fix_rounds,
@@ -128,6 +130,7 @@ from coord.drive_queue import (
     resolve_max_parallel,
     resolve_max_parallel_per_repo,
     resolve_repo_ceilings,
+    running_entry_keys,
     test_routing_recovery_unconfirmed_reason,
     unmet_hard_after_for_stacking,
     unreachable_wait_alert,
@@ -3686,6 +3689,21 @@ def drive_queue_status(output_json: bool, config_path: Path) -> None:
     # ticks at all), and the marker's own `deferrals`/TTL are exactly what an
     # operator needs to see this is a DELIBERATE hold, not a stalled queue.
     roll_pending = read_roll_pending()
+    # #4564: computed fresh from the SAME marker file and THIS call's own
+    # queue read — never from a prior tick's `TickPlan`/escalation row — for
+    # the identical reason `roll_pending` itself is read directly above:
+    # `status` must say the queue has been held long enough to be an
+    # incident even on a machine that never ticks, or between ticks on one
+    # that does. `None` below `describe_roll_pending_hold`'s own threshold,
+    # exactly as the routine `roll_pending` line just above stays the only
+    # thing shown.
+    roll_pending_hold_line: str | None = None
+    if roll_pending is not None:
+        roll_pending_hold_line = describe_roll_pending_hold(
+            roll_pending.describe(),
+            age_seconds=max(0.0, time.time() - roll_pending.set_at),
+            holders=running_entry_keys(entries_from_rows(rows)),
+        )
 
     if output_json:
         click.echo(
@@ -3717,6 +3735,11 @@ def drive_queue_status(output_json: bool, config_path: Path) -> None:
                     "roll_pending": (
                         roll_pending.to_dict() if roll_pending is not None else None
                     ),
+                    # #4564: the same "launch held: ..." text the text
+                    # branch below prints once the hold crosses its
+                    # threshold — `None` below that threshold or with no
+                    # marker at all.
+                    "roll_pending_hold": roll_pending_hold_line,
                     # #4227: the master-row/riding-children render, one
                     # string per line exactly as the text branch below
                     # prints it — a native `TrancheRow` is not a
@@ -3782,6 +3805,13 @@ def drive_queue_status(output_json: bool, config_path: Path) -> None:
             f"launches nothing until the queue empties out or "
             f"{max(0.0, roll_pending.ttl_seconds - age):.0f}s pass"
         )
+        if roll_pending_hold_line is not None:
+            # #4564: unlike the line just above, THIS one is an incident —
+            # the hold has gone on long enough that continuing to wait on
+            # it silently is itself the wrong call. See `describe_
+            # roll_pending_hold`'s own docstring for the threshold and the
+            # incident it closes.
+            click.echo(roll_pending_hold_line)
     if alert is not None:
         click.echo(f"alert: {alert.get('reason') or ''}")
         if alert_age_seconds is not None:
@@ -6208,21 +6238,44 @@ ROLL_PENDING_ALERT_ISSUE = 0
 ROLL_PENDING_ALERT_STAGE = "roll-pending"
 
 
-def _escalate_roll_pending_expired(pending: RollPending, *, now: float) -> None:
+def _escalate_roll_pending_expired(
+    pending: RollPending, *, now: float, holders: Sequence[str] = (),
+) -> None:
     """Surface an expired roll-pending marker loudly (#2587's own "never
     silently held" requirement — mirrors `coord.commands.release.
     _escalate_window`'s "a skipped/failed night must be loud" reasoning, one
     level up: here it is a roll that never got its window, not a night that
     never rolled).
+
+    #4564: *holders* — the row keys still occupying a slot at the moment the
+    valve gave up (`running_entry_keys` on this tick's own queue read) — are
+    named in the reason text via `coord.drive_queue.describe_roll_pending_
+    expiry`, so the `drive_escalations` row this writes (the "decision log"
+    an operator reaches for after the fact) says WHO the hold was waiting on
+    instead of leaving that to be reconstructed by hand, same incident as
+    `describe_roll_pending_hold`'s own docstring. The reason also names
+    which version(s) the fleet is still skewed on, via `coord.release_window
+    .describe_stale_version_skew` read against the most recent nightly-window
+    journal entry — stale by design (no fresh fleet probe paid for here),
+    good enough for "roughly how far behind is this" in an escalation line.
     """
+    from coord import release_window as _release_window  # noqa: PLC0415
+    from coord.platform_paths import default_coord_dir  # noqa: PLC0415
     from coord.state import record_drive_escalation  # noqa: PLC0415
 
-    age_seconds = max(0.0, now - pending.set_at)
-    reason = (
-        f"roll-pending for v{pending.target_version} expired without reaching "
-        f"a quiescent window ({age_seconds:.0f}s elapsed / {pending.deferrals} "
-        "tick(s) deferred) — resuming normal launching (#2587: a pending "
-        "roll must never hold the queue down indefinitely)"
+    try:
+        last_window_records = _release_window.read_records(
+            default_coord_dir(), limit=1,
+        )
+    except Exception:  # noqa: BLE001 — a stale-skew phrase is best-effort;
+        # the expiry escalation itself must still fire without it.
+        last_window_records = []
+    version_skew = _release_window.describe_stale_version_skew(
+        last_window_records[-1] if last_window_records else None,
+        pending.target_version,
+    )
+    reason = describe_roll_pending_expiry(
+        pending, now=now, holders=holders, version_skew=version_skew,
     )
     click.echo(f"warning: {reason}", err=True)
     try:
@@ -6234,7 +6287,8 @@ def _escalate_roll_pending_expired(pending: RollPending, *, now: float) -> None:
             gate_readings=(
                 f"target_version={pending.target_version} | reason={pending.reason} | "
                 f"ttl_seconds={pending.ttl_seconds} | "
-                f"deferrals={pending.deferrals}/{pending.max_deferrals}"
+                f"deferrals={pending.deferrals}/{pending.max_deferrals} | "
+                f"holders={','.join(holders) if holders else '(none)'}"
             ),
             proposed_command=(
                 f"coord release propagate --target {pending.target_version}"
@@ -11208,7 +11262,9 @@ def drive_queue_tick(
         now = time.time()
         roll_pending = read_roll_pending()
         if roll_pending is not None and roll_pending.expired(now):
-            _escalate_roll_pending_expired(roll_pending, now=now)
+            _escalate_roll_pending_expired(
+                roll_pending, now=now, holders=running_entry_keys(entries),
+            )
             ledger = read_roll_ledger()
             was_escalated = ledger.escalated
             ledger = ledger.record_expiry(roll_pending, now=now)
@@ -11409,6 +11465,7 @@ def drive_queue_tick(
             editable_drift=editable_drift,
             merge_only_ready=merge_only_ready,
             roll_pending_reason=roll_pending.describe() if roll_pending is not None else "",
+            roll_pending_set_at=roll_pending.set_at if roll_pending is not None else None,
             live_prereq_terminal=live_prereq_terminal,
             stack_candidates=stack_candidates,
             # #2972: the SAME `pipeline.max_fix_rounds` reading `_launch_argv`

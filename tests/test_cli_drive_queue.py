@@ -9193,6 +9193,58 @@ def test_status_reports_the_hold_and_its_reason(cli, seed, launches):
     assert [h["key"] for h in payload["held"]] == [f"{REPO}#1753"]
 
 
+def test_status_names_a_roll_pending_hold_past_the_4564_threshold(cli, seed):
+    """#4564: `v0.5.1011 nightly-window` held every launch for 3653s/19
+    ticks with `coord drive-queue status` saying nothing past its routine
+    `roll pending: ...` line — no holder named, no sense that this had gone
+    on long enough to be an incident. Past the threshold, `status` now
+    says so outright, by name."""
+    from coord.commands import drive_queue as drive_queue_cmd
+    from coord.drive_queue import ROLL_PENDING_HOLD_ALERT_AFTER_SECONDS, RollPending
+
+    cli("add", REPO, "1753")
+    state._update_drive_queue_entry_local(REPO, 1753, state="running")
+    drive_queue_cmd.write_roll_pending(
+        RollPending(
+            target_version="0.5.1011",
+            set_at=time.time() - ROLL_PENDING_HOLD_ALERT_AFTER_SECONDS - 1.0,
+            reason="nightly-window",
+        )
+    )
+
+    result = cli("status")
+    assert result.exit_code == 0, result.output
+    assert "launch held: roll pending: v0.5.1011" in result.output
+    assert f"{REPO}#1753" in result.output
+    assert "held for" in result.output
+
+    payload = json.loads(cli("status", "--json").output)
+    assert payload["roll_pending_hold"] is not None
+    assert f"{REPO}#1753" in payload["roll_pending_hold"]
+
+
+def test_status_says_nothing_extra_for_a_fresh_roll_pending_hold(cli, seed):
+    """Below the #4564 threshold, `status` keeps the pre-#4564, non-alarming
+    rendering — `RollPending`'s own "must never read as broken" rule for a
+    hold that has not yet gone on long enough to be one."""
+    from coord.commands import drive_queue as drive_queue_cmd
+    from coord.drive_queue import RollPending
+
+    cli("add", REPO, "1753")
+    state._update_drive_queue_entry_local(REPO, 1753, state="running")
+    drive_queue_cmd.write_roll_pending(
+        RollPending(target_version="0.5.1011", set_at=time.time(), reason="nightly-window")
+    )
+
+    result = cli("status")
+    assert result.exit_code == 0, result.output
+    assert "roll pending: v0.5.1011" in result.output
+    assert "launch held" not in result.output
+
+    payload = json.loads(cli("status", "--json").output)
+    assert payload["roll_pending_hold"] is None
+
+
 # ── resume ───────────────────────────────────────────────────────────────────
 
 

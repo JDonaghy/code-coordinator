@@ -180,3 +180,31 @@ def test_render_record_marks_dry_run():
     record = rw.WindowRecord(started_at=1.0, status=rw.STATUS_DRY_RUN, dry_run=True)
     lines = rw.render_record(record)
     assert "[dry-run]" in lines[0]
+
+
+# ── #4564: "the versions still skewed" from data this module already has ──
+
+
+class TestDescribeStaleVersionSkew:
+    def test_no_record_means_nothing_to_say(self):
+        assert rw.describe_stale_version_skew(None, "0.5.1011") == ""
+
+    def test_no_target_version_means_nothing_to_say(self):
+        assert rw.describe_stale_version_skew({"daemon_version": "0.5.1001"}, None) == ""
+        assert rw.describe_stale_version_skew({"daemon_version": "0.5.1001"}, "") == ""
+
+    def test_record_with_no_daemon_version_means_nothing_to_say(self):
+        assert rw.describe_stale_version_skew({"daemon_version": None}, "0.5.1011") == ""
+        assert rw.describe_stale_version_skew({}, "0.5.1011") == ""
+
+    def test_matching_versions_mean_no_skew_to_report(self):
+        assert rw.describe_stale_version_skew(
+            {"daemon_version": "0.5.1011"}, "0.5.1011",
+        ) == ""
+
+    def test_differing_versions_are_named(self):
+        phrase = rw.describe_stale_version_skew(
+            {"daemon_version": "0.5.1001"}, "0.5.1011",
+        )
+        assert "0.5.1001" in phrase
+        assert "0.5.1011" in phrase
