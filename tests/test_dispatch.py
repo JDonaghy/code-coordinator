@@ -2022,6 +2022,32 @@ class TestEpicDispatchGuard:
             )  # must not raise
 
 
+class TestMayDispatchConflictFix:
+    """#4563: `may_dispatch_conflict_fix` is the guard every
+    `type="conflict-fix"` dispatcher must consult — a PR GitHub already
+    reports as cleanly mergeable has no conflict for that leg type to
+    resolve (quadraui#4103: four conflict-fix legs burned in a row against
+    a branch whose real problem was red CI, not a conflict)."""
+
+    def test_refuses_a_confirmed_mergeable_pr(self) -> None:
+        from coord.dispatch import may_dispatch_conflict_fix
+
+        assert may_dispatch_conflict_fix(True) is False
+
+    def test_allows_a_confirmed_conflicting_pr(self) -> None:
+        from coord.dispatch import may_dispatch_conflict_fix
+
+        assert may_dispatch_conflict_fix(False) is True
+
+    def test_allows_an_unknown_mergeable_reading(self) -> None:
+        """Fails open on an unconfirmed reading — same posture as every
+        other live-evidence read in this fleet; only a POSITIVE, confirmed
+        "mergeable" reading refuses."""
+        from coord.dispatch import may_dispatch_conflict_fix
+
+        assert may_dispatch_conflict_fix(None) is True
+
+
 class TestPreflightGuard:
     """#3817: the pre-dispatch half of the preflight decomposition guard —
     `enforce_preflight_guard` scores a `type="work"` issue on an opted-in
