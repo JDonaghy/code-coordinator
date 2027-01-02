@@ -539,6 +539,10 @@ EXTENDED_ALLOWLIST: dict[str, set[tuple[str, str]]] = {
     # (#590); the _local suffix functions are only reached on the daemon.
     "issue_store.py": {
         ("_update_local_state", "get_connection"),
+        # #4555: reverts a lost/unknown guess back to running once the
+        # agent's /status reports the assignment active — same local-DB-only
+        # seam as _update_local_state, reached from reconcile on the daemon.
+        ("_restore_running_local_state", "get_connection"),
         ("_assignment_type_local", "get_connection"),
         ("_record_notification", "get_connection"),
         # #990: the verdict write was factored out of _post_result_local into
