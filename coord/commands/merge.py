@@ -875,25 +875,35 @@ def _dispatch_ci_fixes(events, config, ci_store=None, *, dry_run: bool) -> None:
     board_doctor_policy``'s PRE-dispatch sealed check already pages
     through) instead of being refunded into another no-op cycle.
 
-    *ci_store* (#3114): the same ``CiStore`` the caller already built to run
-    ``mq.process()`` this pass — threaded through so a fresh dispatch can
-    fetch the failing job/step/log-excerpt detail via
-    ``coord.ci_github.build_ci_failure_detail`` instead of handing the
-    worker a bare one-line ``checks_summary``. Optional (defaults to
-    ``None``) purely so every pre-#3114 caller/test keeps working
-    unmodified; a ``None`` store just means no detail is fetched, same as
-    today's behavior.
+    *ci_store* (#3114, extended #4566): the same ``CiStore`` the caller
+    already built to run ``mq.process()`` this pass — threaded through so a
+    fresh dispatch can fetch EVERY currently-failing check's job/step/log-
+    excerpt/command detail via ``coord.ci_github.build_ci_failure_details``
+    (plural — #4566: a PR can have several required checks red at once,
+    each needing its own command named) instead of handing the worker a
+    bare one-line ``checks_summary``. The single richest entry is also
+    narrowed to a ``CIFailureDetail`` (``coord.ci_github.
+    primary_check_detail``/``check_detail_to_failure_detail``) for triage,
+    which still reads one piece of evidence at a time — never a second,
+    independent fetch for that (#2096). Optional (defaults to ``None``)
+    purely so every pre-#3114 caller/test keeps working unmodified; a
+    ``None`` store just means no detail is fetched, same as today's
+    behavior.
 
     The fetch itself only runs when ``coord.ci_fix.dispatch_precheck``
     confirms *entry* is otherwise dispatch-eligible, and at most once per
     distinct ``branch_head_sha`` — a repeat tick against the SAME
     still-failing SHA (dispatch declined for a reason unrelated to CI: no
     capable machine, agent unreachable, the #2538 DB-lock-contention case)
-    reuses the cached result on ``entry.ci_fix_detail_sha``/
-    ``ci_fix_detail_json`` instead of re-hitting ``gh`` for the log every
-    time (review fix for #3114: this used to fetch unconditionally for
-    every eligible event, before it was known whether dispatch would
-    actually succeed).
+    reuses the cached roster on ``entry.ci_fix_detail_sha``/
+    ``ci_fix_detail_json`` (``coord.ci_github.
+    ci_failure_check_details_to_json``/``_from_json``, #4566 — the SAME
+    free-form column the #3114 single-detail cache used, repointed at the
+    new multi-check schema since this is the column's only reader/writer)
+    instead of re-hitting ``gh`` for every failing check's log every time
+    (review fix for #3114: this used to fetch unconditionally for every
+    eligible event, before it was known whether dispatch would actually
+    succeed).
     """
     ci_events = [ev for ev in events if ev.kind == "checks_failed"]
     if not ci_events or dry_run:
@@ -1084,6 +1094,7 @@ def _dispatch_ci_fixes(events, config, ci_store=None, *, dry_run: bool) -> None:
                 )
             continue
         detail = None
+        details = []
         if ci_store is not None and entry.pr_number is not None:
             # #3114 review fix: only fetch detail once we already know the
             # entry is otherwise dispatch-eligible (retry cap not spent, no
@@ -1092,55 +1103,66 @@ def _dispatch_ci_fixes(events, config, ci_store=None, *, dry_run: bool) -> None:
             # `None` cheaply (no network call) for an entry that fails this
             # check, so skipping the fetch here costs nothing when it turns
             # out NOT to matter, and saves exactly the `gh api .../logs`
-            # call the review flagged when it does. `log=False`: avoid
+            # calls the review flagged when it does. `log=False`: avoid
             # double-logging the "work assignment not found" warning
             # `dispatch_ci_fix` itself will also emit a moment later.
             if dispatch_precheck(entry, fix_board, log=False) is not None:
+                from coord.ci_github import (  # noqa: PLC0415
+                    build_ci_failure_details,
+                    check_detail_to_failure_detail,
+                    ci_failure_check_details_from_json,
+                    ci_failure_check_details_to_json,
+                    primary_check_detail,
+                )
+
                 sha_key = entry.branch_head_sha or ""
+                cached: list | None = None
                 if (
                     sha_key
                     and entry.ci_fix_detail_sha == sha_key
                     and entry.ci_fix_detail_json is not None
                 ):
-                    # Reuse the detail fetched for this SHA on a previous
-                    # tick instead of re-hitting `gh` for the log again —
-                    # this is precisely the repeat-tick case the review
-                    # flagged: a dispatch declined for a reason unrelated
-                    # to the CI detail (no capable machine, agent
-                    # unreachable, the #2538 DB-lock-contention case)
-                    # leaves the entry PENDING, and this same still-failing
-                    # SHA would otherwise be re-fetched every subsequent
-                    # `coord merge` tick until dispatch finally succeeds or
-                    # the retry cap is hit.
-                    from coord.ci_store import (  # noqa: PLC0415
-                        ci_failure_detail_from_json,
+                    # Reuse the roster fetched for this SHA on a previous
+                    # tick instead of re-hitting `gh` for every failing
+                    # check's log again — this is precisely the
+                    # repeat-tick case the #3114 review flagged: a
+                    # dispatch declined for a reason unrelated to CI (no
+                    # capable machine, agent unreachable, the #2538
+                    # DB-lock-contention case) leaves the entry PENDING,
+                    # and this same still-failing SHA would otherwise be
+                    # re-fetched every subsequent `coord merge` tick until
+                    # dispatch finally succeeds or the retry cap is hit.
+                    cached = ci_failure_check_details_from_json(
+                        entry.ci_fix_detail_json,
                     )
-                    detail = ci_failure_detail_from_json(entry.ci_fix_detail_json)
+                if cached is not None:
+                    details = cached
                 else:
                     try:
-                        from coord.ci_github import (  # noqa: PLC0415
-                            build_ci_failure_detail,
-                        )
-                        detail = build_ci_failure_detail(
+                        details = build_ci_failure_details(
                             ci_store, entry.repo_github, entry.pr_number,
                         )
-                    except Exception:  # noqa: BLE001 — best-effort enrichment
-                        # (#3114): a throttled/rate-limited/malformed detail
-                        # fetch must never block a dispatch that would
-                        # otherwise succeed. `build_ci_failure_detail`
-                        # already fails soft internally; this is
-                        # defense-in-depth for anything that escapes it
-                        # (e.g. a duck-typed `ci_store` missing a method
-                        # entirely).
-                        detail = None
+                    except Exception:  # noqa: BLE001 — best-effort
+                        # enrichment (#3114/#4566): a throttled/rate-
+                        # limited/malformed detail fetch must never block
+                        # a dispatch that would otherwise succeed.
+                        # `build_ci_failure_details` already fails soft
+                        # internally; this is defense-in-depth for
+                        # anything that escapes it (e.g. a duck-typed
+                        # `ci_store` missing a method entirely).
+                        details = []
                     if sha_key:
-                        from coord.ci_store import (  # noqa: PLC0415
-                            ci_failure_detail_to_json,
-                        )
                         entry.ci_fix_detail_sha = sha_key
-                        entry.ci_fix_detail_json = ci_failure_detail_to_json(detail)
+                        entry.ci_fix_detail_json = ci_failure_check_details_to_json(
+                            details,
+                        )
+                primary = primary_check_detail(details)
+                detail = (
+                    check_detail_to_failure_detail(primary) if primary is not None else None
+                )
         fix = dispatch_ci_fix(
             entry, fix_board, config, checks_summary=ev.message, detail=detail,
+            details=details,
         )
         if fix is not None:
             click.echo(
