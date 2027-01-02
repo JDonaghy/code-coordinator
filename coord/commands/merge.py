@@ -731,6 +731,25 @@ def _dispatch_conflict_fixes(
             # so a box that has been down for hours gets picked ahead of a
             # healthy one. See `coord.conflict_fix.select_conflict_fix_machine`.
             pick_out: list = []
+            # #4563: re-read mergeability live, right before dispatch — the
+            # "rebaseable" classification above comes from `ev.entry.error`'s
+            # TEXT, which can misclassify a CI-absent/unreadable-checks read
+            # as a conflict (see `_pr_reports_conflicting`'s callers above).
+            # `may_dispatch_conflict_fix` (inside `dispatch_conflict_fix`)
+            # refuses outright when GitHub itself already confirms there is
+            # no content conflict to resolve — `None`/`False` both still
+            # allow dispatch, same fail-open posture as every other
+            # unconfirmed mergeability read in this fleet.
+            mergeable = None
+            if gh_ops is not None:
+                probe = getattr(gh_ops, "check_pr_mergeable", None)
+                if probe is not None:
+                    try:
+                        mergeable = probe(
+                            ev.entry.repo_github, ev.entry.pr_number,
+                        )
+                    except Exception:  # noqa: BLE001 — unknown blocks nothing
+                        mergeable = None
             fix = dispatch_conflict_fix(
                 ev.entry,
                 fix_board,
@@ -738,6 +757,7 @@ def _dispatch_conflict_fixes(
                 prefer_machine=prefer,
                 status_fetcher=fetch_status,
                 machine_pick_out=pick_out,
+                mergeable=mergeable,
             )
             if fix is not None:
                 click.echo(

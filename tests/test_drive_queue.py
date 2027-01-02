@@ -9937,24 +9937,21 @@ def test_fix_round_ceiling_blocked_for_issue_reads_live_row_through_the_predicat
 def test_conflict_fix_leg_is_noop_only_when_head_unchanged_and_mergeable():
     """#4563: the whole definition of a no-op conflict-fix leg — the
     branch's head never moved AND GitHub already reported it cleanly
-    mergeable, so the leg had nothing to fix in the first place."""
+    mergeable, so the leg had nothing to fix in the first place.
+
+    *head_unmoved* is taken as a plain bool — the same verdict
+    ``coord.reconcile._head_unmoved_verdict`` already computes — rather
+    than a pair of SHAs, so there is only ever one function answering "did
+    this leg's branch move?" (#4563 review)."""
     from coord.drive_queue import conflict_fix_leg_was_noop
 
-    assert conflict_fix_leg_was_noop(
-        head_before="abc123", head_after="abc123", mergeable=True
-    )
+    assert conflict_fix_leg_was_noop(head_unmoved=True, mergeable=True)
     # Head moved — real progress, never a no-op, whatever `mergeable` reads.
-    assert not conflict_fix_leg_was_noop(
-        head_before="abc123", head_after="def456", mergeable=True
-    )
+    assert not conflict_fix_leg_was_noop(head_unmoved=False, mergeable=True)
     # Head unchanged, but a real (or unknown) conflict — not proven to be a
     # no-op; could be a genuine, unresolved failure.
-    assert not conflict_fix_leg_was_noop(
-        head_before="abc123", head_after="abc123", mergeable=False
-    )
-    assert not conflict_fix_leg_was_noop(
-        head_before="abc123", head_after="abc123", mergeable=None
-    )
+    assert not conflict_fix_leg_was_noop(head_unmoved=True, mergeable=False)
+    assert not conflict_fix_leg_was_noop(head_unmoved=True, mergeable=None)
 
 
 def test_update_conflict_fix_noop_streak_accumulates_and_resets():
@@ -10006,9 +10003,7 @@ def test_next_action_after_two_noops_with_red_ci_is_ci_fix():
 
     streak = 0
     for _ in range(2):
-        was_noop = conflict_fix_leg_was_noop(
-            head_before="abc123", head_after="abc123", mergeable=True
-        )
+        was_noop = conflict_fix_leg_was_noop(head_unmoved=True, mergeable=True)
         assert was_noop
         streak = update_conflict_fix_noop_streak(streak, leg_was_noop=was_noop)
 
@@ -10052,9 +10047,23 @@ def test_conflict_fix_noop_escalation_reason_names_the_legs_and_is_recognised():
     reason = conflict_fix_noop_escalation_reason(["88ca6f31", "74fa6749"])
     assert "88ca6f31" in reason
     assert "74fa6749" in reason
+    assert "2 consecutive" in reason
     assert is_conflict_fix_noop_escalated_reason(reason)
     assert not is_conflict_fix_noop_escalated_reason("merge attempted 3 times")
     assert not is_conflict_fix_noop_escalated_reason(None)
+
+
+def test_conflict_fix_noop_escalation_reason_says_unknown_for_no_identifiers():
+    """#4563 review (nit): an empty `leg_identifiers` has no observed
+    count to report — say "unknown" rather than fabricating one from the
+    ceiling constant."""
+    from coord.drive_queue import (
+        conflict_fix_noop_escalation_reason,
+        is_conflict_fix_noop_escalated_reason,
+    )
+
+    reason = conflict_fix_noop_escalation_reason([])
+    assert "unknown consecutive" in reason
     assert not is_conflict_fix_noop_escalated_reason("")
 
 

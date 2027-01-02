@@ -2168,6 +2168,267 @@ class TestReconcileConflictFixHeadUnmoved:
         assert handed_over[0][1] is mock_load_config.return_value
 
 
+# ── #4563: repeated no-op conflict-fix legs escalate instead of looping ─────
+
+
+class TestConflictFixNoopStreakEscalation:
+    """Acceptance: on a PR GitHub already reports mergeable, two
+    consecutive head-unmoved conflict-fix completions stop relaunching a
+    third conflict-fix and route to ci-fix (CI red) or a human escalation
+    (CI not red) instead — through the real `on_conflict_fix_done`
+    completion path, not just the standalone decision helpers."""
+
+    @staticmethod
+    def _noop_leg(assignment_id: str, head_sha: str, *, finished_at: float) -> Assignment:
+        from coord.conflict_fix import DISPATCH_HEAD_SHA_PREFIX
+
+        return Assignment(
+            machine_name="laptop", repo_name="api", issue_number=7,
+            issue_title="[conflict-fix] Do the thing",
+            assignment_id=assignment_id, status="done",
+            type="conflict-fix", review_of_assignment_id="merge-1",
+            finished_at=finished_at,
+            briefing=(
+                "Reason: Merge conflict in foo.py\n\n"
+                f"{DISPATCH_HEAD_SHA_PREFIX}{head_sha}"
+            ),
+        )
+
+    @staticmethod
+    def _queue_entry() -> None:
+        from coord import merge_queue as mq
+        from coord.merge_queue import CONFLICT, QueuedMerge
+
+        mq.save_queue([
+            QueuedMerge(
+                assignment_id="merge-1",
+                repo_name="api",
+                repo_github="acme/api",
+                branch="issue-7-thing",
+                target_branch="main",
+                issue_number=7,
+                issue_title="Do the thing",
+                state=CONFLICT,
+                pr_number=42,
+                error="Merge conflict in foo.py",
+            ),
+        ])
+
+    @patch("coord.ci_fix.dispatch_ci_fix")
+    @patch("coord.entry_truth._live_ci_state")
+    @patch("coord.github_ops.check_pr_mergeable")
+    @patch("coord.github_ops.get_branch_sha")
+    def test_two_noop_legs_with_red_ci_dispatches_ci_fix(
+        self,
+        mock_get_branch_sha: MagicMock,
+        mock_check_mergeable: MagicMock,
+        mock_ci_state: MagicMock,
+        mock_dispatch_ci_fix: MagicMock,
+        coord_db,
+    ) -> None:
+        from coord import merge_queue as mq
+        from coord.merge_queue import CONFLICT
+        from coord.reconcile import on_conflict_fix_done
+        from coord.state import record_dispatched_assignment
+
+        cfg = Config(
+            repos=[Repo(name="api", github="acme/api")],
+            machines=[
+                Machine(name="laptop", host="l", repos=["api"], repo_paths={"api": "/tmp/a"}),
+            ],
+        )
+        self._queue_entry()
+
+        prior_fix = self._noop_leg("fix-0", "abc123", finished_at=50.0)
+        record_dispatched_assignment(assignment=prior_fix, repo_github="acme/api")
+        current_fix = self._noop_leg("fix-1", "abc123", finished_at=100.0)
+        record_dispatched_assignment(assignment=current_fix, repo_github="acme/api")
+        board = Board(completed=[prior_fix])
+
+        # Neither leg ever moved the branch, and GitHub confirms the PR is
+        # cleanly mergeable — both legs were no-ops, not real failures.
+        mock_get_branch_sha.return_value = "abc123"
+        mock_check_mergeable.return_value = True
+        mock_ci_state.return_value = ("red", True)
+        fake_ci_fix = Assignment(
+            machine_name="laptop", repo_name="api", issue_number=7,
+            issue_title="[ci-fix] Do the thing", assignment_id="ci-fix-1",
+            status="running", type="work",
+        )
+        mock_dispatch_ci_fix.return_value = fake_ci_fix
+
+        on_conflict_fix_done(
+            parent_assignment_id="merge-1",
+            fix_assignment_id="fix-1",
+            machine_name="laptop",
+            succeeded=True,
+            board=board,
+            config=cfg,
+        )
+
+        mock_dispatch_ci_fix.assert_called_once()
+        entry = mq.load_queue()[0]
+        assert entry.state == CONFLICT
+        assert "ci-fix worker" in (entry.error or "")
+
+    @patch("coord.entry_truth._live_ci_state")
+    @patch("coord.github_ops.check_pr_mergeable")
+    @patch("coord.github_ops.get_branch_sha")
+    @patch("coord.github_ops.post_issue_comment")
+    def test_two_noop_legs_with_green_ci_escalates_once(
+        self,
+        mock_post_comment: MagicMock,
+        mock_get_branch_sha: MagicMock,
+        mock_check_mergeable: MagicMock,
+        mock_ci_state: MagicMock,
+        coord_db,
+    ) -> None:
+        from coord import merge_queue as mq
+        from coord.merge_queue import HUMAN_REQUIRED
+        from coord.reconcile import on_conflict_fix_done
+        from coord.state import record_dispatched_assignment
+
+        cfg = Config(
+            repos=[Repo(name="api", github="acme/api")],
+            machines=[
+                Machine(name="laptop", host="l", repos=["api"], repo_paths={"api": "/tmp/a"}),
+            ],
+        )
+        self._queue_entry()
+
+        prior_fix = self._noop_leg("fix-0", "abc123", finished_at=50.0)
+        record_dispatched_assignment(assignment=prior_fix, repo_github="acme/api")
+        current_fix = self._noop_leg("fix-1", "abc123", finished_at=100.0)
+        record_dispatched_assignment(assignment=current_fix, repo_github="acme/api")
+        board = Board(completed=[prior_fix])
+
+        mock_get_branch_sha.return_value = "abc123"
+        mock_check_mergeable.return_value = True
+        mock_ci_state.return_value = ("green", True)
+
+        on_conflict_fix_done(
+            parent_assignment_id="merge-1",
+            fix_assignment_id="fix-1",
+            machine_name="laptop",
+            succeeded=True,
+            board=board,
+            config=cfg,
+        )
+
+        entry = mq.load_queue()[0]
+        assert entry.state == HUMAN_REQUIRED
+        assert "fix-1" in (entry.error or "")
+        from coord.drive_queue import is_conflict_fix_noop_escalated_reason
+
+        assert is_conflict_fix_noop_escalated_reason(entry.error)
+
+    @patch("coord.github_ops.check_pr_mergeable")
+    @patch("coord.github_ops.get_branch_sha")
+    @patch("coord.conflict_fix.httpx.post")
+    @patch("coord.network.fetch_status")
+    def test_single_noop_leg_still_redispatches_ordinary_conflict_fix(
+        self,
+        mock_fetch_status: MagicMock,
+        mock_post: MagicMock,
+        mock_get_branch_sha: MagicMock,
+        mock_check_mergeable: MagicMock,
+        coord_db,
+    ) -> None:
+        """Below the ceiling (just one no-op so far), behaviour is
+        unaffected — the existing #3871 ordinary redispatch still fires."""
+        from coord import merge_queue as mq
+        from coord.merge_queue import CONFLICT
+        from coord.network import StatusResult
+        from coord.reconcile import on_conflict_fix_done
+        from coord.state import record_dispatched_assignment
+
+        cfg = Config(
+            repos=[Repo(name="api", github="acme/api")],
+            machines=[
+                Machine(name="laptop", host="l", repos=["api"], repo_paths={"api": "/tmp/a"}),
+            ],
+        )
+        self._queue_entry()
+        current_fix = self._noop_leg("fix-1", "abc123", finished_at=100.0)
+        record_dispatched_assignment(assignment=current_fix, repo_github="acme/api")
+        board = Board()
+
+        mock_get_branch_sha.return_value = "abc123"
+        mock_check_mergeable.return_value = True
+        mock_fetch_status.return_value = StatusResult(data={"assignments": []})
+        mock_post.return_value = MagicMock(
+            json=lambda: {"id": "ordinary-fix-2"},
+            raise_for_status=lambda: None,
+        )
+
+        on_conflict_fix_done(
+            parent_assignment_id="merge-1",
+            fix_assignment_id="fix-1",
+            machine_name="laptop",
+            succeeded=True,
+            board=board,
+            config=cfg,
+        )
+
+        entry = mq.load_queue()[0]
+        assert entry.state == CONFLICT
+        assert "redispatched an ordinary conflict-fix" in (entry.error or "")
+
+    @patch("coord.github_ops.get_branch_sha")
+    def test_head_moved_resets_the_noop_streak(
+        self, mock_get_branch_sha: MagicMock, coord_db,
+    ) -> None:
+        """Acceptance: a conflict-fix that moves the head is still
+        progress and resets the no-op count — an earlier no-op leg on the
+        same entry must not carry forward once the branch actually moves."""
+        from coord import merge_queue as mq
+        from coord.merge_queue import PENDING
+        from coord.reconcile import on_conflict_fix_done
+        from coord.state import record_dispatched_assignment
+
+        cfg = Config(
+            repos=[Repo(name="api", github="acme/api")],
+            machines=[
+                Machine(name="laptop", host="l", repos=["api"], repo_paths={"api": "/tmp/a"}),
+            ],
+        )
+        self._queue_entry()
+
+        prior_fix = self._noop_leg("fix-0", "abc123", finished_at=50.0)
+        record_dispatched_assignment(assignment=prior_fix, repo_github="acme/api")
+        from coord.conflict_fix import DISPATCH_HEAD_SHA_PREFIX
+
+        current_fix = Assignment(
+            machine_name="laptop", repo_name="api", issue_number=7,
+            issue_title="[conflict-fix] Do the thing",
+            assignment_id="fix-1", status="done",
+            type="conflict-fix", review_of_assignment_id="merge-1",
+            finished_at=100.0,
+            briefing=(
+                "Reason: Merge conflict in foo.py\n\n"
+                f"{DISPATCH_HEAD_SHA_PREFIX}abc123"
+            ),
+        )
+        record_dispatched_assignment(assignment=current_fix, repo_github="acme/api")
+        board = Board(completed=[prior_fix])
+
+        # This leg's push landed — the live head has moved past the anchor.
+        mock_get_branch_sha.return_value = "def456"
+
+        on_conflict_fix_done(
+            parent_assignment_id="merge-1",
+            fix_assignment_id="fix-1",
+            machine_name="laptop",
+            succeeded=True,
+            board=board,
+            config=cfg,
+        )
+
+        entry = mq.load_queue()[0]
+        assert entry.state == PENDING
+        assert entry.error is None
+
+
 # ── #3462: an already-upstream verdict must not be read as a genuine ────────
 # content conflict ───────────────────────────────────────────────────────────
 

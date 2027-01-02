@@ -1266,16 +1266,22 @@ CONFLICT_FIX_NOOP_ESCALATE_MARKER = "(#4563)"
 
 
 def conflict_fix_leg_was_noop(
-    *, head_before: str | None, head_after: str | None, mergeable: bool | None,
+    *, head_unmoved: bool, mergeable: bool | None,
 ) -> bool:
     """#4563: did a just-finished ``type="conflict-fix"`` leg accomplish
     nothing?
 
     Two conditions, BOTH required:
 
-    * the branch's head is UNCHANGED (*head_before* == *head_after*) — no
-      commit/rebase was ever pushed, so the leg did not even attempt a
-      fix.
+    * *head_unmoved* — the branch's head never moved, so no commit/rebase
+      was ever pushed. This is the SAME verdict
+      :func:`coord.reconcile._head_unmoved_verdict` already computes (a
+      fresh GitHub read compared against the SHA recorded at dispatch) —
+      deliberately taken as a plain ``bool`` rather than re-derived from a
+      pair of SHAs here, so there is exactly one function in this codebase
+      that answers "did this leg's branch move?" Two answers to that
+      question is how the #3871/#3887 head-unmoved park/redispatch path
+      and this streak logic could disagree about the very same leg.
     * *mergeable* reads ``True`` — GitHub's OWN confirmed verdict
       (:func:`coord.github_ops.check_pr_mergeable`'s vocabulary) that there
       is no content conflict for a conflict-fix leg to resolve in the
@@ -1294,7 +1300,7 @@ def conflict_fix_leg_was_noop(
     time — the real problem (red CI) was never a conflict at all, but
     every one of those legs still counted as a completed relaunch.
     """
-    if head_before != head_after:
+    if not head_unmoved:
         return False
     return mergeable is True
 
@@ -1358,7 +1364,11 @@ def conflict_fix_noop_escalation_reason(leg_identifiers: Sequence[str]) -> str:
     names = (
         ", ".join(leg_identifiers) if leg_identifiers else "its recent conflict-fix legs"
     )
-    count = len(leg_identifiers) or CONFLICT_FIX_NOOP_STREAK_CEILING
+    # #4563 review (nit): an empty *leg_identifiers* has no observed count
+    # to report — say "unknown" rather than fabricating one from the
+    # ceiling constant, which a caller passing no identifiers never
+    # actually confirmed.
+    count = str(len(leg_identifiers)) if leg_identifiers else "unknown"
     return (
         f"{count} consecutive conflict-fix leg(s) ({names}) finished with "
         "the branch head unchanged and no conflict for them to resolve, "
