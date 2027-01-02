@@ -4777,8 +4777,9 @@ def _dispatch_headless(
     # `coord.dispatch.dispatch()`'s own (also provider-aware)
     # `definition.model` fallback could never fire for a plain `coord
     # assign` — the primary scenario #1706 was meant to unblock.
+    effective_models = cfg.models_for_provider(effective_provider_name)
     label_model, matched_label, shadowed_labels = (
-        cfg.models.model_for_labels_with_reason(issue_labels)
+        effective_models.model_for_labels_with_reason(issue_labels)
         if not effective_plan_only
         else (None, None, [])
     )
@@ -4836,7 +4837,7 @@ def _dispatch_headless(
         # "pinned" for a human's own override.
         _pinned_type = (
             effective_assignment_type
-            if not model and cfg.models.model_for_type(effective_assignment_type)
+            if not model and effective_models.model_for_type(effective_assignment_type)
             else None
         )
         click.echo(
