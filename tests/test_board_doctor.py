@@ -5782,6 +5782,27 @@ class TestLiveBaseCiOverridesStaleSuppression(TestBaseWorkflowCancelledOnlyRerun
         assert row.suppressed is False
         assert rerun_calls == []
 
+        # #4561 review (non-blocking #3): drive the withdrawn row through
+        # the real `sweep`/`policy_tier_of` pair too — not just check
+        # `suppressed is False` and lean on a separate test class's proof
+        # that an unsuppressed `CAUSE_INTEGRATION_RED` row dispatches.
+        # This is the acceptance criterion's own wording: "the doctor
+        # dispatches a CI-fix, not suppressed-baseline-red".
+        from coord.board_doctor_policy import policy_tier_of
+
+        auto = _Recorder()
+        alert = _Recorder()
+        report = sweep(
+            rows,
+            tier_of=policy_tier_of,
+            auto_dispatchers={queue_diagnose.CAUSE_INTEGRATION_RED: auto},
+            alert_dispatcher=alert,
+        )
+        row_decision = next(d for d in report.decisions if d.key == "quadraui#4026")
+        assert row_decision.action != "suppressed-baseline-red"
+        assert auto.count == 1
+        assert auto.calls[0].key == "quadraui#4026"
+
     def test_a_base_still_red_on_the_same_checks_keeps_the_suppression(
         self, monkeypatch,
     ) -> None:
@@ -5816,6 +5837,89 @@ class TestLiveBaseCiOverridesStaleSuppression(TestBaseWorkflowCancelledOnlyRerun
         assert row.suppressed is True
         assert any(e.startswith("base_red_run: ") for e in row.evidence)
         assert any(r.queue == "baseline-red" for r in rows)
+
+
+class TestCurrentBaseCiVerdict(TestBaseWorkflowCancelledOnlyRerun):
+    """#4561 blocking review: `current_base_ci_verdict` must never read
+    green from a still-running newest push — it has to pick the latest
+    COMPLETED run per workflow, not simply the latest run by timestamp.
+    Reuses the parent class's `_run`/`_job`/`_fake_ci`/`_config`/
+    `_mock_branch_sha` helpers."""
+
+    def test_an_in_progress_newest_run_never_masks_an_older_red_run(
+        self, monkeypatch,
+    ) -> None:
+        """The newest push on the workflow is still running
+        (``status="in_progress"``, ``conclusion=None`` because it has not
+        finished, not because it passed); an OLDER, already-completed run
+        on the SAME workflow is genuinely red. The verdict must read RED
+        off the older completed run rather than GREEN off the in-flight
+        one's missing conclusion."""
+        from coord import ci_store as ci_store_mod
+        from coord.board_doctor_policy import BASE_CI_VERDICT_RED, current_base_ci_verdict
+        from coord.ci_store import RunSummary
+
+        in_progress = RunSummary(
+            run_id="200", name="macOS", status="in_progress", conclusion=None,
+            event="push", branch="develop", url="", created_at=200.0,
+        )
+        old_red = self._run(run_id="100", name="macOS", conclusion="failure", created_at=100.0)
+        jobs = [self._job("macos (build, test, clippy)", "failure", "1")]
+        ci = self._fake_ci(
+            runs=[in_progress, old_red], jobs_by_run={"100": jobs}, rerun_calls=[],
+        )
+        monkeypatch.setattr(ci_store_mod, "build_ci_store", lambda *a, **k: ci)
+        self._mock_branch_sha(monkeypatch, self.BASE_SHA)
+
+        verdict, red_names, head_sha = current_base_ci_verdict("quadraui", self._config())
+
+        assert verdict == BASE_CI_VERDICT_RED
+        assert "macos (build, test, clippy)" in red_names
+        assert head_sha == self.BASE_SHA
+
+    def test_a_workflow_with_only_unfinished_runs_reads_unknown_not_green(
+        self, monkeypatch,
+    ) -> None:
+        """No completed run at all exists for the workflow yet — there is
+        no evidence to read, so this must never default to GREEN just
+        because nothing has failed YET."""
+        from coord import ci_store as ci_store_mod
+        from coord.board_doctor_policy import BASE_CI_VERDICT_UNKNOWN, current_base_ci_verdict
+        from coord.ci_store import RunSummary
+
+        in_progress = RunSummary(
+            run_id="200", name="macOS", status="in_progress", conclusion=None,
+            event="push", branch="develop", url="", created_at=200.0,
+        )
+        ci = self._fake_ci(runs=[in_progress], jobs_by_run={}, rerun_calls=[])
+        monkeypatch.setattr(ci_store_mod, "build_ci_store", lambda *a, **k: ci)
+        self._mock_branch_sha(monkeypatch, self.BASE_SHA)
+
+        verdict, red_names, head_sha = current_base_ci_verdict("quadraui", self._config())
+
+        assert verdict == BASE_CI_VERDICT_UNKNOWN
+        assert red_names == frozenset()
+
+    def test_every_workflow_green_on_its_latest_completed_run_reads_green(
+        self, monkeypatch,
+    ) -> None:
+        """Contrast: every distinct workflow's latest COMPLETED run is
+        green — the ordinary, unambiguous green case still reads green."""
+        from coord import ci_store as ci_store_mod
+        from coord.board_doctor_policy import BASE_CI_VERDICT_GREEN, current_base_ci_verdict
+
+        macos_run = self._run(run_id="100", name="macOS", conclusion="success", created_at=100.0)
+        linux_run = self._run(run_id="101", name="linux", conclusion="success", created_at=100.0)
+        ci = self._fake_ci(
+            runs=[macos_run, linux_run], jobs_by_run={}, rerun_calls=[],
+        )
+        monkeypatch.setattr(ci_store_mod, "build_ci_store", lambda *a, **k: ci)
+        self._mock_branch_sha(monkeypatch, self.BASE_SHA)
+
+        verdict, red_names, head_sha = current_base_ci_verdict("quadraui", self._config())
+
+        assert verdict == BASE_CI_VERDICT_GREEN
+        assert red_names == frozenset()
 
 
 class TestSuppressedRowEscalatesAfterSustainedLiveRedConfirmation:
@@ -5905,6 +6009,36 @@ class TestSuppressedRowEscalatesAfterSustainedLiveRedConfirmation:
         assert decision.count == 1
         assert decision.escalated is False
 
+    def test_a_moved_base_commit_on_the_same_failing_names_keeps_accumulating(
+        self,
+    ) -> None:
+        """#4561 non-blocking review: the base SHA in the stamped marker
+        moves (a new commit landed on the base and it is STILL red on
+        the identical job names) — the escalation count must keep
+        accumulating toward the threshold rather than resetting to 1,
+        since the signature this counts against is the failing-names
+        tail, never the commit SHA."""
+        from coord.board_doctor import BASELINE_RED_SUPPRESSION_ESCALATE_AFTER
+
+        alert = _Recorder()
+        row = self._suppressed_row()
+        report = None
+        for sweep_index in range(BASELINE_RED_SUPPRESSION_ESCALATE_AFTER):
+            sha = f"{sweep_index:012x}"
+            moved_sha_row = replace(
+                row,
+                evidence=(
+                    "gh pr checks: failing — fold_cost_a, fold_cost_b",
+                    f"base_red_run: acme/widgets@{sha} — failing: fold_cost_a, fold_cost_b",
+                ),
+            )
+            report = sweep([moved_sha_row], tier_of=_always(TIER_ALERT), alert_dispatcher=alert)
+
+        assert alert.count == 0
+        [decision] = report.decisions
+        assert decision.count == BASELINE_RED_SUPPRESSION_ESCALATE_AFTER
+        assert decision.escalated is False
+
     def test_a_row_suppressed_for_an_unrelated_reason_never_escalates(self) -> None:
         """No `base_red_run:` marker at all (an in-flight fold, a
         ceiling-pending/base-sync-fix dispatch confirmation, or a
@@ -5935,17 +6069,21 @@ class TestIdleFleetRootNeverMisreportsNeverDispatched:
     ) -> None:
         """No episode covers this key, and the entry does not match
         `is_unreachable_wait_shape` either (real attempts, no #2273
-        marker) — this fallback has no honest cause to report, so it
-        stays silent about the root entirely rather than guess "never
-        dispatched"."""
+        marker) — this fallback has no SPECIFIC cause to report, but it
+        still names the real state honestly (`CAUSE_UNKNOWN` plus the
+        entry's own attempts/last_reason) rather than staying silent or
+        guessing "never dispatched"."""
         entry = QueueEntry(
             repo="acme/widgets", issue=4103, state=STATE_BLOCKED, attempts=5,
             last_reason="checks failed: fold_cost_a (failure)",
         )
 
-        rows = idle_fleet_root_rows([entry], [])
+        [row] = idle_fleet_root_rows([entry], [])
 
-        assert rows == []
+        assert row.cause == queue_diagnose.CAUSE_UNKNOWN
+        assert not any("never dispatched" in line for line in row.evidence)
+        assert any("attempts=5" in line for line in row.evidence)
+        assert any("fold_cost_a" in line for line in row.evidence)
 
     def test_a_root_with_no_shape_match_but_a_permanent_block_marker_still_alerts_honestly(
         self,

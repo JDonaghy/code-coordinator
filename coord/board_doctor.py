@@ -5282,7 +5282,11 @@ def idle_fleet_root_rows(
     sweep. An entry that fails the shape check falls back to
     :data:`coord.queue_diagnose.CAUSE_UNKNOWN` instead — an honest "this
     sweep could not say why", never a specific, false claim about the
-    entry's own dispatch history.
+    entry's own dispatch history — and, unlike every other cause here,
+    this fallback ALWAYS emits the row (see the alert-tier paragraph
+    below): it has real dispatch history (``entry.attempts``,
+    ``entry.last_reason``) worth naming, so it alerts rather than
+    silently dropping the root.
 
     *blocked_streaks* (repos already past the baseline-red merge-block
     threshold) are skipped outright — :func:`baseline_red_rows` already
@@ -5301,7 +5305,13 @@ def idle_fleet_root_rows(
     investigate-tier retry stream stamps into ``last_reason`` once its own
     budget is spent — `coord.drive_queue.is_fix_round_ceiling_reason`),
     so the cause's normally-auto tier no longer describes this instance;
-    this always alerts for it, unconditionally.
+    this always alerts for it, unconditionally. A root with no matching
+    row, no unreachable-wait shape, and no permanent-block marker either
+    (the "real dispatch history" fallback just above) alerts
+    unconditionally too: its bare ``CAUSE_UNKNOWN`` would otherwise read
+    `default_tier_of`'s auto tier for an ordinary live drive-queue row
+    and go unpaged here, where there is no such row for any per-cause
+    handler to actually act on.
     """
     from coord.drive_queue import (  # noqa: PLC0415
         STATE_BLOCKED,
@@ -5338,6 +5348,17 @@ def idle_fleet_root_rows(
             if is_unsatisfiable_prereq_reason(entry.last_reason):
                 continue
             root_row = rows_by_key.get(entry.key)
+            # #4561: both fallback branches below mint a bare
+            # `CAUSE_UNKNOWN` with NO real row to route through the
+            # ordinary per-cause dispatch — `default_tier_of(CAUSE_UNKNOWN)`
+            # reads `TIER_AUTO` (it IS investigate-eligible for a real
+            # drive-queue row with a live episode), which would wrongly
+            # silence this synthetic root alert the same way the
+            # permanent-block override below already guards against for
+            # its own case. `force_alert` makes both fallbacks bypass the
+            # tier gate unconditionally, the same as the permanent-block
+            # case always has.
+            force_alert = False
             if root_row is not None:
                 cause = root_row.cause
             elif is_unreachable_wait_shape(entry):
@@ -5346,29 +5367,38 @@ def idle_fleet_root_rows(
                 # #4561: no live row and no confirmed unreachable-wait
                 # shape, but the entry's OWN `last_reason` already names
                 # a definitive #1844/#2019/#2972/#3522 permanent-block
-                # marker — honest enough to still alert on (via the SAME
-                # override check just below), without inventing a
-                # specific cause this fallback has no evidence for.
+                # marker — honest enough to still alert on, without
+                # inventing a specific cause this fallback has no
+                # evidence for.
                 cause = queue_diagnose.CAUSE_UNKNOWN
+                force_alert = True
             else:
                 # #4561: a root with real dispatch history (a PR,
                 # assignments, a retry stream still under budget) must
                 # never be asserted "never dispatched" just because no
-                # episode covers it THIS sweep (see the docstring above)
-                # — and with no shape/permanent-block evidence either,
-                # this fallback has nothing honest to say at all, so it
-                # stays silent rather than guess.
-                continue
+                # episode covers it THIS sweep (see the docstring above).
+                # With no shape/permanent-block evidence either, this
+                # fallback has no SPECIFIC cause to name — but it still
+                # has real dispatch history to report (`entry.attempts`,
+                # `entry.last_reason`), so it alerts honestly as
+                # `CAUSE_UNKNOWN` rather than staying silent: an idle
+                # fleet wedged behind this root still needs a page, just
+                # not one that invents a cause this sweep never
+                # confirmed.
+                cause = queue_diagnose.CAUSE_UNKNOWN
+                force_alert = True
             if (
                 default_tier_of(cause) != TIER_ALERT
                 and not is_permanent_block_reason(entry.last_reason)
+                and not force_alert
             ):
                 continue
             confidence = (
                 root_row.confidence if root_row is not None else queue_diagnose.CONFIDENCE_HIGH
             )
             own_evidence = (
-                root_row.evidence if root_row is not None else (f"last_reason: {entry.last_reason}",)
+                root_row.evidence if root_row is not None
+                else (f"attempts={entry.attempts}", f"last_reason: {entry.last_reason}")
             )
             out.append(
                 StuckRow(
@@ -10083,19 +10113,20 @@ def sweep(
                 count = int(prior.get("count", 0))
                 escalated = bool(prior.get("escalated", False))
             else:
-                # The signature is *row.cause* plus the stamped base-run
-                # marker — "unchanged failing-check set" (the acceptance
-                # rule) falls straight out of "unchanged marker" with no
-                # second channel to keep in sync, since
-                # `_suppress_if_blocked` only changes the marker's text
-                # when the base's own red job names change. A changed
-                # signature (a different check now failing, a moved base
-                # commit, or simply newly live-confirmed this sweep)
-                # resets the count to 1 — the same "new observation,
-                # fresh counter" contract every other convergence counter
-                # in this module holds, via the SAME pure/live pair every
-                # other branch here uses.
-                signature = f"{row.cause}::{base_red_marker}"
+                # The signature is *row.cause* plus the marker's own
+                # failing-names tail — deliberately NOT the base commit
+                # SHA the marker also carries (still kept in the row's
+                # *evidence* text, just excluded here): a base that keeps
+                # moving commit-to-commit but stays red on the SAME job
+                # names must keep accumulating toward the escalation
+                # threshold rather than resetting to 1 on every new push.
+                # "Unchanged failing-check set" (the acceptance rule)
+                # falls straight out of "unchanged failing-names tail"
+                # with no second channel to keep in sync, since
+                # `_suppress_if_blocked` only changes that tail when the
+                # base's own red job names change.
+                _, _, failing_names_tail = base_red_marker.rpartition(" — failing: ")
+                signature = f"{row.cause}::{failing_names_tail or base_red_marker}"
                 if dry_run:
                     prior = state.board_doctor_row_state(row.queue, _counter_key(row.key)) or None
                     counter_state = state.next_board_doctor_counter(
