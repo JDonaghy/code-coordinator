@@ -4036,14 +4036,24 @@ def sweep_stuck_test_state_rows(
 # `status='finalizing'` shape `coord.reconcile`'s passive tick writes (#1566)
 # the instant an agent reports a review-type assignment done, pending the
 # SEPARATE, slower verdict-capture step (`coord.notify._try_parse_and_post_
-# review` / its size-triage sibling, both reached only from a LIVE `coord
-# notify` poll). When nothing ever runs that poll while the row is live —
-# `coord-notify.timer` is disabled fleet-wide; the only caller is a live
-# `coord drive`'s stall nudge (see `coord.notify.run_drain`'s own docstring)
-# — the transition that would have fired it is never observed, and the row
-# sits at `finalizing` forever: `enforce_preflight_guard` (`dispatch.py`)
-# only calls `parse_size_triage_response` on a TERMINAL row, so a park never
-# clears and the drive-queue row it gated stays `parked` too.
+# review` / its size-triage sibling).
+#
+# `coord.notify.run_drain` DOES run that verdict-capture step on the daemon
+# clock now (its own docstring lists `finalizing` → verdict capture as one
+# of its five side effects) — this is not a dead path. The gap is upstream
+# of it: that step only fires off `coord.notify.detect_transitions`, which
+# derives "this assignment just completed" from the machine's OWN live,
+# transient `/status` "completed" list, not from anything durable on the
+# board. A row this sweep ever needs to heal is, definitionally, one where
+# that derivation already failed once — the agent process restarted and
+# lost its in-memory `_assignments`, `AgentServer._prune_completed_history`
+# aged the entry out past `_COMPLETED_HISTORY_CAP` before a drain pass ever
+# reached it, or the machine was simply unreachable at the one moment the
+# transition was live — and `detect_transitions` has no second path to
+# re-derive a transition it already missed. `enforce_preflight_guard`
+# (`dispatch.py`) only calls `parse_size_triage_response` on a TERMINAL row,
+# so a park never clears and the drive-queue row it gated stays `parked`
+# too.
 #
 # This sweep is this bug's #2803-shaped watchdog: scan every `type="review"`
 # row (size-triage legs included — both are dispatched `type="review"`,
@@ -4125,9 +4135,9 @@ def _finalizing_row_confirmed_done(
        same lost-write class :data:`STUCK_TEST_STATE_GRACE_SECONDS`'s own
        module comment describes for the Test stage.
     2. The assignment's live session is already confirmed dead
-       (:func:`_session_state`) — covers a row that never even reached
-       `finalizing` (stuck at `running`/`pending` instead) because nothing
-       ever reaped it.
+       (:func:`_session_state`) — see the paragraph below for what this
+       signal actually proves on a row already restricted to
+       ``status == "finalizing"``.
     3. Its log already ends in a parseable terminal verdict — the size-
        triage shape the issue names explicitly
        (:func:`_size_triage_has_parseable_verdict`) or the ordinary-review
@@ -4141,11 +4151,22 @@ def _finalizing_row_confirmed_done(
     Signal 2 is only ever reached for a row :func:`sweep_stuck_finalizing_
     rows` has already restricted to ``status == "finalizing"`` — a status
     `coord.reconcile`'s passive tick writes ONLY after the agent's own
-    ``completed`` entry already read terminal (#1566) — so "session no
-    longer live" can never be misread here as "crashed before finishing"
-    the way it could for a row still genuinely ``running``/``pending``;
-    that ambiguous shape is deliberately out of this function's scope (see
-    the caller's own docstring).
+    ``completed`` entry already read terminal (#1566). That means signal 2
+    is true for almost every row this function ever sees once
+    :data:`STUCK_FINALIZING_GRACE_SECONDS` has elapsed: `finalizing` is
+    only written after the session has already finished, so in practice
+    signal 3 is rarely what actually confirms a row — this gate amounts to
+    "finalizing for 10 minutes ⇒ done" for most callers. That is an
+    accepted trade-off for a size-triage row, whose real verdict
+    `enforce_preflight_guard` re-parses fresh from the transcript every
+    time and fails closed on anything unparseable; an ordinary review row
+    then depends on `coord.notify.post_orphaned_review_findings` to notice
+    the resulting `done` / `review_posted_at IS NULL` row later and parse
+    its verdict out of the log. "session no longer live" can never be
+    misread here as "crashed before finishing" the way it could for a row
+    still genuinely ``running``/``pending``; that ambiguous shape is
+    deliberately out of this function's scope (see the caller's own
+    docstring).
     """
     from coord.comments import EVENT_COMPLETION  # noqa: PLC0415
     from coord.state import load_notified  # noqa: PLC0415

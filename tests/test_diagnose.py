@@ -4273,6 +4273,46 @@ def test_sweep_stuck_finalizing_heals_size_triage_with_completion_and_verdict(
     assert "completion notification" in healed[0].detail
 
 
+def test_sweep_stuck_finalizing_heals_size_triage_via_log_verdict_alone(
+    monkeypatch, config,
+) -> None:
+    """#4556 review: the size-triage log-verdict branch (signal 3, via
+    `_size_triage_has_parseable_verdict`) had no test of its own — every
+    other size-triage case reached signal 1 (the completion notification)
+    first and never read the log. Exercise it directly: no notification, an
+    unresolved (not dead, not live) session probe, and a log ending
+    `SIZE_TRIAGE_VERDICT: proceed` still heals the row."""
+    a = _finalizing_review()
+    board = Board(active=[a])
+
+    monkeypatch.setattr("coord.state.load_notified", lambda: {})
+    monkeypatch.setattr(diagnose, "_session_state", lambda a, c: "unknown")
+    monkeypatch.setattr(
+        "coord.notify._fetch_raw_log_text_by_id",
+        lambda aid, log_path, host: "SIZE_TRIAGE_VERDICT: proceed\nEND_SIZE_TRIAGE\n",
+    )
+    marked: list[tuple] = []
+    monkeypatch.setattr(
+        "coord.state.mark_notified",
+        lambda aid, event, **kw: marked.append((aid, event, kw)),
+    )
+    healed_board = Board(active=[], completed=[
+        Assignment(
+            machine_name="precision", repo_name="api", issue_number=3392,
+            issue_title="t", assignment_id="st1", type="review", status="done",
+        ),
+    ])
+    monkeypatch.setattr("coord.board_service.read_board", lambda: healed_board)
+
+    healed = diagnose.sweep_stuck_finalizing_rows(board, config)
+
+    from coord.comments import EVENT_COMPLETION
+
+    assert [h.assignment_id for h in healed] == ["st1"]
+    assert marked == [("st1", EVENT_COMPLETION, {"branch": "issue-3392-foo"})]
+    assert "SIZE_TRIAGE_VERDICT" in healed[0].detail
+
+
 def test_sweep_stuck_finalizing_dry_run_does_not_write(monkeypatch, config) -> None:
     a = _finalizing_review()
     board = Board(active=[a])
@@ -4337,8 +4377,8 @@ def test_sweep_stuck_finalizing_heals_ordinary_review_via_log_verdict(
     monkeypatch, config,
 ) -> None:
     """A non-size-triage review leg wedged at `finalizing` with no
-    completion notification and a dead-but-unconfirmed session still heals
-    once its own log already carries a parseable `REVIEW_VERDICT:`."""
+    completion notification and a still-live session still heals once its
+    own log already carries a parseable `REVIEW_VERDICT:`."""
     from coord.review import ReviewFindings
 
     a = _finalizing_review(aid="r1", issue=99, review_target="42")

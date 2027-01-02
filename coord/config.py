@@ -2219,6 +2219,23 @@ class PipelineConfig:
     --stage test`` recovery already uses. Set ``false`` to require a human
     to run that command themselves, as before #2803.
 
+    ``auto_heal_stuck_finalizing`` (#4556) controls whether
+    ``coord.board_doctor.run_stuck_finalizing_heal_sweep`` gets to act,
+    every plain (non-mechanical) ``coord.board_doctor.run_sweep`` round, on
+    a size-triage or ordinary review LEG whose own row is wedged at
+    ``status="finalizing"`` — the sibling gap ``auto_heal_stuck_test_state``
+    above leaves: that one only ever heals a PARENT work row's
+    ``test_state`` column from its Test-stage CHILD's resolution, never the
+    leg's own row. See ``coord.diagnose.sweep_stuck_finalizing_rows`` for
+    the independent-evidence gate (an already-recorded completion
+    notification, a confirmed-dead agent session, or a parseable terminal
+    verdict already sitting in the log) every action here still requires.
+    **Defaults to ``True``**, same posture and same reasoning as
+    ``auto_heal_stuck_test_state``: a lost verdict-capture step silently
+    parks the drive-queue entry behind it forever, rather than this being a
+    new capability. Set ``false`` to require a human to run that sweep (or
+    ``coord diagnose --reset``) themselves.
+
     ``max_fix_rounds`` (#2604) is the fleet-wide default for a
     **tick-launched** ``coord drive --tmux --max-fix-rounds`` — set once here
     instead of on every ``coord drive-queue add``. ``None`` (the default)
@@ -2311,6 +2328,8 @@ class PipelineConfig:
     auto_heal_phantom_rows: bool = True
     # #2803 — DEFAULT ON. See the class docstring.
     auto_heal_stuck_test_state: bool = True
+    # #4556 — DEFAULT ON. See the class docstring.
+    auto_heal_stuck_finalizing: bool = True
     # #2604 — None means "use coord.drive_queue.DEFAULT_TICK_MAX_FIX_ROUNDS".
     # See the class docstring.
     max_fix_rounds: int | None = None
@@ -6334,6 +6353,12 @@ def _parse_pipeline(raw: Any) -> PipelineConfig:
         if not isinstance(value, bool):
             raise ConfigError("pipeline.auto_heal_stuck_test_state must be a boolean")
         cfg.auto_heal_stuck_test_state = value
+
+    if "auto_heal_stuck_finalizing" in raw:
+        value = raw["auto_heal_stuck_finalizing"]
+        if not isinstance(value, bool):
+            raise ConfigError("pipeline.auto_heal_stuck_finalizing must be a boolean")
+        cfg.auto_heal_stuck_finalizing = value
 
     if "max_review_iterations" in raw:
         value = raw["max_review_iterations"]
