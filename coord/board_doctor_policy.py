@@ -5058,25 +5058,35 @@ def current_base_ci_verdict(
     regardless of which commit the persisted streak was about.
 
     Walks every distinct workflow's own latest push-triggered run on the
-    branch (the same ``latest_by_workflow`` shape
-    :func:`base_workflow_cancelled_only_rerun` uses, so the two never
-    disagree about which run is "latest" for the same push) and returns:
+    branch and returns:
 
-    * :data:`BASE_CI_VERDICT_GREEN` only when EVERY one of those latest
-      runs completed with ``conclusion in (None, "success")`` — a
-      cancelled-only run (#4510's own shape) does NOT qualify as green
-      here; that reading is :func:`base_workflow_cancelled_only_rerun`'s
-      to make (and act on, via its own bounded rerun), never duplicated
-      here as a second, independent "is this actually red" opinion
-      (#2096: one question, one answer) that could disagree with it.
+    * :data:`BASE_CI_VERDICT_GREEN` only when EVERY workflow has at least
+      one COMPLETED run and that run's latest completed attempt read
+      ``conclusion in (None, "success")`` — a cancelled-only run (#4510's
+      own shape) does NOT qualify as green here; that reading is
+      :func:`base_workflow_cancelled_only_rerun`'s to make (and act on,
+      via its own bounded rerun), never duplicated here as a second,
+      independent "is this actually red" opinion (#2096: one question,
+      one answer) that could disagree with it. A run still queued or
+      in progress (``status != "completed"``) is never read as green by
+      virtue of its missing ``conclusion`` alone (#4561 blocking review):
+      for each workflow this picks the latest COMPLETED run, not simply
+      the latest run by timestamp, so a base whose newest push is still
+      running but whose last finished attempt was red keeps reading red
+      here rather than masking it behind the in-flight run's ``None``
+      conclusion. A workflow with no completed run at all — only
+      queued/in-progress ones — has no evidence to read at all, so the
+      whole call reads :data:`BASE_CI_VERDICT_UNKNOWN` rather than
+      silently skipping that workflow and calling the rest green.
     * :data:`BASE_CI_VERDICT_RED`, with the failing job names, the moment
-      any run's own jobs read genuinely red
+      any latest-completed run's own jobs read genuinely red
       (`coord.merge_queue.base_branch_run_jobs_are_red`).
     * :data:`BASE_CI_VERDICT_UNKNOWN` (empty name set) for everything
       else: no ``github``-configured repo, no CI store wiring, no live
-      runs returned, unreadable job data, or any exception — never
-      silently promoted to ``"green"``, which would relax a suppression
-      on evidence that was never actually read.
+      runs returned, a workflow with no completed run yet, unreadable
+      job data, or any exception — never silently promoted to
+      ``"green"``, which would relax a suppression on evidence that was
+      never actually read.
 
     The third element is the base branch's current head SHA when this
     could read one (``None`` otherwise) — carried through purely so a
@@ -5110,11 +5120,26 @@ def current_base_ci_verdict(
         if not runs:
             return BASE_CI_VERDICT_UNKNOWN, frozenset(), base_head_sha
 
+        # #4561: pick the latest COMPLETED run per workflow — never the
+        # latest run by timestamp alone, which lets a still-running push
+        # (``conclusion is None`` because it hasn't finished, not because
+        # it passed) mask an older, genuinely red completed run. A
+        # workflow whose runs are ALL unfinished has no completed
+        # evidence at all; `unresolved_workflows` tracks those so the
+        # caller reads UNKNOWN instead of "green" for a workflow that was
+        # simply never actually read.
         latest_by_workflow: dict[str, Any] = {}
+        unresolved_workflows: set[str] = set()
         for run in runs:
+            if getattr(run, "status", None) != "completed":
+                unresolved_workflows.add(run.name)
+                continue
             existing = latest_by_workflow.get(run.name)
             if existing is None or (run.created_at or 0.0) > (existing.created_at or 0.0):
                 latest_by_workflow[run.name] = run
+        unresolved_workflows -= latest_by_workflow.keys()
+        if unresolved_workflows:
+            return BASE_CI_VERDICT_UNKNOWN, frozenset(), base_head_sha
 
         all_green = True
         red_job_names: set[str] = set()
