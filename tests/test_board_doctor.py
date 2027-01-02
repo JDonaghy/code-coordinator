@@ -5687,6 +5687,306 @@ class TestIntegrationRedRowReachesTheInvestigateTier:
         assert alert.count == 0
 
 
+class TestLiveBaseCiOverridesStaleSuppression(TestBaseWorkflowCancelledOnlyRerun):
+    """#4561 (quadraui#4103/PR#4161): `collect_rows` re-checks the base
+    branch's CURRENT live CI every sweep before trusting a persisted
+    baseline-red streak — a base that recovered hours ago must not keep
+    suppressing a row forever. Reuses the parent class's CI/board/branch
+    mocking helpers, which exercise the identical live-probe wiring."""
+
+    def _entries_and_episodes(
+        self, *, cause: str, evidence: tuple[str, ...] = (),
+    ) -> tuple[list[QueueEntry], list[dict]]:
+        entries = [QueueEntry(repo="quadraui", issue=4026, state=STATE_BLOCKED, attempts=3)]
+        episodes = [{
+            "key": "quadraui#4026",
+            "state": STATE_BLOCKED,
+            "diagnosed_cause": cause,
+            "diagnosis_confidence": queue_diagnose.CONFIDENCE_HIGH,
+            "diagnosis_evidence": evidence,
+            "resolved": False,
+            "diagnoses": 1,
+        }]
+        return entries, episodes
+
+    def _wire_common_mocks(
+        self, monkeypatch, *, entries, episodes, board, ci_store,
+    ) -> None:
+        import coord.board_doctor as board_doctor_mod
+        from coord import ci_store as ci_store_mod
+
+        monkeypatch.setattr(board_doctor_mod, "merge_queue_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "merged_partial_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "no_progress_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "smoke_no_verdict_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "stranded_prereq_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "branch_merged_guard_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod, "config_drift_rows", lambda *a, **k: [])
+        monkeypatch.setattr(board_doctor_mod.queue_diagnose, "run_pass", lambda *a, **k: [])
+        monkeypatch.setattr("coord.block_log.episodes", lambda *a, **k: episodes)
+        monkeypatch.setattr("coord.block_log.read_events", lambda *a, **k: [])
+        monkeypatch.setattr(
+            "coord.commands.drive_queue._fetch_board_view_with_retry",
+            lambda: (_ for _ in ()).throw(RuntimeError("no board view in this test")),
+        )
+        monkeypatch.setattr("coord.commands.drive_queue._local_host_id", lambda: "host")
+        monkeypatch.setattr("coord.drive.list_drive_sessions", lambda: [])
+        monkeypatch.setattr(
+            "coord.health.aggregate.local_fleet_health_block", lambda *a, **k: {},
+        )
+        monkeypatch.setattr("coord.merge_queue.load_queue", lambda: [])
+        monkeypatch.setattr("coord.state.build_board", lambda: board)
+        monkeypatch.setattr(
+            "coord.state.list_drive_queue", lambda: [e.__dict__ for e in entries],
+        )
+        monkeypatch.setattr("coord.drive_queue.entries_from_rows", lambda rows: entries)
+        monkeypatch.setattr("coord.drive_queue.read_systemd_max_parallel_flags", lambda: {})
+        monkeypatch.setattr(
+            "coord.drive_queue.fix_round_ceiling_blocked_for_issue",
+            lambda repo_name, issue_number: False,
+        )
+        monkeypatch.setattr(ci_store_mod, "build_ci_store", lambda *a, **k: ci_store)
+
+    def test_a_base_confirmed_green_right_now_withdraws_the_suppression(
+        self, monkeypatch,
+    ) -> None:
+        """Acceptance #1: row with red PR checks, base CI green at its
+        latest run (the prior red base run is now superseded) — the
+        doctor withdraws the suppression entirely rather than folding it
+        into `action="suppressed-baseline-red"`, leaving it free to reach
+        the ordinary CI-fix dispatch path (already wired/tested
+        separately for `CAUSE_INTEGRATION_RED`, see
+        `TestIntegrationRedRowReachesTheInvestigateTier`)."""
+        import coord.board_doctor as board_doctor_mod
+
+        entries, episodes = self._entries_and_episodes(
+            cause=queue_diagnose.CAUSE_INTEGRATION_RED,
+            evidence=("gh pr checks: failing — fold_cost_a, fold_cost_b",),
+        )
+        board = self._board_with_red_streak(test_base_sha=self.BASE_SHA)
+        rerun_calls: list[tuple[str, str, str]] = []
+        # The base's CURRENT latest push-triggered run is green — the
+        # persisted streak is about an OLDER, now-superseded red run.
+        green_run = self._run(conclusion="success", created_at=99.0)
+        ci = self._fake_ci(runs=[green_run], jobs_by_run={}, rerun_calls=rerun_calls)
+        self._wire_common_mocks(
+            monkeypatch, entries=entries, episodes=episodes, board=board, ci_store=ci,
+        )
+        monkeypatch.setattr("coord.state.baseline_red_merge_blocked", lambda *a, **k: True)
+        monkeypatch.setattr("coord.state.baseline_red_streaks", lambda: {"quadraui": 5})
+        self._mock_branch_sha(monkeypatch, self.BASE_SHA)
+
+        rows = board_doctor_mod.collect_rows(config=self._config())
+
+        row = next(r for r in rows if r.key == "quadraui#4026")
+        assert row.suppressed is False
+        assert rerun_calls == []
+
+    def test_a_base_still_red_on_the_same_checks_keeps_the_suppression(
+        self, monkeypatch,
+    ) -> None:
+        """Contrast case: the base's live CI is STILL genuinely red, on
+        the SAME job name this row's own PR checks are failing on —
+        suppression holds, and the row's evidence gains the live
+        base-run marker `sweep`'s own per-row escalation tracking
+        (#4561) reads back."""
+        import coord.board_doctor as board_doctor_mod
+
+        entries, episodes = self._entries_and_episodes(
+            cause=queue_diagnose.CAUSE_INTEGRATION_RED,
+            evidence=("gh pr checks: failing — fold_cost_a",),
+        )
+        board = self._board_with_red_streak(test_base_sha=self.BASE_SHA)
+        rerun_calls: list[tuple[str, str, str]] = []
+        red_run = self._run(conclusion="failure", created_at=99.0)
+        jobs = [self._job("fold_cost_a", "failure", "1")]
+        ci = self._fake_ci(
+            runs=[red_run], jobs_by_run={"100": jobs}, rerun_calls=rerun_calls,
+        )
+        self._wire_common_mocks(
+            monkeypatch, entries=entries, episodes=episodes, board=board, ci_store=ci,
+        )
+        monkeypatch.setattr("coord.state.baseline_red_merge_blocked", lambda *a, **k: True)
+        monkeypatch.setattr("coord.state.baseline_red_streaks", lambda: {"quadraui": 5})
+        self._mock_branch_sha(monkeypatch, self.BASE_SHA)
+
+        rows = board_doctor_mod.collect_rows(config=self._config())
+
+        row = next(r for r in rows if r.key == "quadraui#4026")
+        assert row.suppressed is True
+        assert any(e.startswith("base_red_run: ") for e in row.evidence)
+        assert any(r.queue == "baseline-red" for r in rows)
+
+
+class TestSuppressedRowEscalatesAfterSustainedLiveRedConfirmation:
+    """#4561 acceptance #2: a row `_suppress_if_blocked` stamped with a
+    live, THIS-sweep confirmation that the base is still red on (some
+    of) this row's own failing checks keeps ``suppressed=True`` (no
+    C2/C3 dispatch — the collapsed repo-wide alert still covers the
+    tier/auto decision) but, unlike a plain #3761 suppression, escalates
+    ONE targeted push once that holds for more than
+    ``coord.board_doctor.BASELINE_RED_SUPPRESSION_ESCALATE_AFTER``
+    consecutive sweeps on an UNCHANGED failing-check signature."""
+
+    @staticmethod
+    def _suppressed_row() -> StuckRow:
+        return replace(
+            _row("acme/widgets#4103", queue_diagnose.CAUSE_INTEGRATION_RED),
+            suppressed=True,
+            evidence=(
+                "gh pr checks: failing — fold_cost_a, fold_cost_b",
+                "base_red_run: acme/widgets@deadbeefcafe0123456789 — "
+                "failing: fold_cost_a, fold_cost_b",
+            ),
+        )
+
+    def test_holds_silently_for_the_first_n_sweeps(self) -> None:
+        from coord.board_doctor import BASELINE_RED_SUPPRESSION_ESCALATE_AFTER
+
+        alert = _Recorder()
+        row = self._suppressed_row()
+        report = None
+        for _ in range(BASELINE_RED_SUPPRESSION_ESCALATE_AFTER):
+            report = sweep([row], tier_of=_always(TIER_ALERT), alert_dispatcher=alert)
+
+        assert alert.count == 0
+        [decision] = report.decisions
+        assert decision.action == "suppressed-baseline-red"
+        assert decision.escalated is False
+
+    def test_escalates_once_past_the_sweep_budget_and_then_backs_off(self) -> None:
+        from coord.board_doctor import BASELINE_RED_SUPPRESSION_ESCALATE_AFTER
+
+        alert = _Recorder()
+        row = self._suppressed_row()
+        report = None
+        for _ in range(BASELINE_RED_SUPPRESSION_ESCALATE_AFTER + 1):
+            report = sweep([row], tier_of=_always(TIER_ALERT), alert_dispatcher=alert)
+
+        assert alert.count == 1
+        [decision] = report.decisions
+        assert decision.action == "suppressed-baseline-red-escalated"
+        assert decision.escalated is True
+        # The delivered push gets the row's OWN evidence — the failing
+        # checks and the base run this sweep believes is red — never a
+        # generic "something somewhere is suppressed" text.
+        assert alert.calls[0].key == row.key
+        assert any(e.startswith("base_red_run: ") for e in alert.calls[0].evidence)
+
+        # One more sweep on the exact same signature does not re-alert
+        # immediately — the same exponential-backoff contract every
+        # other alert-tier row in this module already gets.
+        report = sweep([row], tier_of=_always(TIER_ALERT), alert_dispatcher=alert)
+        assert alert.count == 1
+        [decision] = report.decisions
+        assert decision.action == "suppressed-baseline-red"
+        assert decision.escalated is True
+
+    def test_a_changed_failing_check_signature_resets_the_count(self) -> None:
+        from coord.board_doctor import BASELINE_RED_SUPPRESSION_ESCALATE_AFTER
+
+        alert = _Recorder()
+        row = self._suppressed_row()
+        for _ in range(BASELINE_RED_SUPPRESSION_ESCALATE_AFTER):
+            sweep([row], tier_of=_always(TIER_ALERT), alert_dispatcher=alert)
+
+        different_row = replace(
+            row,
+            evidence=(
+                "gh pr checks: failing — a_totally_different_check",
+                "base_red_run: acme/widgets@cafebabef00d0123456789 — "
+                "failing: a_totally_different_check",
+            ),
+        )
+        report = sweep([different_row], tier_of=_always(TIER_ALERT), alert_dispatcher=alert)
+
+        assert alert.count == 0
+        [decision] = report.decisions
+        assert decision.count == 1
+        assert decision.escalated is False
+
+    def test_a_row_suppressed_for_an_unrelated_reason_never_escalates(self) -> None:
+        """No `base_red_run:` marker at all (an in-flight fold, a
+        ceiling-pending/base-sync-fix dispatch confirmation, or a
+        blocked_streaks fold this sweep could not live-confirm) keeps
+        the pre-#4561 #3761 contract exactly: frozen counter, never
+        escalates, however many sweeps see it."""
+        alert = _Recorder()
+        row = replace(_row("acme/widgets#9", queue_diagnose.CAUSE_CI_PENDING), suppressed=True)
+        report = None
+        for _ in range(10):
+            report = sweep([row], tier_of=_always(TIER_ALERT), alert_dispatcher=alert)
+
+        assert alert.count == 0
+        [decision] = report.decisions
+        assert decision.action == "suppressed-baseline-red"
+        assert decision.escalated is False
+
+
+class TestIdleFleetRootNeverMisreportsNeverDispatched:
+    """#4561 acceptance #3: a root with real dispatch history (a PR,
+    assignments, several work/conflict-fix legs still under their own
+    retry budget) must never be asserted "never dispatched" just because
+    no episode happens to cover it this sweep — the literal
+    quadraui#4103/PR#4161 queue-alert wording this closes."""
+
+    def test_a_root_with_attempts_and_no_dispatch_failure_marker_is_not_never_dispatched(
+        self,
+    ) -> None:
+        """No episode covers this key, and the entry does not match
+        `is_unreachable_wait_shape` either (real attempts, no #2273
+        marker) — this fallback has no honest cause to report, so it
+        stays silent about the root entirely rather than guess "never
+        dispatched"."""
+        entry = QueueEntry(
+            repo="acme/widgets", issue=4103, state=STATE_BLOCKED, attempts=5,
+            last_reason="checks failed: fold_cost_a (failure)",
+        )
+
+        rows = idle_fleet_root_rows([entry], [])
+
+        assert rows == []
+
+    def test_a_root_with_no_shape_match_but_a_permanent_block_marker_still_alerts_honestly(
+        self,
+    ) -> None:
+        """The one case this fallback DOES still alert on without a
+        matching row/shape: the entry's own `last_reason` already names
+        a definitive permanent-block marker (#1844/#2019/#2972/#3522) —
+        honest enough to page on, never "never dispatched"."""
+        entry = QueueEntry(
+            repo="acme/widgets", issue=4105, state=STATE_BLOCKED, attempts=5,
+            last_reason="fix-round ceiling reached (#2972): giving up after 3 rounds",
+        )
+
+        [row] = idle_fleet_root_rows([entry], [])
+
+        assert row.cause == queue_diagnose.CAUSE_UNKNOWN
+        assert not any("never dispatched" in line for line in row.evidence)
+
+    def test_a_genuinely_wedged_dispatch_failure_root_still_classifies_correctly(
+        self,
+    ) -> None:
+        """Contrast: #4561 narrows the FALLBACK only — an entry that
+        genuinely matches `is_unreachable_wait_shape`'s dispatch-failure
+        branch (attempts spent, the #2273 "no assignment was ever
+        created" marker, no live episode either) still reaches
+        `classify_unreachable_wait_cause`'s real verdict."""
+        entry = QueueEntry(
+            repo="acme/widgets", issue=4104, state=STATE_BLOCKED, attempts=3,
+            last_reason=(
+                "retry exhausted: no assignment was ever created for this "
+                "run (attempt 3/3)"
+            ),
+        )
+
+        [row] = idle_fleet_root_rows([entry], [])
+
+        from coord.drive_queue import UNREACHABLE_WAIT_CAUSE_DISPATCH_FAILURE
+
+        assert row.cause == UNREACHABLE_WAIT_CAUSE_DISPATCH_FAILURE
+
+
 class TestSuppressedRowsStayPresentForClearAbsentRows:
     """#3761 review (blocking finding #1).
 

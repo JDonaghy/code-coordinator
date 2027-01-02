@@ -5020,6 +5020,129 @@ def base_workflow_cancelled_only_rerun(
         return False
 
 
+#: #4561 (quadraui#4103/PR#4161): the base-branch CI live verdict
+#: :func:`current_base_ci_verdict` reports, one per distinct
+#: push-triggered workflow walk. ``"green"`` — every latest run read a
+#: genuine green conclusion; the repo's persisted baseline-red streak is
+#: stale and must not suppress a row this sweep. ``"red"`` — at least one
+#: latest run's OWN jobs carry a real failure
+#: (`coord.merge_queue.base_branch_run_jobs_are_red`, never the
+#: cancelled-only false positive :func:`base_workflow_cancelled_only_rerun`
+#: already owns); *red_job_names* names the jobs that failed, so a caller
+#: can tell whether a SPECIFIC row's own failing checks are actually
+#: explained by this base failure rather than assuming any red base
+#: explains every red row. ``"unknown"`` — no usable config/CI store, no
+#: live runs, or a probe exception: the live read is inconclusive and
+#: must never be treated as ``"green"`` (a gate that cannot fail is no
+#: gate at all).
+BASE_CI_VERDICT_GREEN = "green"
+BASE_CI_VERDICT_RED = "red"
+BASE_CI_VERDICT_UNKNOWN = "unknown"
+
+
+def current_base_ci_verdict(
+    repo_name: str, config: Any,
+) -> tuple[str, frozenset[str], str | None]:
+    """Is *repo_name*'s default branch CURRENTLY green, red, or unreadable
+    right now (#4561) — never the PERSISTED ``baseline_red_streaks``
+    counter, which only remembers a PAST confirmed-red verdict and is
+    exactly the judgement #4561 found staying suppressed for 8+ hours
+    after the base had already recovered.
+
+    Unlike :func:`base_workflow_cancelled_only_rerun`'s tie-in to the
+    EXACT commit a streak's own local evidence names (`test_base_sha`),
+    this asks a simpler question that needs no such match: a streak
+    computed from stale evidence can never re-confirm itself against a
+    base that has since moved on, so "is the base green RIGHT NOW" is
+    answered against whatever the default branch's live CI reports today,
+    regardless of which commit the persisted streak was about.
+
+    Walks every distinct workflow's own latest push-triggered run on the
+    branch (the same ``latest_by_workflow`` shape
+    :func:`base_workflow_cancelled_only_rerun` uses, so the two never
+    disagree about which run is "latest" for the same push) and returns:
+
+    * :data:`BASE_CI_VERDICT_GREEN` only when EVERY one of those latest
+      runs completed with ``conclusion in (None, "success")`` — a
+      cancelled-only run (#4510's own shape) does NOT qualify as green
+      here; that reading is :func:`base_workflow_cancelled_only_rerun`'s
+      to make (and act on, via its own bounded rerun), never duplicated
+      here as a second, independent "is this actually red" opinion
+      (#2096: one question, one answer) that could disagree with it.
+    * :data:`BASE_CI_VERDICT_RED`, with the failing job names, the moment
+      any run's own jobs read genuinely red
+      (`coord.merge_queue.base_branch_run_jobs_are_red`).
+    * :data:`BASE_CI_VERDICT_UNKNOWN` (empty name set) for everything
+      else: no ``github``-configured repo, no CI store wiring, no live
+      runs returned, unreadable job data, or any exception — never
+      silently promoted to ``"green"``, which would relax a suppression
+      on evidence that was never actually read.
+
+    The third element is the base branch's current head SHA when this
+    could read one (``None`` otherwise) — carried through purely so a
+    caller escalating a still-red suppression can name the exact commit
+    it believes is red, without a second `gh` round trip for the same
+    answer.
+
+    Never raises: the same best-effort contract every other live-probe
+    classifier in this module holds.
+    """
+    try:
+        from coord import github_ops  # noqa: PLC0415
+        from coord.ci_store import build_ci_store  # noqa: PLC0415
+        from coord.merge_queue import base_branch_run_jobs_are_red  # noqa: PLC0415
+
+        repo_cfg = config.repo(repo_name) if config is not None else None
+        if repo_cfg is None or not getattr(repo_cfg, "github", None):
+            return BASE_CI_VERDICT_UNKNOWN, frozenset(), None
+
+        default_branch = getattr(repo_cfg, "default_branch", None) or "main"
+        base_head_sha = github_ops.get_branch_sha(repo_cfg.github, default_branch)
+        ci_cfg = config.ci_store
+        ci_store = build_ci_store(
+            ci_cfg.type or "github", host=ci_cfg.host, token_env=ci_cfg.token_env,
+        )
+        list_runs = getattr(ci_store, "list_runs_for_branch", None)
+        list_jobs = getattr(ci_store, "list_jobs_for_run", None)
+        if list_runs is None or list_jobs is None:
+            return BASE_CI_VERDICT_UNKNOWN, frozenset(), base_head_sha
+        runs = list_runs(repo_cfg.github, default_branch, event="push", limit=20) or []
+        if not runs:
+            return BASE_CI_VERDICT_UNKNOWN, frozenset(), base_head_sha
+
+        latest_by_workflow: dict[str, Any] = {}
+        for run in runs:
+            existing = latest_by_workflow.get(run.name)
+            if existing is None or (run.created_at or 0.0) > (existing.created_at or 0.0):
+                latest_by_workflow[run.name] = run
+
+        all_green = True
+        red_job_names: set[str] = set()
+        for run in latest_by_workflow.values():
+            if run.conclusion in (None, "success"):
+                continue
+            all_green = False
+            jobs = list_jobs(repo_cfg.github, run.run_id) or []
+            if not jobs:
+                # Unreadable job data for a non-green run — "can't tell"
+                # must never read as a confirmed red NAME, the same
+                # false-negative-safe posture `base_branch_run_jobs_are_red`
+                # itself documents for an empty job list.
+                continue
+            if base_branch_run_jobs_are_red(jobs):
+                red_job_names.update(
+                    j.name for j in jobs
+                    if j.conclusion not in (None, "success", "cancelled", "skipped", "neutral")
+                )
+        if red_job_names:
+            return BASE_CI_VERDICT_RED, frozenset(red_job_names), base_head_sha
+        if all_green:
+            return BASE_CI_VERDICT_GREEN, frozenset(), base_head_sha
+        return BASE_CI_VERDICT_UNKNOWN, frozenset(), base_head_sha
+    except Exception:  # noqa: BLE001 — best-effort; see docstring
+        return BASE_CI_VERDICT_UNKNOWN, frozenset(), None
+
+
 #: #4291: wires :func:`_ci_red_infra_rerun_bypass` into `coord.board_doctor.
 #: sweep`'s ``convergence_bypass`` hook, keyed by cause the same way
 #: :data:`AUTO_DISPATCHERS` is. Without this, a `CAUSE_CI_RED`/
