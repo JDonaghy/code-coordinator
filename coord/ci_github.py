@@ -11,6 +11,8 @@ one wasted retry, and the user will re-run ``coord merge`` anyway.
 
 from __future__ import annotations
 
+import dataclasses
+import json
 import re
 import subprocess
 import time
@@ -94,9 +96,18 @@ CI_FIX_LOG_MAX_LINES = 200
 CI_FIX_LOG_MAX_BYTES = 8192
 
 
-def _bound_log_excerpt(text: str) -> tuple[str, bool]:
-    """Truncate *text* to the last :data:`CI_FIX_LOG_MAX_LINES` lines AND
-    :data:`CI_FIX_LOG_MAX_BYTES` bytes, whichever is smaller (#3114).
+def _bound_log_excerpt(
+    text: str, *, max_lines: int = CI_FIX_LOG_MAX_LINES, max_bytes: int = CI_FIX_LOG_MAX_BYTES,
+) -> tuple[str, bool]:
+    """Truncate *text* to the last *max_lines* lines AND *max_bytes* bytes,
+    whichever is smaller (#3114).
+
+    *max_lines*/*max_bytes* default to :data:`CI_FIX_LOG_MAX_LINES`/
+    :data:`CI_FIX_LOG_MAX_BYTES` — every pre-#4566 call site that doesn't
+    pass them keeps the exact same single-check budget. A smaller override
+    lets :func:`build_ci_failure_details` divide that budget across
+    however many checks are failing at once, instead of spending the full
+    single-check budget once per check.
 
     Returns ``(excerpt, truncated)`` — *truncated* is ``True`` iff either
     bound actually cut something, so the caller can make the cut visible in
@@ -112,13 +123,13 @@ def _bound_log_excerpt(text: str) -> tuple[str, bool]:
     """
     lines = text.splitlines()
     truncated = False
-    if len(lines) > CI_FIX_LOG_MAX_LINES:
-        lines = lines[-CI_FIX_LOG_MAX_LINES:]
+    if len(lines) > max_lines:
+        lines = lines[-max_lines:]
         truncated = True
     excerpt = "\n".join(lines)
     encoded = excerpt.encode("utf-8", errors="replace")
-    if len(encoded) > CI_FIX_LOG_MAX_BYTES:
-        encoded = encoded[-CI_FIX_LOG_MAX_BYTES:]
+    if len(encoded) > max_bytes:
+        encoded = encoded[-max_bytes:]
         excerpt = encoded.decode("utf-8", errors="replace")
         truncated = True
     return excerpt, truncated
@@ -261,9 +272,17 @@ def _select_diagnostic_units(lines: list[str]) -> tuple[
     return annotation, rust_test_failure, rust_diag, warning
 
 
-def _extract_relevant_log_lines(text: str) -> tuple[str, bool, bool]:
+def _extract_relevant_log_lines(
+    text: str, *, max_lines: int = CI_FIX_LOG_MAX_LINES, max_bytes: int = CI_FIX_LOG_MAX_BYTES,
+) -> tuple[str, bool, bool]:
     """Select the diagnostic-relevant lines out of *text* (a job's full CI
     log) instead of bounding by tail position (#3245).
+
+    *max_lines*/*max_bytes* (#4566) default to the module-wide :data:`
+    CI_FIX_LOG_MAX_LINES`/:data:`CI_FIX_LOG_MAX_BYTES` constants, so every
+    pre-#4566 call renders byte-identical output; :func:`
+    build_ci_failure_details` passes a smaller per-check share of that
+    budget when several checks are failing at once.
 
     For any GitHub Actions job whose final step is a shell script, the tail
     is the runner echoing the script's own source plus post-job cleanup —
@@ -319,8 +338,8 @@ def _extract_relevant_log_lines(text: str) -> tuple[str, bool, bool]:
         candidate = kept + unit
         joined = "\n".join(candidate)
         if (
-            len(candidate) > CI_FIX_LOG_MAX_LINES
-            or len(joined.encode("utf-8", errors="replace")) > CI_FIX_LOG_MAX_BYTES
+            len(candidate) > max_lines
+            or len(joined.encode("utf-8", errors="replace")) > max_bytes
         ):
             truncated = True
             break
@@ -330,7 +349,9 @@ def _extract_relevant_log_lines(text: str) -> tuple[str, bool, bool]:
         # Even the single highest-priority unit alone exceeds the budget
         # (a pathologically long line) — show a bounded slice of it rather
         # than an empty excerpt next to `matched=True`.
-        excerpt, _ = _bound_log_excerpt("\n".join(units[0]))
+        excerpt, _ = _bound_log_excerpt(
+            "\n".join(units[0]), max_lines=max_lines, max_bytes=max_bytes,
+        )
         return excerpt, True, True
 
     return "\n".join(kept), truncated, True
@@ -355,6 +376,36 @@ def _failing_step(job: JobRun) -> JobStep | None:
     return next(
         (s for s in job.steps if s.conclusion not in (None, "success", "skipped", "neutral")),
         None,
+    )
+
+
+def _job_and_step_for_check(
+    ci_store: object, repo: str, check: "CheckRun",
+) -> tuple[JobRun | None, JobStep | None]:
+    """Resolve *check*'s matching job (by name, falling back to the sole job
+    on the run when none matched by name) and that job's failing step.
+
+    The one place :func:`build_ci_failure_detail` and :func:`
+    build_ci_failure_details` both resolve a check to a job/step — kept as
+    ONE function so the two can never drift on how that resolution works
+    (#2096).
+    """
+    job: JobRun | None = None
+    if check.run_id:
+        jobs = ci_store.list_jobs_for_run(repo, check.run_id) or []
+        job = next((j for j in jobs if j.name == check.name), None)
+        if job is None and len(jobs) == 1:
+            job = jobs[0]
+    step = _failing_step(job) if job is not None else None
+    return job, step
+
+
+def _run_url_for_check(repo: str, check: "CheckRun") -> str:
+    """*check*'s own link, or a synthesized run URL off ``check.run_id`` when
+    it has none — shared by :func:`build_ci_failure_detail` and :func:`
+    build_ci_failure_details` (#2096, see :func:`_job_and_step_for_check`)."""
+    return check.url or (
+        f"https://github.com/{repo}/actions/runs/{check.run_id}" if check.run_id else ""
     )
 
 
@@ -406,13 +457,7 @@ def build_ci_failure_detail(
         if not failed:
             return None
         check = next((c for c in failed if c.run_id), failed[0])
-        job: JobRun | None = None
-        if check.run_id:
-            jobs = ci_store.list_jobs_for_run(repo, check.run_id) or []
-            job = next((j for j in jobs if j.name == check.name), None)
-            if job is None and len(jobs) == 1:
-                job = jobs[0]
-        step = _failing_step(job) if job is not None else None
+        job, step = _job_and_step_for_check(ci_store, repo, check)
         log_excerpt = ""
         truncated = False
         no_diagnostics_matched = False
@@ -425,10 +470,7 @@ def build_ci_failure_detail(
             # from a plain empty/failed fetch, which leaves log_excerpt ""
             # with nothing to say beyond that (the pre-existing behaviour).
             no_diagnostics_matched = bool(raw_log) and not matched
-        run_url = check.url or (
-            f"https://github.com/{repo}/actions/runs/{check.run_id}"
-            if check.run_id else ""
-        )
+        run_url = _run_url_for_check(repo, check)
         # #4282: decide "did this job ever produce a verdict about the
         # code" from job/step METADATA (`is_verdictless_job`, #1892's own
         # two known never-assigned-a-runner/died-on-setup signatures),
@@ -452,6 +494,310 @@ def build_ci_failure_detail(
         # posture as `_ci_infra_reason`'s classification-only catch: a
         # throttled/rate-limited/malformed read here must degrade to "no
         # detail available", never block or delay the actual dispatch.
+        return None
+
+
+# #4566: a GitHub Actions log line is timestamp-prefixed
+# (`2026-05-24T12:34:56.1234567Z <content>`) — strip that prefix before
+# matching any of the group/shell/env markers below, which are otherwise
+# exact-text matches on `<content>` alone.
+_LOG_TS_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z\s?")
+
+# #4566: inside a `##[group]<step name>` / `##[endgroup]` block, GitHub
+# Actions prints the step's `env:` mapping (when non-empty) as this exact
+# two-space-indented `key: value` shape, one pair per line, immediately
+# after a bare `env:` line.
+_LOG_ENV_PAIR_RE = re.compile(r"^  (\S+):\s?(.*)$")
+
+
+def _strip_log_ts(line: str) -> str:
+    """Strip a GitHub Actions log line's leading ISO-8601 timestamp, if
+    present (#4566) — see :data:`_LOG_TS_PREFIX_RE`."""
+    return _LOG_TS_PREFIX_RE.sub("", line, count=1)
+
+
+def _extract_step_command(raw_log: str, step_name: str) -> tuple[str, str]:
+    """Best-effort extraction of the exact command GitHub Actions ran for
+    the step named *step_name*, straight out of *raw_log*'s own
+    ``##[group]<step name>`` / ``##[endgroup]`` block (#4566) — the same
+    text GitHub's own log viewer renders as that step's collapsed "Run ..."
+    section. Never reads the workflow YAML itself — this module has no
+    fetch path for that file at all, only the job's already-fetched log
+    text (:func:`coord.github_ops.get_job_log`).
+
+    For a ``run:`` step, GitHub always echoes inside that block, in order:
+    the command text itself (one or more lines), a ``shell: ...`` line,
+    then — only when the step's ``env:`` mapping is non-empty — a bare
+    ``env:`` line followed by indented ``  KEY: value`` pairs. A step with
+    no ``shell:`` line at all (a composite/``uses:`` action) has no single
+    command to show.
+
+    Returns ``(command, unavailable_reason)`` — exactly one is non-empty.
+    *command* is every env pair as a space-joined, sorted ``KEY=value``
+    prefix (ready to paste into a shell) followed by the command text;
+    *unavailable_reason* explains, in prose, why no command could be read
+    — a missing/empty log, no matching group header, or a step that isn't
+    a ``run:`` step — so a briefing can say so explicitly rather than
+    rendering nothing and leaving the gap silent.
+    """
+    if not raw_log:
+        return "", "no job log was fetched for this check"
+    if not step_name:
+        return "", "no failing step was identified for this check"
+    lines = [_strip_log_ts(ln) for ln in raw_log.splitlines()]
+    header = f"##[group]{step_name}"
+    start = next((i for i, ln in enumerate(lines) if ln.strip() == header), None)
+    if start is None:
+        return "", (
+            f"could not locate a log group for step {step_name!r} — no "
+            "matching `##[group]` header in the fetched log"
+        )
+    end = next(
+        (i for i in range(start + 1, len(lines)) if lines[i].strip() == "##[endgroup]"),
+        len(lines),
+    )
+    block = lines[start + 1 : end]
+
+    command_lines: list[str] = []
+    shell_idx: int | None = None
+    for i, ln in enumerate(block):
+        if ln.strip().startswith("shell:"):
+            shell_idx = i
+            break
+        command_lines.append(ln)
+    if shell_idx is None:
+        return "", (
+            f"step {step_name!r} is not a `run:` step (no `shell:` line in "
+            "its log group) — no command to reproduce"
+        )
+
+    command_text = "\n".join(ln for ln in command_lines if ln.strip())
+    if not command_text:
+        return "", f"step {step_name!r}'s log group had no command text"
+
+    env: dict[str, str] = {}
+    i = shell_idx + 1
+    if i < len(block) and block[i].strip() == "env:":
+        i += 1
+        while i < len(block):
+            match = _LOG_ENV_PAIR_RE.match(block[i])
+            if not match:
+                break
+            env[match.group(1)] = match.group(2)
+            i += 1
+
+    env_prefix = " ".join(f"{k}={v}" for k, v in sorted(env.items()))
+    command = f"{env_prefix} {command_text}" if env_prefix else command_text
+    return command, ""
+
+
+# #4566: total log-excerpt budget across EVERY failing check's excerpt in
+# :func:`build_ci_failure_details`, divided evenly by however many checks
+# are failing — a PR with several red checks at once must not multiply the
+# existing single-check :data:`CI_FIX_LOG_MAX_LINES`/:data:`
+# CI_FIX_LOG_MAX_BYTES` budget by however many of them there are. Floored
+# so the split never goes so low a single check's excerpt becomes useless.
+CI_FIX_MULTI_CHECK_LOG_MIN_LINES = 20
+CI_FIX_MULTI_CHECK_LOG_MIN_BYTES = 1024
+
+
+@dataclass
+class CIFailureCheckDetail:
+    """One failing check's structured detail for the multi-check ci-fix
+    briefing section (#4566) — everything :class:`coord.ci_store.
+    CIFailureDetail` carries for a single check, plus the exact command
+    GitHub Actions ran for the failing step.
+
+    A SEPARATE dataclass from ``CIFailureDetail`` rather than an extension
+    of it: ``CIFailureDetail`` is persisted byte-for-byte via ``coord.
+    ci_store.ci_failure_detail_to_json``/``_from_json``, a schema every
+    pre-#4566 caller of that pair already depends on (``coord.
+    board_doctor_policy``'s escalation messages, among others) — adding a
+    field there would silently change what those decode. This type's own
+    (de)serialization (:func:`ci_failure_check_details_to_json`/
+    :func:`ci_failure_check_details_from_json`) is new and additive,
+    never sharing that column's pre-existing schema.
+
+    ``command``/``command_unavailable_reason`` are mutually exclusive —
+    see :func:`_extract_step_command`, which fills both fields.
+    """
+
+    check_name: str
+    job_name: str = ""
+    step_name: str = ""
+    log_excerpt: str = ""
+    run_url: str = ""
+    truncated: bool = False
+    no_diagnostics_matched: bool = False
+    verdictless_job: bool = False
+    command: str = ""
+    command_unavailable_reason: str = ""
+
+
+def _build_one_check_detail(
+    ci_store: object, repo: str, check: "CheckRun", *, max_lines: int, max_bytes: int,
+) -> CIFailureCheckDetail:
+    """One failing check's enrichment for :func:`build_ci_failure_details`
+    (#4566) — resolves *check*'s job/step (:func:`_job_and_step_for_check`,
+    shared with :func:`build_ci_failure_detail`, #2096), fetches and
+    excerpts its log (bounded to *max_lines*/*max_bytes* — this check's
+    share of the briefing's total log budget), and extracts the failing
+    step's exact command (:func:`_extract_step_command`).
+    """
+    job, step = _job_and_step_for_check(ci_store, repo, check)
+    log_excerpt = ""
+    truncated = False
+    no_diagnostics_matched = False
+    command = ""
+    command_unavailable_reason = "no job on this run matched this check"
+    if job is not None and job.job_id:
+        raw_log = github_ops.get_job_log(repo, job.job_id)
+        log_excerpt, truncated, matched = _extract_relevant_log_lines(
+            raw_log, max_lines=max_lines, max_bytes=max_bytes,
+        )
+        no_diagnostics_matched = bool(raw_log) and not matched
+        command, command_unavailable_reason = _extract_step_command(
+            raw_log, step.name if step is not None else "",
+        )
+    elif job is not None:
+        command_unavailable_reason = "this job has no log id — command unavailable"
+    return CIFailureCheckDetail(
+        check_name=check.name,
+        job_name=job.name if job is not None else "",
+        step_name=step.name if step is not None else "",
+        log_excerpt=log_excerpt,
+        run_url=_run_url_for_check(repo, check),
+        truncated=truncated,
+        no_diagnostics_matched=no_diagnostics_matched,
+        verdictless_job=is_verdictless_job(check, job),
+        command=command,
+        command_unavailable_reason=command_unavailable_reason,
+    )
+
+
+def build_ci_failure_details(
+    ci_store: object, repo: str, pr_number: int,
+) -> list[CIFailureCheckDetail]:
+    """Structured detail for EVERY currently-failing check on
+    *repo*#*pr_number* (#4566) — the multi-check counterpart to
+    :func:`build_ci_failure_detail`, which deliberately describes only one
+    (see that function's own docstring). Built for the ci-fix briefing: a
+    worker facing several red required checks at once (quadraui#4120 was
+    exactly this shape — ``cargo package`` and ``readme_truth.rs`` both
+    red) needs every one named, with the exact command each failing step
+    ran, not just whichever check the single-check path happened to pick —
+    or it spends its own turns re-deriving commands and flags the
+    coordinator could already read off the fetched logs.
+
+    Same best-effort posture as :func:`build_ci_failure_detail` throughout:
+    returns ``[]`` when there is no completed failing check or the initial
+    ``list_checks_for_pr`` read itself raises. A PER-CHECK enrichment
+    failure (a throttled log fetch, malformed job data, ...) degrades that
+    one check to whatever :func:`_build_one_check_detail` read before the
+    failure — never drops it from the list and never takes down the rest,
+    since the whole point of this function is naming every failing check,
+    not just the ones that happened to enrich cleanly.
+
+    The existing single-check log-excerpt budget (:data:`CI_FIX_LOG_MAX_
+    LINES`/:data:`CI_FIX_LOG_MAX_BYTES`, #3114) is divided evenly across
+    however many checks are failing (floored at :data:`CI_FIX_MULTI_CHECK_
+    LOG_MIN_LINES`/:data:`CI_FIX_MULTI_CHECK_LOG_MIN_BYTES`) so a PR with
+    many red checks doesn't multiply that budget by however many there are.
+    """
+    try:
+        checks = ci_store.list_checks_for_pr(repo, pr_number)
+        failed = failed_checks(checks)
+    except Exception:  # noqa: BLE001 — best-effort, see docstring
+        return []
+    if not failed:
+        return []
+    max_lines = max(CI_FIX_MULTI_CHECK_LOG_MIN_LINES, CI_FIX_LOG_MAX_LINES // len(failed))
+    max_bytes = max(CI_FIX_MULTI_CHECK_LOG_MIN_BYTES, CI_FIX_LOG_MAX_BYTES // len(failed))
+    results: list[CIFailureCheckDetail] = []
+    for check in failed:
+        try:
+            results.append(
+                _build_one_check_detail(
+                    ci_store, repo, check, max_lines=max_lines, max_bytes=max_bytes,
+                )
+            )
+        except Exception:  # noqa: BLE001 — one check's enrichment failing
+            # must never drop it from the roster (the whole point of this
+            # function, #4566) or take down the rest.
+            results.append(CIFailureCheckDetail(check_name=check.name))
+    return results
+
+
+def primary_check_detail(details: list[CIFailureCheckDetail]) -> CIFailureCheckDetail | None:
+    """Pick the single most-useful entry out of :func:`build_ci_failure_
+    details`' roster — the first entry that actually resolved a job (so it
+    carries something beyond a bare check name), falling back to the first
+    entry period, or ``None`` for an empty roster (#4566).
+
+    Backs the triage/escalation call sites that still want ONE primary
+    piece of evidence (mirroring :func:`build_ci_failure_detail`'s own
+    "richest first" check selection) without a second network fetch —
+    :func:`build_ci_failure_details` already enriched every candidate.
+    """
+    if not details:
+        return None
+    return next((d for d in details if d.job_name or d.log_excerpt), details[0])
+
+
+def check_detail_to_failure_detail(detail: CIFailureCheckDetail) -> CIFailureDetail:
+    """Narrow a :class:`CIFailureCheckDetail` down to the fields
+    :class:`coord.ci_store.CIFailureDetail` has (#4566) — lets a caller
+    that already has the richer multi-check roster (:func:`
+    build_ci_failure_details`) feed the single-check APIs
+    (:func:`coord.ci_fix.triage_ci_failure` and friends) without a second
+    fetch, and without those APIs needing to know the multi-check type
+    exists at all.
+    """
+    return CIFailureDetail(
+        check_name=detail.check_name,
+        job_name=detail.job_name,
+        step_name=detail.step_name,
+        log_excerpt=detail.log_excerpt,
+        run_url=detail.run_url,
+        truncated=detail.truncated,
+        no_diagnostics_matched=detail.no_diagnostics_matched,
+        verdictless_job=detail.verdictless_job,
+    )
+
+
+def ci_failure_check_details_to_json(details: list[CIFailureCheckDetail]) -> str:
+    """Serialize *details* for ``QueuedMerge.ci_fix_detail_json`` (#4566) —
+    the multi-check counterpart to ``coord.ci_store.
+    ci_failure_detail_to_json``, sharing that SAME free-form text column
+    (nothing at the DB layer is tied to either schema) rather than adding a
+    new one — ``coord.commands.merge._dispatch_ci_fixes`` is the column's
+    only reader/writer outside generic DB plumbing, so repointing it at
+    this schema is safe. An empty list (never produced by a genuine fetch,
+    see :func:`build_ci_failure_details`'s own `[]`-vs-`None` distinction
+    in its caller) still round-trips correctly.
+    """
+    return json.dumps([dataclasses.asdict(d) for d in details])
+
+
+def ci_failure_check_details_from_json(raw: str | None) -> list[CIFailureCheckDetail] | None:
+    """Inverse of :func:`ci_failure_check_details_to_json`. Fails soft:
+    missing/malformed/unexpected JSON (including a pre-#4566 cached
+    single-``CIFailureDetail`` row, whose ``{...}`` shape is not a JSON
+    list at all) decodes to ``None`` — "no cached roster" — rather than
+    raising, the same best-effort posture :func:`coord.ci_store.
+    ci_failure_detail_from_json` already takes for its own schema.
+    """
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, list):
+        return None
+    try:
+        return [CIFailureCheckDetail(**item) for item in data]
+    except TypeError:
         return None
 
 

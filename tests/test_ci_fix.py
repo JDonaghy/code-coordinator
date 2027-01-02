@@ -321,6 +321,110 @@ class TestBuildBriefingWithDetail:
         assert "no diagnostic lines matched" in briefing.lower()
 
 
+class TestBuildBriefingWithDetails:
+    """#4566: the multi-check roster names EVERY currently-failing check,
+    each with the exact command its failing step ran — not just whichever
+    one check the single-``detail`` path happened to pick (quadraui#4120's
+    own shape: ``cargo package`` and ``readme_truth.rs`` both red at once,
+    and the fix leg never ran either command CI actually failed on)."""
+
+    def test_no_details_is_byte_identical_to_pre_4566(self) -> None:
+        detail = CIFailureDetail(
+            check_name="lint", job_name="lint", step_name="Run lint",
+            log_excerpt="boom", run_url="https://github.com/acme/api/actions/runs/1",
+        )
+        with_empty = build_ci_fix_briefing(
+            entry=_entry(), checks_summary="x", attempt=1, detail=detail, details=(),
+        )
+        without_param = build_ci_fix_briefing(
+            entry=_entry(), checks_summary="x", attempt=1, detail=detail,
+        )
+        assert with_empty == without_param
+
+    def test_two_failing_checks_both_named_each_with_own_command(self) -> None:
+        from coord.ci_github import CIFailureCheckDetail
+
+        details = [
+            CIFailureCheckDetail(
+                check_name="cargo package (build verification)",
+                job_name="cargo package (build verification)",
+                step_name="Run cargo package",
+                run_url="https://github.com/acme/api/actions/runs/111",
+                command="RUSTFLAGS=-D warnings cargo package",
+            ),
+            CIFailureCheckDetail(
+                check_name="readme_truth.rs (version-string guard)",
+                job_name="readme_truth.rs (version-string guard)",
+                step_name="Run readme_truth test",
+                run_url="https://github.com/acme/api/actions/runs/222",
+                command="cargo test -p quadraui --test readme_truth",
+            ),
+        ]
+        briefing = build_ci_fix_briefing(
+            entry=_entry(), checks_summary="checks failed: a, b", attempt=1,
+            details=details,
+        )
+        assert "cargo package (build verification)" in briefing
+        assert "readme_truth.rs (version-string guard)" in briefing
+        assert "RUSTFLAGS=-D warnings cargo package" in briefing
+        assert "cargo test -p quadraui --test readme_truth" in briefing
+        assert "2 checks failing" in briefing
+        # #4566 acceptance: the worker is told to run each listed command.
+        assert "Run EVERY command listed" in briefing
+
+    def test_command_unavailable_reason_rendered_explicitly(self) -> None:
+        """#4566 acceptance: a check whose command couldn't be read says so
+        in the briefing rather than leaving the gap silent."""
+        from coord.ci_github import CIFailureCheckDetail
+
+        details = [
+            CIFailureCheckDetail(
+                check_name="lint", job_name="lint", step_name="Run lint",
+                command_unavailable_reason="no matching ##[group] header in the fetched log",
+            ),
+        ]
+        briefing = build_ci_fix_briefing(
+            entry=_entry(), checks_summary="x", attempt=1, details=details,
+        )
+        assert "Command unavailable" in briefing
+        assert "no matching ##[group] header" in briefing
+
+    def test_details_supersedes_single_detail(self) -> None:
+        """When both *detail* and *details* are given, the multi-check
+        section renders — never both sections stacked."""
+        from coord.ci_github import CIFailureCheckDetail
+
+        detail = CIFailureDetail(check_name="old-single-check", job_name="old-single-check")
+        details = [CIFailureCheckDetail(check_name="new-multi-check", job_name="new-multi-check")]
+        briefing = build_ci_fix_briefing(
+            entry=_entry(), checks_summary="x", attempt=1, detail=detail, details=details,
+        )
+        assert "new-multi-check" in briefing
+        assert "old-single-check" not in briefing
+
+    def test_total_briefing_size_stays_bounded_with_many_failing_checks(self) -> None:
+        """#4566 acceptance: rendering many failing checks must not blow
+        past a reasonable multiple of the existing single-check budget."""
+        from coord.ci_github import CI_FIX_LOG_MAX_BYTES, CIFailureCheckDetail
+
+        n = 12
+        details = [
+            CIFailureCheckDetail(
+                check_name=f"check-{i}", job_name=f"check-{i}",
+                step_name=f"Run step {i}",
+                log_excerpt="##[error]failure\n" * 50,
+            )
+            for i in range(n)
+        ]
+        briefing = build_ci_fix_briefing(
+            entry=_entry(), checks_summary="x", attempt=1, details=details,
+        )
+        # Generous bound: comfortably below "N times the single-check
+        # budget", which is what an un-divided per-check excerpt budget
+        # would have produced.
+        assert len(briefing.encode("utf-8")) < n * CI_FIX_LOG_MAX_BYTES // 2
+
+
 class TestBuildBriefingWithIssueBody:
     """#3456: the CI-fix briefing must carry the issue body — the only way
     an operator's diagnosis (recorded on the issue after reading the real
@@ -2040,6 +2144,62 @@ class TestDispatchCiFixesWithCiStore:
             )
             second_detail = dispatch.call_args.kwargs["detail"]
             assert second_detail == first_detail
+
+    def test_two_failing_checks_forwards_a_roster_and_caches_it(
+        self, two_machine_config: Config, coord_db,
+    ) -> None:
+        """#4566: `_dispatch_ci_fixes` threads the FULL multi-check roster
+        into `dispatch_ci_fix`'s `details=` kwarg — not just one check —
+        and caches it across ticks the same way the #3114 single-detail
+        cache already did."""
+        from coord.commands import merge as merge_cmd
+        from coord.state import save_board
+
+        board = Board()
+        board.completed.append(_work_assignment())
+        save_board(board)
+
+        entry = _entry()
+        entry.branch_head_sha = "deadbeef"
+        check_a = _failed_check(name="check-a", run_id="111")
+        check_b = _failed_check(name="check-b", run_id="222")
+        job_a = JobRun(
+            name=check_a.name, conclusion="failure", runner_name="r",
+            steps=[JobStep(name="Run a", conclusion="failure")], job_id="aaa",
+        )
+        job_b = JobRun(
+            name=check_b.name, conclusion="failure", runner_name="r",
+            steps=[JobStep(name="Run b", conclusion="failure")], job_id="bbb",
+        )
+        ci_store = _StubCiStoreForDetail(
+            checks=[check_a, check_b], jobs_by_run={"111": [job_a], "222": [job_b]},
+        )
+
+        with patch(
+            "coord.ci_github.github_ops.get_job_log", return_value="##[error]boom\n",
+        ) as get_log, patch(
+            "coord.ci_fix.dispatch_ci_fix", return_value=None,
+        ) as dispatch:
+            events = [MergeEvent(entry, "checks_failed", entry.error or "")]
+            merge_cmd._dispatch_ci_fixes(
+                events, two_machine_config, ci_store, dry_run=False,
+            )
+            first_details = dispatch.call_args.kwargs["details"]
+            assert [d.check_name for d in first_details] == [check_a.name, check_b.name]
+            assert get_log.call_count == 2
+
+            # Tick 2: same still-failing SHA — reuse the cached roster,
+            # never re-fetch either check's log.
+            events = [MergeEvent(entry, "checks_failed", entry.error or "")]
+            merge_cmd._dispatch_ci_fixes(
+                events, two_machine_config, ci_store, dry_run=False,
+            )
+            assert get_log.call_count == 2, (
+                "a repeat tick against the same still-failing SHA must "
+                "reuse the cached roster, not re-fetch either check's log"
+            )
+            second_details = dispatch.call_args.kwargs["details"]
+            assert second_details == first_details
 
 
 # ── #3456: excerpt selection prefers the failing rust test over the ─────────

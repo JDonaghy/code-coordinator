@@ -28,10 +28,19 @@ from coord import github_ops
 from coord.ci_github import (
     CI_FIX_LOG_MAX_BYTES,
     CI_FIX_LOG_MAX_LINES,
+    CI_FIX_MULTI_CHECK_LOG_MIN_BYTES,
+    CI_FIX_MULTI_CHECK_LOG_MIN_LINES,
+    CIFailureCheckDetail,
     GitHubCi,
     _bound_log_excerpt,
     _extract_relevant_log_lines,
+    _extract_step_command,
     build_ci_failure_detail,
+    build_ci_failure_details,
+    check_detail_to_failure_detail,
+    ci_failure_check_details_from_json,
+    ci_failure_check_details_to_json,
+    primary_check_detail,
 )
 from coord.ci_store import CheckRun, JobRun, JobStep
 
@@ -435,3 +444,302 @@ class TestBuildCiFailureDetail:
                 return []
 
         assert build_ci_failure_detail(_RaisingCiStore(), "acme/api", 42) is None
+
+
+# ── #4566: command extraction + multi-check failure detail ─────────────────
+
+
+def _group_log(
+    step_name: str, command: str, *, env: dict[str, str] | None = None,
+    extra_after: str = "",
+) -> str:
+    """Build a synthetic GitHub Actions job log containing exactly one
+    `##[group]<step_name>` / `##[endgroup]` block for *step_name*, shaped
+    the way GitHub's own log viewer renders a `run:` step (#4566) — a
+    timestamp-prefixed command line, a `shell:` line, then (only when
+    *env* is given) a bare `env:` line followed by indented pairs."""
+    ts = "2026-05-24T12:34:56.0000000Z"
+    lines = [f"{ts} ##[group]{step_name}", f"{ts} {command}", f"{ts} shell: /bin/bash -e {{0}}"]
+    if env:
+        lines.append(f"{ts} env:")
+        for k, v in env.items():
+            lines.append(f"{ts}   {k}: {v}")
+    lines.append(f"{ts} ##[endgroup]")
+    if extra_after:
+        lines.append(f"{ts} {extra_after}")
+    return "\n".join(lines) + "\n"
+
+
+class TestExtractStepCommand:
+    def test_extracts_command_and_env(self) -> None:
+        log = _group_log("Run cargo package", "cargo package", env={"RUSTFLAGS": "-D warnings"})
+        command, reason = _extract_step_command(log, "Run cargo package")
+        assert reason == ""
+        assert command == "RUSTFLAGS=-D warnings cargo package"
+
+    def test_extracts_command_with_no_env(self) -> None:
+        log = _group_log("Run cargo test", "cargo test -p foo --features bar")
+        command, reason = _extract_step_command(log, "Run cargo test")
+        assert reason == ""
+        assert command == "cargo test -p foo --features bar"
+
+    def test_missing_group_header_reports_unavailable(self) -> None:
+        log = _group_log("Run cargo package", "cargo package")
+        command, reason = _extract_step_command(log, "Run something else")
+        assert command == ""
+        assert "could not locate a log group" in reason
+
+    def test_non_run_step_has_no_shell_line_reports_unavailable(self) -> None:
+        ts = "2026-05-24T12:34:56.0000000Z"
+        log = (
+            f"{ts} ##[group]Run actions/checkout@v4\n"
+            f"{ts} with:\n"
+            f"{ts}   fetch-depth: 0\n"
+            f"{ts} ##[endgroup]\n"
+        )
+        command, reason = _extract_step_command(log, "Run actions/checkout@v4")
+        assert command == ""
+        assert "not a `run:` step" in reason
+
+    def test_empty_log_reports_unavailable(self) -> None:
+        command, reason = _extract_step_command("", "Run cargo package")
+        assert command == ""
+        assert reason == "no job log was fetched for this check"
+
+    def test_no_step_name_reports_unavailable(self) -> None:
+        log = _group_log("Run cargo package", "cargo package")
+        command, reason = _extract_step_command(log, "")
+        assert command == ""
+        assert reason == "no failing step was identified for this check"
+
+
+def _check(*, name: str, run_id: str) -> CheckRun:
+    return CheckRun(
+        name=name, status="completed", conclusion="failure",
+        url=f"https://github.com/acme/api/actions/runs/{run_id}",
+        run_id=run_id, started_at=None, completed_at=None,
+    )
+
+
+class _MultiStubCiStore:
+    """Like `_StubCiStore` above, but usable for a multi-check roster."""
+
+    def __init__(self, checks: list[CheckRun], jobs_by_run: dict[str, list[JobRun]]) -> None:
+        self._checks = checks
+        self._jobs_by_run = jobs_by_run
+
+    def list_checks_for_pr(self, repo: str, number: int) -> list[CheckRun]:
+        return self._checks
+
+    def list_jobs_for_run(self, repo: str, run_id: str) -> list[JobRun]:
+        return self._jobs_by_run.get(run_id, [])
+
+
+class TestBuildCiFailureDetails:
+    def test_no_failed_checks_returns_empty_list(self) -> None:
+        passing = CheckRun(
+            name="lint", status="completed", conclusion="success",
+            url="", run_id="1", started_at=None, completed_at=None,
+        )
+        store = _MultiStubCiStore(checks=[passing], jobs_by_run={})
+        assert build_ci_failure_details(store, "acme/api", 42) == []
+
+    def test_checks_read_failure_returns_empty_list_not_raises(self) -> None:
+        class _RaisingCiStore:
+            def list_checks_for_pr(self, repo: str, number: int) -> list[CheckRun]:
+                raise RuntimeError("gh throttled")
+
+            def list_jobs_for_run(self, repo: str, run_id: str) -> list[JobRun]:
+                return []
+
+        assert build_ci_failure_details(_RaisingCiStore(), "acme/api", 42) == []
+
+    def test_two_failing_checks_both_named_each_with_own_command(self) -> None:
+        """#4566 acceptance: a PR with two failing checks yields a roster
+        naming BOTH, each carrying the exact command its own failing step
+        ran — quadraui#4120's own shape (`cargo package` and
+        `readme_truth.rs` red at once)."""
+        check_a = _check(name="cargo package (build verification)", run_id="111")
+        check_b = _check(name="readme_truth.rs (version-string guard)", run_id="222")
+        job_a = JobRun(
+            name=check_a.name, conclusion="failure", runner_name="r",
+            steps=[JobStep(name="Run cargo package", conclusion="failure")],
+            job_id="aaa",
+        )
+        job_b = JobRun(
+            name=check_b.name, conclusion="failure", runner_name="r",
+            steps=[JobStep(name="Run readme_truth test", conclusion="failure")],
+            job_id="bbb",
+        )
+        store = _MultiStubCiStore(
+            checks=[check_a, check_b],
+            jobs_by_run={"111": [job_a], "222": [job_b]},
+        )
+        logs = {
+            "aaa": _group_log(
+                "Run cargo package", "cargo package", env={"RUSTFLAGS": "-D warnings"},
+                extra_after="##[error]package verification failed",
+            ),
+            "bbb": _group_log(
+                "Run readme_truth test", "cargo test -p quadraui --test readme_truth",
+                extra_after="##[error]version string mismatch",
+            ),
+        }
+
+        def _fake_get_job_log(repo: str, job_id: str) -> str:
+            return logs[job_id]
+
+        with patch("coord.ci_github.github_ops.get_job_log", side_effect=_fake_get_job_log):
+            details = build_ci_failure_details(store, "acme/api", 42)
+
+        assert [d.check_name for d in details] == [check_a.name, check_b.name]
+        assert details[0].command == "RUSTFLAGS=-D warnings cargo package"
+        assert details[0].command_unavailable_reason == ""
+        assert details[1].command == "cargo test -p quadraui --test readme_truth"
+        assert details[1].command_unavailable_reason == ""
+
+    def test_command_unavailable_reason_set_when_command_cannot_be_read(self) -> None:
+        """#4566 acceptance: a failing check whose command can't be read
+        produces an explicit "unavailable" reason instead of a silent gap."""
+        check = _check(name="lint", run_id="111")
+        job = JobRun(
+            name=check.name, conclusion="failure", runner_name="r",
+            steps=[JobStep(name="Run lint", conclusion="failure")],
+            job_id="aaa",
+        )
+        store = _MultiStubCiStore(checks=[check], jobs_by_run={"111": [job]})
+
+        # The log has no `##[group]Run lint` block at all — e.g. a log
+        # fetch that returned something unrelated/truncated.
+        with patch(
+            "coord.ci_github.github_ops.get_job_log",
+            return_value="some other unrelated output\n",
+        ):
+            details = build_ci_failure_details(store, "acme/api", 42)
+
+        assert len(details) == 1
+        assert details[0].command == ""
+        assert details[0].command_unavailable_reason != ""
+
+    def test_one_check_enrichment_failure_does_not_drop_others(self) -> None:
+        """Best-effort per-check: one check's log fetch raising must not
+        drop it from the roster or take down the other, still-enrichable
+        checks (#4566)."""
+        check_a = _check(name="broken", run_id="111")
+        check_b = _check(name="ok", run_id="222")
+        job_a = JobRun(
+            name=check_a.name, conclusion="failure", runner_name="r",
+            steps=[JobStep(name="Run broken", conclusion="failure")], job_id="aaa",
+        )
+        job_b = JobRun(
+            name=check_b.name, conclusion="failure", runner_name="r",
+            steps=[JobStep(name="Run ok", conclusion="failure")], job_id="bbb",
+        )
+        store = _MultiStubCiStore(
+            checks=[check_a, check_b], jobs_by_run={"111": [job_a], "222": [job_b]},
+        )
+
+        def _fake_get_job_log(repo: str, job_id: str) -> str:
+            if job_id == "aaa":
+                raise RuntimeError("gh throttled")
+            return _group_log("Run ok", "cargo test")
+
+        with patch("coord.ci_github.github_ops.get_job_log", side_effect=_fake_get_job_log):
+            details = build_ci_failure_details(store, "acme/api", 42)
+
+        assert [d.check_name for d in details] == [check_a.name, check_b.name]
+        assert details[0].command == ""
+        assert details[1].command == "cargo test"
+
+    def test_total_log_budget_stays_bounded_with_many_failing_checks(self) -> None:
+        """#4566 acceptance: the per-check log-excerpt budget shrinks as
+        more checks fail, so a PR with many red checks doesn't multiply
+        the single-check #3114 budget by however many there are."""
+        n = 10
+        checks = [_check(name=f"check-{i}", run_id=str(i)) for i in range(n)]
+        jobs_by_run = {
+            str(i): [
+                JobRun(
+                    name=f"check-{i}", conclusion="failure", runner_name="r",
+                    steps=[JobStep(name=f"Run step {i}", conclusion="failure")],
+                    job_id=f"job-{i}",
+                )
+            ]
+            for i in range(n)
+        }
+        store = _MultiStubCiStore(checks=checks, jobs_by_run=jobs_by_run)
+        # Every log carries far more `##[error]` lines than the per-check
+        # share of the budget could ever hold.
+        noisy_log = "\n".join(f"##[error]failure line {i}" for i in range(500)) + "\n"
+
+        with patch("coord.ci_github.github_ops.get_job_log", return_value=noisy_log):
+            details = build_ci_failure_details(store, "acme/api", 42)
+
+        assert len(details) == n
+        total_bytes = sum(len(d.log_excerpt.encode("utf-8")) for d in details)
+        # Divided across 10 checks, bounded below by the per-check floor —
+        # never anywhere near 10x the single-check CI_FIX_LOG_MAX_BYTES cap.
+        assert total_bytes <= CI_FIX_LOG_MAX_BYTES + n * CI_FIX_MULTI_CHECK_LOG_MIN_BYTES
+        for d in details:
+            assert len(d.log_excerpt.encode("utf-8")) <= CI_FIX_MULTI_CHECK_LOG_MIN_BYTES
+            assert len(d.log_excerpt.splitlines()) <= CI_FIX_MULTI_CHECK_LOG_MIN_LINES
+
+
+class TestPrimaryCheckDetail:
+    def test_empty_list_returns_none(self) -> None:
+        assert primary_check_detail([]) is None
+
+    def test_picks_first_enriched_entry(self) -> None:
+        bare = CIFailureCheckDetail(check_name="bare")
+        enriched = CIFailureCheckDetail(check_name="enriched", job_name="Job")
+        assert primary_check_detail([bare, enriched]) is enriched
+
+    def test_falls_back_to_first_when_none_enriched(self) -> None:
+        first = CIFailureCheckDetail(check_name="first")
+        second = CIFailureCheckDetail(check_name="second")
+        assert primary_check_detail([first, second]) is first
+
+
+class TestCheckDetailToFailureDetail:
+    def test_narrows_to_ci_failure_detail_fields(self) -> None:
+        detail = CIFailureCheckDetail(
+            check_name="Test", job_name="Test", step_name="Run tests",
+            log_excerpt="boom", run_url="https://example/run/1", truncated=True,
+            no_diagnostics_matched=False, verdictless_job=False,
+            command="cargo test", command_unavailable_reason="",
+        )
+        converted = check_detail_to_failure_detail(detail)
+        assert converted.check_name == "Test"
+        assert converted.job_name == "Test"
+        assert converted.step_name == "Run tests"
+        assert converted.log_excerpt == "boom"
+        assert converted.run_url == "https://example/run/1"
+        assert converted.truncated is True
+
+
+class TestCiFailureCheckDetailsJson:
+    def test_roundtrips_a_populated_list(self) -> None:
+        details = [
+            CIFailureCheckDetail(check_name="a", command="cargo package"),
+            CIFailureCheckDetail(check_name="b", command_unavailable_reason="no log"),
+        ]
+        raw = ci_failure_check_details_to_json(details)
+        assert ci_failure_check_details_from_json(raw) == details
+
+    def test_empty_list_roundtrips(self) -> None:
+        raw = ci_failure_check_details_to_json([])
+        assert ci_failure_check_details_from_json(raw) == []
+
+    def test_none_and_empty_raw_decode_to_none(self) -> None:
+        assert ci_failure_check_details_from_json(None) is None
+        assert ci_failure_check_details_from_json("") is None
+
+    def test_malformed_json_fails_soft_to_none(self) -> None:
+        assert ci_failure_check_details_from_json("{not json") is None
+
+    def test_pre_4566_single_detail_object_decodes_to_none(self) -> None:
+        """A pre-#4566 cached `CIFailureDetail` row is a JSON OBJECT, not a
+        list — must fail soft, not raise, when read by the new decoder."""
+        assert ci_failure_check_details_from_json(
+            '{"check_name": "Test", "job_name": "Test"}',
+        ) is None

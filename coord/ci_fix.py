@@ -82,6 +82,7 @@ import httpx
 
 from coord import github_ops
 from coord.board_doctor_policy import _triage_tier_enabled
+from coord.ci_github import CIFailureCheckDetail
 from coord.ci_store import CIFailureDetail
 from coord.config import Config
 from coord.dispatch import AGENT_PORT
@@ -611,6 +612,72 @@ def _format_ci_failure_detail(detail: CIFailureDetail) -> list[str]:
     return lines
 
 
+def _format_ci_failure_details(details: "Sequence[CIFailureCheckDetail]") -> list[str]:
+    """Render EVERY failing check in *details* into briefing lines (#4566)
+    — the multi-check counterpart to :func:`_format_ci_failure_detail`,
+    which names only one check even when several are red at once (see that
+    function's own docstring). quadraui#4120 was exactly this shape: two
+    required checks (``cargo package`` and ``readme_truth.rs``) were red
+    simultaneously, the single-check section named only one of them, and
+    the fix leg spent 34 `cargo` invocations across feature-set guesses
+    rather than ever running the two commands CI actually ran.
+
+    Each check gets its own subsection: the failing job/step, the run URL,
+    the bounded log excerpt (:func:`coord.ci_github.build_ci_failure_
+    details` divides the existing single-check budget across however many
+    checks are failing), and — new in #4566 — the EXACT command GitHub
+    Actions ran for the failing step (env flags like ``RUSTFLAGS`` included,
+    read straight off the job's own log header), so a worker can reproduce
+    each failure locally before pushing instead of guessing the command/
+    feature-flag matrix from the check name alone. A check whose command
+    couldn't be read says so explicitly (``command_unavailable_reason``)
+    rather than leaving the gap silent.
+    """
+    lines: list[str] = [
+        f"## CI failure detail ({len(details)} check"
+        f"{'s' if len(details) != 1 else ''} failing)",
+        "",
+    ]
+    for detail in details:
+        lines.append(f"### {detail.check_name}")
+        if detail.job_name:
+            lines.append(f"Failing job: {detail.job_name}")
+        if detail.step_name:
+            lines.append(f"Failing step: {detail.step_name}")
+        if detail.run_url:
+            lines.append(f"Run: {detail.run_url}")
+        if detail.command:
+            lines.append("")
+            lines.append("Run this locally before pushing — the exact command CI ran:")
+            lines.append("```")
+            lines.append(detail.command)
+            lines.append("```")
+        elif detail.command_unavailable_reason:
+            lines.append("")
+            lines.append(f"Command unavailable: {detail.command_unavailable_reason}")
+        if detail.log_excerpt:
+            lines.append("")
+            lines.append(
+                "Log excerpt (diagnostic lines extracted by relevance, not "
+                "position — truncated further by the excerpt budget):"
+                if detail.truncated
+                else "Log excerpt (diagnostic lines extracted by relevance, not position):"
+            )
+            lines.append("```")
+            lines.append(detail.log_excerpt)
+            lines.append("```")
+        elif detail.no_diagnostics_matched:
+            lines.append("")
+            if detail.run_url:
+                lines.append(
+                    f"No diagnostic lines matched; full log at {detail.run_url}"
+                )
+            else:
+                lines.append("No diagnostic lines matched.")
+        lines.append("")
+    return lines
+
+
 # #3456: cap on the issue body threaded into a ci-fix briefing. Large
 # enough that a typical issue description plus an operator's follow-up
 # diagnosis both fit without truncation in the common case — only a
@@ -691,6 +758,7 @@ def build_ci_fix_briefing(
     checks_summary: str,
     attempt: int,
     detail: CIFailureDetail | None = None,
+    details: "Sequence[CIFailureCheckDetail]" = (),
     issue_body: str | None = None,
     sealed_paths: Sequence[str] = (),
     triage_diagnosis: str | None = None,
@@ -703,6 +771,18 @@ def build_ci_fix_briefing(
     empty of anything beyond the check name (see :func:`_detail_has_content`),
     the briefing is byte-identical to before #3114, still carrying
     ``checks_summary``.
+
+    *details* (#4566) is the multi-check roster :func:`coord.ci_github.
+    build_ci_failure_details` fetches at dispatch time — one entry per
+    CURRENTLY-failing required check, each carrying the exact command
+    GitHub Actions ran for its failing step. When non-empty, this SUPERSEDES
+    *detail* for rendering (:func:`_format_ci_failure_details` replaces
+    :func:`_format_ci_failure_detail`'s single-check section) — *detail* is
+    still accepted and still used for triage
+    (``coord.commands.merge._dispatch_ci_fixes`` derives it from the same
+    roster so the two can never disagree). Empty (the default) leaves the
+    briefing byte-identical to before #4566, still rendering *detail* alone
+    when present.
 
     *issue_body* (#3456) is the issue's current body, fetched by
     :func:`_fetch_issue_body` at dispatch time — optional and additive,
@@ -741,7 +821,9 @@ def build_ci_fix_briefing(
     ]
     if issue_body is not None and issue_body.strip():
         lines.extend(_format_issue_body(issue_body))
-    if detail is not None and _detail_has_content(detail):
+    if details:
+        lines.extend(_format_ci_failure_details(details))
+    elif detail is not None and _detail_has_content(detail):
         lines.extend(_format_ci_failure_detail(detail))
     if triage_diagnosis is not None and triage_diagnosis.strip():
         lines += [
@@ -796,6 +878,22 @@ def build_ci_fix_briefing(
         "issue, and do not skip/xfail the failing test unless the test "
         "itself is proven wrong.",
     ]
+    # #4566: every command named under "## CI failure detail" above is the
+    # EXACT command the corresponding check ran in CI (flags and env
+    # included) — inserted right after the rebase step, before the generic
+    # "reproduce if covered" step, since running these specific commands IS
+    # the most direct way to reproduce every currently-failing check.
+    if any(d.command for d in details):
+        steps.insert(
+            2,
+            "Run EVERY command listed under \"## CI failure detail\" above, "
+            "locally, after the rebase in the previous step and before "
+            "pushing — each is the exact command the corresponding failing "
+            "check ran in CI, including its feature/flag set and any "
+            "relevant environment variables (e.g. `RUSTFLAGS`). A fix that "
+            "doesn't also make every one of these commands pass locally "
+            "will fail the same check again.",
+        )
     if sealed_paths:
         steps.append(
             "If, after rebasing, the failure reproduces ONLY inside a "
@@ -1105,6 +1203,7 @@ def dispatch_ci_fix(
     *,
     checks_summary: str | None = None,
     detail: CIFailureDetail | None = None,
+    details: "Sequence[CIFailureCheckDetail]" = (),
     http_client: httpx.Client | None = None,
 ) -> Assignment | None:
     """Dispatch a fix worker for *entry*'s confirmed CI failure.
@@ -1114,6 +1213,13 @@ def dispatch_ci_fix(
     ``coord.ci_github.build_ci_failure_detail`` — threaded straight into
     :func:`build_ci_fix_briefing`. Optional; ``None`` produces the same
     briefing this function always has.
+
+    *details* (#4566): the multi-check roster the same caller fetched via
+    ``coord.ci_github.build_ci_failure_details`` — threaded straight into
+    :func:`build_ci_fix_briefing`, which renders it in place of *detail*
+    when non-empty (see that function's docstring). Purely a briefing
+    concern: triage (:func:`_triage_ci_entry`/:func:`triage_ci_failure`)
+    still reads *detail* alone, exactly as before #4566.
 
     Returns the new ``Assignment``, or ``None`` when dispatch couldn't
     proceed: the retry cap (:data:`MAX_CI_FIX_DISPATCHES`) is already spent,
@@ -1312,7 +1418,7 @@ def dispatch_ci_fix(
     sealed_paths = config.acceptance.sealed_paths(entry.repo_name)
     briefing = build_ci_fix_briefing(
         entry=entry, checks_summary=summary, attempt=entry.ci_fix_dispatches + 1,
-        detail=detail, issue_body=issue_body, sealed_paths=sealed_paths,
+        detail=detail, details=details, issue_body=issue_body, sealed_paths=sealed_paths,
         triage_diagnosis=verdict.diagnosis if verdict is not None else None,
     )
 
