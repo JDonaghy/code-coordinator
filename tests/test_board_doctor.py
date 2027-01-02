@@ -52,6 +52,7 @@ from coord.board_doctor import (
     CAUSE_OPEN_PR_STALL_REVIEW_REDISPATCH_EXHAUSTED,
     CAUSE_OPEN_PR_STALL_WITH_REASON,
     CAUSE_PR_CLOSED_WITHOUT_MERGING,
+    CAUSE_SIZE_TRIAGE_PROCEEDED,
     CAUSE_SMOKE_NO_VERDICT,
     CAUSE_STRANDED_PREREQ,
     CAUSE_STRANDED_PREREQ_BLOCKED,
@@ -126,10 +127,12 @@ from coord.board_doctor import (
     run_refile_sweep,
     run_relatedness_cluster_sweep,
     run_rescope_clear_sweep,
+    run_stuck_finalizing_heal_sweep,
     run_sweep,
     ACTION_RESCOPE_REQUEUED,
     CitedPrerequisite,
     RescopeClearEvidence,
+    size_triage_proceeded_for_entry,
     smoke_no_verdict_rows,
     stranded_prereq_dep,
     stranded_prereq_guard,
@@ -138,6 +141,7 @@ from coord.board_doctor import (
     sweep_merged_partial_dependent_holds,
     sweep_predicted_after_edges,
     verify_cited_prerequisite,
+    _reclassify_size_triage_proceeded,
     verify_duplicate_citation,
 )
 from coord.config import (
@@ -20534,3 +20538,130 @@ class TestOpenPrStallRedispatchSurvivesHourlyClear:
         )
         assert paged == ["acme/widgets#610"]
         assert [d.action for d in second_report.decisions] == ["alert"]
+
+
+# ── #4556: generalize the #2803 stuck-verdict heal to size-triage/review ───
+
+
+class TestRunStuckFinalizingHealSweep:
+    """:func:`run_stuck_finalizing_heal_sweep` is the thin board-doctor
+    entry point over :func:`coord.diagnose.sweep_stuck_finalizing_rows` —
+    this class only exercises the wiring (board default, dict conversion,
+    dry_run passthrough); the heal logic itself is covered in
+    ``tests/test_diagnose.py``."""
+
+    @staticmethod
+    def _config() -> Config:
+        return Config(repos=[Repo(name="acme/widgets", github="acme/widgets")], machines=[])
+
+    def test_converts_each_heal_into_a_plain_dict(self) -> None:
+        from coord.diagnose import StuckFinalizingHeal
+
+        def _fake_sweep(board, config, *, now=None, dry_run=False):
+            assert board is SENTINEL_BOARD
+            assert dry_run is False
+            return [
+                StuckFinalizingHeal(
+                    assignment_id="st1", machine_name="precision",
+                    repo_name="acme/widgets", issue_number=40,
+                    detail="size-triage leg wedged at status='finalizing'",
+                    action="drove status to terminal via mark_notified",
+                ),
+            ]
+
+        SENTINEL_BOARD = Board(active=[], completed=[])
+        results = run_stuck_finalizing_heal_sweep(
+            config=self._config(), board=SENTINEL_BOARD, sweep_fn=_fake_sweep,
+        )
+
+        assert results == [{
+            "repo": "acme/widgets", "issue": 40, "assignment_id": "st1",
+            "action": "drove status to terminal via mark_notified",
+            "detail": "size-triage leg wedged at status='finalizing'",
+        }]
+
+    def test_dry_run_is_threaded_through_to_the_sweep(self) -> None:
+        seen: dict = {}
+
+        def _fake_sweep(board, config, *, now=None, dry_run=False):
+            seen["dry_run"] = dry_run
+            return []
+
+        run_stuck_finalizing_heal_sweep(
+            config=self._config(), board=Board(active=[], completed=[]),
+            dry_run=True, sweep_fn=_fake_sweep,
+        )
+
+        assert seen["dry_run"] is True
+
+    def test_defaults_to_a_fresh_board_when_none_given(self, monkeypatch) -> None:
+        built = Board(active=[], completed=[])
+        monkeypatch.setattr(
+            "coord.board_doctor._build_board_once", lambda: built,
+        )
+        seen: dict = {}
+
+        def _fake_sweep(board, config, *, now=None, dry_run=False):
+            seen["board"] = board
+            return []
+
+        run_stuck_finalizing_heal_sweep(config=self._config(), sweep_fn=_fake_sweep)
+
+        assert seen["board"] is built
+
+
+class TestStuckFinalizingHealResumesSizeTriageDispatch:
+    """#4556's own acceptance bar: once the generalized heal drives a
+    size-triage leg's `status='finalizing'` row to terminal, the EXISTING
+    (unmodified) size-triage-pending park check
+    (:func:`size_triage_proceeded_for_entry` /
+    :func:`_reclassify_size_triage_proceeded`, #4509) must read it as
+    resumable — the drive-queue row this park gated dispatches again,
+    with no further board-doctor change needed to make that happen."""
+
+    @staticmethod
+    def _parked_entry() -> QueueEntry:
+        return QueueEntry(
+            repo="acme/widgets", issue=40, position=1, state=STATE_PARKED,
+            last_reason=(
+                "issue #40 flagged by the preflight size scorer (score 6/1): "
+                "3 file(s) declared. A size-triage review is running on "
+                "'precision' (review_target='size-triage-40') — retry once "
+                "it posts its verdict. [size-triage-pending]"
+            ),
+        )
+
+    def test_still_parked_while_the_triage_leg_is_finalizing(self, monkeypatch) -> None:
+        entry = self._parked_entry()
+        monkeypatch.setattr(
+            "coord.commands.drive_queue._fetch_board_payload",
+            lambda: {"assignments": [{
+                "review_target": "size-triage-40", "repo_name": "acme/widgets",
+                "status": "finalizing",
+            }]},
+        )
+
+        assert size_triage_proceeded_for_entry(entry) is False
+
+    def test_resumes_once_the_heal_drives_the_leg_to_done(self, monkeypatch) -> None:
+        entry = self._parked_entry()
+        entries_by_key = {entry.key: entry}
+        # The board-doctor heal's own write landed — the size-triage leg's
+        # row now reads terminal, exactly as `run_stuck_finalizing_heal_
+        # sweep` -> `coord.diagnose.sweep_stuck_finalizing_rows` leaves it.
+        monkeypatch.setattr(
+            "coord.commands.drive_queue._fetch_board_payload",
+            lambda: {"assignments": [{
+                "review_target": "size-triage-40", "repo_name": "acme/widgets",
+                "status": "done",
+            }]},
+        )
+
+        assert size_triage_proceeded_for_entry(entry) is True
+
+        reclassified = _reclassify_size_triage_proceeded(
+            [_row("acme/widgets#40", queue_diagnose.CAUSE_UNKNOWN, fresh=True)],
+            entries_by_key,
+        )
+
+        assert reclassified[0].cause == CAUSE_SIZE_TRIAGE_PROCEEDED

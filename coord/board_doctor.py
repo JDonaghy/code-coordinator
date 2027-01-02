@@ -3272,6 +3272,67 @@ def run_coord_bug_autofile_sweep(
     )
 
 
+# ── #4556: generalize the #2803 stuck-verdict heal to size-triage/review ───
+#
+# `coord.diagnose.sweep_stuck_test_state_rows` (#2803) only ever heals a
+# PARENT work row's `test_state` column from its Test-stage child's
+# resolution. `coord.diagnose.sweep_stuck_finalizing_rows` (#4556) is its
+# sibling for a size-triage or ordinary review LEG whose own row is wedged
+# non-terminal — see that function's module-level comment for the full
+# incident this closes (a size-triage leg that finished, but whose
+# verdict-capture step never ran because nothing was live to notice the
+# completion). This is the thin board-doctor wiring around it, mirroring
+# :func:`run_coord_bug_autofile_sweep`'s own "thin production entry point
+# over a pure diagnose-layer sweep" shape.
+
+
+def run_stuck_finalizing_heal_sweep(
+    *,
+    config: Any,
+    board: Board | None = None,
+    now: float | None = None,
+    dry_run: bool = False,
+    sweep_fn: Callable[..., Sequence[Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """The board-doctor-callable counterpart to
+    :func:`coord.diagnose.sweep_stuck_finalizing_rows` — the "runnable
+    against the real stuck rows" entry point #4556 asks for, so an operator
+    never has to hand-roll a one-off script to reconcile a row this heal
+    already knows how to recognize.
+
+    *board* defaults to a fresh :func:`_build_board_once` read — the same
+    one-shot builder :func:`run_coord_bug_autofile_sweep` and friends use —
+    so this is runnable standalone, with no drive-queue :func:`collect_rows`
+    pass required first. *sweep_fn* defaults to
+    :func:`coord.diagnose.sweep_stuck_finalizing_rows` itself and is
+    injectable so a test never needs a live board, a live agent, or a
+    GitHub token.
+
+    Returns one dict per row the sweep healed (or, in a dry run, WOULD
+    heal) — ``{"repo", "issue", "assignment_id", "action", "detail"}``,
+    mirroring :func:`run_rescope_clear_sweep`'s own plain-dict return shape
+    rather than the heavier :class:`StuckRow`/:class:`Decision` machinery
+    :func:`sweep` uses — this never touches the drive-queue convergence/
+    escalation counters that machinery owns, since the row it heals isn't a
+    drive-queue row at all.
+    """
+    from coord.diagnose import sweep_stuck_finalizing_rows  # noqa: PLC0415
+
+    run_sweep = sweep_fn or sweep_stuck_finalizing_rows
+    live_board = board if board is not None else _build_board_once()
+    healed = run_sweep(live_board, config, now=now, dry_run=dry_run)
+    return [
+        {
+            "repo": heal.repo_name,
+            "issue": heal.issue_number,
+            "assignment_id": heal.assignment_id,
+            "action": heal.action,
+            "detail": heal.detail,
+        }
+        for heal in healed
+    ]
+
+
 # ── #4261: verify-and-close an already-done premise refusal ────────────────
 #
 # A #3164 premise refusal is parked terminal — `_alert_resolution` pages it
