@@ -52,6 +52,27 @@ queued, a later filing in the same day still creates the issue but skips
 the queue step, and a single alert is pushed through the existing phone-
 alert transport for the day (*send_cap_alert*) rather than one per
 over-cap filing.
+
+**Already-fixed dedup (#4565).** Before filing a brand-new issue (i.e. only
+once the OPEN-issue dedup above found no match), the same fingerprint is
+also checked against this fleet's own CLOSED, ``auto-filed``-labelled
+issues (*find_closed_match*). Three outcomes:
+
+- No closed match at all: file as before.
+- A closed match whose fix landed (*fixed_at*) at or before the earliest
+  incident in THIS group (the current streak's own start): the cause was
+  already fixed before this streak began, so the group is almost certainly
+  a false match against stale evidence, not a live regression — nothing is
+  filed or commented, and exactly one decision naming the closed issue is
+  logged (:data:`ACTION_SKIPPED_ALREADY_FIXED`), so a later sweep does not
+  re-derive the same "already fixed" answer from scratch every time.
+- A closed match whose fix landed AFTER the streak began: the fix may be
+  incomplete rather than the group being stale evidence, but one more
+  sweep's worth of recurrence is not yet proof either way — a comment is
+  posted on the closed issue (exactly like the open-issue dedup path
+  above) until the recurrence has persisted for *post_fix_escalation_
+  sweeps* incidents observed strictly after *fixed_at*, at which point a
+  fresh issue is filed.
 """
 
 from __future__ import annotations
@@ -61,6 +82,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Callable, Mapping, Sequence
 
 log = logging.getLogger(__name__)
@@ -74,6 +96,7 @@ __all__ = [
     "ACTION_FILED_NOT_QUEUED",
     "ACTION_FILE_FAILED",
     "ACTION_QUEUE_FAILED",
+    "ACTION_SKIPPED_ALREADY_FIXED",
     "ACTION_SKIPPED_INELIGIBLE",
     "ACTION_WOULD_COMMENT",
     "ACTION_WOULD_FILE",
@@ -84,6 +107,7 @@ __all__ = [
     "CoordBugIncident",
     "DEFAULT_ESCALATION_STREAK_THRESHOLD",
     "DEFAULT_MAX_PER_DAY",
+    "DEFAULT_POST_FIX_ESCALATION_SWEEPS",
     "build_issue_body",
     "build_issue_title",
     "canonical_cause",
@@ -157,6 +181,13 @@ AUTO_FILED_LABELS: tuple[str, ...] = ("coord", "auto-filed")
 
 DEFAULT_MAX_PER_DAY = 2
 DEFAULT_ESCALATION_STREAK_THRESHOLD = 10
+
+#: #4565: once a same-fingerprint CLOSED issue's fix landed after the
+#: current streak began, this many incidents must be observed with a
+#: ``ts`` strictly past the fix's own landing time before a SECOND issue
+#: is filed for the same cause — one more comment-worthy recurrence is not
+#: yet proof the fix was insufficient; this many is.
+DEFAULT_POST_FIX_ESCALATION_SWEEPS = 3
 
 
 @dataclass(frozen=True)
@@ -410,6 +441,12 @@ ACTION_SKIPPED_INELIGIBLE = "skipped-ineligible-cause"
 ACTION_FILE_FAILED = "file-coord-bug-failed"
 ACTION_QUEUE_FAILED = "file-coord-bug-queue-failed"
 ACTION_CAP_ALERT_SENT = "file-coord-bug-cap-alert-sent"
+#: #4565: a same-fingerprint issue already closed, its fix landed at or
+#: before this group's own streak started — the group is left alone
+#: entirely (no file, no comment), with exactly one decision logged
+#: naming the closed issue so a later sweep does not re-derive the same
+#: answer from scratch.
+ACTION_SKIPPED_ALREADY_FIXED = "file-coord-bug-skipped-already-fixed"
 
 
 # ── the sweep ────────────────────────────────────────────────────────────
@@ -430,6 +467,61 @@ def _default_search_candidates(coordinator_github_repo: str) -> list[dict]:
     return github_ops.search_issues(
         coordinator_github_repo, state="open", label="auto-filed", limit=200,
     )
+
+
+def _parse_iso8601(value: Any) -> float | None:
+    """*value* (a GitHub ``...Z`` ISO-8601 timestamp string) as epoch
+    seconds, or ``None`` when it is missing or unparsable — the same
+    "unreachable reads as no evidence" posture every other best-effort
+    GitHub read in this module takes."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _default_find_closed_match(coordinator_github_repo: str, fp: str) -> dict | None:
+    """The #4565 "was this already fixed" check: the first CLOSED,
+    ``auto-filed``-labelled issue in *coordinator_github_repo* whose body
+    carries *fp*'s own :func:`fingerprint_marker`, mirroring
+    :func:`_default_search_candidates`/:func:`_default_get_issue`'s own
+    open-issue dedup search against closed issues instead.
+
+    Returns ``{"number": int, "fixed_at": float}`` — ``fixed_at`` is the
+    issue's own ``closedAt`` (epoch seconds), this fleet's own "when did
+    the fix land" proxy since an issue here only ever closes automatically
+    on the fix's own merge. ``None`` when no closed issue carries a
+    matching marker, or the one that does has no parsable ``closedAt``.
+    """
+    from coord import github_ops  # noqa: PLC0415
+
+    try:
+        candidates = github_ops.search_issues(
+            coordinator_github_repo, state="closed", label="auto-filed", limit=200,
+        )
+    except Exception:  # noqa: BLE001 — same "never fatal" posture as the open search
+        log.warning(
+            "board-doctor auto-file: closed-issue dedup search failed for %s",
+            coordinator_github_repo, exc_info=True,
+        )
+        return None
+    for candidate in candidates:
+        number = candidate.get("number")
+        if not isinstance(number, int):
+            continue
+        try:
+            issue = github_ops.get_issue(coordinator_github_repo, number)
+        except Exception:  # noqa: BLE001 — skip, never abort the whole search
+            continue
+        if parse_fingerprint_marker(issue.get("body") or "") != fp:
+            continue
+        fixed_at = _parse_iso8601(issue.get("closedAt"))
+        if fixed_at is None:
+            return None
+        return {"number": number, "fixed_at": fixed_at}
+    return None
 
 
 def _default_get_issue(coordinator_github_repo: str, issue_number: int) -> dict:
@@ -553,6 +645,7 @@ def run_autofile_sweep(
     coordinator_github_repo: str,
     max_per_day: int = DEFAULT_MAX_PER_DAY,
     escalation_streak_threshold: int = DEFAULT_ESCALATION_STREAK_THRESHOLD,
+    post_fix_escalation_sweeps: int = DEFAULT_POST_FIX_ESCALATION_SWEEPS,
     dry_run: bool = False,
     now: float | None = None,
     search_candidates: Callable[[str], list[dict]] | None = None,
@@ -566,6 +659,7 @@ def run_autofile_sweep(
     resolve_row_github_repo: Callable[[str], str] | None = None,
     reported_keys: Callable[[str, int], set[str]] | None = None,
     send_cap_alert: Callable[[str, str], bool] | None = None,
+    find_closed_match: Callable[[str, str], dict | None] | None = None,
 ) -> list[dict[str, Any]]:
     """File or comment on a code-coordinator issue for every eligible,
     triggering fingerprint group in *incidents*, under the daily cap.
@@ -580,7 +674,33 @@ def run_autofile_sweep(
     left for the ordinary per-row tiers. A group that DOES trigger but
     whose every incident was already reported on a prior sweep (every
     :func:`_incident_key` already present in *reported_keys*' answer)
-    also produces no result — nothing new to say, so nothing is said.
+    also produces no result — nothing new to say, so nothing is said. Nor
+    does a group whose fingerprint matches an already-CLOSED issue fixed
+    before the group's own streak began (see *find_closed_match* below) —
+    that one still logs a decision via *record*, it just reports nothing.
+
+    *find_closed_match* (#4565) is consulted only when *no OPEN issue*
+    already carries this fingerprint (the open-issue dedup above always
+    wins — a live tracked issue outranks a past, closed one). It returns
+    ``{"number": int, "fixed_at": float}`` for the first CLOSED, auto-filed
+    issue whose body carries this fingerprint's own marker, or ``None``.
+    *fixed_at* is compared against this group's OWN streak start (the
+    earliest non-zero ``ts`` among its incidents):
+
+    - *fixed_at* at or before the streak start: the fix predates every
+      incident in this group, so the group is stale evidence rather than a
+      live regression — nothing is filed or commented, and exactly one
+      :data:`ACTION_SKIPPED_ALREADY_FIXED` decision naming the closed issue
+      is recorded.
+    - *fixed_at* after the streak start, but fewer than *post_fix_
+      escalation_sweeps* incidents in the group carry a ``ts`` strictly
+      past *fixed_at*: a comment is posted on the closed issue — exactly
+      the same :data:`ACTION_COMMENTED` path the open-issue dedup above
+      takes — rather than filing a second issue for a fix that may simply
+      not have had time to take effect yet.
+    - Otherwise (the recurrence has persisted *post_fix_escalation_sweeps*
+      incidents past *fixed_at*): treated as no closed match at all, and a
+      fresh issue is filed.
 
     *resolve_row_github_repo* maps a triggering incident's OWN local
     ``coordinator.yml`` repo name to ITS GitHub slug, for the "tracked as
@@ -616,6 +736,7 @@ def run_autofile_sweep(
     _resolve_row_github_repo = resolve_row_github_repo or _default_resolve_row_github_repo
     _reported_keys = reported_keys or _default_reported_keys
     _send_cap_alert = send_cap_alert or _default_send_cap_alert
+    _find_closed_match = find_closed_match or _default_find_closed_match
 
     def _authorize() -> None:
         from coord.board_doctor_permissions import authorize_sweep_action  # noqa: PLC0415
@@ -645,6 +766,18 @@ def run_autofile_sweep(
                 return number
         return None
 
+    def _streak_start(group: Sequence[CoordBugIncident]) -> float:
+        """The earliest non-zero ``ts`` among *group*'s incidents — this
+        sweep's own best evidence of when the current streak began. A
+        group with no timestamped incident at all (every ``ts`` falsy)
+        starts at ``0.0``, which reads as "unknown, earlier than anything
+        real" — the safer direction, since it makes a past fix look like
+        it landed AFTER the streak began rather than silently suppressing
+        a possibly-live regression on missing data.
+        """
+        timestamps = [inc.ts for inc in group if inc.ts]
+        return min(timestamps) if timestamps else 0.0
+
     today = _decisions_since(start_of_day)
     filed_today = sum(
         1 for item in today if item.get("action") == ACTION_FILED_AND_QUEUED
@@ -662,6 +795,50 @@ def run_autofile_sweep(
         detail = group[0].detail
 
         existing = _find_existing(fp)
+        if existing is None:
+            # #4565: no OPEN tracking issue yet — but maybe this exact
+            # cause was already fixed and closed out, and this group is
+            # either stale evidence of the old bug or a sign the fix
+            # didn't fully take.
+            try:
+                closed_match = _find_closed_match(coordinator_github_repo, fp)
+            except Exception:  # noqa: BLE001 — never fatal, same posture as _find_existing
+                log.warning(
+                    "board-doctor auto-file: closed-match lookup failed for %s",
+                    fp, exc_info=True,
+                )
+                closed_match = None
+            if closed_match is not None:
+                try:
+                    closed_number = int(closed_match["number"])
+                    fixed_at = float(closed_match["fixed_at"])
+                except (KeyError, TypeError, ValueError):
+                    closed_match = None
+            if closed_match is not None:
+                streak_start = _streak_start(group)
+                if fixed_at <= streak_start:
+                    # Fixed before this streak's own first incident — stale
+                    # evidence, not a live regression. Nothing filed or
+                    # commented; one decision logged naming the fix so a
+                    # later sweep does not re-derive this from scratch.
+                    if not dry_run:
+                        _record({
+                            "queue": "drive-queue",
+                            "key": f"{coordinator_repo}#{closed_number}",
+                            "cause": cause, "tier": "alert",
+                            "action": ACTION_SKIPPED_ALREADY_FIXED,
+                            "count": len(group), "escalated": False,
+                            "dry_run": False,
+                            "evidence": [_incident_key(inc) for inc in group],
+                        })
+                    continue
+                post_fix_incidents = [inc for inc in group if inc.ts > fixed_at]
+                if len(post_fix_incidents) < post_fix_escalation_sweeps:
+                    # The fix may simply not have had time to take effect —
+                    # comment on the closed issue rather than filing a
+                    # second one for the same cause.
+                    existing = closed_number
+
         if existing is not None:
             already_reported = _reported_keys(coordinator_repo, existing)
             new_incidents = [

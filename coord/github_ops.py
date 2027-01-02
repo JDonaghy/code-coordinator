@@ -911,22 +911,27 @@ def get_issue(repo: str, issue_number: int) -> dict:
     """Fetch a single issue by number.
 
     Returns ``{number, title, body, state, milestone, labels, stateReason,
-    ...}``. ``milestone`` is ``None`` when the issue has none, else
-    ``{"number": ..., "title": ...}`` — used by ``coord milestone order``
-    (#768) to resolve a tracking issue's milestone and validate node
-    membership without a second call. ``labels`` is a list of ``{"name":
-    ..., ...}`` dicts — #1138's ``enforce_oracle_readiness`` reads issue
-    labels (e.g. ``oracle:exempt``) off this same call, so it must be
-    requested here too, not just on the list endpoints (``get_open_issues``,
-    ``get_closed_epics``). ``stateReason`` (#4365) is ``"reopened"`` when a
-    human explicitly reopened this issue, ``""``/``None`` otherwise — the
-    same field ``get_open_issues`` already requests, now also available for
-    a single-issue live read (``coord drive-queue add`` forcing a fresh
-    read of ONE issue, rather than waiting for the next periodic sync).
+    closedAt, ...}``. ``milestone`` is ``None`` when the issue has none,
+    else ``{"number": ..., "title": ...}`` — used by ``coord milestone
+    order`` (#768) to resolve a tracking issue's milestone and validate
+    node membership without a second call. ``labels`` is a list of
+    ``{"name": ..., ...}`` dicts — #1138's ``enforce_oracle_readiness``
+    reads issue labels (e.g. ``oracle:exempt``) off this same call, so it
+    must be requested here too, not just on the list endpoints
+    (``get_open_issues``, ``get_closed_epics``). ``stateReason`` (#4365) is
+    ``"reopened"`` when a human explicitly reopened this issue, ``""``/
+    ``None`` otherwise — the same field ``get_open_issues`` already
+    requests, now also available for a single-issue live read (``coord
+    drive-queue add`` forcing a fresh read of ONE issue, rather than
+    waiting for the next periodic sync). ``closedAt`` is an ISO-8601
+    string, or ``None`` on an issue that has never been closed — used by
+    ``coord.board_doctor_autofile``'s closed-issue dedup check (#4565) as
+    the "when was this fixed" proxy, since this fleet's own issues close
+    automatically on merge.
     """
     return _gh_json(
         "issue", "view", str(issue_number), "--repo", repo,
-        "--json", "number,title,body,state,milestone,labels,stateReason",
+        "--json", "number,title,body,state,milestone,labels,stateReason,closedAt",
         default={}, caller="github_ops.get_issue")
 
 
