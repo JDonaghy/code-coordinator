@@ -240,6 +240,34 @@ def installed_chromium_builds(root: Path | None = None) -> list[int]:
     return sorted(builds)
 
 
+def _probe_antigravity(prereq: Prereq, timeout: float) -> ToolProbe:
+    """``custom_probe`` for the ``agy`` CLI backing ``provider:antigravity``."""
+    binary_path = shutil.which(prereq.binary)
+    if binary_path is None:
+        return ToolProbe(
+            tool=prereq.tool, capability=prereq.capability, found=False,
+            version=None, min_version=prereq.min_version, meets_floor=None,
+            what_breaks=prereq.what_breaks,
+        )
+    version: str | None = None
+    try:
+        result = subprocess.run(
+            [prereq.binary, *prereq.version_args],
+            capture_output=True, text=True, timeout=timeout,
+        )
+        if result.returncode == 0:
+            version = _parse_version(
+                (result.stdout or "") + (result.stderr or ""), prereq.version_re
+            )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return ToolProbe(
+        tool=prereq.tool, capability=prereq.capability, found=True,
+        version=version, min_version=prereq.min_version, meets_floor=None,
+        what_breaks=prereq.what_breaks,
+    )
+
+
 def _probe_opencode(prereq: Prereq, timeout: float) -> ToolProbe:
     """``custom_probe`` for the ``opencode`` CLI backing the ``provider:
     opencode`` capability (#1711).
@@ -1242,6 +1270,17 @@ CAPABILITY_PREREQS: tuple[Prereq, ...] = (
             "or drop `provider:opencode` from this machine's capabilities"
         ),
         custom_probe=_probe_opencode,
+    ),
+    Prereq(
+        tool="agy", binary="agy", version_args=("--version",),
+        version_re=r"v?(\d\S*)", min_version=None,
+        capability=provider_capability("antigravity"),
+        what_breaks=(
+            "an antigravity-provider assignment cannot spawn on this machine "
+            "— install the Antigravity CLI (`agy`) or drop "
+            "`provider:antigravity` from this machine's capabilities"
+        ),
+        custom_probe=_probe_antigravity,
     ),
     # #2952: backs the `windows` capability — dell64's WSL-side cross-compile
     # to `x86_64-pc-windows-msvc` via cargo-xwin, routing quadraui's

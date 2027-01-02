@@ -39,6 +39,7 @@ import logging
 from typing import TYPE_CHECKING, Any, Iterable
 
 from coord.config import IMPLICIT_PROVIDER_TYPES, ProviderDef, provider_capability
+from coord.providers.antigravity import AntigravityProvider
 from coord.providers.base import Capabilities, Provider, WorkerSummary
 from coord.providers.claude import ClaudeProvider
 from coord.providers.claude_pty import ClaudePtyProvider
@@ -49,6 +50,7 @@ if TYPE_CHECKING:
     from coord.models import Machine
 
 __all__ = [
+    "AntigravityProvider",
     "Capabilities",
     "ClaudeProvider",
     "ClaudePtyProvider",
@@ -79,6 +81,7 @@ _log = logging.getLogger(__name__)
 # ``cfg.providers.definitions`` (predates the definition, or a config-free
 # test/CLI context).
 _BUILTIN_PROVIDER_TYPES: dict[str, type[Provider]] = {
+    "antigravity": AntigravityProvider,
     "claude": ClaudeProvider,
     "claude-pty": ClaudePtyProvider,
     "opencode": OpenCodeProvider,
@@ -143,9 +146,16 @@ def build_provider(
             env=definition.env,
             extra_args=definition.extra_args,
         )
+    if ptype == "antigravity":
+        return AntigravityProvider(
+            binary=definition.binary,
+            model=definition.model,
+            env=definition.env,
+            extra_args=definition.extra_args,
+        )
     raise ValueError(
         f"Unknown provider type {ptype!r} (provider name: {name!r}). "
-        f"Supported types: ['claude', 'claude-pty', 'opencode']"
+        f"Supported types: ['antigravity', 'claude', 'claude-pty', 'opencode']"
     )
 
 

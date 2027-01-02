@@ -3341,6 +3341,13 @@ def model_plausible_for_provider_type(model: str, provider_type: str) -> bool:
     has_namespace = "/" in model
     if provider_type in IMPLICIT_PROVIDER_TYPES:
         return not has_namespace
+    if provider_type == "antigravity":
+        return not has_namespace and model.strip().lower() not in {
+            "sonnet",
+            "opus",
+            "haiku",
+            "fable",
+        }
     return has_namespace
 
 
