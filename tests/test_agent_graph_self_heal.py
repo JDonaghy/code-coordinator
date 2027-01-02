@@ -466,6 +466,16 @@ def test_dispatch_arriving_mid_rebuild_is_accepted_not_delayed(
     repo = _init_repo(tmp_path / "repo")
     _write_graph(repo, built_sha="0" * 8)
     server = _server(tmp_path, repo)
+    # The default worker exits at once, and a zero-commit exit settles to a
+    # terminal status (advisory) that can land before the status read below.
+    # Park the worker on a release file so the observed status is the
+    # dispatch-acceptance status, not the worker's outcome.
+    release_worker = tmp_path / "release-worker"
+    server.worker_command = lambda spec: [
+        "/bin/sh",
+        "-c",
+        f'i=0; while [ ! -f "{release_worker}" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done',
+    ]
 
     rebuild_started = threading.Event()
     release_rebuild = threading.Event()
@@ -486,5 +496,6 @@ def test_dispatch_arriving_mid_rebuild_is_accepted_not_delayed(
         assignment = server.assign(_spec(repo))
         assert assignment.status in (PENDING, RUNNING)
     finally:
+        release_worker.write_text("")
         release_rebuild.set()
         t.join(timeout=_STARTUP_S)
