@@ -30,6 +30,7 @@ from coord.reconcile import (
     HOST_UNREACHABLE_REASON_MARKER,
     NO_AGENT_RECORD_REASON,
     _query_agent,
+    machine_unreachable_minutes,
     record_machine_unreachable,
     reconcile_completed_assignments,
     reconcile_late_agent_reports,
@@ -214,6 +215,7 @@ def test_agent_still_active_resumes_a_blocked_row_that_cited_it(monkeypatch) -> 
     assert updates[0]["repo"] == "cc"
     assert updates[0]["issue"] == 4130
     assert updates[0]["state"] == "waiting"
+    assert updates[0]["attempts"] == 0
     assert "work-1" in updates[0]["last_reason"]
 
 
@@ -286,8 +288,11 @@ def test_no_agent_record_guess_is_never_restored_from_active(monkeypatch) -> Non
 def test_agent_unreachable_leaves_the_lost_guess_alone(monkeypatch) -> None:
     """The correction needs a live answer naming `active` — an unreachable
     agent (the common retry-next-tick case) must not be treated as
-    evidence either way."""
+    evidence either way. It DOES still refresh the #4303 streak (#4555) —
+    see `test_a_reaped_host_still_down_keeps_the_busy_gate_open` for why
+    that refresh matters."""
     restore = _RestoreRecorder()
+    now = time.time()
     corrected = reconcile_late_agent_reports(
         _config(),
         board=Board(
@@ -297,9 +302,56 @@ def test_agent_unreachable_leaves_the_lost_guess_alone(monkeypatch) -> None:
         agent_status_fn=lambda host: None,
         update_state_fn=_Recorder(),
         restore_running_fn=restore,
+        now=now,
     )
     assert corrected == []
     assert restore.calls == []
+    assert machine_unreachable_minutes("precision", now=now) is not None
+
+
+# ── 4. the reviewed blocking finding: the gate must not go silent after the
+#      reap, for as long as the SAME outage is still ongoing ───────────────
+
+
+def test_a_reaped_host_still_down_keeps_the_busy_gate_open(monkeypatch) -> None:
+    """Acceptance #4 regression, the macmini/quadraui#4130 incident shape
+    exactly: the board said `lost` and a dry-run plan said "would roll"
+    because nothing had refreshed the #4303 streak since the reap.
+
+    `reconcile_completed_assignments` is the only OTHER writer of the
+    streak, and it only ever polls a `running` row — once
+    `_reconcile_host_unreachable` reaps that row to `lost`, it never polls
+    this machine again. Simulate exactly the gap the review flagged: a
+    streak whose `last_failed_at` has already sat idle past
+    `HOST_UNREACHABLE_STREAK_IDLE_SECONDS` (so `machine_unreachable_minutes`
+    reads `None` — confirming the premise before the fix is exercised),
+    then run a late-report tick against the SAME still-unreachable host. It
+    must refresh the streak, not leave it idle, because the host never
+    actually recovered."""
+    now = time.time()
+    record_machine_unreachable("precision", now=now - 1000.0)
+    # Premise: an un-refreshed streak from 1000s ago reads idle (streak-idle
+    # threshold is 300s) — this is the exact silent-gate bug being fixed.
+    assert machine_unreachable_minutes("precision", now=now) is None
+
+    corrected = reconcile_late_agent_reports(
+        _config(),
+        board=Board(
+            repos=[Repo(name="cc", github="acme/cc")], machines=[],
+            completed=[_lost_row()],
+        ),
+        agent_status_fn=lambda host: None,  # still unreachable
+        update_state_fn=_Recorder(),
+        restore_running_fn=_RestoreRecorder(),
+        now=now,
+    )
+    assert corrected == []
+    minutes = machine_unreachable_minutes("precision", now=now)
+    assert minutes is not None, (
+        "a host still unreachable past its row's reap to `lost` must keep "
+        "the #4303 streak alive for `_unreachable_machine_busy` to read, "
+        "not go idle the instant the reap happens (#4555 blocking finding)"
+    )
 
 
 def test_restore_running_local_state_clears_finished_at_and_reason() -> None:

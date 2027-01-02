@@ -413,15 +413,16 @@ def machine_unreachable_minutes(
     gone idle longer than :data:`HOST_UNREACHABLE_STREAK_IDLE_SECONDS`
     (#4303).
 
-    That idle check matters because :func:`record_machine_unreachable` is
-    only ever called from a poll of a `running` row — once
-    :func:`_reconcile_host_unreachable` reaps that row to ``lost``, nothing
-    polls this machine again until something new dispatches there, so a
-    stale streak's ``since`` can otherwise sit frozen at the ORIGINAL
-    outage's start time long after the host has genuinely recovered. A
-    single transient `/assign` failure at dispatch time (unrelated to this
-    machine's own health) must not be read against that frozen, hours-old
-    ``since`` as if the outage were still ongoing.
+    That idle check matters because a poll of a `running` row is not the
+    ONLY thing that can refresh this streak: :func:`reconcile_late_agent_reports`
+    (#4555) also re-polls a machine whose only rows are `lost`
+    host-unreachable guesses, for as long as one of them is still inside
+    its own correction window, specifically so an ONGOING outage keeps
+    this streak alive past the reap. Once that window lapses too (or for
+    a transient `/assign`-time failure unrelated to this machine's own
+    health), nothing refreshes it further, and this idle check is what
+    stops a stale streak's ``since`` from being read as if the outage were
+    still happening long after the host has genuinely recovered.
     """
     entry = _load_machine_unreachable_raw().get(machine_name)
     if not isinstance(entry, dict):
@@ -1266,6 +1267,12 @@ def _resume_blocked_row_for_assignment(a: Assignment, aid: str) -> bool:
         a.repo_name,
         a.issue_number,
         state="waiting",
+        # Attempt budget reset, same as every other standing resume
+        # (`coord.drive_queue`'s own `facts.landed` resume included) —
+        # this block was never this row's own failure to begin with, so
+        # it must not sit one failure away from re-blocking the moment it
+        # resumes.
+        attempts=0,
         last_reason=(
             f"resumed (#4555) — {aid} was corrected back to `running`; the "
             "prior block's own cited evidence (that assignment going "
@@ -1403,6 +1410,24 @@ def reconcile_late_agent_reports(
     :func:`_resume_blocked_row_for_assignment`) — the row gave up BECAUSE
     this assignment looked dead, and that evidence just collapsed.
 
+    **#4555 — the OTHER shape: the host is still down, not yet recovered.**
+    A failed poll of a machine whose only rows here are ``lost``
+    host-unreachable guesses now also calls :func:`record_machine_unreachable`
+    for that machine (once per tick, deduped like the successful-poll
+    ``cleared_machines`` case above) — the board's own ``lost`` reap is
+    exactly what stops the ONLY other caller of that function
+    (:func:`reconcile_completed_assignments`, which only ever polls a
+    `running` row) from ever touching this machine again. Without this,
+    :func:`machine_unreachable_minutes` goes idle
+    (:data:`HOST_UNREACHABLE_STREAK_IDLE_SECONDS` after the reap poll
+    itself) and `_unreachable_machine_busy`
+    (:mod:`coord.commands.release`) silently reads a still-dead host as
+    idle for the rest of the very outage it exists to catch — the exact
+    macmini/quadraui#4130 incident shape. Bounded the same way the
+    correction above is: only while a ``lost`` row for that machine is
+    still inside :data:`_LATE_REPORT_CORRECTION_WINDOW_SECONDS` of its own
+    ``finished_at``.
+
     Deliberately scoped to the #4303 ``lost`` guess only, never the
     no-record guess above: `_reconcile_no_agent_record` already performed
     its OWN positive disproof against the ``active`` list at guess time, so
@@ -1440,6 +1465,9 @@ def reconcile_late_agent_reports(
     # host has recovered and clear its unreachable streak. Deduped per
     # machine, same cache discipline as `status_by_host` keyed by host.
     cleared_machines: set[str] = set()
+    # #4555: the complementary dedup for a FAILED poll — see the
+    # `record_machine_unreachable` call below.
+    confirmed_unreachable_machines: set[str] = set()
 
     for a in board.completed:
         aid = a.assignment_id
@@ -1464,6 +1492,26 @@ def reconcile_late_agent_reports(
             status_by_host[host] = agent_status_fn(host)
         status = status_by_host[host]
         if not status:
+            # #4555: refresh the #4303 unreachable streak even once a row
+            # has already been reaped to `lost` — without this,
+            # `machine_unreachable_minutes` goes idle
+            # (`HOST_UNREACHABLE_STREAK_IDLE_SECONDS` after the LAST poll
+            # that fed it, which is the reap poll itself) the instant the
+            # reap happens, and `_unreachable_machine_busy`
+            # (`coord.commands.release`) silently starts reading a still
+            # -dead host as idle for the remainder of the same outage —
+            # the exact macmini/quadraui#4130 incident shape: the board
+            # said `lost` and a dry-run plan said "would roll". Scoped to
+            # a HOST_UNREACHABLE guess only, same as the restore arm
+            # below: a `_NO_AGENT_RECORD_GUESS_MARKER` row was never fed
+            # by a `/status` poll failure in the first place, so there is
+            # no streak of its kind to keep alive here.
+            if (
+                HOST_UNREACHABLE_REASON_MARKER in reason
+                and a.machine_name not in confirmed_unreachable_machines
+            ):
+                record_machine_unreachable(a.machine_name, now=now)
+                confirmed_unreachable_machines.add(a.machine_name)
             continue  # agent unreachable → leave the guess, retry next tick
 
         if a.machine_name not in cleared_machines:

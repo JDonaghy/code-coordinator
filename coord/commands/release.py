@@ -518,8 +518,12 @@ def _unreachable_machine_busy(config) -> list:
     host-unreachable classifier already read (#2096: "one question, one
     answer") — so this fails CLOSED the moment a streak opens, never
     waiting for it to cross the `lost` threshold: an unreachable host is
-    busy from the first missed poll, not just once the board gives up on
-    it.
+    busy from the first missed poll. It stays busy through the reap too:
+    `coord.reconcile.reconcile_late_agent_reports` (#4555) keeps refreshing
+    the same streak, from its own re-poll of a `lost` host-unreachable
+    guess, for as long as the outage and the row's correction window both
+    remain open — so this does not go silent the moment the board gives up
+    on the row, only once BOTH have elapsed.
     """
     from coord import release_propagate as rp  # noqa: PLC0415
     from coord.reconcile import machine_unreachable_minutes  # noqa: PLC0415
