@@ -213,6 +213,50 @@ def test_single_row_past_the_ladders_top_triggers_on_its_own() -> None:
     assert len(gh.issues) == 1
 
 
+# ── acceptance: `CAUSE_STUCK_UNCLASSIFIABLE` always needs the streak,
+# even across two or more distinct rows ────────────────────────────────
+
+
+def test_two_distinct_unknown_rows_below_streak_never_file() -> None:
+    """#4557 review: `cause=unknown` names no specific defect signature, so
+    two distinct rows each hitting it once (`streak=1`, well below the
+    threshold) must NOT get the ordinary "two distinct rows" free pass —
+    unlike every other allowlisted cause, this one still needs the
+    consecutive-sweep streak even once a second row joins the group."""
+    _gh, queue, _rec, _alerter, kwargs = _harness()
+    incidents = [
+        _incident("quadraui", 4003, cause=autofile.CAUSE_STUCK_UNCLASSIFIABLE, streak=1),
+        _incident("quadraui", 4046, cause=autofile.CAUSE_STUCK_UNCLASSIFIABLE, streak=1),
+    ]
+
+    results = autofile.run_autofile_sweep(
+        incidents, escalation_streak_threshold=10, **kwargs
+    )
+
+    assert results == []
+    assert queue.added == []
+
+
+def test_two_distinct_unknown_rows_past_streak_file_one_issue() -> None:
+    """The same shape as the previous test, but one row's own streak has
+    actually passed the ladder's top — this must still escalate, the same
+    as a lone row past the threshold would."""
+    gh, queue, _rec, _alerter, kwargs = _harness()
+    incidents = [
+        _incident("quadraui", 4003, cause=autofile.CAUSE_STUCK_UNCLASSIFIABLE, streak=1),
+        _incident("quadraui", 4046, cause=autofile.CAUSE_STUCK_UNCLASSIFIABLE, streak=999),
+    ]
+
+    results = autofile.run_autofile_sweep(
+        incidents, escalation_streak_threshold=10, **kwargs
+    )
+
+    assert len(results) == 1
+    assert results[0]["action"] == autofile.ACTION_FILED_AND_QUEUED
+    assert len(gh.issues) == 1
+    assert queue.added == [("claude-coordinator", results[0]["coordinator_issue"])]
+
+
 # ── acceptance: a third row with the same fingerprint comments, never files ──
 
 
@@ -673,6 +717,130 @@ def test_run_coord_bug_autofile_sweep_files_one_issue_for_a_persistent_unknown_s
     assert results[0]["issue_numbers"] == [("quadraui", 4003)]
     assert len(gh.issues) == 1
     assert len(queue.added) == 1
+
+
+def test_run_coord_bug_autofile_sweep_files_nothing_below_the_streak(
+    monkeypatch,
+) -> None:
+    """#4557 review: the gate must be able to FAIL too — a single row that
+    has only just started abstaining (``count`` well below the ladder's
+    top) must file nothing at all, the same way any other single-row,
+    below-threshold incident would."""
+    config = Config(
+        repos=[Repo(name="claude-coordinator", github="JDonaghy/code-coordinator")],
+        machines=[],
+        board_doctor=BoardDoctorConfig(),
+    )
+    decisions = [
+        _decision(
+            key="quadraui#4003", cause=queue_diagnose.CAUSE_UNKNOWN,
+            action="investigate-deferred", count=2,
+        ),
+    ]
+
+    gh = FakeGithub()
+    queue = FakeQueue()
+    rec = FakeRecorder()
+    monkeypatch.setattr(
+        "coord.board_doctor_autofile._default_search_candidates", gh.search_candidates,
+    )
+    monkeypatch.setattr("coord.board_doctor_autofile._default_get_issue", gh.get_issue)
+    monkeypatch.setattr(
+        "coord.board_doctor_autofile._default_create_issue", gh.create_issue,
+    )
+    monkeypatch.setattr(
+        "coord.board_doctor_autofile._default_post_comment", gh.post_comment,
+    )
+    monkeypatch.setattr(
+        "coord.board_doctor_autofile._default_drive_queue_add", queue.add,
+    )
+    monkeypatch.setattr("coord.board_doctor_autofile._default_record", rec.record)
+    monkeypatch.setattr(
+        "coord.board_doctor_autofile._default_decisions_since", rec.decisions_since,
+    )
+    monkeypatch.setattr(
+        "coord.board_doctor_autofile._default_reported_keys", rec.reported_keys,
+    )
+    monkeypatch.setattr(
+        "coord.board_doctor_autofile._default_link_incident", lambda *a, **k: None,
+    )
+
+    results = run_coord_bug_autofile_sweep(config=config, decisions=decisions)
+
+    assert results == []
+    assert gh.issues == {}
+    assert queue.added == []
+
+
+def test_run_coord_bug_autofile_sweep_never_re_files_a_second_sweep(
+    monkeypatch,
+) -> None:
+    """#4557 review: "never one per sweep" must hold across two SEPARATE
+    sweep calls, not just within one call's own dedup-by-fingerprint — the
+    second sweep must see the issue the first one filed (through the same
+    search/``reported_keys`` fakes a real sweep would use) and comment,
+    never file a second issue."""
+    config = Config(
+        repos=[Repo(name="claude-coordinator", github="JDonaghy/code-coordinator")],
+        machines=[],
+        board_doctor=BoardDoctorConfig(),
+    )
+
+    gh = FakeGithub()
+    queue = FakeQueue()
+    rec = FakeRecorder()
+    monkeypatch.setattr(
+        "coord.board_doctor_autofile._default_search_candidates", gh.search_candidates,
+    )
+    monkeypatch.setattr("coord.board_doctor_autofile._default_get_issue", gh.get_issue)
+    monkeypatch.setattr(
+        "coord.board_doctor_autofile._default_create_issue", gh.create_issue,
+    )
+    monkeypatch.setattr(
+        "coord.board_doctor_autofile._default_post_comment", gh.post_comment,
+    )
+    monkeypatch.setattr(
+        "coord.board_doctor_autofile._default_drive_queue_add", queue.add,
+    )
+    monkeypatch.setattr("coord.board_doctor_autofile._default_record", rec.record)
+    monkeypatch.setattr(
+        "coord.board_doctor_autofile._default_decisions_since", rec.decisions_since,
+    )
+    monkeypatch.setattr(
+        "coord.board_doctor_autofile._default_reported_keys", rec.reported_keys,
+    )
+    monkeypatch.setattr(
+        "coord.board_doctor_autofile._default_link_incident", lambda *a, **k: None,
+    )
+
+    first_decisions = [
+        _decision(
+            key="quadraui#4003", cause=queue_diagnose.CAUSE_UNKNOWN,
+            action="investigate-deferred", count=n,
+        )
+        for n in range(1, 13)
+    ]
+    first = run_coord_bug_autofile_sweep(config=config, decisions=first_decisions)
+    assert len(first) == 1
+    assert first[0]["action"] == autofile.ACTION_FILED_AND_QUEUED
+    assert len(gh.issues) == 1
+
+    # The same row, one sweep later — a fresh decision (distinct
+    # `recorded_at`, so it is a genuinely NEW incident, not the same one
+    # already reported) still past the threshold.
+    second_decisions = first_decisions + [
+        {
+            "key": "quadraui#4003", "cause": queue_diagnose.CAUSE_UNKNOWN,
+            "action": "investigate-deferred", "count": 13, "queue": "drive-queue",
+            "recorded_at": "2026-12-30T01:00:00+00:00",
+        },
+    ]
+    second = run_coord_bug_autofile_sweep(config=config, decisions=second_decisions)
+
+    assert len(second) == 1
+    assert second[0]["action"] == autofile.ACTION_COMMENTED
+    assert second[0]["coordinator_issue"] == first[0]["coordinator_issue"]
+    assert len(gh.issues) == 1  # still no second issue filed
 
 
 def test_run_coord_bug_autofile_sweep_disabled_by_config() -> None:
