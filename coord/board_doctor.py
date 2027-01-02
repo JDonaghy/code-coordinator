@@ -3315,7 +3315,19 @@ def run_stuck_finalizing_heal_sweep(
     :func:`sweep` uses — this never touches the drive-queue convergence/
     escalation counters that machinery owns, since the row it heals isn't a
     drive-queue row at all.
+
+    Gated by ``config.pipeline.auto_heal_stuck_finalizing`` (**default
+    ``True``**, mirroring ``auto_heal_stuck_test_state`` — see that field's
+    docstring): set ``false`` to require a human to run this sweep (or
+    ``coord diagnose --reset``) by hand instead. This is the call
+    :func:`run_sweep` makes every plain (non-mechanical, non-dry-run) round,
+    which is what actually puts this heal on the fleet's clock — see the
+    module comment above :func:`run_stuck_finalizing_heal_sweep`'s own
+    definition for why nothing else on that clock already covered it.
     """
+    if not getattr(config.pipeline, "auto_heal_stuck_finalizing", True):
+        return []
+
     from coord.diagnose import sweep_stuck_finalizing_rows  # noqa: PLC0415
 
     run_sweep = sweep_fn or sweep_stuck_finalizing_rows
@@ -5352,6 +5364,15 @@ class SweepReport:
     #: unconfirmed one is recorded (``"unverified"``) but leaves the row
     #: exactly where the ordinary alert tier found it.
     prerequisite_recheck: list[dict] = field(default_factory=list)
+    #: #4556: one dict per row :func:`run_stuck_finalizing_heal_sweep`
+    #: healed this round — ``{"repo", "issue", "assignment_id", "action",
+    #: "detail"}``. Same "not a tier/auto_dispatchers/convergence decision"
+    #: shape as *rescope_clear* above: a size-triage or ordinary review leg
+    #: wedged non-terminal at ``status='finalizing'`` is driven to terminal
+    #: outright, through the same `coord.state.mark_notified` seam a live
+    #: completion would have used, never handed to the generic tier/alert
+    #: path.
+    stuck_finalizing_healed: list[dict] = field(default_factory=list)
 
 
 def merge_queue_rows(
@@ -11896,6 +11917,9 @@ def run_sweep(
     merged_partial_remainder_done_sweep: Callable[..., list[dict]] = (
         run_merged_partial_remainder_done_sweep
     ),
+    stuck_finalizing_heal_sweep: Callable[..., list[dict]] = (
+        run_stuck_finalizing_heal_sweep
+    ),
 ) -> SweepReport:
     """Production entry point: :func:`collect_rows` then :func:`sweep` (#3758).
 
@@ -12163,6 +12187,18 @@ def run_sweep(
     *prerequisite_recheck_confirmed_keys*. Never a hard `dry_run` skip for
     the read-only evidence/verification/record steps, same posture as
     *already_done_verify_sweep*.
+
+    #4556: *stuck_finalizing_heal_sweep* (default
+    :func:`run_stuck_finalizing_heal_sweep`) runs every plain (non-
+    mechanical) round, same gate as *coord_bug_autofile_sweep* minus its
+    extra ``not dry_run`` — the heal itself already no-ops its own write
+    under `dry_run` (see that function's docstring), so a preview round
+    still reports what it WOULD heal onto
+    :attr:`SweepReport.stuck_finalizing_healed`. Its own ``config.pipeline.
+    auto_heal_stuck_finalizing`` gate (mirroring
+    ``auto_heal_stuck_test_state``) is read inside the default
+    implementation, not here, so an injected *stuck_finalizing_heal_sweep*
+    in a test is never silently skipped by this call's own plumbing.
     """
     board_doctor_cfg = getattr(config, "board_doctor", None)
     if discover_relatedness_clusters_sweep is None:
@@ -12699,6 +12735,16 @@ def run_sweep(
         except Exception:  # noqa: BLE001 — advisory, see docstring
             _log.warning(
                 "board-doctor: coordinator-bug auto-file sweep failed this round",
+                exc_info=True,
+            )
+    if mechanical_causes is None:
+        try:
+            report.stuck_finalizing_healed = stuck_finalizing_heal_sweep(
+                config=config, dry_run=dry_run,
+            )
+        except Exception:  # noqa: BLE001 — advisory, see docstring
+            _log.warning(
+                "board-doctor: stuck-finalizing heal sweep failed this round",
                 exc_info=True,
             )
     return report

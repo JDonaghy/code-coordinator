@@ -18755,6 +18755,113 @@ class TestRunSweepVerifiesPendingUpstreamGaps:
         assert report.pending_upstream_gap_verify == []
 
 
+class TestRunSweepHealsStuckFinalizingRows:
+    """#4556 review: `run_stuck_finalizing_heal_sweep` had no caller outside
+    its own tests — this is the wiring that actually puts it on the fleet's
+    clock. `run_sweep` is the production entry point `coord drive-queue
+    sweep` calls with no overrides, so this class proves every plain
+    (non-mechanical) round now runs the heal too, same advisory,
+    best-effort shape as `TestRunSweepVerifiesPendingUpstreamGaps` above."""
+
+    def _run_sweep_with_no_rows(self, monkeypatch, *, config=None, **overrides):
+        import coord.board_doctor as board_doctor_mod
+
+        monkeypatch.setattr(
+            board_doctor_mod, "_collect_rows_with_board",
+            lambda **_: ([], Board()),
+        )
+        if config is None:
+            config = Config(repos=[], machines=[])
+        return board_doctor_mod.run_sweep(
+            config=config,
+            auto_refile=False, followthrough=False,
+            drop_predicted_after_edges=False, hold_merged_partial_dependents=False,
+            conflict_fix_ceiling_requeue=False, config_drift_autofix_apply=False,
+            base_sync_fix_ceiling_dispatch=False, auto_close_already_done=False,
+            **overrides,
+        )
+
+    def test_default_on_reports_the_sweeps_own_result(self, monkeypatch) -> None:
+        fake_result = [{
+            "repo": "acme/widgets", "issue": 40, "assignment_id": "st1",
+            "action": "drove status to terminal via mark_notified",
+            "detail": "size-triage leg wedged at status='finalizing'",
+        }]
+
+        report = self._run_sweep_with_no_rows(
+            monkeypatch, stuck_finalizing_heal_sweep=lambda **_kw: fake_result,
+        )
+
+        assert report.stuck_finalizing_healed == fake_result
+
+    def test_dry_run_is_threaded_through(self, monkeypatch) -> None:
+        seen: dict[str, Any] = {}
+
+        def fake_sweep(*, config, dry_run):
+            seen["dry_run"] = dry_run
+            return []
+
+        self._run_sweep_with_no_rows(
+            monkeypatch, dry_run=True, stuck_finalizing_heal_sweep=fake_sweep,
+        )
+
+        assert seen["dry_run"] is True
+
+    def test_mechanical_causes_filter_skips_the_pass(self, monkeypatch) -> None:
+        def never_call(**_kwargs):
+            raise AssertionError(
+                "a mechanical_causes-filtered call must never run the "
+                "stuck-finalizing heal — that pass is not one of "
+                "board_doctor_policy.mechanical_causes()"
+            )
+
+        report = self._run_sweep_with_no_rows(
+            monkeypatch,
+            mechanical_causes=frozenset({queue_diagnose.CAUSE_UNKNOWN}),
+            stuck_finalizing_heal_sweep=never_call,
+        )
+
+        assert report.stuck_finalizing_healed == []
+
+    def test_a_failure_is_advisory_and_never_sinks_the_report(self, monkeypatch) -> None:
+        def boom(**_kw):
+            raise RuntimeError("daemon unreachable")
+
+        report = self._run_sweep_with_no_rows(
+            monkeypatch, stuck_finalizing_heal_sweep=boom,
+        )
+
+        assert report.stuck_finalizing_healed == []
+
+    def test_config_flag_off_disables_the_real_default_sweep(self, monkeypatch) -> None:
+        """#4556 review: `auto_heal_stuck_finalizing=False` (mirroring
+        `auto_heal_stuck_test_state`) must reach the REAL default
+        `run_stuck_finalizing_heal_sweep`, not just an injected stand-in —
+        this exercises that function's own config gate, not `run_sweep`'s
+        plumbing around it."""
+        import coord.board_doctor as board_doctor_mod
+
+        monkeypatch.setattr(
+            board_doctor_mod, "_build_board_once", lambda: Board(active=[], completed=[]),
+        )
+
+        def never_call(*_a, **_kw):
+            raise AssertionError(
+                "auto_heal_stuck_finalizing=False must stop this before "
+                "coord.diagnose.sweep_stuck_finalizing_rows is ever reached"
+            )
+
+        monkeypatch.setattr(
+            "coord.diagnose.sweep_stuck_finalizing_rows", never_call,
+        )
+        config = Config(repos=[], machines=[])
+        config.pipeline.auto_heal_stuck_finalizing = False
+
+        report = self._run_sweep_with_no_rows(monkeypatch, config=config)
+
+        assert report.stuck_finalizing_healed == []
+
+
 class TestOpenPrStallRows:
     """coord.board_doctor.open_pr_stall_rows -- the impure collector for
     the open-PR stall sweep: walks every configured repo's open PRs on an
@@ -20649,6 +20756,79 @@ class TestStuckFinalizingHealResumesSizeTriageDispatch:
         # The board-doctor heal's own write landed — the size-triage leg's
         # row now reads terminal, exactly as `run_stuck_finalizing_heal_
         # sweep` -> `coord.diagnose.sweep_stuck_finalizing_rows` leaves it.
+        monkeypatch.setattr(
+            "coord.commands.drive_queue._fetch_board_payload",
+            lambda: {"assignments": [{
+                "review_target": "size-triage-40", "repo_name": "acme/widgets",
+                "status": "done",
+            }]},
+        )
+
+        assert size_triage_proceeded_for_entry(entry) is True
+
+        reclassified = _reclassify_size_triage_proceeded(
+            [_row("acme/widgets#40", queue_diagnose.CAUSE_UNKNOWN, fresh=True)],
+            entries_by_key,
+        )
+
+        assert reclassified[0].cause == CAUSE_SIZE_TRIAGE_PROCEEDED
+
+    def test_the_heal_sweep_itself_is_what_drives_the_leg_to_done(
+        self, monkeypatch,
+    ) -> None:
+        """#4556 review: the test above starts from a board already reading
+        `done` — it only shows the park check trusts a terminal row, never
+        that the heal is what PRODUCES one. Run the real sweep, through
+        :func:`run_stuck_finalizing_heal_sweep`, against a stubbed
+        `finalizing` row, and confirm `size_triage_proceeded_for_entry`
+        then reads the heal's OWN write as resumable — the heal-to-dispatch
+        path end to end, not just the park check in isolation."""
+        import time  # noqa: PLC0415
+
+        entry = self._parked_entry()
+        entries_by_key = {entry.key: entry}
+
+        now = time.time()
+        finalizing = Assignment(
+            machine_name="precision", repo_name="acme/widgets",
+            issue_number=40, issue_title="t", assignment_id="st-40",
+            type="review", status="finalizing",
+            review_target="size-triage-40", branch="issue-40-foo",
+            dispatched_at=now - 7200, finished_at=now - 7200,
+        )
+        board = Board(active=[finalizing], completed=[])
+
+        monkeypatch.setattr(
+            "coord.state.load_notified",
+            lambda: {"st-40": {"event": "completion", "posted_at": now}},
+        )
+        written: dict = {}
+        monkeypatch.setattr(
+            "coord.state.mark_notified",
+            lambda aid, event, **kw: written.setdefault((aid, event), kw),
+        )
+        healed_board = Board(active=[], completed=[
+            Assignment(
+                machine_name="precision", repo_name="acme/widgets",
+                issue_number=40, issue_title="t", assignment_id="st-40",
+                type="review", status="done",
+            ),
+        ])
+        monkeypatch.setattr("coord.board_service.read_board", lambda: healed_board)
+
+        config = Config(
+            repos=[Repo(name="acme/widgets", github="acme/widgets")],
+            machines=[],
+        )
+        healed = run_stuck_finalizing_heal_sweep(config=config, board=board)
+
+        assert [h["assignment_id"] for h in healed] == ["st-40"]
+        assert ("st-40", "completion") in written
+
+        # The heal wrote through `mark_notified`, not a board mutation this
+        # test can see directly — stand in for the post-heal board read
+        # `size_triage_proceeded_for_entry` does via `_fetch_board_payload`,
+        # exactly as the heal itself just confirmed via `read_board` above.
         monkeypatch.setattr(
             "coord.commands.drive_queue._fetch_board_payload",
             lambda: {"assignments": [{
