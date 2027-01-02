@@ -1773,7 +1773,6 @@ def _dispatch_fix_for_review(
         model=model, http_client=http_client,
         override_machine=override_machine, failure_detail=fix_failure,
         rework_guard_checked=True,
-        provider_name=fix_provider_name,
     )
 
     if fix is None:

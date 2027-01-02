@@ -10221,7 +10221,6 @@ def dispatch_headless_fix(
     return _dispatch_fix(
         work, briefing, board, config, next_iteration,
         model=model, http_client=http_client,
-        provider_name=fix_provider_name,
     )
 
 
