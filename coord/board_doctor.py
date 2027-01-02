@@ -91,6 +91,20 @@ ALERT_SKIPPED = "skipped"
 #: re-acting on it and falls back to the (backoff-gated) alert tier.
 CONVERGENCE_LIMIT = 3
 
+#: #4561: consecutive sweeps one row may sit ``suppressed=True`` under an
+#: UNCHANGED failing-check signature before :func:`sweep` escalates a
+#: targeted push naming THIS row, its failing checks and the base run it
+#: believes is red — distinct from :func:`baseline_red_rows`'s own
+#: generic, repo-wide alert (one `baseline_red_streak={n}` line, no
+#: per-row detail) a human could read for 8+ hours without learning which
+#: row, or which checks, it actually covers (the quadraui#4103/PR#4161
+#: incident this closes). A signature CHANGE (the row's own failing
+#: checks moved, or the live base-run evidence `_suppress_if_blocked`
+#: stamped onto it changed) resets this the same way any other
+#: convergence counter resets on a changed observation — never a stale
+#: count carried forward across a genuinely different situation.
+BASELINE_RED_SUPPRESSION_ESCALATE_AFTER = 3
+
 #: :func:`sweep`'s *counter_namespace* for a ``mechanical_causes``-filtered
 #: :func:`run_sweep` call — keeps that tight-cadence pass's convergence
 #: counter separate from the plain hourly call's, so running this pass 60x
@@ -5254,9 +5268,21 @@ def idle_fleet_root_rows(
     whatever `coord.queue_diagnose.run_pass` (or the stored episode it
     settled from) already concluded for that exact key, which covers the
     full cause vocabulary, not just a handful of labels invented for this
-    check. A root with no matching row (no episode ever opened for it, or
-    one suppressed by a baseline-red streak) falls back to
-    :func:`coord.drive_queue.classify_unreachable_wait_cause`.
+    check. A root with no matching row (no episode ever opened for it)
+    falls back to :func:`coord.drive_queue.classify_unreachable_wait_cause`
+    — but ONLY once :func:`coord.drive_queue.is_unreachable_wait_shape`
+    has first confirmed the entry actually has no branch/PR/merge-queue
+    row for any sweep to have formed an opinion about (#4561): that
+    function's own docstring is explicit that its fallback label
+    (``"never dispatched"``) is meaningful only for a row already past
+    that shape gate, and calling it unconditionally here reached exactly
+    the quadraui#4103/PR#4161 incident this closes — a row WITH a PR,
+    five work legs and four conflict-fix legs got paged as "never
+    dispatched" purely because no episode happened to cover it this
+    sweep. An entry that fails the shape check falls back to
+    :data:`coord.queue_diagnose.CAUSE_UNKNOWN` instead — an honest "this
+    sweep could not say why", never a specific, false claim about the
+    entry's own dispatch history.
 
     *blocked_streaks* (repos already past the baseline-red merge-block
     threshold) are skipped outright — :func:`baseline_red_rows` already
@@ -5283,6 +5309,7 @@ def idle_fleet_root_rows(
         STATE_RUNNING,
         classify_unreachable_wait_cause,
         is_permanent_block_reason,
+        is_unreachable_wait_shape,
         is_unsatisfiable_prereq_reason,
     )
 
@@ -5311,7 +5338,27 @@ def idle_fleet_root_rows(
             if is_unsatisfiable_prereq_reason(entry.last_reason):
                 continue
             root_row = rows_by_key.get(entry.key)
-            cause = root_row.cause if root_row is not None else classify_unreachable_wait_cause(entry)
+            if root_row is not None:
+                cause = root_row.cause
+            elif is_unreachable_wait_shape(entry):
+                cause = classify_unreachable_wait_cause(entry)
+            elif is_permanent_block_reason(entry.last_reason):
+                # #4561: no live row and no confirmed unreachable-wait
+                # shape, but the entry's OWN `last_reason` already names
+                # a definitive #1844/#2019/#2972/#3522 permanent-block
+                # marker — honest enough to still alert on (via the SAME
+                # override check just below), without inventing a
+                # specific cause this fallback has no evidence for.
+                cause = queue_diagnose.CAUSE_UNKNOWN
+            else:
+                # #4561: a root with real dispatch history (a PR,
+                # assignments, a retry stream still under budget) must
+                # never be asserted "never dispatched" just because no
+                # episode covers it THIS sweep (see the docstring above)
+                # — and with no shape/permanent-block evidence either,
+                # this fallback has nothing honest to say at all, so it
+                # stays silent rather than guess.
+                continue
             if (
                 default_tier_of(cause) != TIER_ALERT
                 and not is_permanent_block_reason(entry.last_reason)
@@ -8832,6 +8879,45 @@ def collect_rows(
     return rows
 
 
+#: #4561: matches the one evidence shape `coord.queue_diagnose._rule_
+#: integration_red`/`_rule_ci_red` ever write — ``"gh pr checks: failing —
+#: NAME[, NAME...][ — ...]"`` — so a row's own failing check names can be
+#: compared against a live base-CI read without a second, independently
+#: plumbed channel. Capped at 3 names the same way the rule itself caps
+#: what it writes (``sorted(...)[:3]``), so this can under-name a row with
+#: more than 3 failing checks but never invent one that was never
+#: actually failing.
+_INTEGRATION_RED_EVIDENCE_RE = re.compile(r"^gh pr checks: failing — ([^—]+)")
+
+
+def _integration_red_failing_check_names(row: StuckRow) -> frozenset[str]:
+    """The failing check names a :data:`queue_diagnose.CAUSE_INTEGRATION_RED`/
+    :data:`queue_diagnose.CAUSE_CI_RED` row's own evidence names (#4561) —
+    empty when no evidence line matches (never raises, never guesses).
+    """
+    names: set[str] = set()
+    for line in row.evidence:
+        match = _INTEGRATION_RED_EVIDENCE_RE.match(line)
+        if match is None:
+            continue
+        names.update(name.strip() for name in match.group(1).split(",") if name.strip())
+    return frozenset(names)
+
+
+#: #4561: stamped onto a row's evidence by `_suppress_if_blocked` ONLY when
+#: this sweep's OWN live base-CI read (:func:`coord.board_doctor_policy.
+#: current_base_ci_verdict`) confirms the repo's baseline-red streak is
+#: STILL accurate right now — never onto a row suppressed for an
+#: unrelated, transient reason (a ceiling-pending/base-sync-fix dispatch
+#: confirmation, an in-flight fold). `sweep`'s own suppressed-row branch
+#: reads this prefix back to decide whether THIS row is a #4561
+#: escalation candidate at all: its absence means "no fresh live evidence
+#: this sweep, fall back to the #3761 pre-#4561 contract" (frozen
+#: counter, never escalates) — never a behavior change for a suppression
+#: shape #4561 was never about.
+_BASE_RED_RUN_EVIDENCE_PREFIX = "base_red_run: "
+
+
 def _collect_rows_with_board(
     *,
     config,
@@ -9285,6 +9371,46 @@ def _collect_rows_with_board(
                 repo_name, config, board, dry_run=dry_run,
             )
         }
+    # #4561 (quadraui#4103/PR#4161): the persisted streak only remembers a
+    # PAST confirmed-red verdict — a base that recovered hours ago keeps
+    # poisoning every row for its repo forever unless this sweep re-checks
+    # the base's CURRENT live CI. `current_base_ci_verdict` answers that
+    # fresh each sweep (never cached): a repo whose base reads
+    # unconditionally green right now is dropped from `blocked_streaks`
+    # entirely, the same withdrawal shape `base_workflow_cancelled_only_
+    # rerun` already uses just above — a genuinely "unknown" read changes
+    # nothing (fails closed, same as every other live probe in this
+    # module). `base_red_job_names` carries the still-red repos' own
+    # failing job names forward to `_suppress_if_blocked` below, so a row
+    # whose OWN failing checks are confirmed NOT among them — a base
+    # that's red on a DIFFERENT job than the one this PR is failing — is
+    # "subtract, not mask"ed the identical way #4210 already does for a
+    # Test-stage-confirmed failure, rather than folded into the repo-wide
+    # alert on no evidence at all.
+    base_red_job_names: dict[str, frozenset[str]] = {}
+    base_red_head_sha: dict[str, str] = {}
+    if blocked_streaks:
+        from coord.board_doctor_policy import (  # noqa: PLC0415
+            BASE_CI_VERDICT_GREEN,
+            BASE_CI_VERDICT_RED,
+            current_base_ci_verdict,
+        )
+
+        stale_green_repos: set[str] = set()
+        for repo_name in blocked_streaks:
+            verdict, red_names, head_sha = current_base_ci_verdict(repo_name, config)
+            if verdict == BASE_CI_VERDICT_GREEN:
+                stale_green_repos.add(repo_name)
+            elif verdict == BASE_CI_VERDICT_RED:
+                base_red_job_names[repo_name] = red_names
+                if head_sha:
+                    base_red_head_sha[repo_name] = head_sha
+        if stale_green_repos:
+            blocked_streaks = {
+                repo_name: streak
+                for repo_name, streak in blocked_streaks.items()
+                if repo_name not in stale_green_repos
+            }
     if blocked_streaks:
         # A red base poisons every row for that repo in both queues — they
         # are not individually stuck, so this withdraws them from this
@@ -9319,9 +9445,46 @@ def _collect_rows_with_board(
             if row.cause in (CAUSE_TEST_FAILED, CAUSE_TEST_FAILED_AT_CEILING):
                 return row
             parsed = _parse_row_key(row.key)
-            if parsed is not None and parsed[0] in blocked_streaks:
-                return replace(row, suppressed=True)
-            return row
+            if parsed is None or parsed[0] not in blocked_streaks:
+                return row
+            repo_name = parsed[0]
+            if row.cause in (
+                queue_diagnose.CAUSE_INTEGRATION_RED, queue_diagnose.CAUSE_CI_RED,
+            ):
+                # #4561: the SAME "subtract, not mask" rule #4210 applies
+                # to a Test-stage-confirmed failure, applied here to a
+                # live-CI-confirmed one — a row whose own failing checks
+                # are confirmed NOT among the base's current red jobs is
+                # not explained by this repo's baseline-red streak, no
+                # matter how stale-persistent that streak is, and must
+                # not be folded into the repo-wide alert on no evidence
+                # at all. A row with no parseable failing-check names, or
+                # a repo this sweep could not confirm red (`unknown`, see
+                # `current_base_ci_verdict`), fails CLOSED — suppressed,
+                # exactly as before #4561.
+                base_names = base_red_job_names.get(repo_name)
+                if base_names:
+                    row_names = _integration_red_failing_check_names(row)
+                    if row_names and not (row_names & base_names):
+                        return row
+                    # #4561: confirmed still red on (at least some of) the
+                    # SAME job names — stamp the live base-run evidence
+                    # onto the row now, while this walk still has it, so
+                    # `sweep`'s own per-row suppression-escalation (if this
+                    # holds past its sweep budget) can name the exact base
+                    # commit it believes is red without a second live
+                    # read.
+                    base_sha = base_red_head_sha.get(repo_name)
+                    if base_sha:
+                        row = replace(
+                            row,
+                            evidence=row.evidence + (
+                                f"{_BASE_RED_RUN_EVIDENCE_PREFIX}{repo_name}@"
+                                f"{base_sha[:12]} — failing: "
+                                f"{', '.join(sorted(base_names))}",
+                            ),
+                        )
+            return replace(row, suppressed=True)
 
         rows = [_suppress_if_blocked(row) for row in rows]
         host_env_red_hosts = {
@@ -9890,20 +10053,78 @@ def sweep(
         if row.suppressed:
             # #3761: present (so `clear_absent_rows` below leaves its
             # counter and any live escalation alone) but deliberately
-            # neither counted nor dispatched — the collapsed baseline-red
-            # row elsewhere in *rows* is what alerts for this repo. Reads
-            # (never writes) the persisted counter purely so the decision
-            # log / CLI can still show what this row was last known at,
-            # instead of a misleading ``count=0``.
-            prior = state.board_doctor_row_state(row.queue, _counter_key(row.key)) or {}
+            # neither tier-decided nor C2/C3-dispatched — the collapsed
+            # baseline-red row elsewhere in *rows* is what alerts FOR THE
+            # REPO, by default read-only (never writing/advancing this
+            # row's own counter) exactly as #3761 originally shipped.
+            #
+            # #4561 carves out ONE narrower exception: a row
+            # `_suppress_if_blocked` stamped with a
+            # `_BASE_RED_RUN_EVIDENCE_PREFIX` evidence line — i.e. THIS
+            # sweep's own live base-CI read confirmed the repo is still
+            # genuinely red on (some of) this row's own failing checks,
+            # not merely a stale persisted streak. Only that shape tracks
+            # how long suppression has held on an UNCHANGED signature and
+            # escalates past `BASELINE_RED_SUPPRESSION_ESCALATE_AFTER`
+            # sweeps — a row suppressed for an unrelated, transient
+            # reason (a ceiling-pending/base-sync-fix dispatch
+            # confirmation, an in-flight fold, or a blocked_streaks fold
+            # this sweep could not live-confirm) keeps the original #3761
+            # contract: frozen counter, never escalates, so a live
+            # escalation already earned under the row's OWN unsuppressed
+            # cause stays exactly as a later sweep left it.
+            base_red_marker = next(
+                (e for e in row.evidence if e.startswith(_BASE_RED_RUN_EVIDENCE_PREFIX)),
+                None,
+            )
+            if base_red_marker is None:
+                prior = state.board_doctor_row_state(row.queue, _counter_key(row.key)) or {}
+                action = "suppressed-baseline-red"
+                count = int(prior.get("count", 0))
+                escalated = bool(prior.get("escalated", False))
+            else:
+                # The signature is *row.cause* plus the stamped base-run
+                # marker — "unchanged failing-check set" (the acceptance
+                # rule) falls straight out of "unchanged marker" with no
+                # second channel to keep in sync, since
+                # `_suppress_if_blocked` only changes the marker's text
+                # when the base's own red job names change. A changed
+                # signature (a different check now failing, a moved base
+                # commit, or simply newly live-confirmed this sweep)
+                # resets the count to 1 — the same "new observation,
+                # fresh counter" contract every other convergence counter
+                # in this module holds, via the SAME pure/live pair every
+                # other branch here uses.
+                signature = f"{row.cause}::{base_red_marker}"
+                if dry_run:
+                    prior = state.board_doctor_row_state(row.queue, _counter_key(row.key)) or None
+                    counter_state = state.next_board_doctor_counter(
+                        prior, signature, backoff_initial_hours=backoff_initial_hours,
+                    )
+                else:
+                    counter_state = state.record_board_doctor_observation(
+                        row.queue, _counter_key(row.key), signature,
+                        backoff_initial_hours=backoff_initial_hours,
+                    )
+                count, escalated = counter_state["count"], counter_state["escalated"]
+                action = "suppressed-baseline-red"
+                if count > BASELINE_RED_SUPPRESSION_ESCALATE_AFTER:
+                    alert_due = not escalated or state.board_doctor_alert_due(
+                        counter_state, now=moment, backoff_initial_hours=backoff_initial_hours,
+                    )
+                    if alert_due:
+                        confirmed, _alert_action_name = _alert_action(row)
+                        if confirmed:
+                            escalated = True
+                            action = "suppressed-baseline-red-escalated"
             decision = Decision(
                 queue=row.queue,
                 key=row.key,
                 cause=row.cause,
                 tier=tier_of(row.cause),
-                action="suppressed-baseline-red",
-                count=int(prior.get("count", 0)),
-                escalated=bool(prior.get("escalated", False)),
+                action=action,
+                count=count,
+                escalated=escalated,
                 dry_run=dry_run,
             )
             report.decisions.append(decision)
