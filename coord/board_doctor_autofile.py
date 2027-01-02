@@ -59,20 +59,24 @@ also checked against this fleet's own CLOSED, ``auto-filed``-labelled
 issues (*find_closed_match*). Three outcomes:
 
 - No closed match at all: file as before.
-- A closed match whose fix landed (*fixed_at*) at or before the earliest
-  incident in THIS group (the current streak's own start): the cause was
-  already fixed before this streak began, so the group is almost certainly
-  a false match against stale evidence, not a live regression — nothing is
-  filed or commented, and exactly one decision naming the closed issue is
-  logged (:data:`ACTION_SKIPPED_ALREADY_FIXED`), so a later sweep does not
-  re-derive the same "already fixed" answer from scratch every time.
+- A closed match whose fix landed (*fixed_at*) at or before the current
+  streak's own START — each incident's own *streak_start*, the earliest
+  sweep of the row's unbroken run, never the ``ts`` of its latest decision
+  (the two differ for any row still being observed sweep after sweep) —
+  the cause was already fixed before this streak began, so the group is
+  almost certainly a false match against stale evidence, not a live
+  regression — nothing is filed or commented, and exactly one decision
+  naming the closed issue is logged (:data:`ACTION_SKIPPED_ALREADY_FIXED`),
+  so a later sweep does not re-derive the same "already fixed" answer from
+  scratch every time.
 - A closed match whose fix landed AFTER the streak began: the fix may be
   incomplete rather than the group being stale evidence, but one more
   sweep's worth of recurrence is not yet proof either way — a comment is
   posted on the closed issue (exactly like the open-issue dedup path
-  above) until the recurrence has persisted for *post_fix_escalation_
-  sweeps* incidents observed strictly after *fixed_at*, at which point a
-  fresh issue is filed.
+  above) until some row in the group has been observed for
+  *post_fix_escalation_sweeps* SWEEPS (not merely incidents — a single row
+  stuck across many sweeps counts every one of them, via *streak_ts*)
+  strictly after *fixed_at*, at which point a fresh issue is filed.
 """
 
 from __future__ import annotations
@@ -202,6 +206,23 @@ class CoordBugIncident:
     *streak* is the row's own escalation count for this cause, read off
     whatever counter the caller already maintains — this module only
     compares it against *escalation_streak_threshold*, it never derives it.
+
+    *ts* is this row's LATEST decision for this cause — the moment this
+    particular incident was collected, never when the row's own streak
+    first started. *streak_start* (#4565) is that earlier moment: the
+    earliest sweep of the row's current unbroken run, carried by the
+    caller (:func:`coord.board_doctor.coord_bug_autofile_candidates`) from
+    its own decision history rather than re-derived here. Defaults to
+    ``0.0`` for a caller that never populates it (every hand-built test in
+    this module among them), in which case :func:`run_autofile_sweep`
+    falls back to *ts* itself — preserving this module's own pure-logic
+    tests, which model one incident as one sweep.
+
+    *streak_ts* is every sweep's own ``ts`` across that same unbroken run,
+    earliest first — the data #4565's "N sweeps past the fix" check needs
+    to count SWEEPS rather than distinct rows. Empty by default for the
+    same reason *streak_start* defaults to ``0.0``; :func:`run_autofile_
+    sweep` falls back to the single-element ``(ts,)`` when empty.
     """
 
     repo: str
@@ -215,6 +236,8 @@ class CoordBugIncident:
     journal_line: str = ""
     ts: float = 0.0
     streak: int = 0
+    streak_start: float = 0.0
+    streak_ts: tuple[float, ...] = ()
 
 
 # ── fingerprinting ──────────────────────────────────────────────────────────
@@ -684,23 +707,28 @@ def run_autofile_sweep(
     wins — a live tracked issue outranks a past, closed one). It returns
     ``{"number": int, "fixed_at": float}`` for the first CLOSED, auto-filed
     issue whose body carries this fingerprint's own marker, or ``None``.
-    *fixed_at* is compared against this group's OWN streak start (the
-    earliest non-zero ``ts`` among its incidents):
+    *fixed_at* is compared against this group's OWN streak start — the
+    earliest of each incident's own *streak_start* (falling back to its
+    ``ts`` when *streak_start* is unset):
 
-    - *fixed_at* at or before the streak start: the fix predates every
-      incident in this group, so the group is stale evidence rather than a
-      live regression — nothing is filed or commented, and exactly one
+    - *fixed_at* at or before the streak start: the fix predates the
+      streak itself, so the group is stale evidence rather than a live
+      regression — nothing is filed or commented, and exactly one
       :data:`ACTION_SKIPPED_ALREADY_FIXED` decision naming the closed issue
       is recorded.
-    - *fixed_at* after the streak start, but fewer than *post_fix_
-      escalation_sweeps* incidents in the group carry a ``ts`` strictly
-      past *fixed_at*: a comment is posted on the closed issue — exactly
-      the same :data:`ACTION_COMMENTED` path the open-issue dedup above
-      takes — rather than filing a second issue for a fix that may simply
-      not have had time to take effect yet.
-    - Otherwise (the recurrence has persisted *post_fix_escalation_sweeps*
-      incidents past *fixed_at*): treated as no closed match at all, and a
-      fresh issue is filed.
+    - *fixed_at* after the streak start, but no row in the group has been
+      observed for *post_fix_escalation_sweeps* SWEEPS (counted off each
+      incident's own *streak_ts*, falling back to its single ``ts`` when
+      *streak_ts* is unset) strictly past *fixed_at*: a comment is posted
+      on the closed issue — exactly the same :data:`ACTION_COMMENTED` path
+      the open-issue dedup above takes — rather than filing a second issue
+      for a fix that may simply not have had time to take effect yet. This
+      is a SWEEP count, not a row count — one row stuck for many sweeps
+      past the fix reaches the threshold on its own, the same as several
+      distinct rows would.
+    - Otherwise (some row's own streak has persisted *post_fix_
+      escalation_sweeps* sweeps past *fixed_at*): treated as no closed
+      match at all, and a fresh issue is filed.
 
     *resolve_row_github_repo* maps a triggering incident's OWN local
     ``coordinator.yml`` repo name to ITS GitHub slug, for the "tracked as
@@ -767,16 +795,38 @@ def run_autofile_sweep(
         return None
 
     def _streak_start(group: Sequence[CoordBugIncident]) -> float:
-        """The earliest non-zero ``ts`` among *group*'s incidents — this
-        sweep's own best evidence of when the current streak began. A
-        group with no timestamped incident at all (every ``ts`` falsy)
-        starts at ``0.0``, which reads as "unknown, earlier than anything
-        real" — the safer direction, since it makes a past fix look like
-        it landed AFTER the streak began rather than silently suppressing
-        a possibly-live regression on missing data.
+        """The earliest of *group*'s incidents' own *streak_start* — each
+        incident's own unbroken-run start, falling back to its ``ts`` when
+        *streak_start* is unset (``0.0``, the dataclass default for a
+        caller — every hand-built test incident in this module among them
+        — that never populates it). A group with nothing timestamped at
+        all starts at ``0.0``, which reads as "unknown, earlier than
+        anything real" — the safer direction, since it makes a past fix
+        look like it landed AFTER the streak began rather than silently
+        suppressing a possibly-live regression on missing data.
         """
-        timestamps = [inc.ts for inc in group if inc.ts]
+        timestamps = [
+            (inc.streak_start or inc.ts) for inc in group if (inc.streak_start or inc.ts)
+        ]
         return min(timestamps) if timestamps else 0.0
+
+    def _post_fix_sweep_count(group: Sequence[CoordBugIncident], fixed_at: float) -> int:
+        """The most SWEEPS any single row in *group* has been observed
+        strictly past *fixed_at* — each incident's own *streak_ts* (every
+        sweep of its unbroken run), falling back to its single ``ts`` when
+        *streak_ts* is unset. A MAX across rows, never a sum: this counts
+        how long the longest-persisting row's own recurrence has outlived
+        the fix, not how many distinct rows happen to share the
+        fingerprint (#4565 review — the prior cut used one incident per
+        row as a proxy for "one sweep", which meant a single row stuck for
+        any number of sweeps past the fix never reached the threshold).
+        """
+        best = 0
+        for inc in group:
+            sweeps = inc.streak_ts if inc.streak_ts else ((inc.ts,) if inc.ts else ())
+            count = sum(1 for sweep_ts in sweeps if sweep_ts > fixed_at)
+            best = max(best, count)
+        return best
 
     today = _decisions_since(start_of_day)
     filed_today = sum(
@@ -832,8 +882,7 @@ def run_autofile_sweep(
                             "evidence": [_incident_key(inc) for inc in group],
                         })
                     continue
-                post_fix_incidents = [inc for inc in group if inc.ts > fixed_at]
-                if len(post_fix_incidents) < post_fix_escalation_sweeps:
+                if _post_fix_sweep_count(group, fixed_at) < post_fix_escalation_sweeps:
                     # The fix may simply not have had time to take effect —
                     # comment on the closed issue rather than filing a
                     # second one for the same cause.
