@@ -240,6 +240,7 @@ _log = logging.getLogger(__name__)
 
 from coord import queue_diagnose
 from coord.board_doctor import (
+    ACTION_PREREQUISITE_UNVERIFIED,
     ALERT_SKIPPED,
     CAUSE_AFTER_PREREQS_LANDED,
     CAUSE_BASELINE_RED,
@@ -6830,6 +6831,40 @@ def _most_recent_leg_aid(repo_name: str, issue_number: int) -> str | None:
     return str(matches[-1]["assignment_id"]) if matches else None
 
 
+def _cited_prerequisite_unverified_detail(queue: str, key: str) -> str:
+    """The most recent #4562 :data:`ACTION_PREREQUISITE_UNVERIFIED`
+    decision's own evidence detail for *queue*/*key*, or ``""`` when there
+    is none.
+
+    Reuses the SAME durable decision log :func:`_attempted_actions_suffix`/
+    :func:`_stuck_since_text` already read (`coord.state.
+    board_doctor_decisions`) rather than a second, live re-check from
+    inside the alert formatter itself — `coord.board_doctor.
+    run_prerequisite_recheck_sweep` already paid for the `gh`/decision-doc
+    read this round; an escalation that cannot even read ITS OWN history
+    must not re-pay for it, and must never block the alert on it. Fails
+    open to ``""`` the same way, never raising.
+    """
+    from coord import state  # noqa: PLC0415
+
+    try:
+        entries = state.board_doctor_decisions()
+    except Exception:  # noqa: BLE001 — see docstring
+        return ""
+    matching = [
+        e for e in entries
+        if e.get("queue") == queue
+        and e.get("key") == key
+        and e.get("action") == ACTION_PREREQUISITE_UNVERIFIED
+    ]
+    if not matching:
+        return ""
+    evidence = matching[-1].get("evidence")
+    if isinstance(evidence, (list, tuple)) and evidence:
+        return str(evidence[0])
+    return ""
+
+
 def _alert_resolution(row: StuckRow, repo_name: str, issue_number: int) -> tuple[str, str]:
     """``(reason_suffix, proposed_command)`` for *row*'s cause (#3761's C4).
 
@@ -6898,6 +6933,18 @@ def _alert_resolution(row: StuckRow, repo_name: str, issue_number: int) -> tuple
                 "fresh row"
             ),
         }[row.cause]
+        if row.cause == queue_diagnose.CAUSE_PREMISE_REFUSAL:
+            # #4562: when the cited-prerequisite recheck sweep evaluated
+            # this row but could not confirm it, name the SPECIFIC
+            # prerequisite it could not verify instead of only the generic
+            # "once the missing prerequisite it named is confirmed" text
+            # above — the whole point of recording that decision.
+            unverified_detail = _cited_prerequisite_unverified_detail(row.queue, row.key)
+            if unverified_detail:
+                action = (
+                    f"{action} — the doctor's own recheck could not yet "
+                    f"confirm it: {unverified_detail}"
+                )
         return (
             f" — this row is parked terminal, not stuck; no fix-it leg or "
             f"relaunch can resolve it — {action}; re-read its own evidence "
