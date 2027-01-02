@@ -2874,6 +2874,7 @@ def dispatch_conflict_fix(
     after_head_unmoved_fix_assignment_id: str | None = None,
     reword_commit: bool = False,
     base_sync_fix: bool = False,
+    mergeable: bool | None = None,
     status_fetcher: Callable[..., StatusResult] | None = None,
     machine_pick_out: "list[ConflictFixMachinePick] | None" = None,
     decline_reason_out: "list[str] | None" = None,
@@ -3085,7 +3086,26 @@ def dispatch_conflict_fix(
     ``base_sync_fix=True`` path only — see that function's docstring — so
     this doubles one live read for that one path; every other path through
     here had no such caller).
+
+    *mergeable* (#4563): the caller's own live reading of
+    :func:`coord.github_ops.check_pr_mergeable` (or the equivalent
+    bool-or-None vocabulary read off a cached gate snapshot) for
+    *entry*'s PR — checked against
+    :func:`coord.dispatch.may_dispatch_conflict_fix` right after the
+    rework guard above, for every path EXCEPT ``stale_rebase``/
+    ``reword_commit``/``base_sync_fix``, which address a stale CI read, a
+    commit message, and a base-sync breakage respectively, none of which
+    is the "is there a content conflict" question this guard answers.
+    Declines (same early-decline shape as the rework guard, retry cap
+    untouched) only when *mergeable* reads ``True`` — GitHub itself
+    already reports no content conflict, so an ordinary/semantic
+    conflict-fix leg would find nothing to resolve (quadraui#4103: four
+    such legs in a row against a branch whose real, and only, problem was
+    red CI). Defaults to ``None`` (unknown), which
+    :func:`~coord.dispatch.may_dispatch_conflict_fix` always allows — a
+    caller that hasn't read mergeability live is unaffected.
     """
+    from coord.dispatch import may_dispatch_conflict_fix  # noqa: PLC0415
     from coord.drive_queue import may_dispatch_rework  # noqa: PLC0415
 
     rework_allowed, rework_reason = may_dispatch_rework(
@@ -3095,6 +3115,21 @@ def dispatch_conflict_fix(
         _record_rework_guard_decline(entry, "conflict_fix", rework_reason)
         if decline_reason_out is not None:
             decline_reason_out.append(rework_reason)
+        return None
+
+    if (
+        not stale_rebase
+        and not reword_commit
+        and not base_sync_fix
+        and not may_dispatch_conflict_fix(mergeable)
+    ):
+        reason = (
+            "GitHub reports this PR as cleanly mergeable — no content "
+            "conflict for a conflict-fix leg to resolve (#4563)"
+        )
+        _record_conflict_fix_early_decline(entry, reason)
+        if decline_reason_out is not None:
+            decline_reason_out.append(reason)
         return None
 
     if semantic:

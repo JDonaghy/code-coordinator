@@ -567,6 +567,70 @@ class TestDispatchRewordCommit:
         assert client.calls == []
 
 
+# ── #4563: the mergeable pre-check every conflict-fix dispatcher consults ──
+
+
+class TestDispatchRefusesAConfirmedMergeablePr:
+    def test_mergeable_true_declines_the_ordinary_dispatch(
+        self, two_machine_config: Config, coord_db,
+    ) -> None:
+        """Acceptance: a PR with `mergeable=yes` is never dispatched a
+        conflict-fix — through the real `dispatch_conflict_fix` entry
+        point, not just the standalone `may_dispatch_conflict_fix`
+        predicate."""
+        client = _FakeHTTPClient({"id": "would-not-fire"})
+        decline_reason_out: list[str] = []
+        result = dispatch_conflict_fix(
+            _entry(), Board(), two_machine_config,
+            http_client=client, prefer_machine="laptop", mergeable=True,
+            decline_reason_out=decline_reason_out,
+        )
+        assert result is None
+        assert client.calls == []
+        assert decline_reason_out
+        assert "mergeable" in decline_reason_out[0].lower()
+
+    def test_mergeable_false_still_dispatches(
+        self, two_machine_config: Config, coord_db,
+    ) -> None:
+        """A confirmed real conflict (`mergeable=False`) is unaffected —
+        the ordinary conflict-fix leg still runs."""
+        client = _FakeHTTPClient({"id": "fix-mergeable-false"})
+        result = dispatch_conflict_fix(
+            _entry(), Board(), two_machine_config,
+            http_client=client, prefer_machine="laptop", mergeable=False,
+        )
+        assert result is not None
+        assert client.calls
+
+    def test_mergeable_unknown_still_dispatches(
+        self, two_machine_config: Config, coord_db,
+    ) -> None:
+        """`mergeable=None` (not yet known) fails open, same as every
+        other caller that never passes the kwarg at all."""
+        client = _FakeHTTPClient({"id": "fix-mergeable-none"})
+        result = dispatch_conflict_fix(
+            _entry(), Board(), two_machine_config,
+            http_client=client, prefer_machine="laptop", mergeable=None,
+        )
+        assert result is not None
+        assert client.calls
+
+    def test_mergeable_true_does_not_gate_stale_rebase_dispatch(
+        self, two_machine_config: Config, coord_db,
+    ) -> None:
+        """`stale_rebase=True` addresses a stale CI read, not a content
+        conflict — a confirmed-mergeable PR must not block it."""
+        client = _FakeHTTPClient({"id": "fix-stale-rebase"})
+        result = dispatch_conflict_fix(
+            _entry(), Board(), two_machine_config,
+            http_client=client, prefer_machine="laptop",
+            stale_rebase=True, mergeable=True,
+        )
+        assert result is not None
+        assert client.calls
+
+
 # ── #2555: sealed-author (test-author/mock-author) conflict resolution ─────
 
 

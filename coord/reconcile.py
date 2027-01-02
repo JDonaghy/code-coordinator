@@ -4564,6 +4564,109 @@ def _head_unmoved_verdict(
     return (live_sha == dispatched_sha), live_sha
 
 
+def _live_mergeable_for_entry(entry: "mq.QueuedMerge") -> bool | None:
+    """GitHub's current mergeability verdict for *entry*'s PR (#4563), in
+    the same ``bool | None`` vocabulary
+    :func:`coord.github_ops.check_pr_mergeable` returns. Best-effort: no
+    PR known, or the live read itself failing, both return ``None`` —
+    "unknown" is never manufactured into a confirmed reading.
+    """
+    if not entry.repo_github or not entry.pr_number:
+        return None
+    try:
+        from coord import github_ops  # noqa: PLC0415
+
+        return github_ops.check_pr_mergeable(entry.repo_github, entry.pr_number)
+    except Exception:  # noqa: BLE001 — best-effort, never block on this
+        return None
+
+
+def _conflict_fix_noop_streak(
+    board: Board | None,
+    entry: "mq.QueuedMerge",
+    parent_assignment_id: str,
+    fix_assignment_id: str,
+    *,
+    head_unmoved: bool,
+    mergeable: bool | None,
+) -> int:
+    """#4563: how many CONSECUTIVE conflict-fix legs — counting the
+    just-finished one named by *fix_assignment_id* first — have been a
+    no-op (:func:`coord.drive_queue.conflict_fix_leg_was_noop`) for this
+    entry.
+
+    Derived fresh every call from *board*'s own completed-assignment
+    history, re-checking each PRIOR leg's own head-unmoved verdict via
+    :func:`_head_unmoved_verdict` (the SAME function the just-finished
+    leg was itself checked with) — never a separately persisted counter.
+    One question, one answer: a persisted column would be a second place
+    this fact could drift from what a fresh GitHub read says. Walking
+    stops the moment either the ceiling is confirmed reached (no need to
+    keep counting past the point every caller treats identically) or a
+    leg that actually moved the branch (or met a real conflict) is found
+    — that leg was progress, so nothing before it is part of THIS streak.
+    """
+    from coord.drive_queue import (
+        CONFLICT_FIX_NOOP_STREAK_CEILING,
+        conflict_fix_leg_was_noop,
+    )
+
+    if not conflict_fix_leg_was_noop(head_unmoved=head_unmoved, mergeable=mergeable):
+        return 0
+    streak = 1
+    if board is None:
+        return streak
+
+    priors = sorted(
+        (
+            a for a in board.completed
+            if a.type == "conflict-fix"
+            and a.review_of_assignment_id == parent_assignment_id
+            and a.assignment_id != fix_assignment_id
+            and a.assignment_id is not None
+        ),
+        key=lambda a: a.finished_at or 0,
+        reverse=True,
+    )
+    for prior in priors:
+        if streak >= CONFLICT_FIX_NOOP_STREAK_CEILING:
+            break
+        prior_unmoved, _ = _head_unmoved_verdict(entry, prior.assignment_id or "")
+        if not conflict_fix_leg_was_noop(
+            head_unmoved=prior_unmoved, mergeable=mergeable,
+        ):
+            break
+        streak += 1
+    return streak
+
+
+def _ci_red_for_entry(entry: "mq.QueuedMerge", config: Config | None) -> bool:
+    """Best-effort live CI-red read for *entry*'s PR (#4563) — used only
+    to choose between a ci-fix dispatch and an escalation once the
+    conflict-fix no-op streak reaches the ceiling. Any failure to build a
+    CI backend or read checks (no *config*, no PR known, the read itself
+    raising) reads as "not red" — the same fail-toward-"nothing to act on
+    yet" posture the rest of this no-op streak machinery takes, since the
+    caller's fallback (escalate) still surfaces the stuck entry to a
+    human either way.
+    """
+    if config is None or not entry.repo_github or not entry.pr_number:
+        return False
+    try:
+        from coord.ci_store import build_ci_store  # noqa: PLC0415
+        from coord.entry_truth import _live_ci_state  # noqa: PLC0415
+
+        ci_store = build_ci_store(
+            config.ci_store.type,
+            host=config.ci_store.host,
+            token_env=config.ci_store.token_env,
+        )
+        state, probed = _live_ci_state(ci_store, entry.repo_github, entry.pr_number)
+    except Exception:  # noqa: BLE001 — best-effort, never block on this
+        return False
+    return probed and state == "red"
+
+
 def _ended_waiting_on_a_backgrounded_step(
     *,
     log_path: str | None,
@@ -4794,6 +4897,21 @@ def on_conflict_fix_done(
     them: whether the branch moved is answered only by
     :func:`_head_unmoved_verdict`, and omitting both simply loses the
     explanation.
+
+    #4563: a ``head_unmoved`` completion is also checked against
+    :func:`coord.drive_queue.conflict_fix_leg_was_noop` — head unmoved AND
+    GitHub's live mergeable reading confirms no content conflict — and,
+    via :func:`_conflict_fix_noop_streak` (re-derived fresh from *board*'s
+    own completed-assignment history every call, never a persisted
+    counter), fed to :func:`coord.drive_queue.
+    next_action_for_conflict_fix_noop_streak`. Below
+    :data:`~coord.drive_queue.CONFLICT_FIX_NOOP_STREAK_CEILING` this is
+    exactly the pre-#4563 ordinary redispatch above. At or past it, a red
+    CI reading (:func:`_ci_red_for_entry`) dispatches a ci-fix worker
+    instead of relaunching a conflict-fix that has already proven twice it
+    finds nothing to resolve; otherwise the entry escalates once (naming
+    the leg, never re-escalating the identical streak on a later tick —
+    see :func:`coord.drive_queue.is_conflict_fix_noop_escalated_reason`).
     """
     from coord import merge_queue as mq  # noqa: PLC0415
 
@@ -4872,73 +4990,169 @@ def on_conflict_fix_done(
                         "step it had backgrounded, which a headless session "
                         "never returns from"
                     )
-                fix = _try_ordinary_escalation_after_head_unmoved(
-                    entry,
-                    board=board,
-                    config=config,
-                    machine_name=machine_name,
-                    fix_assignment_id=fix_assignment_id,
-                    head_unmoved_sha=head_unmoved_sha,
+                # #4563: a head-unmoved leg is ALSO the no-op shape this
+                # issue exists for — but only when GitHub's mergeable
+                # reading confirms there was never a content conflict in
+                # the first place (see `conflict_fix_leg_was_noop`). Once
+                # that's confirmed across `CONFLICT_FIX_NOOP_STREAK_CEILING`
+                # consecutive legs, relaunching the identical leg type a
+                # third time is exactly the quadraui#4103 loop — route to a
+                # ci-fix (if CI is actually red) or an escalation instead.
+                # Below the ceiling — or when `mergeable` isn't confirmed
+                # `True` — this degrades to the pre-#4563 ordinary
+                # redispatch exactly.
+                from coord.drive_queue import (  # noqa: PLC0415
+                    CONFLICT_FIX_ACTION_CI_FIX,
+                    CONFLICT_FIX_ACTION_ESCALATE,
+                    CONFLICT_FIX_ACTION_NONE,
+                    CONFLICT_FIX_NOOP_STREAK_CEILING,
+                    conflict_fix_noop_escalation_reason,
+                    is_conflict_fix_noop_escalated_reason,
+                    next_action_for_conflict_fix_noop_streak,
                 )
-                if fix is not None:
-                    # Stay in CONFLICT, not HUMAN_REQUIRED — the redispatched
-                    # worker is now in flight.
-                    entry.state = mq.CONFLICT
-                    entry.error = (
-                        f"{existing_error}; {detail}; redispatched an "
-                        f"ordinary conflict-fix (assignment "
-                        f"{fix.assignment_id}) on {fix.machine_name}."
+
+                noop_mergeable = _live_mergeable_for_entry(entry)
+                noop_streak = _conflict_fix_noop_streak(
+                    board, entry, parent_assignment_id, fix_assignment_id,
+                    head_unmoved=head_unmoved, mergeable=noop_mergeable,
+                )
+                # Only worth a live CI read once the streak actually
+                # reaches the ceiling — below it the action is always
+                # CONFLICT_FIX regardless of `ci_red`.
+                noop_ci_red = (
+                    _ci_red_for_entry(entry, config)
+                    if noop_streak >= CONFLICT_FIX_NOOP_STREAK_CEILING
+                    else False
+                )
+                noop_action = next_action_for_conflict_fix_noop_streak(
+                    noop_streak,
+                    ci_red=noop_ci_red,
+                    already_escalated=is_conflict_fix_noop_escalated_reason(
+                        entry.error,
+                    ),
+                )
+
+                if noop_action == CONFLICT_FIX_ACTION_CI_FIX:
+                    from coord.ci_fix import dispatch_ci_fix  # noqa: PLC0415
+
+                    ci_fix = (
+                        dispatch_ci_fix(entry, board, config)
+                        if board is not None and config is not None
+                        else None
                     )
-                else:
-                    # No capable machine, already active, or the retry cap
-                    # was already consumed by a genuinely different failed
-                    # prior attempt — fall through to HUMAN_REQUIRED, but
-                    # with text that says what actually happened (a missing
-                    # push), not "a conflict-fix worker gave up on a real
-                    # conflict". Deliberately avoids every phrase in
-                    # `_NON_MERGEABILITY_HUMAN_REQUIRED_SIGNALS` so
-                    # `reconcile_conflict_entries` keeps re-testing this
-                    # latch against live mergeability instead of treating
-                    # it as permanently non-mergeable.
+                    if ci_fix is not None:
+                        # Stay in CONFLICT — a ci-fix worker is now in
+                        # flight to fix the REAL problem (red CI), not
+                        # another conflict-fix that already proved twice
+                        # there is nothing for it to resolve.
+                        entry.state = mq.CONFLICT
+                        entry.error = (
+                            f"{existing_error}; {detail}; {noop_streak} "
+                            "consecutive conflict-fix legs found nothing "
+                            "to resolve and CI is red — dispatched a "
+                            f"ci-fix worker (assignment "
+                            f"{ci_fix.assignment_id}) on "
+                            f"{ci_fix.machine_name} instead."
+                        )
+                    else:
+                        entry.state = mq.HUMAN_REQUIRED
+                        entry.last_attempt = time.time()
+                        entry.error = (
+                            f"{existing_error}; {detail}; {noop_streak} "
+                            "consecutive conflict-fix legs found nothing "
+                            "to resolve and CI is red, but a ci-fix worker "
+                            "could not be dispatched (no capable machine, "
+                            "or the fix-round ceiling is already spent) — "
+                            "manual resolution required."
+                        )
+                        failed_entry = entry
+                elif noop_action == CONFLICT_FIX_ACTION_ESCALATE:
                     entry.state = mq.HUMAN_REQUIRED
-                    # #4476: stamp every HUMAN_REQUIRED transition's attempt
-                    # time so `coord gates` never reports "latched time
-                    # unknown" for it.
                     entry.last_attempt = time.time()
                     entry.error = (
-                        f"{existing_error}; {detail}, and a fresh "
-                        "automated conflict-fix could not be dispatched "
-                        "(no capable machine, or one already active) — "
-                        "push the fix by hand, or re-run `coord merge` "
-                        "once a machine is free. "
-                        # #3902: record exactly WHICH leg produced this park
-                        # so a later periodic redispatch
-                        # (`coord.board_doctor_permissions.
-                        # sweep_redispatch_head_unmoved_conflict_fix`) can
-                        # exclude this one row from the retry-cap walk by id
-                        # rather than guessing "the latest done conflict-fix
-                        # for this entry" — see
-                        # `mq.head_unmoved_fix_assignment_id`.
-                        f"[{mq.HEAD_UNMOVED_FIX_ASSIGNMENT_MARKER_PREFIX}"
-                        f"{fix_assignment_id}]"
+                        f"{existing_error}; {detail}; "
+                        + conflict_fix_noop_escalation_reason([fix_assignment_id])
                     )
                     failed_entry = entry
-                    # The leg that produced this latch exited ZERO, not
-                    # non-zero — the default comment headline/body
-                    # (`_post_human_required_comment_raw`) claims "attempted
-                    # to rebase ... and exited non-zero", which would be
-                    # false here. Override both with text that matches
-                    # what actually happened.
                     failed_entry_headline = (
-                        "Conflict-fix worker completed, but nothing was "
-                        "pushed"
+                        "Repeated no-op conflict-fix legs — needs a human "
+                        "decision"
                     )
-                    failed_entry_exit_description = (
-                        f"completed `{entry.branch}` → `{entry.target_branch}` "
-                        "cleanly (exit status 0), but the branch head never "
-                        f"moved (still `{head_unmoved_sha}`) — the push "
-                        "appears to be missing, or GitHub rejected it"
+                    failed_entry_exit_description = detail
+                elif noop_action == CONFLICT_FIX_ACTION_NONE:
+                    # Already escalated once for this same streak — park
+                    # without re-posting the same alert every tick.
+                    entry.state = mq.HUMAN_REQUIRED
+                    entry.last_attempt = time.time()
+                    entry.error = f"{existing_error}; {detail}."
+                else:
+                    fix = _try_ordinary_escalation_after_head_unmoved(
+                        entry,
+                        board=board,
+                        config=config,
+                        machine_name=machine_name,
+                        fix_assignment_id=fix_assignment_id,
+                        head_unmoved_sha=head_unmoved_sha,
                     )
+                    if fix is not None:
+                        # Stay in CONFLICT, not HUMAN_REQUIRED — the redispatched
+                        # worker is now in flight.
+                        entry.state = mq.CONFLICT
+                        entry.error = (
+                            f"{existing_error}; {detail}; redispatched an "
+                            f"ordinary conflict-fix (assignment "
+                            f"{fix.assignment_id}) on {fix.machine_name}."
+                        )
+                    else:
+                        # No capable machine, already active, or the retry cap
+                        # was already consumed by a genuinely different failed
+                        # prior attempt — fall through to HUMAN_REQUIRED, but
+                        # with text that says what actually happened (a missing
+                        # push), not "a conflict-fix worker gave up on a real
+                        # conflict". Deliberately avoids every phrase in
+                        # `_NON_MERGEABILITY_HUMAN_REQUIRED_SIGNALS` so
+                        # `reconcile_conflict_entries` keeps re-testing this
+                        # latch against live mergeability instead of treating
+                        # it as permanently non-mergeable.
+                        entry.state = mq.HUMAN_REQUIRED
+                        # #4476: stamp every HUMAN_REQUIRED transition's attempt
+                        # time so `coord gates` never reports "latched time
+                        # unknown" for it.
+                        entry.last_attempt = time.time()
+                        entry.error = (
+                            f"{existing_error}; {detail}, and a fresh "
+                            "automated conflict-fix could not be dispatched "
+                            "(no capable machine, or one already active) — "
+                            "push the fix by hand, or re-run `coord merge` "
+                            "once a machine is free. "
+                            # #3902: record exactly WHICH leg produced this park
+                            # so a later periodic redispatch
+                            # (`coord.board_doctor_permissions.
+                            # sweep_redispatch_head_unmoved_conflict_fix`) can
+                            # exclude this one row from the retry-cap walk by id
+                            # rather than guessing "the latest done conflict-fix
+                            # for this entry" — see
+                            # `mq.head_unmoved_fix_assignment_id`.
+                            f"[{mq.HEAD_UNMOVED_FIX_ASSIGNMENT_MARKER_PREFIX}"
+                            f"{fix_assignment_id}]"
+                        )
+                        failed_entry = entry
+                        # The leg that produced this latch exited ZERO, not
+                        # non-zero — the default comment headline/body
+                        # (`_post_human_required_comment_raw`) claims "attempted
+                        # to rebase ... and exited non-zero", which would be
+                        # false here. Override both with text that matches
+                        # what actually happened.
+                        failed_entry_headline = (
+                            "Conflict-fix worker completed, but nothing was "
+                            "pushed"
+                        )
+                        failed_entry_exit_description = (
+                            f"completed `{entry.branch}` → `{entry.target_branch}` "
+                            "cleanly (exit status 0), but the branch head never "
+                            f"moved (still `{head_unmoved_sha}`) — the push "
+                            "appears to be missing, or GitHub rejected it"
+                        )
             elif usage_limit_reason:
                 entry.state = mq.HUMAN_REQUIRED
                 # #4476: stamp every HUMAN_REQUIRED transition's attempt
