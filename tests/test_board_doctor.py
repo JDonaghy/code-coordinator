@@ -27,6 +27,7 @@ from coord.board_doctor import (
     ACTION_MERGED_PARTIAL_REMAINDER_DONE,
     ACTION_MERGED_PARTIAL_REMAINDER_NOOP,
     ACTION_PREREQUISITE_CONFIRMED_REQUEUED,
+    ACTION_PREREQUISITE_LOOP_GUARDED,
     ACTION_PREREQUISITE_UNVERIFIED,
     ALERT_SKIPPED,
     CAUSE_BASELINE_RED,
@@ -16930,18 +16931,27 @@ class TestVerifyCitedPrerequisite:
         assert result.confirmed is True
         assert "#4120" in result.detail
 
-    def test_a_decision_doc_naming_the_cited_id_confirms(self, monkeypatch) -> None:
+    def test_a_doc_naming_only_the_cited_rule_id_never_confirms(self, monkeypatch) -> None:
+        # #4562 review: the cited `D-040` is the RULE that requires a
+        # covering entry, not the missing entry itself -- it is already
+        # written in the doc at the moment the worker refuses. A doc that
+        # names only the cited rule id, with no `#<issue>` marker for the
+        # PARKED issue, must never confirm -- that would auto-clear every
+        # such refusal on the very first sweep regardless of whether a
+        # covering entry was ever added.
         monkeypatch.setattr(
             "coord.github_ops.get_repo_file",
-            lambda repo, path, branch: "### D-040\nnow satisfied.\n",
+            lambda repo, path, branch: "### D-040\nAny issue touching frame_tree.rs needs a "
+            "covering entry in this doc.\n",
         )
 
         result = verify_cited_prerequisite(
             "quadraui", 4199, CitedPrerequisite(decision_id="D-040"), config=self._config(),
         )
 
-        assert result.confirmed is True
+        assert result.confirmed is False
         assert "D-040" in result.detail
+        assert "#4199" in result.detail
 
     def test_a_longer_shared_prefix_number_never_false_positives(self, monkeypatch) -> None:
         # #4562 review: `#4120`/`D-040` must not match as a bare substring
@@ -17102,6 +17112,49 @@ class TestRunPrerequisiteRecheckSweep:
         assert recorded[0]["key"] == "quadraui#4120"
         assert recorded[0]["tier"] == TIER_AUTO
 
+    def test_a_second_refusal_after_an_auto_clear_is_not_cleared_again(self) -> None:
+        """#4562 review: the refuse -> auto-clear -> redispatch -> refuse-
+        again loop. A redispatched worker refuses again, citing the same
+        still-true prerequisite (a new assignment id, the same D-NNN/#N).
+        This key already has an `ACTION_PREREQUISITE_CONFIRMED_REQUEUED`
+        record against it from an earlier round -- the attempt cap must
+        fire instead of clearing a second time."""
+        cleared: list[tuple] = []
+        requeued: list[tuple] = []
+        recorded: list[dict] = []
+        prior_decisions = [{
+            "queue": "drive-queue", "key": "quadraui#4120",
+            "action": ACTION_PREREQUISITE_CONFIRMED_REQUEUED,
+        }]
+
+        results = run_prerequisite_recheck_sweep(
+            [self._row()], config=self._config(), dry_run=False, board=self._board(),
+            evidence_fetcher=lambda repo, issue: (
+                CitedPrerequisite(
+                    decision_id="D-040", decision_path="docs/decisions/DECISIONS.md",
+                ),
+                "needs D-040's covering entry",
+            ),
+            verifier=lambda repo, issue, prereq: AlreadyDoneVerification(
+                True,
+                "`docs/decisions/DECISIONS.md` at `origin/main` now names "
+                "#4120 directly",
+            ),
+            clearer=lambda assignment_id, reason: cleared.append((assignment_id, reason)),
+            requeuer=lambda repo, issue: (
+                requeued.append((repo, issue)) or {"requeued": True}
+            ),
+            record=lambda entry: recorded.append(entry),
+            decisions_reader=lambda: prior_decisions,
+        )
+
+        assert [r["action"] for r in results] == ["loop-guarded"]
+        assert cleared == []
+        assert requeued == []
+        assert len(recorded) == 1
+        assert recorded[0]["action"] == ACTION_PREREQUISITE_LOOP_GUARDED
+        assert recorded[0]["key"] == "quadraui#4120"
+
     def test_an_open_cited_issue_is_recorded_but_never_acted_on(self) -> None:
         """#4562 acceptance 2: the refusal cites an issue that is still
         open -- no action, and the decision log names the open
@@ -17141,6 +17194,65 @@ class TestRunPrerequisiteRecheckSweep:
         assert recorded[0]["cause"] == queue_diagnose.CAUSE_PREMISE_REFUSAL
         assert recorded[0]["key"] == "quadraui#4120"
         assert "#4107" in recorded[0]["evidence"][0]
+
+    def test_an_unchanged_unverified_detail_is_not_recorded_again(self) -> None:
+        """#4562 review (non-blocking): a long-lived park must not grow the
+        decision log by one row every sweep for a fact that never
+        changed -- a prior `ACTION_PREREQUISITE_UNVERIFIED` record with the
+        SAME evidence for this key suppresses the repeat write."""
+        recorded: list[dict] = []
+        same_detail = (
+            "quadraui#4120: the cited prerequisite #4107 is not confirmed "
+            "closed by a merged PR yet"
+        )
+
+        results = run_prerequisite_recheck_sweep(
+            [self._row()], config=self._config(), dry_run=False,
+            evidence_fetcher=lambda repo, issue: (
+                CitedPrerequisite(issue_number=4107), "blocked on #4107 landing first",
+            ),
+            verifier=lambda repo, issue, prereq: AlreadyDoneVerification(False, same_detail),
+            record=lambda entry: recorded.append(entry),
+            decisions_reader=lambda: [{
+                "queue": "drive-queue", "key": "quadraui#4120",
+                "action": ACTION_PREREQUISITE_UNVERIFIED,
+                "evidence": [same_detail],
+            }],
+        )
+
+        assert results == [{
+            "repo": "quadraui", "issue": 4120, "action": "unverified",
+            "detail": same_detail,
+        }]
+        assert recorded == []
+
+    def test_a_changed_unverified_detail_is_recorded_again(self) -> None:
+        """The dedup above must never suppress a genuinely NEW detail (the
+        cited prerequisite's own state actually changed since last
+        round)."""
+        recorded: list[dict] = []
+        new_detail = "quadraui#4120: the cited prerequisite #4107 is still open"
+
+        results = run_prerequisite_recheck_sweep(
+            [self._row()], config=self._config(), dry_run=False,
+            evidence_fetcher=lambda repo, issue: (
+                CitedPrerequisite(issue_number=4107), "blocked on #4107 landing first",
+            ),
+            verifier=lambda repo, issue, prereq: AlreadyDoneVerification(False, new_detail),
+            record=lambda entry: recorded.append(entry),
+            decisions_reader=lambda: [{
+                "queue": "drive-queue", "key": "quadraui#4120",
+                "action": ACTION_PREREQUISITE_UNVERIFIED,
+                "evidence": ["quadraui#4120: a stale, earlier detail"],
+            }],
+        )
+
+        assert results == [{
+            "repo": "quadraui", "issue": 4120, "action": "unverified",
+            "detail": new_detail,
+        }]
+        assert len(recorded) == 1
+        assert recorded[0]["evidence"] == [new_detail]
 
     def test_no_checkable_citation_is_never_acted_on(self) -> None:
         verifier_calls: list[tuple] = []
@@ -17507,6 +17619,33 @@ class TestAlertResolutionNamesUnverifiedPrerequisite:
 
         assert "once the missing prerequisite" in suffix
         assert "recheck could not" not in suffix
+
+    def test_a_loop_guarded_decision_is_named_in_the_escalation_suffix(self) -> None:
+        """#4562 review: a row the attempt cap left parked (a second
+        refusal after an earlier auto-clear) must also name itself in the
+        escalation, the same as an unconfirmed prerequisite does."""
+        import coord.board_doctor_policy as board_doctor_policy
+
+        state.record_board_doctor_decision({
+            "queue": "drive-queue",
+            "key": "quadraui#4123",
+            "cause": queue_diagnose.CAUSE_PREMISE_REFUSAL,
+            "tier": TIER_ALERT,
+            "action": ACTION_PREREQUISITE_LOOP_GUARDED,
+            "count": 0,
+            "escalated": False,
+            "confidence": "medium",
+            "evidence": [
+                "quadraui#4123: cited prerequisite confirmed again — but this "
+                "key already auto-cleared once before",
+            ],
+            "dry_run": False,
+        })
+
+        row = _row("quadraui#4123", queue_diagnose.CAUSE_PREMISE_REFUSAL)
+        suffix, _command = board_doctor_policy._alert_resolution(row, "quadraui", 4123)
+
+        assert "already auto-cleared once before" in suffix
 
 
 class TestIssueCarriesEpicLabel:
