@@ -240,6 +240,7 @@ _log = logging.getLogger(__name__)
 
 from coord import queue_diagnose
 from coord.board_doctor import (
+    ACTION_PREREQUISITE_LOOP_GUARDED,
     ACTION_PREREQUISITE_UNVERIFIED,
     ALERT_SKIPPED,
     CAUSE_AFTER_PREREQS_LANDED,
@@ -6980,9 +6981,12 @@ def _most_recent_leg_aid(repo_name: str, issue_number: int) -> str | None:
 
 
 def _cited_prerequisite_unverified_detail(queue: str, key: str) -> str:
-    """The most recent #4562 :data:`ACTION_PREREQUISITE_UNVERIFIED`
-    decision's own evidence detail for *queue*/*key*, or ``""`` when there
-    is none.
+    """The most recent #4562 :data:`ACTION_PREREQUISITE_UNVERIFIED`/
+    :data:`ACTION_PREREQUISITE_LOOP_GUARDED` decision's own evidence detail
+    for *queue*/*key*, or ``""`` when there is none — the latter (#4562
+    review) names the row's own attempt-cap state when a CONFIRMED
+    citation was never acted on a second time, which an operator needs to
+    see just as much as an unconfirmed one.
 
     Reuses the SAME durable decision log :func:`_attempted_actions_suffix`/
     :func:`_stuck_since_text` already read (`coord.state.
@@ -7003,7 +7007,7 @@ def _cited_prerequisite_unverified_detail(queue: str, key: str) -> str:
         e for e in entries
         if e.get("queue") == queue
         and e.get("key") == key
-        and e.get("action") == ACTION_PREREQUISITE_UNVERIFIED
+        and e.get("action") in (ACTION_PREREQUISITE_UNVERIFIED, ACTION_PREREQUISITE_LOOP_GUARDED)
     ]
     if not matching:
         return ""

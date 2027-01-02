@@ -3997,6 +3997,21 @@ ACTION_PREREQUISITE_CONFIRMED_REQUEUED = "prerequisite-confirmed-requeued"
 #: still missing rather than leave an operator to re-derive it by hand.
 ACTION_PREREQUISITE_UNVERIFIED = "prerequisite-unverified"
 
+#: :func:`run_prerequisite_recheck_sweep`'s own `board_doctor_log` action
+#: for a row whose cited prerequisite reads CONFIRMED again, but this same
+#: ``queue``/``key`` already has an earlier :data:`ACTION_PREREQUISITE_
+#: CONFIRMED_REQUEUED` record against it (#4562 review) — the sweep's own
+#: attempt cap. `mark_premise_rechecked` clears a refusal for exactly one
+#: assignment id; a redispatch that refuses again gets a NEW assignment id
+#: and usually cites the same `D-NNN`/`#N`, and the verification (the doc
+#: still names the marker, the cited issue is still merged) has no memory
+#: of its own — left unguarded, the sweep would confirm, clear and requeue
+#: the same row every round, forever, for as long as the worker's renewed
+#: objection has some other real cause. This action is recorded instead of
+#: a second clear+requeue, and the row is left exactly where the ordinary
+#: alert tier found it, same as :data:`ACTION_PREREQUISITE_UNVERIFIED`.
+ACTION_PREREQUISITE_LOOP_GUARDED = "prerequisite-loop-guarded"
+
 #: A decision id like ``D-040`` -- a repo's own numbered rule/decision
 #: vocabulary (``docs/decisions/DECISIONS.md``'s own convention), never a
 #: bare issue number (which :data:`_PREREQ_ISSUE_PHRASE_RE` below owns).
@@ -4116,12 +4131,21 @@ def verify_cited_prerequisite(
     CLOSED, same posture as every other "may this sweep act" gate in this
     module.
 
-    The decision-doc check looks for EITHER *issue_number*'s own marker
-    (``"#<issue_number>"``) OR *prerequisite.decision_id* inside the doc
-    text at the repo's own *default_branch* HEAD — the covering entry a
-    later decision adds may restate the issue number it closes (quadraui
-    #4120's own D-041), the cited rule id itself, or both; this sweep never
-    requires a specific one of the two.
+    The decision-doc check looks ONLY for *issue_number*'s own marker
+    (``"#<issue_number>"``) inside the doc text at the repo's own
+    *default_branch* HEAD — the covering entry a later decision adds
+    restates the issue number it closes (quadraui #4120's own D-041).
+    *prerequisite.decision_id* is NEVER, on its own, enough to confirm
+    (#4562 review): a refusal cites the decision id of the RULE that
+    requires a covering entry (e.g. quadraui#4120 citing "D-040" — the
+    rule, not the missing entry), and that id is already written in the
+    doc at the moment the worker refuses, because that is where the rule
+    text lives. Treating its mere presence as confirmation would auto-clear
+    every such refusal on the very first sweep, whether or not a covering
+    entry naming the parked issue was ever added. The cited decision id
+    still narrows *which* doc path to read (via *prerequisite.decision_path*)
+    and is still named in the "not confirmed" detail below, but only the
+    parked issue's own ``#N`` marker can flip this to ``confirmed=True``.
     """
     from coord import github_ops  # noqa: PLC0415
 
@@ -4174,19 +4198,16 @@ def verify_cited_prerequisite(
         return AlreadyDoneVerification(
             True, f"`{path}` at `origin/{branch}` now names {own_marker} directly",
         )
-    if prerequisite.decision_id and re.search(
-        rf"\b{re.escape(prerequisite.decision_id)}\b", doc,
-    ):
-        return AlreadyDoneVerification(
-            True,
-            f"`{path}` at `origin/{branch}` now names the cited "
-            f"`{prerequisite.decision_id}`",
-        )
+    # #4562 review: the cited decision id alone (e.g. "D-040") is NEVER a
+    # confirmation — it is typically the RULE's own id, already written in
+    # the doc before the refusal ever happened, not the covering entry the
+    # refusal is waiting on. Only the parked issue's own marker counts.
     named = f"`{prerequisite.decision_id}`" if prerequisite.decision_id else "a covering entry"
     return AlreadyDoneVerification(
         False,
-        f"{repo_name}#{issue_number}: `{path}` at `origin/{branch}` names "
-        f"neither {own_marker} nor {named} yet",
+        f"{repo_name}#{issue_number}: `{path}` at `origin/{branch}` does not "
+        f"yet name {own_marker} directly — citing {named} already existing "
+        "in the doc is not enough on its own",
     )
 
 
@@ -4226,6 +4247,7 @@ def run_prerequisite_recheck_sweep(
     clearer: Callable[[str, str], None] | None = None,
     requeuer: Callable[[str, int], Mapping[str, Any]] | None = None,
     record: Callable[[dict], None] | None = None,
+    decisions_reader: Callable[[], list[dict]] | None = None,
 ) -> list[dict]:
     """#4562: for every :data:`queue_diagnose.CAUSE_PREMISE_REFUSAL`
     candidate not in *exclude*, read the worker's own note for a checkable
@@ -4233,14 +4255,28 @@ def run_prerequisite_recheck_sweep(
     names something checkable, independently re-verify it
     (:func:`verify_cited_prerequisite`).
 
-    On a CONFIRMED prerequisite: clears the refusal (*clearer*, default
-    `coord.state.mark_premise_rechecked` — the daemon-routed write
-    `coord drive-queue clear-refusal` itself makes, so the clear persists
-    across a restart the same way an operator's own assertion does) and
-    requeues the row (*requeuer*, default `coord.board_doctor_permissions.
+    On a CONFIRMED prerequisite that this SAME ``queue``/``key`` has never
+    been auto-cleared for before (*decisions_reader*, default
+    `coord.state.board_doctor_decisions` — the durable decision log):
+    clears the refusal (*clearer*, default `coord.state.
+    mark_premise_rechecked` — the daemon-routed write `coord drive-queue
+    clear-refusal` itself makes, so the clear persists across a restart the
+    same way an operator's own assertion does) and requeues the row
+    (*requeuer*, default `coord.board_doctor_permissions.
     sweep_drive_queue_requeue`) — the `clear-refusal`+`remove`+`add` an
     operator would otherwise run by hand, same disposition
     :func:`run_rescope_clear_sweep` already gives a stale refusal.
+
+    On a CONFIRMED prerequisite whose ``queue``/``key`` already carries an
+    earlier :data:`ACTION_PREREQUISITE_CONFIRMED_REQUEUED` record (#4562
+    review — the refuse → auto-clear → redispatch → refuse-again loop):
+    this sweep's own one-shot-per-key attempt cap fires instead. Nothing is
+    cleared or requeued a second time; :data:`ACTION_PREREQUISITE_
+    LOOP_GUARDED` is recorded and the row is left exactly where the
+    ordinary alert tier found it — a worker that refuses the SAME issue
+    again, citing the SAME still-true prerequisite, almost always has some
+    OTHER real objection, and a sweep with no memory of its own would
+    otherwise confirm, clear and requeue it every round, forever.
 
     On an UNCONFIRMED prerequisite (the cited issue is still open, the
     decision doc names neither the parked issue nor the cited id, or either
@@ -4253,7 +4289,11 @@ def run_prerequisite_recheck_sweep(
     prerequisite this sweep could not verify, not a generic "re-scope or
     close once the prerequisite is confirmed". The row itself is left
     exactly where the ordinary alert tier found it — this never mutates the
-    drive queue on an unconfirmed read.
+    drive queue on an unconfirmed read. The record itself is skipped (#4562
+    review) when the LATEST prior :data:`ACTION_PREREQUISITE_UNVERIFIED`
+    entry for this same key already carries the identical detail — a
+    long-lived park is re-evaluated every sweep either way, but the
+    decision log only grows when what it observed actually changed.
 
     A candidate whose note names nothing checkable at all (*evidence_
     fetcher* returns ``prerequisite=None``) is left alone with no record at
@@ -4267,8 +4307,9 @@ def run_prerequisite_recheck_sweep(
 
     Returns one dict per candidate this round actually evaluated —
     ``{"repo", "issue", "action", "detail"}``, *action* one of
-    ``"requeued"``, ``"would-requeue"``, ``"unverified"``, ``"clear-
-    failed"``, ``"requeue-failed"``, ``"requeue-noop"``. Reported onto
+    ``"requeued"``, ``"would-requeue"``, ``"unverified"``, ``"loop-
+    guarded"``, ``"clear-failed"``, ``"requeue-failed"``, ``"requeue-noop"``.
+    Reported onto
     :attr:`SweepReport.prerequisite_recheck` by :func:`run_sweep`, which
     withdraws only the ``"requeued"`` keys from the ordinary tier/alert
     path — same "withdraw only what this round confirmed" rule every other
@@ -4298,9 +4339,10 @@ def run_prerequisite_recheck_sweep(
     clear = clearer or _default_clear
     requeue = requeuer or _default_requeue
 
-    from coord.state import record_board_doctor_decision  # noqa: PLC0415
+    from coord.state import board_doctor_decisions, record_board_doctor_decision  # noqa: PLC0415
 
     do_record = record or record_board_doctor_decision
+    read_decisions = decisions_reader or board_doctor_decisions
 
     resolved_board = board if board is not None else _build_board_once()
 
@@ -4316,27 +4358,99 @@ def run_prerequisite_recheck_sweep(
         key = f"{repo_name}#{issue_number}"
         verification = verify(repo_name, issue_number, prerequisite)
 
+        # One decision-log read per candidate, reused below by whichever
+        # branch needs its own history: the unconfirmed branch's "did this
+        # round's detail already change" dedup (#4562 review — an unbounded
+        # ``ACTION_PREREQUISITE_UNVERIFIED`` record on every sweep for as
+        # long as a row stays parked), and the confirmed branch's own
+        # attempt cap below.
+        try:
+            prior_decisions = read_decisions()
+        except Exception:  # noqa: BLE001 — unreadable history never blocks a FRESH
+            # record/clear; it only means this round cannot tell whether
+            # one already happened, so it proceeds as if it had not.
+            prior_decisions = []
+        prior_for_key = [
+            entry for entry in prior_decisions
+            if isinstance(entry, Mapping)
+            and entry.get("queue") == "drive-queue"
+            and entry.get("key") == key
+        ]
+
         if not verification.confirmed:
             # #4562: recorded even on a dry run — unlike the confirmed
             # clear+requeue branch below, this record never claims a
             # mutation that did not happen (it only names what the
             # verification just observed), so there is nothing for
-            # `dry_run` to protect against here.
+            # `dry_run` to protect against here. #4562 review: only when
+            # the detail actually changed since the LAST unverified record
+            # for this key — a long-lived park would otherwise grow the
+            # decision log by one row every sweep forever, for a fact that
+            # never changed.
+            last_unverified = next(
+                (e for e in reversed(prior_for_key) if e.get("action") == ACTION_PREREQUISITE_UNVERIFIED),
+                None,
+            )
+            last_detail = (
+                str(last_unverified["evidence"][0])
+                if last_unverified and isinstance(last_unverified.get("evidence"), (list, tuple))
+                and last_unverified["evidence"]
+                else None
+            )
+            if last_detail != verification.detail:
+                do_record({
+                    "queue": "drive-queue",
+                    "key": key,
+                    "cause": queue_diagnose.CAUSE_PREMISE_REFUSAL,
+                    "tier": TIER_ALERT,
+                    "action": ACTION_PREREQUISITE_UNVERIFIED,
+                    "count": 0,
+                    "escalated": False,
+                    "confidence": queue_diagnose.CONFIDENCE_MEDIUM,
+                    "evidence": [verification.detail],
+                    "dry_run": dry_run,
+                })
+            results.append({
+                "repo": repo_name, "issue": issue_number,
+                "action": "unverified", "detail": verification.detail,
+            })
+            continue
+
+        # #4562 review: this key's own attempt cap -- a confirmed citation
+        # that already auto-cleared this SAME queue/key once before is
+        # never cleared a second time. `mark_premise_rechecked` clears a
+        # refusal for exactly one assignment id; a redispatch that refuses
+        # again mints a NEW assignment id and usually cites the same
+        # `D-NNN`/`#N`, and this verification has no memory of its own —
+        # left unguarded, every sweep thereafter would confirm, clear and
+        # requeue the row again, forever, for as long as the worker's
+        # renewed objection has some other real cause.
+        already_auto_cleared = any(
+            entry.get("action") == ACTION_PREREQUISITE_CONFIRMED_REQUEUED
+            for entry in prior_for_key
+        )
+        if already_auto_cleared:
+            loop_detail = (
+                f"{key}: cited prerequisite confirmed again — "
+                f"{verification.detail} — but this key already auto-cleared "
+                "once before; leaving it parked rather than clearing a "
+                "second time (the refusal likely has some other cause)"
+            )
             do_record({
                 "queue": "drive-queue",
                 "key": key,
                 "cause": queue_diagnose.CAUSE_PREMISE_REFUSAL,
                 "tier": TIER_ALERT,
-                "action": ACTION_PREREQUISITE_UNVERIFIED,
+                "action": ACTION_PREREQUISITE_LOOP_GUARDED,
                 "count": 0,
                 "escalated": False,
                 "confidence": queue_diagnose.CONFIDENCE_MEDIUM,
-                "evidence": [verification.detail],
+                "evidence": [loop_detail],
                 "dry_run": dry_run,
             })
             results.append({
                 "repo": repo_name, "issue": issue_number,
-                "action": "unverified", "detail": verification.detail,
+                "action": "loop-guarded", "detail": loop_detail,
             })
             continue
 
