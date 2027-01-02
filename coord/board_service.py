@@ -95,6 +95,43 @@ def write_board(board: Board) -> None:
     save_board(board)
 
 
+def write_board_confirmed(
+    board: Board,
+    assignment_id: str,
+    expected_status: str,
+) -> str | None:
+    """Write *board*, then re-read it and confirm *assignment_id* actually
+    landed at *expected_status*.
+
+    ``write_board()`` returning without raising only proves the request was
+    issued, not that it was durably applied: a thin client's POST can 200
+    against a daemon that itself hit e.g. a locked sqlite database and
+    silently dropped the mutation, leaving the row at its prior status while
+    the caller still reports success (#4559). Re-reading after the write and
+    checking the one field the caller cares about is the only way to catch
+    that.
+
+    Returns ``None`` on success. On failure, returns a human-readable
+    message describing what was expected vs. observed — callers should exit
+    non-zero with it rather than printing success.
+    """
+    write_board(board)
+    confirmed = read_board()
+    found = confirmed.find_by_id(assignment_id)
+    if found is None:
+        return (
+            f"assignment {assignment_id!r} not found on re-read after write "
+            "— the write did not persist"
+        )
+    if found.status != expected_status:
+        return (
+            f"assignment {assignment_id!r} is still {found.status!r} after "
+            f"write (expected {expected_status!r}) — the board write did "
+            "not persist"
+        )
+    return None
+
+
 def route_write(
     svc,
     endpoint: str,
