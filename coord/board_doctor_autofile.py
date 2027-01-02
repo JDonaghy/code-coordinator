@@ -75,6 +75,7 @@ __all__ = [
     "CAUSE_CEILING_SPENT_BY_INFRA_DEATH",
     "CAUSE_REFUSAL_PREDATES_RESCOPE",
     "CAUSE_STALE_VERDICT",
+    "CAUSE_STUCK_UNCLASSIFIABLE",
     "CoordBugIncident",
     "DEFAULT_ESCALATION_STREAK_THRESHOLD",
     "DEFAULT_MAX_PER_DAY",
@@ -101,12 +102,23 @@ CAUSE_BRIEFING_EVIDENCE_MISSING = "briefing-evidence-missing"
 CAUSE_REFUSAL_PREDATES_RESCOPE = "refusal-predates-rescope"
 CAUSE_CEILING_SPENT_BY_INFRA_DEATH = "ceiling-spent-by-infra-death"
 
+#: #4557: a row whose diagnosis keeps landing on
+#: :data:`coord.queue_diagnose.CAUSE_UNKNOWN` sweep after sweep — the
+#: evidence stayed too thin to name a cause for long enough that "abstain,
+#: don't guess" has stopped being the right answer on its own. Unlike the
+#: other allowlisted causes above, this one names no specific board-doctor
+#: code path; it is the escalation for "this build's own diagnosis rules
+#: never learned to classify what's happening to this row", which is itself
+#: the coordinator-side gap worth a human's attention.
+CAUSE_STUCK_UNCLASSIFIABLE = "stuck-unclassifiable-cause"
+
 AUTO_FILE_ALLOWLIST: frozenset[str] = frozenset(
     {
         CAUSE_STALE_VERDICT,
         CAUSE_BRIEFING_EVIDENCE_MISSING,
         CAUSE_REFUSAL_PREDATES_RESCOPE,
         CAUSE_CEILING_SPENT_BY_INFRA_DEATH,
+        CAUSE_STUCK_UNCLASSIFIABLE,
     }
 )
 
