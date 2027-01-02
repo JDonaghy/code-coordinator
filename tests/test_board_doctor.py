@@ -5838,6 +5838,43 @@ class TestLiveBaseCiOverridesStaleSuppression(TestBaseWorkflowCancelledOnlyRerun
         assert any(e.startswith("base_red_run: ") for e in row.evidence)
         assert any(r.queue == "baseline-red" for r in rows)
 
+    def test_a_comma_containing_job_name_still_matches_whole(
+        self, monkeypatch,
+    ) -> None:
+        """#4561 blocking review: a real check name can itself contain a
+        comma (quadraui's macOS job is literally ``macos (build, test,
+        clippy)``). The row's own evidence and the base's live-red job
+        name are the SAME comma-containing name on both sides — this
+        must still read as "explained by the base" (suppression holds),
+        not get shredded by a naive split on ``","`` into fragments that
+        then fail to match the base's own (unsplit) job name at all."""
+        import coord.board_doctor as board_doctor_mod
+
+        entries, episodes = self._entries_and_episodes(
+            cause=queue_diagnose.CAUSE_INTEGRATION_RED,
+            evidence=("gh pr checks: failing — macos (build, test, clippy)",),
+        )
+        board = self._board_with_red_streak(test_base_sha=self.BASE_SHA)
+        rerun_calls: list[tuple[str, str, str]] = []
+        red_run = self._run(conclusion="failure", created_at=99.0)
+        jobs = [self._job("macos (build, test, clippy)", "failure", "1")]
+        ci = self._fake_ci(
+            runs=[red_run], jobs_by_run={"100": jobs}, rerun_calls=rerun_calls,
+        )
+        self._wire_common_mocks(
+            monkeypatch, entries=entries, episodes=episodes, board=board, ci_store=ci,
+        )
+        monkeypatch.setattr("coord.state.baseline_red_merge_blocked", lambda *a, **k: True)
+        monkeypatch.setattr("coord.state.baseline_red_streaks", lambda: {"quadraui": 5})
+        self._mock_branch_sha(monkeypatch, self.BASE_SHA)
+
+        rows = board_doctor_mod.collect_rows(config=self._config())
+
+        row = next(r for r in rows if r.key == "quadraui#4026")
+        assert row.suppressed is True
+        assert any(e.startswith("base_red_run: ") for e in row.evidence)
+        assert any(r.queue == "baseline-red" for r in rows)
+
 
 class TestCurrentBaseCiVerdict(TestBaseWorkflowCancelledOnlyRerun):
     """#4561 blocking review: `current_base_ci_verdict` must never read

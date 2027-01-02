@@ -8911,7 +8911,7 @@ def collect_rows(
 
 #: #4561: matches the one evidence shape `coord.queue_diagnose._rule_
 #: integration_red`/`_rule_ci_red` ever write — ``"gh pr checks: failing —
-#: NAME[, NAME...][ — ...]"`` — so a row's own failing check names can be
+#: NAME[, NAME...][ — ...]"`` — so a row's own failing-check text can be
 #: compared against a live base-CI read without a second, independently
 #: plumbed channel. Capped at 3 names the same way the rule itself caps
 #: what it writes (``sorted(...)[:3]``), so this can under-name a row with
@@ -8920,18 +8920,52 @@ def collect_rows(
 _INTEGRATION_RED_EVIDENCE_RE = re.compile(r"^gh pr checks: failing — ([^—]+)")
 
 
-def _integration_red_failing_check_names(row: StuckRow) -> frozenset[str]:
-    """The failing check names a :data:`queue_diagnose.CAUSE_INTEGRATION_RED`/
+def _integration_red_failing_check_text(row: StuckRow) -> str | None:
+    """The raw ``NAME[, NAME...]`` text a
+    :data:`queue_diagnose.CAUSE_INTEGRATION_RED`/
     :data:`queue_diagnose.CAUSE_CI_RED` row's own evidence names (#4561) —
-    empty when no evidence line matches (never raises, never guesses).
+    ``None`` when no evidence line matches (never raises, never guesses).
+
+    Deliberately NOT split on ``","`` into a set of names: the writer
+    (`queue_diagnose._rule_integration_red`/`_rule_ci_red`) joins the
+    names with ``", "``, and a real check name can itself contain a
+    comma (quadraui's macOS job is literally ``macos (build, test,
+    clippy)``) — splitting on the same separator used to join would
+    shred that one name into three fragments that then fail to match
+    the base's own (unsplit) job name at all, flipping a genuine match
+    into a false "not explained by the base". Returning the raw text
+    and matching each base job name as a substring of it (see
+    `_integration_red_row_explained_by_base`) avoids re-parsing an
+    ambiguous join.
     """
-    names: set[str] = set()
     for line in row.evidence:
         match = _INTEGRATION_RED_EVIDENCE_RE.match(line)
-        if match is None:
-            continue
-        names.update(name.strip() for name in match.group(1).split(",") if name.strip())
-    return frozenset(names)
+        if match is not None:
+            return match.group(1)
+    return None
+
+
+def _integration_red_row_explained_by_base(
+    row: StuckRow, base_names: frozenset[str],
+) -> bool:
+    """Is *row*'s own ``gh pr checks: failing`` evidence explained by
+    *base_names* — the base's CURRENT live-red job names (#4561) — i.e.
+    does at least one of them appear in the row's own failing-check
+    text? Matched as a plain substring, never a comma-split set
+    intersection (see `_integration_red_failing_check_text`'s
+    docstring): a base job name that itself contains a comma (e.g.
+    ``macos (build, test, clippy)``) still matches whole, instead of
+    being compared against three shredded fragments of the row's own
+    text.
+
+    Fails CLOSED (``True`` — "explained", suppression holds) when the
+    row has no parseable evidence at all, exactly as before #4561: "no
+    evidence" must never be read as "confirmed different job".
+    """
+    row_text = _integration_red_failing_check_text(row)
+    if not row_text:
+        return True
+    return any(name in row_text for name in base_names)
 
 
 #: #4561: stamped onto a row's evidence by `_suppress_if_blocked` ONLY when
@@ -9494,8 +9528,7 @@ def _collect_rows_with_board(
                 # exactly as before #4561.
                 base_names = base_red_job_names.get(repo_name)
                 if base_names:
-                    row_names = _integration_red_failing_check_names(row)
-                    if row_names and not (row_names & base_names):
+                    if not _integration_red_row_explained_by_base(row, base_names):
                         return row
                     # #4561: confirmed still red on (at least some of) the
                     # SAME job names — stamp the live base-run evidence
