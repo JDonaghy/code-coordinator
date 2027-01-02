@@ -3216,19 +3216,21 @@ def _reassign(
     # another provider"), so an opencode/other-provider model like
     # `opencode/glm-5.2` must never be walked onto the claude ladder just
     # because it doesn't happen to appear on it.
+    retry_models = config.models_for_provider(resolved_provider_name)
     if (
         model is None
-        and resolved_provider_name == "claude"
-        and retry_model not in (*config.models.escalation, config.models.default)
+        and (
+            resolved_provider_name == "claude"
+            or config.provider_has_models_config(resolved_provider_name)
+        )
+        and retry_model not in (*retry_models.escalation, retry_models.default)
     ):
         retry_model = (
-            config.models.escalation[-1]
-            if config.models.escalation
-            else config.models.default
+            retry_models.escalation[-1]
+            if retry_models.escalation
+            else retry_models.default
         )
-    # The Assignment keeps the alias for legibility; the wire payload is
-    # resolved through models.versions when an exact id is pinned.
-    retry_model_wire = config.models.resolve(retry_model)
+    retry_model_wire = retry_models.resolve(retry_model)
 
     repo_cfg = config.repo(failed.repo_name)
     # #934: retry inherits `feature/ms-NN` as its integration base when this

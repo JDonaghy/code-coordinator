@@ -261,7 +261,7 @@ def parse_event(line: str) -> WorkerEvent | None:
     if not isinstance(data, dict):
         return None
     return WorkerEvent(
-        type=data.get("type", "unknown"),
+        type=data.get("type") or data.get("event") or "unknown",
         subtype=data.get("subtype"),
         raw=data,
     )
@@ -1157,6 +1157,15 @@ def _assistant_text(event: WorkerEvent) -> str:
     direct = raw.get("text")
     if isinstance(direct, str):
         return direct.strip()
+    # Antigravity stream-json step_update and result envelopes.
+    if raw.get("event") == "step_update":
+        su = raw.get("step_update")
+        if isinstance(su, dict) and isinstance(su.get("text_delta"), str):
+            return su["text_delta"].strip()
+    if raw.get("event") == "result":
+        res = raw.get("result")
+        if isinstance(res, dict) and isinstance(res.get("response"), str):
+            return res["response"].strip()
     return ""
 
 
@@ -1604,6 +1613,43 @@ def render_event(
         sid = raw.get("session_id") or raw.get("id") or "?"
         return f"[init] model={model} session={sid}"
 
+    if event.type == "init" and isinstance(raw.get("init"), dict):
+        init_obj = raw["init"]
+        model = init_obj.get("model") or "?"
+        sid = raw.get("conversation_id") or "?"
+        return f"[init] model={model} session={sid}"
+
+    if event.type == "step_update" and isinstance(raw.get("step_update"), dict):
+        su = raw["step_update"]
+        step_type = su.get("step_type")
+        state = su.get("state")
+        if step_type == "tool" and state in ("DONE", "ERROR"):
+            tool_info = su.get("tool_info")
+            tool_info = tool_info if isinstance(tool_info, dict) else {}
+            name = su.get("tool_name") or tool_info.get("name") or "?"
+            params = tool_info.get("parameters")
+            params = params if isinstance(params, dict) else {}
+            tag = " error" if state == "ERROR" else ""
+            if name == "run_command":
+                cmd = params.get("CommandLine") or params.get("command") or ""
+                return f"[tool{tag}] {name}: {_truncate(str(cmd), 100)}"
+            if name in ("edit_file", "write_file", "multi_replace_file_content", "sed_file"):
+                fp = params.get("Path") or params.get("TargetFile") or "?"
+                return f"[tool{tag}] {name}: {fp}"
+            return f"[tool{tag}] {name}"
+        if step_type == "agent_response" and state == "DONE":
+            if turn_counter is not None:
+                turn_counter[0] += 1
+                n = turn_counter[0]
+            else:
+                n = 0
+            text = su.get("text_delta")
+            if isinstance(text, str) and text.strip():
+                shown = _truncate(text.strip(), None if final else 100)
+                return f"[assistant] Turn {n}: {shown!r}"
+            return f"[assistant] Turn {n}"
+        return None
+
     if event.type == "assistant":
         if turn_counter is not None:
             turn_counter[0] += 1
@@ -1693,6 +1739,20 @@ def render_event(
         return f"[rate_limit] status={status or '?'} resets_at={resets if resets is not None else '?'}"
 
     if event.type == "result":
+        if isinstance(raw.get("result"), dict):
+            res = raw["result"]
+            dur_s = res.get("duration_seconds")
+            dur = _format_duration(
+                int(round(float(dur_s) * 1000))
+                if isinstance(dur_s, (int, float))
+                else None
+            )
+            turns = res.get("num_turns") if res.get("num_turns") is not None else "?"
+            stop = (
+                res.get("finished_reason")
+                or (str(res.get("status")).lower() if res.get("status") else "?")
+            )
+            return f"[result] completed in {dur}, {turns} turns, $0.00, stop={stop}"
         cost = raw.get("total_cost_usd") or raw.get("cost_usd") or 0.0
         stop = raw.get("stop_reason") or raw.get("subtype") or "?"
         turns = raw.get("num_turns") or "?"
@@ -1743,6 +1803,11 @@ def format_important_event(event: WorkerEvent) -> str | None:
         session = str(raw.get("session_id") or raw.get("id") or "?")[:8]
         return f"[init] {model} session {session}"
 
+    if event.type == "init" and isinstance(raw.get("init"), dict):
+        model = raw["init"].get("model") or "unknown"
+        session = str(raw.get("conversation_id") or "?")[:8]
+        return f"[init] {model} session {session}"
+
     if event.type == "rate_limit_event":
         status, resets = _rate_limit_info(raw)
         # Only surface throttled events — `allowed` is the healthy, common
@@ -1752,6 +1817,31 @@ def format_important_event(event: WorkerEvent) -> str | None:
         return None
 
     if event.type == "result":
+        if isinstance(raw.get("result"), dict):
+            res = raw["result"]
+            dur = float(res.get("duration_seconds") or 0)
+            turns = res.get("num_turns") or 0
+            status = str(res.get("status") or "")
+            is_err = status.upper() in ("ERROR", "CANCELED")
+            stop = res.get("finished_reason") or (status.lower() if status else "?")
+            mins, secs = divmod(int(dur), 60)
+            result_status = "failed" if is_err else "completed"
+            base = (
+                f"[result] {result_status} in {mins}m {secs}s, {turns} turns, "
+                f"$0.00, stop={stop}"
+            )
+            denials = res.get("denied_actions") or []
+            denial_lines: list[str] = []
+            if isinstance(denials, list):
+                for d in denials:
+                    if isinstance(d, dict):
+                        label = d.get("display_name") or d.get("action") or str(d)
+                        denial_lines.append(f"[denied] {label}")
+                    elif isinstance(d, str):
+                        denial_lines.append(f"[denied] {d}")
+            if denial_lines:
+                return base + "\n" + "\n".join(denial_lines)
+            return base
         dur = (raw.get("duration_ms") or 0) / 1000
         turns = raw.get("num_turns") or 0
         cost = raw.get("total_cost_usd") or raw.get("cost_usd") or 0

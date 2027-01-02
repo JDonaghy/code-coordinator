@@ -1326,7 +1326,16 @@ class ModelsConfig:
         ``opus`` re-reviews rather than the ``sonnet`` re-review default.
         """
         if review_iteration > 0:
-            model = self.pinned.get("review_rereview", "sonnet")
+            if "review_rereview" in self.pinned:
+                model = self.pinned["review_rereview"]
+            elif (
+                "sonnet" in self.escalation
+                or self.default == "sonnet"
+                or "sonnet" in self.versions
+            ):
+                model = "sonnet"
+            else:
+                model = self.default
         else:
             model = self.model_for_type("review") or self.default
         return self.at_least(model, self.model_for_labels(issue_labels or []))
@@ -3064,6 +3073,7 @@ class ProviderDef:
     attach_url: str | None = None
     env: dict[str, str] = field(default_factory=dict)
     extra_args: list[str] = field(default_factory=list)
+    models: ModelsConfig | None = None
 
 
 @dataclass
@@ -3341,6 +3351,13 @@ def model_plausible_for_provider_type(model: str, provider_type: str) -> bool:
     has_namespace = "/" in model
     if provider_type in IMPLICIT_PROVIDER_TYPES:
         return not has_namespace
+    if provider_type == "antigravity":
+        return not has_namespace and model.strip().lower() not in {
+            "sonnet",
+            "opus",
+            "haiku",
+            "fable",
+        }
     return has_namespace
 
 
@@ -3870,6 +3887,24 @@ class Config:
 
     def repo(self, name: str) -> Repo | None:
         return next((r for r in self.repos if r.name == name), None)
+
+    def provider_has_models_config(self, provider_name: str | None) -> bool:
+        """True when *provider_name* defines its own ``models:`` block."""
+        name = provider_name or self.providers.default
+        defn = self.providers.definitions.get(name)
+        return defn is not None and defn.models is not None
+
+    def models_for_provider(self, provider_name: str | None = None) -> ModelsConfig:
+        """Return the effective :class:`ModelsConfig` for *provider_name*.
+
+        Uses ``providers.definitions[name].models`` when configured, falling
+        back to the global ``models`` block.
+        """
+        name = provider_name or self.providers.default
+        defn = self.providers.definitions.get(name)
+        if defn is not None and defn.models is not None:
+            return defn.models
+        return self.models
 
     def preflight_guard_enabled(self, repo_name: str) -> bool:
         """Decide whether the preflight decomposition guard (#3816/#3817)
@@ -6138,51 +6173,57 @@ def _acceptance_entrypoint(entry: dict, label: str) -> str:
     return value
 
 
-def _parse_models(raw: Any, known_providers: set[str] | None = None) -> ModelsConfig:
+def _parse_models(
+    raw: Any,
+    known_providers: set[str] | None = None,
+    *,
+    is_provider_override: bool = False,
+    fallback_default: str | None = None,
+    context: str = "models",
+) -> ModelsConfig:
     if raw is None:
         return ModelsConfig()
     if not isinstance(raw, dict):
-        raise ConfigError("'models' must be a mapping")
+        raise ConfigError(f"{context!r} must be a mapping")
 
-    cfg = ModelsConfig()
+    if is_provider_override:
+        cfg = ModelsConfig(
+            default=fallback_default or "",
+            escalation=[],
+            labels={},
+            versions={},
+            pinned={},
+        )
+    else:
+        cfg = ModelsConfig()
     if "default" in raw:
         value = raw["default"]
         if not isinstance(value, str) or not value:
-            raise ConfigError("models.default must be a non-empty string")
+            raise ConfigError(f"{context}.default must be a non-empty string")
         cfg.default = value
 
     if "escalation" in raw:
         value = raw["escalation"]
         if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
-            raise ConfigError("models.escalation must be a list of non-empty strings")
+            raise ConfigError(f"{context}.escalation must be a list of non-empty strings")
         cfg.escalation = list(value)
-        # #1649 review (non-blocking finding 1): a "provider/model" rung's
-        # provider half is now load-bearing for usage-gate reroute
-        # (`select_reroute_route`) — previously irrelevant for disabled/
-        # warn/block modes, where `models.escalation` is only ever consulted
-        # for Claude-model-alias escalation. Validate it the same way
-        # `_validate_pinned_route` already validates `models.pinned`'s
-        # provider half, so a typo'd provider name fails loudly at config
-        # load instead of silently falling through to "no rung escapes the
-        # constrained provider" at actual reroute/dispatch time. The model
-        # half is deliberately NOT checked here, same exemption
-        # `_validate_pinned_route` applies to a non-claude provider's model:
-        # it's a backend-specific free string, not validated anywhere else
-        # in this module.
-        for rung in cfg.escalation:
-            if "/" not in rung:
-                continue
-            rung_provider, rung_model = parse_model_route(rung)
-            if rung_provider not in (known_providers or {"claude"}):
-                raise ConfigError(
-                    f"models.escalation references unknown provider "
-                    f"{rung_provider!r} (got rung {rung!r})"
-                )
-            if not rung_model:
-                raise ConfigError(
-                    f"models.escalation rung {rung!r} is missing a model "
-                    "after the provider"
-                )
+        if not is_provider_override:
+            for rung in cfg.escalation:
+                if "/" not in rung:
+                    continue
+                rung_provider, rung_model = parse_model_route(rung)
+                if rung_provider not in (known_providers or {"claude"}):
+                    raise ConfigError(
+                        f"{context}.escalation references unknown provider "
+                        f"{rung_provider!r} (got rung {rung!r})"
+                    )
+                if not rung_model:
+                    raise ConfigError(
+                        f"{context}.escalation rung {rung!r} is missing a model "
+                        "after the provider"
+                    )
+    elif is_provider_override and cfg.default:
+        cfg.escalation = [cfg.default]
 
     if "labels" in raw:
         value = raw["labels"]
@@ -6190,7 +6231,7 @@ def _parse_models(raw: Any, known_providers: set[str] | None = None) -> ModelsCo
             isinstance(k, str) and isinstance(v, str) for k, v in value.items()
         ):
             raise ConfigError(
-                "models.labels must be a mapping of label name → model alias"
+                f"{context}.labels must be a mapping of label name → model alias"
             )
         cfg.labels = dict(value)
 
@@ -6201,14 +6242,10 @@ def _parse_models(raw: Any, known_providers: set[str] | None = None) -> ModelsCo
             for k, v in value.items()
         ):
             raise ConfigError(
-                "models.versions must be a mapping of alias → exact model id"
+                f"{context}.versions must be a mapping of alias → exact model id"
             )
         cfg.versions = dict(value)
 
-    # #1650: `pinned` is validated LAST — it references `cfg.default`/
-    # `cfg.escalation`/`cfg.labels`/`cfg.versions` (all parsed above) to
-    # build the known-alias vocabulary a bare (no-provider-prefix) route is
-    # checked against.
     if "pinned" in raw:
         value = raw["pinned"]
         if not isinstance(value, dict) or not all(
@@ -6216,17 +6253,18 @@ def _parse_models(raw: Any, known_providers: set[str] | None = None) -> ModelsCo
             for k, v in value.items()
         ):
             raise ConfigError(
-                "models.pinned must be a mapping of assignment type → model route"
+                f"{context}.pinned must be a mapping of assignment type → model route"
             )
         cfg.pinned = dict(value)
         for assignment_type, route in cfg.pinned.items():
             _validate_pinned_route(
-                assignment_type, route, cfg, known_providers or {"claude"},
+                assignment_type,
+                route,
+                cfg,
+                known_providers or {"claude"},
+                include_baseline=not is_provider_override,
+                context=context,
             )
-    # Explicit `pinned: {}` is a deliberate opt-out — otherwise the dataclass
-    # default (`{"review": "opus"}`) already stands and needs no validation
-    # here (it's valid by construction: "opus" is in the baseline alias set
-    # checked below regardless of a custom `escalation`/`labels`/`versions`).
 
     return cfg
 
@@ -6239,35 +6277,25 @@ _BASELINE_MODEL_ALIASES: frozenset[str] = frozenset({"haiku", "sonnet", "opus"})
 
 
 def _validate_pinned_route(
-    assignment_type: str, route: str, cfg: ModelsConfig, known_providers: set[str],
+    assignment_type: str,
+    route: str,
+    cfg: ModelsConfig,
+    known_providers: set[str],
+    *,
+    include_baseline: bool = True,
+    context: str = "models",
 ) -> None:
-    """Validate one ``models.pinned[assignment_type]`` route at parse time.
-
-    #1650: a typo here must fail loudly at config load, not silently fall
-    through to the ladder/labels at dispatch time. A route is either a bare
-    model alias (checked against the known alias vocabulary for the
-    implicit ``claude`` provider — see :data:`_BASELINE_MODEL_ALIASES`) or a
-    ``provider/model`` pair, e.g. ``claude/opus`` — the provider half is
-    checked against *known_providers* (``providers.definitions``, which
-    always includes the implicit ``"claude"`` entry); the model half is only
-    checked when that provider is ``claude``/``claude-pty``-shaped (named
-    ``"claude"`` here, since ``_parse_providers`` hasn't run far enough by
-    this point to carry provider *types* — every registered claude-backed
-    provider is reachable by its own name, so this only validates the
-    common, un-aliased case). A non-claude provider's model half is a
-    backend-specific free string — not validated here, same as
-    ``ProviderDef.model`` isn't validated anywhere else in this module.
-    """
-    if "/" in route:
+    """Validate one ``models.pinned[assignment_type]`` route at parse time."""
+    if include_baseline and "/" in route:
         provider_name, model = parse_model_route(route)
         if provider_name not in known_providers:
             raise ConfigError(
-                f"models.pinned[{assignment_type!r}] references unknown "
+                f"{context}.pinned[{assignment_type!r}] references unknown "
                 f"provider {provider_name!r} (got route {route!r})"
             )
         if not model:
             raise ConfigError(
-                f"models.pinned[{assignment_type!r}] is missing a model "
+                f"{context}.pinned[{assignment_type!r}] is missing a model "
                 f"after the provider (got route {route!r})"
             )
         if provider_name != "claude":
@@ -6277,15 +6305,15 @@ def _validate_pinned_route(
         model_alias = route
 
     known_aliases = (
-        _BASELINE_MODEL_ALIASES
-        | {cfg.default}
+        (_BASELINE_MODEL_ALIASES if include_baseline else set())
+        | ({cfg.default} if cfg.default else set())
         | set(cfg.escalation)
         | set(cfg.labels.values())
         | set(cfg.versions.keys())
     )
     if model_alias not in known_aliases:
         raise ConfigError(
-            f"models.pinned[{assignment_type!r}] references unknown model "
+            f"{context}.pinned[{assignment_type!r}] references unknown model "
             f"{model_alias!r} (got route {route!r}); known aliases: "
             f"{sorted(known_aliases)!r}"
         )
@@ -7824,6 +7852,15 @@ def _parse_providers(raw: Any) -> ProvidersConfig:
             )
         extra_args: list[str] = list(extra_args_raw)
 
+        provider_models: ModelsConfig | None = None
+        if "models" in def_raw and def_raw["models"] is not None:
+            provider_models = _parse_models(
+                def_raw["models"],
+                is_provider_override=True,
+                fallback_default=model,
+                context=f"providers.definitions[{def_name!r}].models",
+            )
+
         cfg.definitions[def_name] = ProviderDef(
             type=ptype,
             binary=binary,
@@ -7831,6 +7868,7 @@ def _parse_providers(raw: Any) -> ProvidersConfig:
             attach_url=attach_url,
             env=env,
             extra_args=extra_args,
+            models=provider_models,
         )
 
     # Belt-and-suspenders: ProvidersConfig.__post_init__ already

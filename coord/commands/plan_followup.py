@@ -123,6 +123,8 @@ def _dispatch_followup(
     files_likely: list[str] | None = None,
     inherit_branch: bool = True,
     machine_name: str | None = None,
+    provider: str | None = None,
+    issue_labels: list[str] | None = None,
 ) -> str:
     """Dispatch a follow-up assignment for an existing assignment. Returns assignment ID.
 
@@ -169,6 +171,19 @@ def _dispatch_followup(
     if repo is None:
         raise ValueError(f"Unknown repo: {original.repo_name!r}")
 
+    from coord.providers import resolve_provider_name  # noqa: PLC0415
+
+    effective_provider = provider
+    if effective_provider is None and original.provider_name and original.provider_name != "claude-pty":
+        effective_provider = original.provider_name
+    resolved_provider_for_models = resolve_provider_name(
+        effective_provider,
+        repo.provider,
+        cfg.providers,
+        issue_labels=issue_labels if type == "work" else None,
+    )
+    followup_models = cfg.models_for_provider(resolved_provider_for_models)
+
     proposal = Proposal(
         id=0,
         machine_name=machine_name or original.machine_name,
@@ -177,18 +192,11 @@ def _dispatch_followup(
         issue_title=original.issue_title,
         rationale=f"follow-up for assignment {original.assignment_id}",
         briefing=briefing,
-        model=model if model else cfg.models.default,
+        model=model if model else (followup_models.default or None),
         type=type,
         files_likely=files_likely if files_likely is not None else [],
-        # Pin the follow-up to the parent's branch when one exists AND the
-        # caller wants continuation.  Without this, prefixed issue titles
-        # like `[fix-1] …` / `[conflict-fix] …` carried into
-        # _dispatch_followup (e.g. `coord pr` on a fix-up assignment)
-        # cause the agent to slugify the prefixed title and push to an
-        # orphan branch instead of the original PR's branch.  But for a
-        # plan→work hand-off the parent is read-only and its branch is a
-        # throwaway (sometimes wrong) capture, so the work must branch
-        # fresh — callers pass inherit_branch=False there.
+        issue_labels=list(issue_labels) if issue_labels else [],
+        provider=effective_provider,
         target_branch=(original.branch or None) if inherit_branch else None,
     )
 
@@ -1675,30 +1683,14 @@ def fix(
             "(#3208; the branch is fetched from the remote)",
         )
 
-    # #3360: classify before escalating. Climbing the model-escalation ladder
-    # on EVERY failed leg mis-prices a compliance failure (a ratchet, a
-    # lint/formatter check, a files_forbidden violation) — no model
-    # capability difference lets a worker guess a repo-specific fact it was
-    # never told, and #3357 shows the top rung can still spin for nothing.
-    # Only a failure classified as "capability" climbs; "compliance" and
-    # "unknown" (no evidence to classify) both stay on the current rung.
-    original_model = assignment.model or cfg.models.default
+    from coord.auto_loop import _resolve_fix_provider_name, cached_issue_labels  # noqa: PLC0415
 
-    # #4096: the inverse move — a CONFIDENT, SMALL-scoped triage verdict is
-    # evidence the fix needs no extra capability at all, so an operator can
-    # opt into a cheaper model for it instead. Reuses `models.pinned`
-    # (coord/config.py) rather than adding a new config field: unset (every
-    # repo today) means `cheap_fix_model` is `None` and nothing below ever
-    # fires, so the model stays exactly what it would have been before this
-    # option existed. An operator opts in with e.g.
-    # `models.pinned: {fix_triage_cheap: haiku}`.
-    cheap_fix_model = cfg.models.pinned.get(_TRIAGE_CHEAP_FIX_PINNED_KEY)
-    # An unestimated `proposed_scope` (no `--proposed-file` and no
-    # `--proposed-line-delta` — the `ProposedScope` defaults, meaning triage
-    # had no scope guess at all) must NOT read as the smallest possible
-    # scope: require a non-empty file list AND a non-zero line delta before
-    # "small scope" can fire, not just numbers that happen to be under the
-    # ceiling because nothing was estimated.
+    fix_issue_labels = cached_issue_labels(assignment.repo_name, assignment.issue_number)
+    fix_provider_name = _resolve_fix_provider_name(assignment, cfg, fix_issue_labels)
+    fix_models = cfg.models_for_provider(fix_provider_name)
+    original_model = assignment.model or fix_models.default
+
+    cheap_fix_model = fix_models.pinned.get(_TRIAGE_CHEAP_FIX_PINNED_KEY)
     use_cheap_fix_model = bool(
         cheap_fix_model
         and triage_diagnosis
@@ -1710,7 +1702,7 @@ def fix(
     if use_cheap_fix_model:
         escalated = cheap_fix_model
     elif classification.should_escalate:
-        escalated = cfg.models.next_model(original_model)
+        escalated = fix_models.next_model(original_model)
     else:
         escalated = original_model
 
@@ -1735,6 +1727,8 @@ def fix(
         new_id = _dispatch_followup(
             cfg, assignment, briefing, model=escalated,
             machine_name=selection.machine.name,
+            provider=fix_provider_name,
+            issue_labels=fix_issue_labels,
         )
     except httpx.HTTPError as e:
         click.echo(f"error: dispatch failed: {e}", err=True)
@@ -1861,12 +1855,9 @@ def approve_plan(assignment_id: str, config_path: Path) -> None:
     plan_obj = WorkerPlan.from_dict(plan_dict)
     files_likely = plan_obj.files_modify or assignment.files_allowed or []
 
-    # #1430: the plan's ESTIMATE — informed by actually reading the code —
-    # is a better signal than the label chosen at issue-creation time, so it
-    # overrides the label-derived model for the work assignment. Falls back
-    # to the label when there's no usable ESTIMATE, and to models.default
-    # when neither resolves (mirrors dispatch()'s own precedence).
-    label_model: str | None = None
+    from coord.providers import resolve_provider_name  # noqa: PLC0415
+
+    issue_labels: list[str] = []
     repo = cfg.repo(assignment.repo_name)
     if repo is not None:
         try:
@@ -1875,10 +1866,17 @@ def approve_plan(assignment_id: str, config_path: Path) -> None:
             issue_labels = [
                 lbl.get("name", "") for lbl in (issue_data.get("labels") or [])
             ]
-            label_model = cfg.models.model_for_labels(issue_labels)
         except RuntimeError:
-            pass  # best-effort — fall through to estimate/default below
-    estimate_model = cfg.models.model_for_estimate(plan_obj.estimate)
+            pass
+    effective_provider = resolve_provider_name(
+        assignment.provider_name if assignment.provider_name != "claude-pty" else None,
+        repo.provider if repo is not None else None,
+        cfg.providers,
+        issue_labels=issue_labels,
+    )
+    work_models = cfg.models_for_provider(effective_provider)
+    label_model: str | None = work_models.model_for_labels(issue_labels)
+    estimate_model = work_models.model_for_estimate(plan_obj.estimate)
     if estimate_model:
         work_model = estimate_model
         click.echo(
@@ -1891,7 +1889,7 @@ def approve_plan(assignment_id: str, config_path: Path) -> None:
         click.echo(f"  model: {work_model} (from issue label)")
     else:
         work_model = None
-        click.echo(f"  model: {cfg.models.default} (default)")
+        click.echo(f"  model: {work_models.default} (default)")
 
     click.echo(
         f"Approving plan {assignment_id}: "
@@ -1907,10 +1905,9 @@ def approve_plan(assignment_id: str, config_path: Path) -> None:
             model=work_model,
             type="work",
             files_likely=files_likely,
-            # The plan is read-only; its recorded branch is a throwaway
-            # worktree name (and can be a stale/wrong capture).  Work must
-            # branch fresh from the issue, not inherit the plan's branch.
             inherit_branch=False,
+            provider=effective_provider,
+            issue_labels=issue_labels,
         )
     except httpx.HTTPError as e:
         click.echo(f"error: dispatch failed: {e}", err=True)
