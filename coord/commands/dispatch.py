@@ -2139,7 +2139,7 @@ def chat_continue(
 )
 @_CONFIG_OPTION
 def stop(assignment_id: str, rescue: bool, config_path: Path) -> None:
-    from coord.board_service import read_board, write_board
+    from coord.board_service import read_board, write_board_confirmed
 
     cfg = _load_config(config_path)
     board = read_board()
@@ -2183,7 +2183,12 @@ def stop(assignment_id: str, rescue: bool, config_path: Path) -> None:
         click.echo(f"warning: could not reach agent on {machine.name}: {e}", err=True)
 
     board.mark_failed_by_id(assignment_id)
-    write_board(board)
+    error = write_board_confirmed(board, assignment_id, "failed")
+    if error is not None:
+        # #4559: the write was issued but didn't durably land — never report
+        # success off the mere absence of an exception from write_board().
+        click.echo(f"error: board update did not persist: {error}", err=True)
+        sys.exit(1)
     click.echo(f"Board updated: {assignment.repo_name} #{assignment.issue_number} marked failed")
 
 

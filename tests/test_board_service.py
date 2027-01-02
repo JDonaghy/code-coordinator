@@ -127,6 +127,36 @@ class TestReadWriteRemote:
         ).fetchone()["c"] == 0
 
 
+class TestWriteBoardConfirmed:
+    """#4559: ``write_board()`` returning without raising only proves the
+    request was issued, not that it was durably applied."""
+
+    def test_returns_none_when_write_persists(self, coord_db):
+        board = Board(completed=[_assignment(assignment_id="w5", status="failed")])
+        assert (
+            board_service.write_board_confirmed(board, "w5", "failed") is None
+        )
+
+    def test_reports_error_when_status_does_not_match_after_write(self, monkeypatch):
+        # Simulate a write that is accepted but never actually lands: the
+        # re-read always hands back the pre-mutation status.
+        written = Board(completed=[_assignment(assignment_id="w6", status="failed")])
+        stale = Board(active=[_assignment(assignment_id="w6", status="running")])
+        monkeypatch.setattr(board_service, "write_board", lambda b: None)
+        monkeypatch.setattr(board_service, "read_board", lambda: stale)
+        error = board_service.write_board_confirmed(written, "w6", "failed")
+        assert error is not None
+        assert "w6" in error and "running" in error
+
+    def test_reports_error_when_assignment_missing_after_write(self, monkeypatch):
+        board = Board(completed=[_assignment(assignment_id="w7", status="failed")])
+        monkeypatch.setattr(board_service, "write_board", lambda b: None)
+        monkeypatch.setattr(board_service, "read_board", lambda: Board())
+        error = board_service.write_board_confirmed(board, "w7", "failed")
+        assert error is not None
+        assert "w7" in error
+
+
 class TestDaemonRerouteTarget:
     def test_none_when_unset(self):
         assert board_service.daemon_reroute_target("COORD_MERGE_ON_DAEMON") is None

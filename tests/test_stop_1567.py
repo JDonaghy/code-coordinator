@@ -252,6 +252,36 @@ def test_cli_stop_default_does_not_send_rescue_param(config_file: Path) -> None:
     assert "NOT pushed" in result.output
 
 
+def test_cli_stop_exits_nonzero_when_board_write_does_not_persist(
+    config_file: Path,
+) -> None:
+    """#4559: `coord stop` must not report success off the mere absence of
+    an exception from `write_board()`. Simulate a daemon write that is
+    accepted (no exception) but never actually lands — e.g. the reported
+    `sqlite3.OperationalError: database is locked` churn — via a fake
+    `read_board` that hands back a fresh, still-`running` board on every
+    call, decoupled from whatever the caller mutated locally."""
+
+    def _fresh_running_board(*_args, **_kwargs) -> Board:
+        return _board_with_assignment("abc123")
+
+    fake_resp = MagicMock()
+    fake_resp.raise_for_status.return_value = None
+    fake_resp.json.return_value = {}
+    with patch(
+        "coord.board_service.read_board", side_effect=_fresh_running_board
+    ), patch("coord.board_service.write_board"), patch(
+        "coord.commands.dispatch.httpx.post", return_value=fake_resp
+    ):
+        result = CliRunner().invoke(
+            main, ["stop", "abc123", "--config", str(config_file)]
+        )
+
+    assert result.exit_code != 0
+    assert "did not persist" in result.output
+    assert "Board updated" not in result.output
+
+
 def test_cli_stop_rescue_flag_sends_rescue_query_param(config_file: Path) -> None:
     board = _board_with_assignment("abc123")
     fake_resp = MagicMock()
