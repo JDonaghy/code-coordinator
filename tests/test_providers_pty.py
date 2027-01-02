@@ -748,8 +748,11 @@ def test_pty_spawn_routes_through_pty_path(tmp_path: Path) -> None:
     )
     # The pump stamped the result marker after the worker exited.
     assert PTY_RESULT_MARKER in log
-    # And the spawn header named the provider.
-    assert "provider=claude-pty" in log.splitlines()[0]
+    # And the spawn header named the provider. #4567: line 0 is now the
+    # briefing record `assign()` writes before anything else touches the
+    # log, so find the argv header rather than assuming it's line 0.
+    header = next(line for line in log.splitlines() if line.startswith("# agent="))
+    assert "provider=claude-pty" in header
     server.shutdown()
 
 

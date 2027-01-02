@@ -41,6 +41,15 @@ from coord.commands.review import (
     is_flag=True,
     help="Dump the raw log (NDJSON for stream-json workers) instead of the human-readable rendering.",
 )
+@click.option(
+    "--briefing",
+    "show_briefing",
+    is_flag=True,
+    help=(
+        "Print the briefing this leg was dispatched with (#4567) instead of "
+        "its log body. Works through --machine like the rest of this command."
+    ),
+)
 
 
 def log(
@@ -50,6 +59,7 @@ def log(
     machine_filter: str | None,
     force_local: bool,
     raw: bool,
+    show_briefing: bool,
 ) -> None:
     from coord.state import load_dispatched
 
@@ -96,7 +106,14 @@ def log(
                 )
 
     if target_machine is None:
+        if show_briefing:
+            _print_briefing_local(assignment_id)
+            return
         _log_local(assignment_id, follow, raw=raw)
+        return
+
+    if show_briefing:
+        _print_briefing_remote(target_machine, assignment_id)
         return
 
     _log_remote(target_machine, assignment_id, follow, raw=raw)
@@ -248,6 +265,93 @@ def _emit_log_text(text: str, *, raw: bool, mark_final_turn: bool = False) -> No
         )
         if rendered is not None:
             click.echo(rendered)
+
+
+def _extract_briefing_record(text: str) -> dict | None:
+    """Find the ``# coord:briefing=...`` record (#4567) in *text* — the raw
+    contents of an assignment's log file.
+
+    The agent writes this as a plain ``#`` comment line
+    (`coord.agent.BRIEFING_RECORD_PREFIX`), the literal first line of the
+    log (`coord.agent.AgentServer.assign`), before anything else —
+    including a `pull_repos` header — ever touches the file. It is
+    deliberately NOT an NDJSON event: `coord.worker_events.is_stream_json`
+    and `coord.progress.parse_completion_summary_from_log` both treat the
+    first non-comment line as the signal for "is this whole file
+    stream-json", and giving the briefing its own JSON-object line would
+    make every plain-text log (e.g. a smoke leg's own command output) look
+    like a stream-json one just because line 1 happens to start with
+    ``{``.
+
+    Scanning the first few lines (rather than insisting on line 1 exactly)
+    tolerates a log whose very first bytes are something else for reasons
+    this command doesn't need to know about.
+
+    Returns ``None`` — the "predates this feature" case — for a log with no
+    such record, e.g. one written before #4567 shipped.
+    """
+    import json
+
+    from coord.agent import BRIEFING_RECORD_PREFIX
+
+    for idx, raw_line in enumerate(text.splitlines()):
+        if idx >= 5:
+            break
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith(BRIEFING_RECORD_PREFIX):
+            try:
+                record = json.loads(stripped[len(BRIEFING_RECORD_PREFIX):])
+            except (json.JSONDecodeError, ValueError):
+                return None
+            return record if isinstance(record, dict) else None
+    return None
+
+
+def _print_briefing_text(record: dict | None, *, assignment_id: str) -> None:
+    if record is None:
+        click.echo(
+            f"no briefing record found for assignment {assignment_id!r} — "
+            "this leg predates the #4567 briefing-recording feature (or its "
+            "log was written by something other than this agent).",
+            err=True,
+        )
+        return
+    text = record.get("text")
+    click.echo(text if isinstance(text, str) else "")
+
+
+def _print_briefing_local(assignment_id: str) -> None:
+    from coord.agent import DEFAULT_STATE_DIR
+
+    log_path = DEFAULT_STATE_DIR / "logs" / f"{assignment_id}.log"
+    if not log_path.exists():
+        click.echo(f"error: no log found for assignment {assignment_id!r}", err=True)
+        click.echo(f"  looked in: {log_path}", err=True)
+        sys.exit(1)
+    record = _extract_briefing_record(log_path.read_text(encoding="utf-8", errors="replace"))
+    _print_briefing_text(record, assignment_id=assignment_id)
+
+
+def _print_briefing_remote(machine, assignment_id: str) -> None:
+    from coord.network import fetch_log
+
+    status_code, body = fetch_log(machine, assignment_id, since=0)
+    if status_code == 404:
+        click.echo(
+            f"error: no log for assignment {assignment_id!r} on machine {machine.name!r}",
+            err=True,
+        )
+        sys.exit(1)
+    if status_code != 200:
+        click.echo(
+            f"error: fetching log from {machine.name} returned HTTP {status_code}",
+            err=True,
+        )
+        sys.exit(1)
+    record = _extract_briefing_record(body.decode("utf-8", errors="replace"))
+    _print_briefing_text(record, assignment_id=assignment_id)
 
 
 def _log_local(assignment_id: str, follow: bool, *, raw: bool = False) -> None:

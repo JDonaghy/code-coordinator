@@ -19,8 +19,12 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
 
 import coord.client as cc
+import coord.network as network
+import coord.state as state
+from coord.agent import _briefing_record_line
 from coord.commands import sessions
 from coord.config import Config, Machine, Repo
 
@@ -142,3 +146,120 @@ def test_board_payload_fetch_failure_still_tries_point_lookup(
 
     assert machine is not None
     assert machine.name == "precision"
+
+
+# ── #4567: `coord log <aid> --briefing` ──────────────────────────────────
+
+
+def test_extract_briefing_record_finds_it_among_other_lines() -> None:
+    log_text = (
+        _briefing_record_line("fix the flaky test")
+        + "# agent=precision repo=cc issue=#42 argv=claude -p\n"
+        + '{"type": "system", "subtype": "init", "session_id": "abc"}\n'
+    )
+    record = sessions._extract_briefing_record(log_text)
+    assert record is not None
+    assert record["text"] == "fix the flaky test"
+
+
+def test_extract_briefing_record_none_for_a_log_that_predates_the_feature() -> None:
+    """A log from before #4567 has no briefing line at all — must not
+    raise, and must not mistake some other event for it."""
+    log_text = (
+        "# agent=precision repo=cc issue=#42 argv=claude -p\n"
+        '{"type": "system", "subtype": "init", "session_id": "abc"}\n'
+        '{"type": "assistant", "message": {"content": [{"type": "text", "text": "hi"}]}}\n'
+    )
+    assert sessions._extract_briefing_record(log_text) is None
+
+
+def test_print_briefing_local_reports_clear_message_for_pre_feature_leg(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import coord.agent as agent_mod
+
+    monkeypatch.setattr(agent_mod, "DEFAULT_STATE_DIR", tmp_path)
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    (logs_dir / "oldleg.log").write_text(
+        '{"type": "system", "subtype": "init", "session_id": "abc"}\n'
+    )
+
+    sessions._print_briefing_local("oldleg")
+
+    captured = capsys.readouterr()
+    assert "predates" in captured.err
+    assert "oldleg" in captured.err
+
+
+def test_print_briefing_local_prints_the_recorded_text(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import coord.agent as agent_mod
+
+    monkeypatch.setattr(agent_mod, "DEFAULT_STATE_DIR", tmp_path)
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    (logs_dir / "newleg.log").write_text(
+        _briefing_record_line("implement the thing") + "# agent=...\n"
+    )
+
+    sessions._print_briefing_local("newleg")
+
+    captured = capsys.readouterr()
+    assert captured.out.strip() == "implement the thing"
+
+
+def test_print_briefing_remote_fetches_over_the_same_logs_endpoint(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Uses `coord.network.fetch_log` — the exact same call `coord log`
+    itself makes — not a separate briefing-only transport."""
+
+    body = _briefing_record_line("remote briefing text").encode("utf-8")
+
+    def _fake_fetch_log(machine, assignment_id, *, since=0, timeout=10.0):
+        assert machine.name == "dellserver"
+        assert assignment_id == "abc123"
+        return 200, body
+
+    monkeypatch.setattr(network, "fetch_log", _fake_fetch_log)
+
+    machine = Machine(name="dellserver", host="dellserver.tailnet", repos=["cc"])
+    sessions._print_briefing_remote(machine, "abc123")
+
+    captured = capsys.readouterr()
+    assert captured.out.strip() == "remote briefing text"
+
+
+def test_log_command_briefing_flag_resolves_machine_via_the_same_daemon_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """`--briefing` (no explicit `--machine`) must resolve the machine
+    through the exact same `_resolve_log_machine_via_daemon` fallback
+    `coord log` itself uses (#2547) — one question, one answer, not a
+    second machine-resolution implementation."""
+    import coord.agent as agent_mod
+
+    monkeypatch.setattr(agent_mod, "DEFAULT_STATE_DIR", tmp_path)
+    monkeypatch.setattr(state, "load_dispatched", lambda: [])
+    monkeypatch.setattr(
+        cc, "fetch_board_payload",
+        lambda _svc: {"assignments": [{"assignment_id": "c2120f7206ec", "machine_name": "precision"}]},
+    )
+
+    calls: list[str] = []
+
+    def _fake_fetch_log(machine, assignment_id, *, since=0, timeout=10.0):
+        calls.append(machine.name)
+        body = _briefing_record_line("daemon-resolved briefing").encode("utf-8")
+        return 200, body
+
+    monkeypatch.setattr(network, "fetch_log", _fake_fetch_log)
+
+    runner = CliRunner()
+    result = runner.invoke(sessions.log, ["c2120f7206ec", "--briefing"])
+
+    assert result.exit_code == 0, result.output
+    assert "daemon-resolved briefing" in result.output
+    assert calls == ["precision"]
