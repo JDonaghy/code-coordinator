@@ -593,26 +593,18 @@ def approve(
         # *explicit_model*, the same way `_dispatch_headless` and
         # `milestone_dispatch.dispatch_entry` already do — so a provider's
         # pin still wins over it.
+        from coord.providers import resolve_provider_name  # noqa: PLC0415
+
+        repo_for_provider = cfg.repo(p.repo_name)
         matched_label: str | None = None
         shadowed_labels: list[str] = []
         label_model: str | None = None
         used_plan_time_snapshot = False
-        # #1889: this issue's labels, used for BOTH models.labels (below)
-        # and providers.labels (the resolve_provider_name call right after
-        # this block).
         work_issue_labels: list[str] = []
         if p.type == "work":
             if p.model:
                 label_model = p.model
                 used_plan_time_snapshot = True
-                # #1889: no live re-fetch here — mirrors the model-resolution
-                # optimization above (a plan-time-resolved model is trusted
-                # as-is, no freshness re-check). Reuse the plan-time label
-                # snapshot `coord.brain.resolve_models()` already stamped
-                # onto the proposal (empty if that never ran, e.g. a hand-
-                # authored/edited proposal) so providers.labels has SOME
-                # signal here without adding a GitHub call this branch has
-                # deliberately never made.
                 work_issue_labels = list(p.issue_labels)
             else:
                 repo_for_model = cfg.repo(p.repo_name)
@@ -623,32 +615,19 @@ def approve(
                             lbl.get("name", "") for lbl in (fresh_issue.get("labels") or [])
                         ]
                     except RuntimeError:
-                        work_issue_labels = []  # fail open — fall back to default below
-                label_model, matched_label, shadowed_labels = (
-                    cfg.models.model_for_labels_with_reason(work_issue_labels)
-                )
-            # #1889: write the (possibly freshly-fetched) labels back onto
-            # the proposal — `dispatch()` (called below) does its OWN
-            # providers.labels resolution from `proposal.issue_labels`, and
-            # it must agree with what THIS loop just echoed, or the dry-run/
-            # echoed reason and the actual wire payload could silently
-            # disagree (the exact divergence class #1798 was about, one
-            # level up).
+                        work_issue_labels = []
             p.issue_labels = work_issue_labels
-        # #1707: needed regardless of whether p.model still needs resolving
-        # below — also used by the "model:" echo's provider-pin branch.
-        # #1889: `issue_labels=work_issue_labels` threads providers.labels
-        # through the same precedence chain — see resolve_provider_name's
-        # docstring for the full spec > label > repo > default order.
-        from coord.providers import resolve_provider_name  # noqa: PLC0415
-
-        repo_for_provider = cfg.repo(p.repo_name)
         effective_provider_name = resolve_provider_name(
             p.provider,
             repo_for_provider.provider if repo_for_provider is not None else None,
             cfg.providers,
             issue_labels=work_issue_labels,
         )
+        effective_models = cfg.models_for_provider(effective_provider_name)
+        if p.type == "work" and not used_plan_time_snapshot:
+            label_model, matched_label, shadowed_labels = (
+                effective_models.model_for_labels_with_reason(work_issue_labels)
+            )
 
         # ── usage-gate reroute (#1649) ──────────────────────────────────
         # Per-proposal, not batch-level like the "disabled"/"warn"/"block"
@@ -744,7 +723,11 @@ def approve(
             # #1650: a pinned type's route is the SAME one just resolved
             # above (no `explicit_model` reaches this call site) — naming
             # it here is a reporting concern, not a second routing decision.
-            _pinned_type = p.type if cfg.models.model_for_type(p.type) else None
+            _pinned_type = (
+                p.type
+                if cfg.models_for_provider(effective_provider_name).model_for_type(p.type)
+                else None
+            )
             click.echo(
                 "     model: "
                 + describe_model_choice(
@@ -2401,13 +2384,12 @@ def retry(assignment_id: str, config_path: Path, acknowledge_cost: bool = False)
     from coord.config import IMPLICIT_PROVIDER_TYPES  # noqa: PLC0415
     from coord.providers import provider_type_for  # noqa: PLC0415
 
-    original_model = assignment.model or cfg.models.default
-    if provider_type_for(resolved_provider_name, cfg.providers) in IMPLICIT_PROVIDER_TYPES:
-        # #3360: classify what actually failed before climbing the ladder —
-        # a compliance nit (a ratchet, a lint/formatter check, a
-        # files_forbidden violation) re-dispatches at the SAME rung, since no
-        # model-capability difference fixes a repo-specific fact the worker
-        # was never told (#3357 paid for exactly this on the top rung).
+    retry_models = cfg.models_for_provider(resolved_provider_name)
+    original_model = assignment.model or retry_models.default
+    if (
+        provider_type_for(resolved_provider_name, cfg.providers) in IMPLICIT_PROVIDER_TYPES
+        or cfg.provider_has_models_config(resolved_provider_name)
+    ):
         from coord.failure_classifier import (  # noqa: PLC0415
             classify_failure,
             failure_text_for_assignment,
@@ -2415,7 +2397,7 @@ def retry(assignment_id: str, config_path: Path, acknowledge_cost: bool = False)
 
         classification = classify_failure(failure_text_for_assignment(assignment))
         if classification.should_escalate:
-            escalated = cfg.models.next_model(original_model)
+            escalated = retry_models.next_model(original_model)
             if escalated != original_model:
                 click.echo(f"  escalating model: {original_model} → {escalated}")
         else:
@@ -2427,11 +2409,6 @@ def retry(assignment_id: str, config_path: Path, acknowledge_cost: bool = False)
             )
         retry_model = escalated
     else:
-        # Not a claude-family provider — the escalation ladder doesn't
-        # apply; reuse the failed run's own model field exactly (`None`
-        # tells `_reassign` to reuse `assignment.model` verbatim, rather
-        # than stamping `original_model`'s `cfg.models.default` fallback
-        # onto a provider that fallback means nothing to).
         retry_model = None
 
     try:

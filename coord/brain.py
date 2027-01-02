@@ -443,8 +443,18 @@ def resolve_models(
     labels threaded through. No extra GitHub call either way: both concerns
     read the same already-fetched ``issues_by_repo``.
     """
-    if not config.models.labels and not config.providers.labels:
-        return  # no label overrides of either kind configured, nothing to do
+    has_provider_model_labels = any(
+        bool(d.models and d.models.labels)
+        for d in config.providers.definitions.values()
+    )
+    if (
+        not config.models.labels
+        and not config.providers.labels
+        and not has_provider_model_labels
+    ):
+        return
+
+    from coord.providers import resolve_provider_name  # noqa: PLC0415
 
     for proposal in proposals:
         if proposal.type != "work":
@@ -462,7 +472,16 @@ def resolve_models(
         proposal.issue_labels = issue_labels
         if proposal.model:
             continue
-        resolved = config.models.model_for_labels(issue_labels)
+        repo_cfg = config.repo(proposal.repo_name)
+        effective_provider_name = resolve_provider_name(
+            proposal.provider,
+            repo_cfg.provider if repo_cfg is not None else None,
+            config.providers,
+            issue_labels=issue_labels,
+        )
+        resolved = config.models_for_provider(effective_provider_name).model_for_labels(
+            issue_labels
+        )
         if resolved:
             proposal.model = resolved
 

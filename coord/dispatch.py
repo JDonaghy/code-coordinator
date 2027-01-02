@@ -1148,14 +1148,18 @@ def resolve_dispatch_model_alias(
         The model alias (NOT yet passed through ``config.models.resolve()``),
         or ``None`` to omit ``--model``.
     """
+    models_cfg = config.models_for_provider(effective_provider_name)
+    has_provider_models = config.provider_has_models_config(effective_provider_name)
+
     if explicit_model:
         return explicit_model
-    pinned_model = config.models.model_for_type(assignment_type)
+    pinned_model = models_cfg.model_for_type(assignment_type)
     if pinned_model:
         return pinned_model
     provider_def = config.providers.definitions.get(effective_provider_name)
     provider_pins_model = (
-        provider_def is not None
+        not has_provider_models
+        and provider_def is not None
         and provider_def.type not in ("claude", "claude-pty")
         and provider_def.model is not None
     )
@@ -1163,7 +1167,7 @@ def resolve_dispatch_model_alias(
         return None
     if label_model:
         return label_model
-    return config.models.default
+    return models_cfg.default or None
 
 
 def resolve_dispatch_model(
@@ -1199,8 +1203,9 @@ def resolve_dispatch_model(
         The wire-ready model id/alias (already passed through
         ``config.models.resolve()``), or ``None`` to omit ``--model``.
     """
+    models_cfg = config.models_for_provider(effective_provider_name)
     label_model = (
-        config.models.model_for_labels(proposal.issue_labels)
+        models_cfg.model_for_labels(proposal.issue_labels)
         if proposal.type == "work"
         else None
     )
@@ -1211,7 +1216,7 @@ def resolve_dispatch_model(
         effective_provider_name=effective_provider_name,
         assignment_type=proposal.type,
     )
-    return config.models.resolve(alias)
+    return models_cfg.resolve(alias)
 
 
 def _wire_payload_needs_provider_field(

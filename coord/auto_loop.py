@@ -1267,76 +1267,55 @@ def fix_round_title(base_title: str, iteration: int) -> str:
     return f"[fix-{iteration}] {stripped}"
 
 
+def _resolve_fix_provider_name(
+    work: Assignment,
+    config: Config,
+    issue_labels: list[str] | None = None,
+) -> str:
+    """Resolve the effective unattended provider for a fix round of *work*.
+
+    Preserves ``work.provider_name`` when it names an unattended provider
+    (skipping ``claude-pty``), otherwise resolves through the standard
+    ``providers.labels -> repo.provider -> providers.default`` chain.
+    """
+    from coord.providers import resolve_provider_name  # noqa: PLC0415
+
+    spec_provider = (
+        work.provider_name
+        if work.provider_name and work.provider_name != "claude-pty"
+        else None
+    )
+    repo_cfg = config.repo(work.repo_name)
+    return resolve_provider_name(
+        spec_provider,
+        repo_cfg.provider if repo_cfg is not None else None,
+        config.providers,
+        issue_labels=issue_labels,
+    )
+
+
 def _fix_model_for_iteration(
     config: Config,
     iteration: int,
     failure_text: str | None = None,
     previous_model: str | None = None,
     issue_labels: list[str] | None = None,
+    provider_name: str | None = None,
 ) -> str | None:
     """Choose the model alias for a fix worker on a given bounce *iteration*.
 
     Pure function so the iteration → model mapping is unit-testable.
-
-    Returns ``None`` when ``pipeline.escalate_fix_model`` is disabled — the
-    fix dispatch then sets no model and the agent falls back to ``claude -p``'s
-    default (today's behaviour).
-
-    When escalation is enabled:
-      - iteration 1 → ``config.models.default`` (first fix stays cheap/fast).
-      - iteration 2+ → climb ONE rung up ``config.models.escalation`` from
-        the rung the previous round dispatched at, capped at the top of the
-        ladder — UNLESS *failure_text* (#3360, the review/test-failure text
-        that triggered THIS iteration) classifies as a compliance nit (see
-        ``coord/failure_classifier.py``), in which case this iteration stays
-        on the previous round's rung instead of climbing. Escalating a
-        review's compliance nit — a ratchet, a lint/formatter check, a
-        ``files_forbidden`` violation — mis-prices it exactly like #3357: no
-        model capability difference lets a worker guess a repo-specific fact
-        it was never told. ``failure_text=None`` (the default) preserves the
-        old pure-iteration ladder for callers that have no failure text to
-        offer.
-
-    *previous_model* is the rung the PREVIOUS round actually dispatched at,
-    read off the board by :func:`last_fix_model_for_branch` (#3360 round-2
-    review). It matters because the classifier gate is only sound if the
-    baseline it gates is real: deriving the baseline by replaying the ladder
-    from the iteration counter assumes every earlier bounce escalated, so a
-    compliance failure repeated across three rounds still bought the top of
-    the ladder by round 3 — the gate applied to the last marginal step only
-    and every step before it climbed unconditionally. When *previous_model*
-    is absent (a caller with no board) or off-ladder (an explicit
-    ``--model`` the escalation list does not contain, so there is no rung to
-    step from), the function falls back to that old pure-iteration recompute
-    rather than refusing to escalate.
-
-    Example with escalation ``[haiku, sonnet, opus]`` and default ``sonnet``:
-    iter 1 → sonnet, iter 2 → opus, iter 3 → opus (capped). With a
-    compliance-classified *failure_text* at every round and the board-backed
-    *previous_model* threaded through: iter 1 → sonnet, iter 2 → sonnet,
-    iter 3 → sonnet, … (never climbs, which is the #3360 acceptance bar).
-
-    #3322: with escalation ENABLED this never returns ``None`` — a fix that
-    dispatches with no model at all leaves no record of what actually ran
-    (observed on quadraui#962). An empty ``models.default`` falls back to the
-    bottom rung of ``models.escalation`` rather than silently disabling the
-    ladder the operator asked for; only a config with BOTH unset can still
-    yield ``None``, and that config has no model to name in the first place.
-
-    *issue_labels* set a floor on every rung: an issue that ``models.labels``
-    routes to a model above ``models.default`` (``tier:large`` → ``opus``)
-    starts its first fix there instead of at ``models.default``, and no
-    later round drops below it. Without the floor the Work leg runs on the
-    label's model and every fix of its branch silently runs on a smaller
-    one.
+    Consults ``config.models_for_provider(provider_name)`` so each provider
+    climbs its own escalation ladder and respects its own label floor.
     """
     if not config.pipeline.escalate_fix_model:
         return None
 
-    floor = config.models.model_for_labels(issue_labels or [])
-    model = config.models.at_least(
-        config.models.default
-        or (config.models.escalation[0] if config.models.escalation else ""),
+    models_cfg = config.models_for_provider(provider_name)
+    floor = models_cfg.model_for_labels(issue_labels or [])
+    model = models_cfg.at_least(
+        models_cfg.default
+        or (models_cfg.escalation[0] if models_cfg.escalation else ""),
         floor,
     )
     if not model:
@@ -1345,27 +1324,17 @@ def _fix_model_for_iteration(
     if steps <= 0:
         return model
 
-    # The rung this bounce starts from.  Prefer the board's record of what the
-    # previous round REALLY ran at (#3360 round-2 review) — replaying the
-    # ladder from the iteration counter assumes every earlier bounce
-    # escalated, which is exactly the assumption the compliance gate breaks.
-    if previous_model and previous_model in config.models.escalation:
+    if previous_model and previous_model in models_cfg.escalation:
         baseline = previous_model
     else:
-        # No usable record — an off-ladder explicit --model, a chain with no
-        # model recorded, or a caller with no board.  Fall back to the old
-        # pure-iteration recompute: climb every step EXCEPT the last one
-        # unconditionally, since the last step is the rung THIS iteration's
-        # failure would buy and #3360 gates it below.
         baseline = model
         for _ in range(steps - 1):
-            baseline = config.models.next_model(baseline)
-    baseline = config.models.at_least(baseline, floor)
+            baseline = models_cfg.next_model(baseline)
+    baseline = models_cfg.at_least(baseline, floor)
 
     if failure_text is not None and not classify_failure(failure_text).should_escalate:
-        # Compliance nit (or no evidence) — stay on the rung already reached.
         return baseline
-    return config.models.next_model(baseline)
+    return models_cfg.next_model(baseline)
 
 
 def cached_issue_labels(repo_name: str, issue_number: int) -> list[str] | None:
@@ -1783,10 +1752,12 @@ def _dispatch_fix_for_review(
     # baseline rung comes off the board (what round N-1 really dispatched at)
     # rather than being replayed from the counter, so a compliance nit that
     # survives three rounds still never climbs.
+    fix_issue_labels = cached_issue_labels(work.repo_name, work.issue_number)
+    fix_provider_name = _resolve_fix_provider_name(work, config, fix_issue_labels)
     model = _fix_model_for_iteration(
         config, next_iteration,
         failure_text=merged_findings.body,
-        issue_labels=cached_issue_labels(work.repo_name, work.issue_number),
+        issue_labels=fix_issue_labels,
         previous_model=last_fix_model_for_branch(
             board,
             repo_name=work.repo_name,
@@ -1794,16 +1765,15 @@ def _dispatch_fix_for_review(
             branch=work.branch,
             before_iteration=next_iteration,
         ),
+        provider_name=fix_provider_name,
     )
     fix_failure: list[str] = []
     fix = _dispatch_fix(
         work, briefing, board, config, next_iteration,
         model=model, http_client=http_client,
         override_machine=override_machine, failure_detail=fix_failure,
-        # The guard above already asked `may_dispatch_rework` about this
-        # exact (repo, issue) and got an allow; every question it asks is a
-        # live GitHub read, so one fix round asks once.
         rework_guard_checked=True,
+        provider_name=fix_provider_name,
     )
 
     if fix is None:
@@ -2118,6 +2088,7 @@ def _dispatch_fix(
     status_fetcher=None,
     failure_detail: list[str] | None = None,
     rework_guard_checked: bool = False,
+    provider_name: str | None = None,
 ) -> Assignment | None:
     """POST a fix assignment to the agent server.
 
@@ -2200,6 +2171,22 @@ def _dispatch_fix(
     # (#2096, "one question, one answer").
     from coord.smoke import required_capabilities  # noqa: PLC0415
 
+    from coord.config import IMPLICIT_PROVIDER_TYPES, provider_capability  # noqa: PLC0415
+    from coord.providers import (  # noqa: PLC0415
+        machine_supports_provider,
+        provider_def_to_wire,
+        provider_type_for,
+    )
+
+    effective_provider_name = (
+        provider_name
+        if provider_name is not None
+        else _resolve_fix_provider_name(
+            work, config, cached_issue_labels(work.repo_name, work.issue_number),
+        )
+    )
+    ptype = provider_type_for(effective_provider_name, config.providers)
+
     repo_for_routing = config.repo(work.repo_name)
     required = list(required_capabilities(
         repo_for_routing.requires if repo_for_routing else (),
@@ -2209,12 +2196,22 @@ def _dispatch_fix(
     backend_cap = backend_capability_from_title(work.issue_title)
     if backend_cap and backend_cap not in required:
         required.append(backend_cap)
+    if ptype not in IMPLICIT_PROVIDER_TYPES:
+        prov_cap = provider_capability(ptype)
+        if prov_cap not in required:
+            required.append(prov_cap)
     failing_capability_sets = [tuple(required)] if required else []
+
+    provider_machines = [
+        m
+        for m in config.machines
+        if machine_supports_provider(m, effective_provider_name, config.providers)
+    ]
 
     selection = select_fix_machine(
         original_machine_name=work.machine_name,
         repo_name=work.repo_name,
-        machines=config.machines,
+        machines=provider_machines,
         override_machine_name=override_machine,
         status_fetcher=status_fetcher,
         failing_capability_sets=failing_capability_sets,
@@ -2328,8 +2325,16 @@ def _dispatch_fix(
     # The board record keeps the alias for legibility; the wire payload is
     # resolved through models.versions so claude -p gets an exact id when
     # one is pinned.
+    from coord.dispatch import _wire_payload_needs_provider_field  # noqa: PLC0415
+
+    fix_models = config.models_for_provider(effective_provider_name)
     if model is not None:
-        payload["model"] = config.models.resolve(model)
+        payload["model"] = fix_models.resolve(model)
+    if _wire_payload_needs_provider_field(effective_provider_name, config):
+        payload["provider"] = effective_provider_name
+        defn = config.providers.definitions.get(effective_provider_name)
+        if defn is not None:
+            payload["provider_def"] = provider_def_to_wire(defn)
 
     url = f"http://{machine.host}:{AGENT_PORT}/assign"
     client = http_client or httpx
@@ -2362,6 +2367,7 @@ def _dispatch_fix(
         # Escalated model for this bounce iteration (None preserves the
         # legacy behaviour where the agent picks claude -p's default).
         model=model,
+        provider_name=effective_provider_name,
         # #1176: carry over the JIT-slice correlation so the TUI's
         # per-issue Acceptance-Authoring mini-pipeline still recognizes
         # this fix as the same member issue's slice (None for every other

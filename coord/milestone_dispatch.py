@@ -1415,33 +1415,17 @@ def dispatch_entry(
                 error=f"could not ensure feature/ms-{milestone_number} exists: {e}",
             )
 
-    # #1430: models.labels routes work dispatches by the issue's tier/type
-    # label; plan workers (require_plan=true) deliberately stay on
-    # `default` — read-only/cheap, must not inherit a tier:large -> opus
-    # routing meant for the eventual work dispatch.
     proposal_type = "plan" if config.dispatch.require_plan else "work"
-    label_model, matched_label, shadowed_labels = (
-        config.models.model_for_labels_with_reason(issue_labels)
-        if proposal_type == "work"
-        else (None, None, [])
-    )
-    # #1889: providers.labels gets the identical type="work"-only gating —
-    # this is also the daemon's auto-drain tick, a headless path with no
-    # human to type `--provider`, exactly what #1889 exists for.
     provider_issue_labels = issue_labels if proposal_type == "work" else None
-    # #1706 review fix: milestone dispatch has no per-call `--provider`
-    # override, so the effective provider is spec(None) → label → repo →
-    # default — same chain `coord.dispatch.dispatch()` uses. Route model
-    # resolution through `resolve_dispatch_model_alias` so a non-claude/
-    # claude-pty provider's own pinned `model` isn't shadowed by
-    # `models.default`; see that function's docstring for the full
-    # rationale. Without this, `resolved_model` was always truthy by the
-    # time it reached `Proposal.model`, so `dispatch()`'s own
-    # provider-aware fallback could never fire for `coord milestone
-    # dispatch`.
     effective_provider_name = resolve_provider_name(
         None, repo_cfg.provider, config.providers,
         issue_labels=provider_issue_labels,
+    )
+    effective_models = config.models_for_provider(effective_provider_name)
+    label_model, matched_label, shadowed_labels = (
+        effective_models.model_for_labels_with_reason(issue_labels)
+        if proposal_type == "work"
+        else (None, None, [])
     )
     resolved_model = resolve_dispatch_model_alias(
         explicit_model=None,
@@ -1450,20 +1434,10 @@ def dispatch_entry(
         effective_provider_name=effective_provider_name,
         assignment_type=proposal_type,
     )
-    # #1454: surfaced on the outcome so `coord milestone dispatch`'s CLI
-    # output states *why* this model was picked, same as `coord assign` /
-    # `coord approve`. `issue_labels` (above, line ~572) came from
-    # `issue_data` fetched fresh just moments ago in this same call — so
-    # this is never stale, unlike a proposal snapshot carried over from an
-    # earlier `coord plan`/`coord milestone plan` run.
     from coord.config import describe_model_choice  # noqa: PLC0415
 
-    # #1650: a pinned type's route is the SAME one `resolve_dispatch_model_
-    # alias` above just returned (no `explicit_model` reaches this call
-    # site) — naming it here is purely a reporting concern, not a second
-    # routing decision.
     pinned_type = (
-        proposal_type if config.models.model_for_type(proposal_type) else None
+        proposal_type if effective_models.model_for_type(proposal_type) else None
     )
     if resolved_model:
         model_reason = describe_model_choice(

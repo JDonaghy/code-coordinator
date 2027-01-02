@@ -6609,11 +6609,12 @@ def dispatch_review(
         from coord.auto_loop import cached_issue_labels  # noqa: PLC0415
 
         issue_labels = cached_issue_labels(completed.repo_name, completed.issue_number)
-        review_model_alias = config.models.model_for_review(
+        review_models = config.models_for_provider(review_provider_name)
+        review_model_alias = review_models.model_for_review(
             getattr(completed, "review_iteration", 0) or 0,
             issue_labels,
         )
-        review_model_wire = config.models.resolve(review_model_alias)
+        review_model_wire = review_models.resolve(review_model_alias)
 
         # #821: branch HEAD SHA — captured once, above, ahead of the #4002
         # gate call; staleness detected post-review.
@@ -9044,11 +9045,12 @@ def dispatch_scoped_review(
     # `review_model_alias` assignment site (`dispatch_review` above).
     from coord.auto_loop import cached_issue_labels  # noqa: PLC0415
 
-    review_model_alias = config.models.model_for_review(
+    review_models = config.models_for_provider(review_provider_name)
+    review_model_alias = review_models.model_for_review(
         review_iteration=1,
         issue_labels=cached_issue_labels(entry.repo_name, entry.issue_number),
     )
-    review_model_wire = config.models.resolve(review_model_alias)
+    review_model_wire = review_models.resolve(review_model_alias)
 
     # #3787 review round 2 (blocking): this scoped path reaches the same
     # request-changes -> fix -> re-review bounce chain `dispatch_review`
@@ -10199,10 +10201,14 @@ def dispatch_headless_fix(
     # The rung is the one round N-1 really dispatched at (read off the board),
     # not one replayed from the iteration counter, so the gate holds for
     # round 3+ too.
+    from coord.auto_loop import _resolve_fix_provider_name  # noqa: PLC0415
+
+    fix_issue_labels = cached_issue_labels(work.repo_name, work.issue_number)
+    fix_provider_name = _resolve_fix_provider_name(work, config, fix_issue_labels)
     model = _fix_model_for_iteration(
         config, next_iteration,
         failure_text=findings_obj.body,
-        issue_labels=cached_issue_labels(work.repo_name, work.issue_number),
+        issue_labels=fix_issue_labels,
         previous_model=last_fix_model_for_branch(
             board,
             repo_name=work.repo_name,
@@ -10210,10 +10216,12 @@ def dispatch_headless_fix(
             branch=work.branch,
             before_iteration=next_iteration,
         ),
+        provider_name=fix_provider_name,
     )
     return _dispatch_fix(
         work, briefing, board, config, next_iteration,
         model=model, http_client=http_client,
+        provider_name=fix_provider_name,
     )
 
 
