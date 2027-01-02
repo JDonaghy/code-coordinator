@@ -28,7 +28,12 @@ disposition only when it spans two or more distinct rows, or carries a
 single row whose own escalation streak has passed the ladder's top
 (*escalation_streak_threshold*) — a lone, fresh occurrence is left for the
 ordinary per-row alert/investigate tiers to handle; this module exists for
-the SECOND (or later) occurrence of the same symptom.
+the SECOND (or later) occurrence of the same symptom. One cause —
+:data:`CAUSE_STUCK_UNCLASSIFIABLE` — opts out of the "two distinct rows"
+free pass entirely (see `_STREAK_GATED_REGARDLESS_OF_ROW_COUNT`): because it
+names no specific defect signature, two rows hitting it once each is not
+yet evidence of a recurring bug, so it always needs the streak past the
+threshold, however many rows the group spans.
 
 **Dedup.** Before filing, every triggering group is checked against the
 coordinator repo's own open, ``auto-filed``-labelled issues for a body
@@ -277,13 +282,33 @@ def _group_by_fingerprint(
     return groups
 
 
+#: Causes for which the ordinary "two-or-more distinct rows" free pass
+#: (below) never applies — every incident counted toward a disposition,
+#: however many distinct rows it spans, must have its OWN streak past
+#: *escalation_streak_threshold*. :data:`CAUSE_STUCK_UNCLASSIFIABLE` is the
+#: only member: unlike the other allowlisted causes, which each name one
+#: specific defect signature, it is `queue_diagnose`'s generic "no rule
+#: matched" abstention — two rows can each land on it once (count=1) in
+#: the same sweep window for entirely unrelated reasons, so seeing it twice
+#: is not yet evidence the SAME recurring bug is at work the way it is for
+#: every other cause here. The issue text's own "N consecutive sweeps"
+#: gate therefore still applies even once a second row joins the group.
+_STREAK_GATED_REGARDLESS_OF_ROW_COUNT: frozenset[str] = frozenset(
+    {CAUSE_STUCK_UNCLASSIFIABLE}
+)
+
+
 def _group_triggers(
     group: Sequence[CoordBugIncident], *, escalation_streak_threshold: int
 ) -> bool:
     """Whether *group* (all incidents sharing one fingerprint) has earned a
     disposition this round: two or more distinct rows, or a lone row whose
-    own ladder has already topped out."""
-    if len(_distinct_rows(group)) >= 2:
+    own ladder has already topped out — except for
+    :data:`_STREAK_GATED_REGARDLESS_OF_ROW_COUNT` causes, which always
+    require at least one incident's own streak past the threshold, even
+    when the group already spans two or more distinct rows."""
+    streak_gated = canonical_cause(group[0].cause) in _STREAK_GATED_REGARDLESS_OF_ROW_COUNT
+    if not streak_gated and len(_distinct_rows(group)) >= 2:
         return True
     return any(inc.streak > escalation_streak_threshold for inc in group)
 
