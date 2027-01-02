@@ -708,6 +708,36 @@ class TestRollPendingSelfClears:
         assert "9.9.9" in escalation["reason"]
         assert "expired" in escalation["reason"]
 
+    def test_an_expired_marker_names_the_holders_still_occupying_a_slot(
+        self, cli, seed, launches, live_sessions
+    ):
+        """#4564: the 2026 incident's own gap — an expired marker's
+        escalation named the target version and nothing else, leaving the
+        TWO rows that actually held the queue down (vimcode#2366 past its
+        fix-round ceiling; a claude-coordinator row with a failing merge
+        attempt) to be reconstructed by hand. The escalation this writes
+        must name the holder still occupying a slot at the moment the
+        valve gave up."""
+        seed(issues={1662: "open", 1663: "open"})
+        cli("add", REPO, "1663")
+        cli("add", REPO, "1662")
+        state._update_drive_queue_entry_local(REPO, 1663, state="running")
+        live_sessions(1663)
+        dq_cmd.write_roll_pending(
+            _pending(set_at=time.time() - ROLL_PENDING_DEFAULT_TTL_SECONDS - 60.0)
+        )
+
+        result = cli("tick")
+        assert result.exit_code == 0, result.output
+        assert dq_cmd.read_roll_pending() is None  # self-cleared
+
+        escalation = state._get_drive_escalation_local(
+            dq_cmd.ROLL_PENDING_ALERT_REPO, dq_cmd.ROLL_PENDING_ALERT_ISSUE,
+        )
+        assert escalation is not None
+        assert f"{REPO}#1663" in escalation["reason"]
+        assert f"{REPO}#1663" in escalation["gate_readings"]
+
     def test_the_deferral_ceiling_alone_also_self_clears(self, cli, seed, launches):
         """The clock-independent half of the bound: a marker whose `set_at`
         is recent still expires once its deferral count reaches the

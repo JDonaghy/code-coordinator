@@ -4868,6 +4868,137 @@ def _as_optional_int(value: Any) -> int | None:
         return None
 
 
+# ── #4564: name the hold, not just its duration ─────────────────────────────
+#
+# #2587 gave a pending roll a self-bounding TTL/deferral ceiling
+# (`RollPending.expired`) and #2607/#2889 made that ceiling actually
+# reachable — but neither one ever told an operator the hold was even
+# happening until it was already over. 2026: `v0.5.1011 nightly-window` held
+# every launch for 3653s across 19 ticks with `coord drive-queue status`
+# reporting nothing but the routine, un-alarming #2587 line, no alert fired,
+# and the two rows actually responsible (one past its own #2972 fix-round
+# ceiling, one with a failing merge attempt in the merge queue — see
+# `coord.board_doctor.roll_pending_hold_extenders`) were never named. The
+# valve eventually expired with the roll never having happened at all.
+#
+# `ROLL_PENDING_HOLD_ALERT_AFTER_SECONDS` is the line between "routine,
+# self-clearing #2587 hold" and "this has gone on long enough that it is
+# worth saying so loudly" — 15 minutes, five times `coord-drive-queue.
+# timer`'s own 3-minute production cadence, so an ordinary inter-drive gap
+# (which clears within one or two ticks on a busy queue) never trips it,
+# but an hour-long silent hold like the one above trips it with most of its
+# own TTL still to run.
+ROLL_PENDING_HOLD_ALERT_AFTER_SECONDS = 900.0
+
+
+def running_entry_keys(entries: Sequence["QueueEntry"]) -> tuple[str, ...]:
+    """Every *entries* row currently in :data:`STATE_RUNNING`, by key —
+    sorted, so two callers over the same input always render the same list.
+
+    #4564: the "who is holding a slot open" answer for a caller with no live
+    board to reconcile against — `coord drive-queue status` (which never
+    fetches one at all) and the #2587 valve's own expiry escalation (which
+    already has a board fetched for reconciliation, but naming a holder is a
+    DISPLAY read, not a fresh capacity decision worth re-deriving). A
+    `running` row that has in fact already finished, just not yet
+    reconciled, is named here for a tick or two longer than a
+    reconciliation-aware count (:func:`compute_running_occupancy`,
+    :attr:`TickPlan.roll_pending_holders`) would hold it — acceptable for a
+    display/escalation line, which is why this is a separate, simpler
+    function rather than a reason to thread a board through either call
+    site.
+    """
+    return tuple(sorted(e.key for e in entries if e.state == STATE_RUNNING))
+
+
+def describe_roll_pending_hold(
+    pending_reason: str,
+    *,
+    age_seconds: float,
+    holders: Sequence[str],
+    threshold_seconds: float = ROLL_PENDING_HOLD_ALERT_AFTER_SECONDS,
+) -> str | None:
+    """#4564: once a #2587 roll-pending hold has lasted past
+    *threshold_seconds* (default :data:`ROLL_PENDING_HOLD_ALERT_AFTER_SECONDS`,
+    15 minutes), name it outright — holder rows included — rather than let
+    an operator read silence for up to the full #2587 TTL (an hour, by
+    default) before anything says the launch is actually stuck on this.
+
+    Returns ``None`` below the threshold: a hold that clears inside one busy
+    inter-drive gap is #2587's whole point and must never read as an
+    incident merely for crossing a tick or two — see `RollPending`'s own
+    "must never read as broken" framing. This is the ONE function both
+    `coord drive-queue status` (reading a freshly-parsed marker file) and
+    `plan_tick` (already mid-construction of a `TickPlan`) call to decide
+    that line, so the two surfaces can never quietly disagree about when a
+    hold has gone on long enough to say so (#2085's "one question, one
+    answer") — not even whether they're using the SAME threshold.
+
+    *pending_reason* is `RollPending.describe()`'s already-rendered text
+    ("roll pending: v0.5.230 (nightly-window)"), the same shape
+    `TickPlan.roll_pending_reason` already carries — passed as text rather
+    than the dataclass itself so neither caller has to fabricate the other's
+    exact shape just to ask this one question.
+
+    *holders* are the occupying row keys (`running_entry_keys`,
+    `TickPlan.roll_pending_holders`) — named outright so "waiting on
+    <row list>" answers the operator's very next question without a second
+    command. An empty sequence renders as "(nothing currently occupying a
+    slot)" rather than a blank, confusing list — the roll should be firing
+    on the very next tick in that case, not still reading as held.
+    """
+    if age_seconds < threshold_seconds:
+        return None
+    holder_list = ", ".join(holders) if holders else "(nothing currently occupying a slot)"
+    return (
+        f"launch held: {pending_reason}, waiting on {holder_list}, "
+        f"held for {format_coarse_duration(age_seconds)}"
+    )
+
+
+def describe_roll_pending_expiry(
+    pending: "RollPending",
+    *,
+    now: float,
+    holders: Sequence[str],
+    version_skew: str = "",
+) -> str:
+    """#4564: the #2587 valve's own "gave up waiting" decision, with the
+    holders it was waiting on named — never just a bare "expired" line.
+
+    2026: the valve above expired exactly as designed (`RollPending.
+    expired`) after `v0.5.1011 nightly-window` sat 3653s across 19 ticks, but
+    the escalation it wrote named neither row that was actually holding the
+    queue down, and the fleet stayed on mixed versions with nothing saying
+    so. This is the one place that reason text is built, called by
+    `coord.commands.drive_queue._escalate_roll_pending_expired` right before
+    it writes the escalation — so `status`'s `alert:` line and the
+    `drive_escalations` row it is built from (the "decision log" an operator
+    reaches for after the fact) say the same thing a live `describe_
+    roll_pending_hold` line would have said while the hold was still open,
+    one question answered the same way twice (#2085).
+
+    *holders* are the row keys still occupying a slot at the moment the
+    valve gave up (`running_entry_keys`) — may be empty if reconciliation
+    had already cleared them by the time this ran, in which case the text
+    says so rather than naming nobody. *version_skew* is an already-rendered
+    phrase (`coord.release_window.describe_stale_version_skew`) naming which
+    version(s) the fleet was last observed on relative to this marker's own
+    target — empty when that could not be determined, in which case it is
+    simply omitted rather than rendered as a confusing blank clause.
+    """
+    age_seconds = max(0.0, now - pending.set_at)
+    holder_list = ", ".join(holders) if holders else "(nothing currently occupying a slot)"
+    skew_clause = f"; {version_skew}" if version_skew else ""
+    return (
+        f"roll-pending for v{pending.target_version} expired without reaching "
+        f"a quiescent window ({format_coarse_duration(age_seconds)} elapsed / "
+        f"{pending.deferrals} tick(s) deferred), waiting on {holder_list}{skew_clause} "
+        "— resuming normal launching (#2587: a pending roll must never hold "
+        "the queue down indefinitely)"
+    )
+
+
 # ── #2889: bound the RATE of fresh roll-pending markers ─────────────────────
 #
 # `RollPending.expired` bounds one marker's own lifetime, and #2607 made a
@@ -5042,6 +5173,14 @@ class TickPlan:
     # rule the other two follow. Reconciliation is unaffected by this field —
     # see `RollPending`'s own docstring for why that is the whole mechanism.
     roll_pending_reason: str = ""
+    # #4564: the row keys (`QueueEntry.key`) this SAME tick's own
+    # reconciliation found still occupying a slot while a roll is pending —
+    # populated alongside `roll_pending_reason`, never on its own. Named
+    # outright so an operator reading `status`/the alert this carries (once
+    # `describe_roll_pending_hold` crosses its threshold) sees WHO the hold
+    # is waiting on, not just a bare count — the 2026 incident this closes
+    # held the queue for 3653s/19 ticks naming nobody.
+    roll_pending_holders: tuple[str, ...] = ()
     # #3413: did this tick reach step 4 — the `waiting` walk — at all?
     #
     # This is the ONE quantity the incident was defined by. Step 4 is the
@@ -11738,6 +11877,7 @@ def plan_tick(
     editable_drift: tuple[str, str] | None = None,
     merge_only_ready: Mapping[str, bool] | None = None,
     roll_pending_reason: str = "",
+    roll_pending_set_at: float | None = None,
     live_prereq_terminal: Mapping[str, bool] | None = None,
     fix_round_config_default: int | None = None,
     max_resumes_per_tick_per_repo: int | None = DEFAULT_MAX_RESUMES_PER_TICK_PER_REPO,
@@ -12073,6 +12213,17 @@ def plan_tick(
     checks do. The shell owns the TTL/deferral-ceiling bound (:meth:`RollPending
     .expired`) and the actual ``systemctl`` call once ``occupied`` reaches 0.
 
+    *roll_pending_set_at* (#4564) is the SAME marker's ``set_at`` — passed
+    separately from *roll_pending_reason* (its already-rendered text) because
+    this is the one raw number :func:`describe_roll_pending_hold` needs to
+    decide whether the hold has gone on long enough to stop being routine.
+    ``None`` (the default, and what every caller that predates #4564 gets)
+    disables that escalation entirely — this tick still refuses to launch
+    exactly as before, it just never raises :attr:`TickPlan.alert` for it,
+    matching the pre-#4564 "#2587 is explicit that a held-for-a-roll queue
+    must never read as broken" posture outright rather than only below a
+    threshold it does not know.
+
     *live_prereq_terminal* (#2602) maps a dep key to ``True`` when
     ``coord.commands.drive_queue._fetch_live_prereq_terminal`` took a live
     ``github_ops.work_is_terminal`` read THIS tick and confirmed the issue is
@@ -12283,6 +12434,12 @@ def plan_tick(
     # `reconcile.occupies` verdict as `occupied` above — one source of truth, so
     # the per-repo view can never claim a slot the global view does not.
     repo_occupied: dict[str, int] = {}
+    # #4564: the KEYS behind `occupied` — who, by name, this tick's own
+    # reconciliation found still holding a slot open. Populated from the
+    # identical `reconcile.occupies` verdict, so a row named here is always
+    # one the global/per-repo counts above also charge — never a second,
+    # independently-derived list that could drift from them (#2085).
+    roll_pending_holder_keys: list[str] = []
     repo_capacity = max(0, int(max_parallel_per_repo))
     # #3423: per-repo overrides, normalised the same way as the fleet
     # default above, and trimmed to the ones that actually differ from it so
@@ -12376,6 +12533,7 @@ def plan_tick(
         if reconcile.occupies:
             occupied += 1
             repo_occupied[entry.repo] = repo_occupied.get(entry.repo, 0) + 1
+            roll_pending_holder_keys.append(entry.key)
         new_state = reconcile.updates.get("state")
         if new_state:
             states[entry.key] = str(new_state)
@@ -13428,20 +13586,57 @@ def plan_tick(
     # Checked right after the drift check (same reasoning again: reconciliation
     # above already ran and must stay unaffected) and, like the cordon and
     # drift checks, before capacity — a pending roll launches nothing however
-    # many slots are free. No alert here (unlike the cordon/drift branches):
-    # #2587 is explicit that a held-for-a-roll queue must never read as
-    # broken, and the alert channel is for exactly that — see
+    # many slots are free. No alert here BELOW #4564's own threshold (unlike
+    # the cordon/drift branches): #2587 is explicit that a held-for-a-roll
+    # queue must never read as broken while the hold is still routine, and
     # `coord.commands.drive_queue`'s `status` rendering of the marker itself
-    # for the (non-alarming) visibility this state gets instead.
+    # is the (non-alarming) visibility that state gets instead. PAST the
+    # threshold (`describe_roll_pending_hold` returns non-``None``), this
+    # stops being routine and raises the identical alert a HELD/cordoned
+    # tick would — see that function's own docstring for why "the queue
+    # held for 3653s with nobody told" is the incident this closes.
     if roll_pending_reason:
+        roll_pending_holders = tuple(roll_pending_holder_keys)
+        hold_age = (
+            max(0.0, now - roll_pending_set_at)
+            if now is not None and roll_pending_set_at is not None
+            else None
+        )
+        hold_line = (
+            describe_roll_pending_hold(
+                roll_pending_reason,
+                age_seconds=hold_age,
+                holders=roll_pending_holders,
+            )
+            if hold_age is not None
+            else None
+        )
         return TickPlan(
             **plan_base,
             reconciles=tuple(reconciles),
             blocked=tuple(blocked),
             deferrals=(),
-            alert=None,
+            alert=(
+                QueueAlert(
+                    reason=hold_line,
+                    # #4564: a REAL remedy, never `QUEUE_ALERT_NO_REMEDY_COMMAND`
+                    # — that sentinel is what `is_benign_queue_alert_command`
+                    # uses to mask an alert out of `status`/the notifier as
+                    # "nothing actually broken", and this alert, once raised,
+                    # means exactly the opposite: the fleet has been waiting on
+                    # a roll long enough that continuing to wait is itself the
+                    # wrong call. `cancel-roll` is the one command that actually
+                    # frees the queue immediately; the holder(s) themselves are
+                    # the doctor's job (`coord.board_doctor.
+                    # roll_pending_hold_extenders`), not a single CLI fix.
+                    command="coord drive-queue cancel-roll",
+                )
+                if hold_line
+                else None
+            ),
             launch=None,
             roll_pending_reason=roll_pending_reason,
+            roll_pending_holders=roll_pending_holders,
         )
 
     if capacity - occupied <= 0:

@@ -124,6 +124,58 @@ _MERGE_QUEUE_STUCK_CAUSE: dict[str, str] = {
     "human_required": queue_diagnose.CAUSE_GATE_BLOCKED,
 }
 
+#: #4564: a drive-queue row currently occupying a slot while a
+#: `coord.drive_queue.RollPending` marker holds every launch — named a
+#: "hold-extender" when it ALSO cannot finish on its own: it has already
+#: given up on the #2972 fix-round ceiling
+#: (`coord.drive_queue.fix_round_ceiling_blocked_for_issue`) or its own
+#: merge attempt is failing (a `merge-queue` row this SAME key's PR maps to,
+#: classified `conflict`/`human_required` by `merge_queue_rows`). Either
+#: condition means waiting it out buys nothing — the row will not settle
+#: before the valve's own TTL/deferral ceiling (`RollPending.expired`)
+#: gives up anyway. 2026: `v0.5.1011 nightly-window` sat on exactly one of
+#: each (vimcode#2366 past its fix-round ceiling; a claude-coordinator row
+#: whose merge kept failing) for 3653s/19 ticks before the valve expired
+#: with the roll never having happened, and neither row was ever named.
+CAUSE_ROLL_PENDING_HOLD_EXTENDER = "roll-pending-hold-extender"
+
+
+def roll_pending_hold_extenders(
+    holders: Sequence[str],
+    *,
+    over_fix_ceiling: Mapping[str, bool] | None = None,
+    merge_attempt_failing: Mapping[str, bool] | None = None,
+) -> tuple[str, ...]:
+    """#4564: which of *holders* (drive-queue row keys currently occupying a
+    slot while a roll-pending hold refuses every launch) are themselves WHY
+    the hold keeps extending, rather than an innocent bystander mid-drive
+    that will finish — and free its slot — on its own.
+
+    A holder earns :data:`CAUSE_ROLL_PENDING_HOLD_EXTENDER` when it has
+    already given up on the #2972 fix-round ceiling (*over_fix_ceiling*) or
+    its own merge attempt is failing (*merge_attempt_failing*): neither
+    condition resolves itself by waiting, so letting the roll-pending hold
+    sit on one of these rows burns the valve's own TTL for nothing — the
+    2026 incident this closes (see :data:`CAUSE_ROLL_PENDING_HOLD_EXTENDER`'s
+    own docstring).
+
+    Pure and read-only: this only answers WHICH of *holders* qualify, sorted
+    for a stable rendering order; it neither fetches the board/merge-queue
+    itself nor writes anything. That keeps "does this row qualify" one
+    question with one answer regardless of caller (#2085) — `coord
+    drive-queue tick`'s own roll-pending branch and any future doctor sweep
+    both resolve *over_fix_ceiling*/*merge_attempt_failing* from the SAME
+    live reads (`fix_round_ceiling_blocked_for_issue`, `merge_queue_rows`)
+    and hand them here rather than re-deriving the classification twice.
+    A key present in neither mapping (or either mapping being ``None``) is
+    simply not a hold-extender — an ordinary row mid-drive, exactly the
+    common case.
+    """
+    over = over_fix_ceiling or {}
+    failing = merge_attempt_failing or {}
+    return tuple(sorted(key for key in holders if over.get(key) or failing.get(key)))
+
+
 #: #3760 Action 1: a drive-queue row whose *live* evidence reads completely
 #: clear — review-approved (``gate_ready``), every check green, and PR
 #: mergeable — but whose entry is sitting in ``blocked`` only because it

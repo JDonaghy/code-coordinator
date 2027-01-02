@@ -20845,3 +20845,65 @@ class TestStuckFinalizingHealResumesSizeTriageDispatch:
         )
 
         assert reclassified[0].cause == CAUSE_SIZE_TRIAGE_PROCEEDED
+
+
+# ── #4564: which roll-pending holders are themselves why the hold extends ──
+
+
+class TestRollPendingHoldExtenders:
+    """`coord.board_doctor.roll_pending_hold_extenders` — pure, read-only
+    classification over already-resolved boolean maps (never a board/
+    merge-queue fetch of its own — see its own docstring for why)."""
+
+    def test_no_maps_means_nothing_qualifies(self):
+        from coord.board_doctor import roll_pending_hold_extenders
+
+        assert roll_pending_hold_extenders(
+            ("vimcode#2366", "claude-coordinator#9001"),
+        ) == ()
+
+    def test_over_fix_ceiling_qualifies(self):
+        from coord.board_doctor import roll_pending_hold_extenders
+
+        assert roll_pending_hold_extenders(
+            ("vimcode#2366", "claude-coordinator#9001"),
+            over_fix_ceiling={"vimcode#2366": True},
+        ) == ("vimcode#2366",)
+
+    def test_merge_attempt_failing_qualifies(self):
+        from coord.board_doctor import roll_pending_hold_extenders
+
+        assert roll_pending_hold_extenders(
+            ("vimcode#2366", "claude-coordinator#9001"),
+            merge_attempt_failing={"claude-coordinator#9001": True},
+        ) == ("claude-coordinator#9001",)
+
+    def test_both_extenders_at_once_are_both_named_sorted(self):
+        from coord.board_doctor import roll_pending_hold_extenders
+
+        assert roll_pending_hold_extenders(
+            ("vimcode#2366", "claude-coordinator#9001"),
+            over_fix_ceiling={"vimcode#2366": True},
+            merge_attempt_failing={"claude-coordinator#9001": True},
+        ) == ("claude-coordinator#9001", "vimcode#2366")
+
+    def test_a_row_not_in_holders_is_never_named_even_if_it_qualifies(self):
+        """The holders list is the whole scope — a row that happens to be
+        over its fix ceiling or merge-failing but is NOT currently
+        occupying a slot has nothing to do with a roll-pending hold at
+        all."""
+        from coord.board_doctor import roll_pending_hold_extenders
+
+        assert roll_pending_hold_extenders(
+            ("vimcode#2366",),
+            over_fix_ceiling={"some-other-repo#1": True},
+        ) == ()
+
+    def test_false_values_do_not_qualify(self):
+        from coord.board_doctor import roll_pending_hold_extenders
+
+        assert roll_pending_hold_extenders(
+            ("vimcode#2366",),
+            over_fix_ceiling={"vimcode#2366": False},
+            merge_attempt_failing={"vimcode#2366": False},
+        ) == ()

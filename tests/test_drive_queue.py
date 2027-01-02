@@ -59,6 +59,8 @@ from coord.drive_queue import (
     classify_unreachable_wait_cause,
     closed_or_merged_add_refusal,
     conventional_branch_patterns,
+    describe_roll_pending_expiry,
+    describe_roll_pending_hold,
     describe_unreachable_wait,
     detect_unreachable_waits,
     diagnose_blocked_after,
@@ -85,6 +87,8 @@ from coord.drive_queue import (
     remaining_fix_rounds,
     render_plan,
     rewrite_after_for_split,
+    ROLL_PENDING_HOLD_ALERT_AFTER_SECONDS,
+    running_entry_keys,
     sink_children,
     summarize_drive_queue,
     total_fix_round_budget,
@@ -93,6 +97,7 @@ from coord.drive_queue import (
     unreachable_wait_remedy_command,
     validate_enqueue,
 )
+from coord.drive_queue import RollPending
 from coord.commands.drive_queue import _merged_pr_match as _REAL_MERGED_PR_MATCH
 from coord.branch_model import StackPrereqFacts
 from coord.entry_truth import (
@@ -13732,3 +13737,154 @@ def test_decide_on_a_green_gate_clear_pr_payload_merges_first():
     )
 
     assert action.command == ("merge", "--only", "w1", "--method", "rebase")
+
+
+# ── #4564: name a roll-pending hold that has gone on too long ──────────────
+
+
+class TestRunningEntryKeys:
+    def test_names_only_the_running_rows_sorted(self) -> None:
+        running_a = entry(1700, state=STATE_RUNNING)
+        running_b = entry(1699, state=STATE_RUNNING)
+        waiting = entry(1701, state=STATE_WAITING)
+        assert running_entry_keys([running_a, running_b, waiting]) == (
+            entry_key(REPO, 1699), entry_key(REPO, 1700),
+        )
+
+    def test_empty_with_nothing_running(self) -> None:
+        assert running_entry_keys([entry(1700, state=STATE_WAITING)]) == ()
+
+
+class TestDescribeRollPendingHold:
+    def test_below_threshold_returns_none(self) -> None:
+        assert describe_roll_pending_hold(
+            "roll pending: v0.5.1011 (nightly-window)",
+            age_seconds=ROLL_PENDING_HOLD_ALERT_AFTER_SECONDS - 1.0,
+            holders=(entry_key(REPO, 1650),),
+        ) is None
+
+    def test_past_threshold_names_the_version_holders_and_duration(self) -> None:
+        line = describe_roll_pending_hold(
+            "roll pending: v0.5.1011 (nightly-window)",
+            age_seconds=3653.0,
+            holders=("vimcode#2366", "claude-coordinator#9001"),
+        )
+        assert line is not None
+        assert line.startswith("launch held: ")
+        assert "roll pending: v0.5.1011 (nightly-window)" in line
+        assert "vimcode#2366" in line
+        assert "claude-coordinator#9001" in line
+        assert "held for" in line
+
+    def test_at_the_threshold_exactly_is_past_it(self) -> None:
+        """The boundary reads as "held long enough", not "not quite yet" —
+        `age_seconds >= threshold_seconds` is the incident's own 900s line,
+        not 900.0001s."""
+        line = describe_roll_pending_hold(
+            "roll pending: v0.5.1",
+            age_seconds=ROLL_PENDING_HOLD_ALERT_AFTER_SECONDS,
+            holders=(),
+        )
+        assert line is not None
+
+    def test_no_holders_names_that_explicitly(self) -> None:
+        line = describe_roll_pending_hold(
+            "roll pending: v0.5.1", age_seconds=3653.0, holders=(),
+        )
+        assert line is not None
+        assert "nothing currently occupying a slot" in line
+
+    def test_custom_threshold_is_honoured(self) -> None:
+        assert describe_roll_pending_hold(
+            "roll pending: v0.5.1", age_seconds=30.0, holders=(),
+            threshold_seconds=10.0,
+        ) is not None
+
+
+class TestPlanTickRollPendingHoldAlert:
+    """#4564: `plan_tick` itself raises the SAME alert `coord drive-queue
+    status` renders, once a roll-pending hold crosses the #4564 threshold —
+    the exact shape the 2026 incident lacked: `v0.5.1011 nightly-window`
+    held launch for 3653s/19 ticks with `TickPlan.alert` staying `None` the
+    entire time."""
+
+    def test_a_fresh_hold_raises_no_alert(self) -> None:
+        running = entry(1650, state=STATE_RUNNING)
+        b = board(open_=(1650,), sessions=(1650,))
+
+        plan = plan_tick(
+            [running], b, capacity=5, now=NOW,
+            roll_pending_reason="roll pending: v9.9.9",
+            roll_pending_set_at=NOW - 10.0,
+        )
+        assert plan.alert is None
+        assert plan.roll_pending_holders == (entry_key(REPO, 1650),)
+
+    def test_a_hold_past_the_threshold_raises_a_named_alert(self) -> None:
+        running = entry(1650, state=STATE_RUNNING)
+        b = board(open_=(1650,), sessions=(1650,))
+
+        plan = plan_tick(
+            [running], b, capacity=5, now=NOW,
+            roll_pending_reason="roll pending: v9.9.9",
+            roll_pending_set_at=NOW - ROLL_PENDING_HOLD_ALERT_AFTER_SECONDS - 1.0,
+        )
+        assert plan.alert is not None
+        assert "launch held" in plan.alert.reason
+        assert entry_key(REPO, 1650) in plan.alert.reason
+        # #4564: never the benign no-remedy sentinel — this alert means the
+        # opposite of "nothing actually broken".
+        assert not is_benign_queue_alert_command(plan.alert.command)
+
+    def test_no_roll_pending_set_at_never_alerts_even_past_what_would_be_the_threshold(
+        self,
+    ) -> None:
+        """Backward compatibility (#4564): a caller that never learned about
+        `roll_pending_set_at` (passes nothing, the pre-#4564 default) gets
+        the exact pre-#4564 behaviour — reconcile, launch nothing, no
+        alert — never a crash and never a surprise new alert it did not ask
+        for."""
+        running = entry(1650, state=STATE_RUNNING)
+        b = board(open_=(1650,), sessions=(1650,))
+
+        plan = plan_tick(
+            [running], b, capacity=5, now=NOW,
+            roll_pending_reason="roll pending: v9.9.9",
+        )
+        assert plan.alert is None
+
+
+class TestDescribeRollPendingExpiry:
+    def test_names_the_holders_and_the_target_version(self) -> None:
+        pending = RollPending(
+            target_version="0.5.1011", set_at=NOW - 3653.0, reason="nightly-window",
+            deferrals=19,
+        )
+        reason = describe_roll_pending_expiry(
+            pending, now=NOW, holders=("vimcode#2366", "claude-coordinator#9001"),
+        )
+        assert "0.5.1011" in reason
+        assert "vimcode#2366" in reason
+        assert "claude-coordinator#9001" in reason
+        assert "19" in reason
+        assert "expired" in reason
+
+    def test_no_holders_names_that_explicitly(self) -> None:
+        pending = RollPending(target_version="0.5.1011", set_at=NOW - 10.0)
+        reason = describe_roll_pending_expiry(pending, now=NOW, holders=())
+        assert "nothing currently occupying a slot" in reason
+
+    def test_version_skew_is_appended_when_given(self) -> None:
+        pending = RollPending(target_version="0.5.1011", set_at=NOW - 10.0)
+        reason = describe_roll_pending_expiry(
+            pending, now=NOW, holders=(),
+            version_skew="last observed on v0.5.1001, target v0.5.1011",
+        )
+        assert "last observed on v0.5.1001, target v0.5.1011" in reason
+
+    def test_version_skew_omitted_when_empty(self) -> None:
+        pending = RollPending(target_version="0.5.1011", set_at=NOW - 10.0)
+        reason = describe_roll_pending_expiry(
+            pending, now=NOW, holders=(), version_skew="",
+        )
+        assert "; " not in reason

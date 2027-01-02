@@ -211,6 +211,40 @@ LOUD_STATUSES = frozenset(
 )
 
 
+def describe_stale_version_skew(
+    record: Mapping[str, Any] | None, target_version: str | None,
+) -> str:
+    """#4564: "the fleet is still mixed" as one phrase, from data this
+    module already has lying around — the most recent journalled
+    :class:`WindowRecord` (:func:`read_records`'s last entry) — rather than
+    a fresh fleet-wide probe neither this module nor the #2587 valve's own
+    expiry path (`coord.commands.drive_queue._escalate_roll_pending_expired`)
+    pays for today.
+
+    2026: `v0.5.1011 nightly-window` expired its own #2587 valve with the
+    fleet still on a mix of v0.5.1001 and v0.5.1004 — nobody SAID so; the
+    escalation that fired named only the target version the roll never
+    reached, never what the daemon host was last actually observed running.
+    This is deliberately a STALE reading (``record``'s own ``daemon_version``
+    as of whenever that attempt last checked, not a live re-probe) — good
+    enough for "roughly how far behind is this" in an escalation line, and
+    free, unlike a fresh per-host version sweep.
+
+    Returns ``""`` (render nothing) when there is nothing useful to say:
+    *record* is ``None`` (no nightly-window attempt has ever run, or the
+    journal could not be read), its own ``daemon_version`` was never
+    recorded, *target_version* is falsy, or the two already match (no skew
+    to report at all — see :func:`needs_roll`'s identical comparison).
+    Otherwise: ``"last observed on v0.5.1001, target v0.5.1011"``.
+    """
+    if not record or not target_version:
+        return ""
+    daemon_version = record.get("daemon_version")
+    if not daemon_version or daemon_version == target_version:
+        return ""
+    return f"last observed on v{daemon_version}, target v{target_version}"
+
+
 def needs_roll(daemon_version: str | None, target_version: str | None) -> bool:
     """Is there anything for this window to do?
 
