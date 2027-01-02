@@ -478,6 +478,17 @@ def test_rescope_requeued_premise_refusal_maps_to_refusal_predates_rescope() -> 
     assert mapped == autofile.CAUSE_REFUSAL_PREDATES_RESCOPE
 
 
+def test_unknown_cause_maps_to_stuck_unclassifiable() -> None:
+    """#4557: a row whose diagnosis keeps abstaining (``cause=unknown``)
+    is evidence of a coordinator-side gap too, with no *action* gate —
+    unlike the premise-refusal mapping above, every ``CAUSE_UNKNOWN``
+    decision counts, however it was dispatched."""
+    mapped = _coord_bug_cause_for_decision(
+        _decision(key="quadraui#1", cause=queue_diagnose.CAUSE_UNKNOWN, action="alert")
+    )
+    assert mapped == autofile.CAUSE_STUCK_UNCLASSIFIABLE
+
+
 def test_an_unrecognised_decision_shape_maps_to_nothing() -> None:
     assert _coord_bug_cause_for_decision(
         _decision(key="quadraui#1", cause="some-other-cause", action="alert")
@@ -606,6 +617,60 @@ def test_run_coord_bug_autofile_sweep_end_to_end(monkeypatch) -> None:
 
     assert len(results) == 1
     assert results[0]["action"] == autofile.ACTION_FILED_AND_QUEUED
+    assert len(gh.issues) == 1
+    assert len(queue.added) == 1
+
+
+def test_run_coord_bug_autofile_sweep_files_one_issue_for_a_persistent_unknown_streak(
+    monkeypatch,
+) -> None:
+    """#4557: a row that logged ``cause=unknown`` for many consecutive
+    sweeps — past the ladder's top — must produce exactly ONE filed issue,
+    never one per sweep, even though every sweep in the window recorded
+    its own decision row."""
+    config = Config(
+        repos=[Repo(name="claude-coordinator", github="JDonaghy/code-coordinator")],
+        machines=[],
+        board_doctor=BoardDoctorConfig(),
+    )
+    decisions = [
+        _decision(
+            key="quadraui#4003", cause=queue_diagnose.CAUSE_UNKNOWN,
+            action="investigate-deferred", count=n,
+        )
+        for n in range(1, 13)
+    ]
+
+    gh = FakeGithub()
+    queue = FakeQueue()
+    rec = FakeRecorder()
+    monkeypatch.setattr(
+        "coord.board_doctor_autofile._default_search_candidates", gh.search_candidates,
+    )
+    monkeypatch.setattr("coord.board_doctor_autofile._default_get_issue", gh.get_issue)
+    monkeypatch.setattr(
+        "coord.board_doctor_autofile._default_create_issue", gh.create_issue,
+    )
+    monkeypatch.setattr(
+        "coord.board_doctor_autofile._default_post_comment", gh.post_comment,
+    )
+    monkeypatch.setattr(
+        "coord.board_doctor_autofile._default_drive_queue_add", queue.add,
+    )
+    monkeypatch.setattr("coord.board_doctor_autofile._default_record", rec.record)
+    monkeypatch.setattr(
+        "coord.board_doctor_autofile._default_decisions_since", rec.decisions_since,
+    )
+    monkeypatch.setattr(
+        "coord.board_doctor_autofile._default_link_incident", lambda *a, **k: None,
+    )
+
+    results = run_coord_bug_autofile_sweep(config=config, decisions=decisions)
+
+    assert len(results) == 1
+    assert results[0]["cause"] == autofile.CAUSE_STUCK_UNCLASSIFIABLE
+    assert results[0]["action"] == autofile.ACTION_FILED_AND_QUEUED
+    assert results[0]["issue_numbers"] == [("quadraui", 4003)]
     assert len(gh.issues) == 1
     assert len(queue.added) == 1
 

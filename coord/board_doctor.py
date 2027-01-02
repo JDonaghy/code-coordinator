@@ -3112,6 +3112,11 @@ _COORD_BUG_LOCATION: dict[str, str] = {
         "rescope_clear_evidence — the same key keeps being cleared and "
         "requeued under ACTION_RESCOPE_REQUEUED"
     ),
+    board_doctor_autofile.CAUSE_STUCK_UNCLASSIFIABLE: (
+        "coord/queue_diagnose.py: a row keeps landing on CAUSE_UNKNOWN — "
+        "the diagnosis rules abstained sweep after sweep, with no rule in "
+        "this build able to name what is actually blocking it"
+    ),
 }
 
 
@@ -3137,6 +3142,15 @@ def _coord_bug_cause_for_decision(item: Mapping[str, Any]) -> str | None:
     actually touching the SAME key more than once — is evidence of an
     actual coordinator-side defect (:data:`board_doctor_autofile.
     CAUSE_REFUSAL_PREDATES_RESCOPE` below).
+
+    :data:`queue_diagnose.CAUSE_UNKNOWN` maps unconditionally (#4557), with
+    no *action* gate: every decision this build ever records for that cause
+    already carries its own consecutive-sweep streak in ``count`` (the same
+    per-row counter every other cause's decision carries), so
+    :func:`board_doctor_autofile.run_autofile_sweep`'s own streak/fingerprint
+    grouping is what decides whether this particular row (or a second,
+    distinct row sharing the fingerprint) has been stuck long enough to
+    escalate — this function only has to name the mapping, never re-count.
     """
     cause = str(item.get("cause") or "")
     action = str(item.get("action") or "")
@@ -3146,6 +3160,8 @@ def _coord_bug_cause_for_decision(item: Mapping[str, Any]) -> str | None:
         return board_doctor_autofile.CAUSE_CEILING_SPENT_BY_INFRA_DEATH
     if cause == queue_diagnose.CAUSE_PREMISE_REFUSAL and action == ACTION_RESCOPE_REQUEUED:
         return board_doctor_autofile.CAUSE_REFUSAL_PREDATES_RESCOPE
+    if cause == queue_diagnose.CAUSE_UNKNOWN:
+        return board_doctor_autofile.CAUSE_STUCK_UNCLASSIFIABLE
     return None
 
 
