@@ -9934,6 +9934,130 @@ def test_fix_round_ceiling_blocked_for_issue_reads_live_row_through_the_predicat
         assert fix_round_ceiling_blocked_for_issue(REPO, 3756) is False
 
 
+def test_conflict_fix_leg_is_noop_only_when_head_unchanged_and_mergeable():
+    """#4563: the whole definition of a no-op conflict-fix leg — the
+    branch's head never moved AND GitHub already reported it cleanly
+    mergeable, so the leg had nothing to fix in the first place."""
+    from coord.drive_queue import conflict_fix_leg_was_noop
+
+    assert conflict_fix_leg_was_noop(
+        head_before="abc123", head_after="abc123", mergeable=True
+    )
+    # Head moved — real progress, never a no-op, whatever `mergeable` reads.
+    assert not conflict_fix_leg_was_noop(
+        head_before="abc123", head_after="def456", mergeable=True
+    )
+    # Head unchanged, but a real (or unknown) conflict — not proven to be a
+    # no-op; could be a genuine, unresolved failure.
+    assert not conflict_fix_leg_was_noop(
+        head_before="abc123", head_after="abc123", mergeable=False
+    )
+    assert not conflict_fix_leg_was_noop(
+        head_before="abc123", head_after="abc123", mergeable=None
+    )
+
+
+def test_update_conflict_fix_noop_streak_accumulates_and_resets():
+    """#4563 acceptance: a conflict-fix that moves the head is still
+    progress and resets the no-op count — never just one more tick of the
+    same streak."""
+    from coord.drive_queue import update_conflict_fix_noop_streak
+
+    streak = 0
+    streak = update_conflict_fix_noop_streak(streak, leg_was_noop=True)
+    assert streak == 1
+    streak = update_conflict_fix_noop_streak(streak, leg_was_noop=True)
+    assert streak == 2
+    # A leg that actually moved the head (or fixed a real conflict) resets
+    # the streak back to zero — it is progress, not a third no-op.
+    streak = update_conflict_fix_noop_streak(streak, leg_was_noop=False)
+    assert streak == 0
+
+
+def test_next_action_stays_on_conflict_fix_below_the_noop_ceiling():
+    """A single no-op is not yet distinguishable from a live race — the
+    drive keeps trying conflict-fix until the streak actually reaches the
+    ceiling."""
+    from coord.drive_queue import (
+        CONFLICT_FIX_ACTION_CONFLICT_FIX,
+        next_action_for_conflict_fix_noop_streak,
+    )
+
+    assert (
+        next_action_for_conflict_fix_noop_streak(0, ci_red=False)
+        == CONFLICT_FIX_ACTION_CONFLICT_FIX
+    )
+    assert (
+        next_action_for_conflict_fix_noop_streak(1, ci_red=True)
+        == CONFLICT_FIX_ACTION_CONFLICT_FIX
+    )
+
+
+def test_next_action_after_two_noops_with_red_ci_is_ci_fix():
+    """#4563 acceptance: two no-op conflict-fix completions on an unchanged
+    head, PR mergeable, CI red: the next action is `ci-fix` — the real,
+    fixable problem quadraui#4103 actually had."""
+    from coord.drive_queue import (
+        CONFLICT_FIX_ACTION_CI_FIX,
+        conflict_fix_leg_was_noop,
+        next_action_for_conflict_fix_noop_streak,
+        update_conflict_fix_noop_streak,
+    )
+
+    streak = 0
+    for _ in range(2):
+        was_noop = conflict_fix_leg_was_noop(
+            head_before="abc123", head_after="abc123", mergeable=True
+        )
+        assert was_noop
+        streak = update_conflict_fix_noop_streak(streak, leg_was_noop=was_noop)
+
+    assert (
+        next_action_for_conflict_fix_noop_streak(streak, ci_red=True)
+        == CONFLICT_FIX_ACTION_CI_FIX
+    )
+
+
+def test_next_action_after_two_noops_with_green_ci_escalates_once():
+    """#4563: no conflict, no red CI, and the same leg type has already
+    proven twice it does nothing — escalate once, then go quiet for this
+    same streak rather than re-paging on every later tick."""
+    from coord.drive_queue import (
+        CONFLICT_FIX_ACTION_ESCALATE,
+        CONFLICT_FIX_ACTION_NONE,
+        next_action_for_conflict_fix_noop_streak,
+    )
+
+    assert (
+        next_action_for_conflict_fix_noop_streak(2, ci_red=False)
+        == CONFLICT_FIX_ACTION_ESCALATE
+    )
+    assert (
+        next_action_for_conflict_fix_noop_streak(
+            2, ci_red=False, already_escalated=True
+        )
+        == CONFLICT_FIX_ACTION_NONE
+    )
+
+
+def test_conflict_fix_noop_escalation_reason_names_the_legs_and_is_recognised():
+    """#4563 acceptance ("escalates once, naming the legs"): the
+    escalation text names the actual no-op legs, and the marker it carries
+    round-trips through `is_conflict_fix_noop_escalated_reason`."""
+    from coord.drive_queue import (
+        conflict_fix_noop_escalation_reason,
+        is_conflict_fix_noop_escalated_reason,
+    )
+
+    reason = conflict_fix_noop_escalation_reason(["88ca6f31", "74fa6749"])
+    assert "88ca6f31" in reason
+    assert "74fa6749" in reason
+    assert is_conflict_fix_noop_escalated_reason(reason)
+    assert not is_conflict_fix_noop_escalated_reason("merge attempted 3 times")
+    assert not is_conflict_fix_noop_escalated_reason(None)
+    assert not is_conflict_fix_noop_escalated_reason("")
+
+
 def test_is_checks_stale_race_giveup_reason_requires_both_markers():
     """#3859: the quadraui#1961 shape — a drive that burned its whole
     merge-attempt budget, whose LAST diagnostic named CI staleness — is

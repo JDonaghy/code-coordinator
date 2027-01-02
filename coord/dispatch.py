@@ -295,6 +295,29 @@ def enforce_epic_dispatch_guard(
     )
 
 
+def may_dispatch_conflict_fix(mergeable: bool | None) -> bool:
+    """#4563: the one predicate every ``type="conflict-fix"`` dispatcher
+    must consult before firing — is there actually a merge conflict for a
+    conflict-fix leg to resolve?
+
+    *mergeable* is the caller's own reading of
+    :func:`coord.github_ops.check_pr_mergeable` (or the same bool-or-None
+    vocabulary read off a cached gate snapshot): ``True`` for GitHub's
+    confirmed ``MERGEABLE``, ``False`` for confirmed ``CONFLICTING``,
+    ``None`` for ``UNKNOWN``/not yet computed.
+
+    Refuses ONLY the confirmed-clean case (``mergeable is True``) — a PR
+    GitHub already reports as cleanly mergeable has no content conflict
+    for a conflict-fix leg to do anything about, so dispatching one
+    anyway just spends a no-op leg (quadraui#4103: four conflict-fix legs
+    in a row against a branch whose real, and only, problem was red CI).
+    ``False`` (a real, confirmed conflict) and ``None`` (not yet known —
+    failing open, same posture every other live-evidence read in this
+    fleet takes on an unconfirmed reading) both still allow dispatch.
+    """
+    return mergeable is not True
+
+
 def _sealed_verify_kwargs(config: Config, repo: Repo) -> dict:
     """``sealed_paths=``/``sealed_repo_root=`` kwargs for
     :func:`coord.preflight_size.verify_split_proposal`'s check 7 (#4176),

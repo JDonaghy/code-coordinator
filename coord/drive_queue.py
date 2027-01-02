@@ -1234,6 +1234,153 @@ def requeue_after_conflict_fix(
     )
 
 
+#: #4563 (quadraui#4103): how many CONSECUTIVE no-op conflict-fix legs a
+#: branch tolerates before the drive stops relaunching that leg type and
+#: routes to a ci-fix (red CI) or an escalation (anything else) instead.
+#: Two, not one — a single no-op can be a live race (the leg ran while CI
+#: was still settling, or another actor pushed a fix between the probe and
+#: the dispatch), so one no-op alone is not yet evidence of a stuck loop;
+#: two in a row against an UNCHANGED head is.
+CONFLICT_FIX_NOOP_STREAK_CEILING = 2
+
+#: #4563: the three things a drive can do once a branch's conflict-fix
+#: no-op streak reaches :data:`CONFLICT_FIX_NOOP_STREAK_CEILING` — see
+#: :func:`next_action_for_conflict_fix_noop_streak`.
+CONFLICT_FIX_ACTION_CONFLICT_FIX = "conflict-fix"
+CONFLICT_FIX_ACTION_CI_FIX = "ci-fix"
+CONFLICT_FIX_ACTION_ESCALATE = "escalate"
+#: Nothing further to do THIS tick — the streak is over ceiling, CI is not
+#: red, and this branch has already been escalated once (see
+#: :func:`is_conflict_fix_noop_escalated_reason`) — never re-escalated on
+#: every subsequent tick just because the same stuck state persists.
+CONFLICT_FIX_ACTION_NONE = "none"
+
+#: Marker :func:`conflict_fix_noop_escalation_reason` stamps into the
+#: escalation text, and :func:`is_conflict_fix_noop_escalated_reason` reads
+#: back — same "write a recognisable marker, read it back with a substring
+#: check" convention as :data:`_PERMANENT_BLOCK_MARKERS`/
+#: `is_fix_round_ceiling_reason`, so a caller can tell "already escalated
+#: this streak, don't do it again" from the reason text alone, with no new
+#: persisted column.
+CONFLICT_FIX_NOOP_ESCALATE_MARKER = "(#4563)"
+
+
+def conflict_fix_leg_was_noop(
+    *, head_before: str | None, head_after: str | None, mergeable: bool | None,
+) -> bool:
+    """#4563: did a just-finished ``type="conflict-fix"`` leg accomplish
+    nothing?
+
+    Two conditions, BOTH required:
+
+    * the branch's head is UNCHANGED (*head_before* == *head_after*) — no
+      commit/rebase was ever pushed, so the leg did not even attempt a
+      fix.
+    * *mergeable* reads ``True`` — GitHub's OWN confirmed verdict
+      (:func:`coord.github_ops.check_pr_mergeable`'s vocabulary) that there
+      is no content conflict for a conflict-fix leg to resolve in the
+      first place.
+
+    Both are checked because a head that moved IS real progress regardless
+    of the mergeable reading (a rebase that landed but whose push raced a
+    fresh GitHub mergeability recompute), and an unmoved head is not
+    automatically a no-op either — ``mergeable=False``/``None`` both leave
+    open the possibility the leg correctly found a conflict it could not
+    yet resolve (a merge race, a capability gap), which is a REAL failure
+    to surface on its own terms, not silently folded into "no-op".
+
+    quadraui#4103: four conflict-fix legs in a row against a branch whose
+    head never moved, dispatched onto a PR that was mergeable the entire
+    time — the real problem (red CI) was never a conflict at all, but
+    every one of those legs still counted as a completed relaunch.
+    """
+    if head_before != head_after:
+        return False
+    return mergeable is True
+
+
+def update_conflict_fix_noop_streak(streak: int, leg_was_noop: bool) -> int:
+    """#4563: the branch's new consecutive-no-op count after one more
+    conflict-fix leg finishes, given *streak* (the count BEFORE this leg)
+    and *leg_was_noop* (:func:`conflict_fix_leg_was_noop`'s verdict for it).
+
+    A leg that moved the head or resolved a real conflict is progress —
+    resets the streak to ``0``, exactly like any other retry counter in
+    this module (:data:`QueueEntry.resumes`, ``attempts``) resets once the
+    condition it is counting actually changes. A no-op extends it by one.
+    """
+    return streak + 1 if leg_was_noop else 0
+
+
+def next_action_for_conflict_fix_noop_streak(
+    streak: int, *, ci_red: bool, already_escalated: bool = False,
+) -> str:
+    """#4563: what the drive should do next for a branch carrying
+    *streak* consecutive no-op conflict-fix legs (:func:`
+    update_conflict_fix_noop_streak`).
+
+    * Below :data:`CONFLICT_FIX_NOOP_STREAK_CEILING`:
+      :data:`CONFLICT_FIX_ACTION_CONFLICT_FIX` — still worth one more try;
+      a single no-op is not yet distinguishable from a live race (see
+      that constant's own comment).
+    * At or past the ceiling, with *ci_red* ``True``:
+      :data:`CONFLICT_FIX_ACTION_CI_FIX` — the conflict-fix legs found
+      nothing to do because there was never a conflict; red CI on the
+      branch's own tests is the actual, fixable problem.
+    * At or past the ceiling, CI not red, and not yet escalated:
+      :data:`CONFLICT_FIX_ACTION_ESCALATE` — no conflict, no red CI, and
+      relaunching the same leg type has already proven twice it does
+      nothing; this needs a human decision, not a third identical leg.
+    * At or past the ceiling, CI not red, and *already_escalated* is
+      ``True``: :data:`CONFLICT_FIX_ACTION_NONE` — already escalated once
+      for this streak; escalating again on every subsequent tick just
+      because the same stuck state persists would only page the same
+      operator repeatedly for the same, already-reported fact.
+    """
+    if streak < CONFLICT_FIX_NOOP_STREAK_CEILING:
+        return CONFLICT_FIX_ACTION_CONFLICT_FIX
+    if ci_red:
+        return CONFLICT_FIX_ACTION_CI_FIX
+    if already_escalated:
+        return CONFLICT_FIX_ACTION_NONE
+    return CONFLICT_FIX_ACTION_ESCALATE
+
+
+def conflict_fix_noop_escalation_reason(leg_identifiers: Sequence[str]) -> str:
+    """#4563: the escalation text for
+    :data:`CONFLICT_FIX_ACTION_ESCALATE`, naming *leg_identifiers* — the
+    session names/assignment ids of the no-op legs themselves — so an
+    operator reading the alert sees exactly which legs ran for nothing,
+    not just a bare count. Carries :data:`CONFLICT_FIX_NOOP_ESCALATE_MARKER`
+    so :func:`is_conflict_fix_noop_escalated_reason` can recognise this
+    exact escalation on a later tick and refuse to repeat it.
+    """
+    names = (
+        ", ".join(leg_identifiers) if leg_identifiers else "its recent conflict-fix legs"
+    )
+    count = len(leg_identifiers) or CONFLICT_FIX_NOOP_STREAK_CEILING
+    return (
+        f"{count} consecutive conflict-fix leg(s) ({names}) finished with "
+        "the branch head unchanged and no conflict for them to resolve, "
+        "and CI is not red — this needs a human decision, not another "
+        f"conflict-fix relaunch {CONFLICT_FIX_NOOP_ESCALATE_MARKER}"
+    )
+
+
+def is_conflict_fix_noop_escalated_reason(reason: str | None) -> bool:
+    """#4563: does *reason* already carry
+    :func:`conflict_fix_noop_escalation_reason`'s own marker — i.e. has
+    this branch's no-op streak already been escalated once?
+
+    Marker-based, same convention as :func:`is_fix_round_ceiling_reason`:
+    the one function that writes the marker is the one this reads it back
+    from, so a substring check is exact, never a heuristic guess.
+    """
+    if not reason:
+        return False
+    return CONFLICT_FIX_NOOP_ESCALATE_MARKER in reason
+
+
 def is_checks_stale_race_giveup_reason(reason: str | None) -> bool:
     """#3859: does *reason* name a drive-session give-up whose LAST diagnostic
     was CI staleness — the exhausted-merge-attempts shape (:data:`_die`'s
